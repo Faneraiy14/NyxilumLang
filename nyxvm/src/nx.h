@@ -99,9 +99,75 @@ typedef struct Func {
 enum { OPQ_VM = 1, OPQ_NATIVES = 2 };
 typedef struct Opaque { int kind; } Opaque;
 
-/* ---------- Пам'ять (E2: арена, нічого не звільняє) ---------- */
+/* ---------- Пам'ять ---------- */
 void *nx_alloc(size_t n);
 void *nx_realloc(void *p, size_t n);
+
+/* ---------- Збирач сміття (Фаза E3, gc.c) ----------
+ * Перед кожним об'єктом мови (рядок, масив, словник, функція) - заголовок.
+ * Інкрементальний трикольоровий збирач з двома «білими» (як у Lua):
+ * після маркування білі міняються місцями, і вимітання звільняє лише
+ * «старий білий» - нові об'єкти під час вимітання не чіпає.
+ * Збирач працює ЛИШЕ на безпечних точках - між інструкціями, коли на
+ * C-стеку нема вбудованої функції (vm->native_depth == 0): тоді всі живі
+ * значення - у коренях VM (стек, кадри, глобальні, константи), і жодне не
+ * ховається в локальній змінній C. */
+enum { GT_STR = 1, GT_ARR, GT_DICT, GT_FUNC };
+enum { C_WHITE0 = 0, C_WHITE1 = 1, C_GRAY = 2, C_BLACK = 3, C_PERM = 4 };
+enum { GCS_PAUSE = 0, GCS_MARK, GCS_SWEEP };
+
+typedef struct GcHdr {
+    struct GcHdr *next;   /* список усіх об'єктів купи */
+    uint8_t type, color;
+} GcHdr;
+#define HDR(p) (((GcHdr *)(void *)(p)) - 1)
+
+typedef struct GrayEnt { GcHdr *h; int32_t pos; } GrayEnt;
+
+typedef struct NxHeap {
+    GcHdr *all;
+    GcHdr **sweep_at;     /* яке посилання вимітається далі */
+    size_t bytes, threshold, next_step_at, peak_bytes;
+    int state;
+    uint8_t white;        /* поточний білий */
+    GrayEnt *gray; int32_t ngray, gray_cap;
+    bool full_requested;
+    uint32_t budget_us;   /* бюджет одного кроку (мікросекунди) */
+    int stress;           /* NX_GC_STRESS: повний цикл на кожній безпечній точці */
+    /* статистика */
+    uint64_t cycles, steps, freed_objects, fallbacks;
+    uint64_t max_pause_ns, total_pause_ns;
+    uint64_t over_budget;  /* кроків із бюджетом, що вийшли за нього */
+    bool trace;            /* NX_GC_TRACE: купа після кожного циклу -> stderr */
+    /* допомога збирачу (assist): виділення роблять борг роботи */
+    uint64_t alloc_total;  /* усього виділено байтів (лише росте) */
+    uint64_t alloc_mark;   /* alloc_total на момент останнього кроку */
+    uint64_t cycle_alloc0; /* alloc_total на початку циклу */
+    uint64_t assists;      /* кроків, що вийшли за бюджет, сплачуючи борг */
+} NxHeap;
+
+/* Купа, у яку йдуть нові об'єкти; NULL - постійні (константи програми,
+ * статичні рядки): без заголовка в списку, збирач їх не чіпає. */
+extern NxHeap *nx_heap;
+void *gc_new(int type, size_t size);
+void gc_account(void *obj, long long delta);  /* зміна розміру буферів */
+void gc_mark_val(Val v);
+static inline void gc_barrier(void *parent, Val v)
+{
+    if (nx_heap && nx_heap->state == GCS_MARK && HDR(parent)->color == C_BLACK) gc_mark_val(v);
+}
+static inline void gc_barrier_n(void *parent, const Val *v, int32_t n)
+{
+    if (nx_heap && nx_heap->state == GCS_MARK && HDR(parent)->color == C_BLACK)
+        for (int32_t i = 0; i < n; i++) gc_mark_val(v[i]);
+}
+struct NyxVM;
+void gc_init(NxHeap *h);
+void gc_safepoint(struct NyxVM *vm);          /* крок, якщо назбирався борг */
+void gc_full(struct NyxVM *vm);
+void free_gc_obj(GcHdr *h);
+bool gc_step(struct NyxVM *vm, uint64_t budget_ns); /* true - цикл завершився */
+Str *str_perm(const char *s);                 /* постійний рядок */
 
 /* ---------- Рядки ---------- */
 Str *str_new(int32_t len);
@@ -202,6 +268,9 @@ struct NyxVM {
 
     /* облік виділень (NxGc) */
     long long allocated, since_check, alloc_limit;
+
+    NxHeap heap;
+    int native_depth;          /* > 0 - всередині вбудованої функції */
 };
 
 /* Помилки: функції повертають false, текст - у vm->err_msg. */

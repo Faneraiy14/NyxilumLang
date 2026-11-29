@@ -57,7 +57,7 @@ static Val rd_const(Rd *r, int depth)
     case 4: return intv((int32_t)rd_u32(r));
     case 5: {
         uint8_t fl = rd_u8(r);
-        Func *f = nx_alloc(sizeof(Func));
+        Func *f = gc_new(GT_FUNC, sizeof(Func));
         memset(f, 0, sizeof *f);
         if (fl & 1) f->name = rd_str(r);
         if (fl & 2) f->native = rd_str(r);
@@ -83,7 +83,20 @@ static bool load_fail(NyxVM *vm, const char *msg)
     return false;
 }
 
+static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size);
+
+/* Усе, що створює завантаження (константи, імена функцій), - постійне:
+ * живе стільки ж, скільки програма, збирач його не чіпає. */
 int nyx_load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
+{
+    NxHeap *saved = nx_heap;
+    nx_heap = NULL;
+    int rc = load_bytes(vm, data, size);
+    nx_heap = saved;
+    return rc;
+}
+
+static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
 {
     Rd r = { data, size, 0, false };
     if (size < 12 || memcmp(data, "NXB\0", 4) != 0) {

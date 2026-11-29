@@ -27,7 +27,7 @@ if [ -z "$NYXVM" ]; then
 fi
 
 export NX_HEADLESS=1
-T=30
+T=${NX_TIMEOUT:-30}
 cd "$TESTS_DIR" || exit 1
 pass=0; fail=0; failed=()
 for f in $(grep -v '^#' "$HERE/tests.txt" | tr -d '\r'); do

@@ -410,7 +410,7 @@ static Val const_at(NyxVM *vm, int32_t i)
 static Str *s_type_key(void)
 {
     static Str *k;
-    if (!k) k = str_c("__type");
+    if (!k) k = str_perm("__type");
     return k;
 }
 
@@ -546,6 +546,7 @@ static bool exec(NyxVM *vm, bool *halt)
         if (n < 0 || n > vm->sp) return vm_fail(vm, "Stack empty");
         Arr *arr = arr_new(n);
         memcpy(arr->items, vm->stack + vm->sp - n, (size_t)n * sizeof(Val));
+        gc_barrier_n(arr, arr->items, n);
         arr->len = n;
         vm->sp -= n;
         if (!record_alloc(vm)) return false;
@@ -575,6 +576,7 @@ static bool exec(NyxVM *vm, bool *halt)
         POP(a);
         if (!IS_ARR(a)) return vm_fail(vm, "Спроба присвоїти елемент масиву, але значення зліва - null або не масив.");
         if (idx < 0 || idx >= AS_ARR(a)->len) return vm_fail(vm, "Індекс %d поза межами масиву (довжина %d).", idx, AS_ARR(a)->len);
+        gc_barrier(AS_ARR(a), c);
         AS_ARR(a)->items[idx] = c;
         break;
     }
@@ -621,7 +623,9 @@ static bool exec(NyxVM *vm, bool *halt)
             if (ni >= 0 && ni < vm->nconsts) vm->native_cache[ni] = fn;
         }
         Val r = V_NULL;
+        vm->native_depth++;
         bool ok = fn(vm, args, argc, &r);
+        vm->native_depth--;
         free(args);
         if (!ok) return false;
         push(vm, r);
@@ -663,7 +667,7 @@ static bool exec(NyxVM *vm, bool *halt)
     case OP_MAKE_CLOSURE: {
         int32_t addr = read_arg(vm), si = read_arg(vm);
         Val lst = const_at(vm, si);
-        Func *f = nx_alloc(sizeof(Func));
+        Func *f = gc_new(GT_FUNC, sizeof(Func));
         memset(f, 0, sizeof *f);
         f->addr = addr;
         if (IS_ARR(lst)) {
@@ -684,6 +688,8 @@ static bool exec(NyxVM *vm, bool *halt)
                 }
             }
         }
+        gc_account(f, (long long)f->ncap * (long long)(sizeof(Val) + sizeof(int32_t)));
+        gc_barrier_n(f, f->cap_vals, f->ncap);
         push(vm, MKPTR(TAG_FUNC, f));
         break;
     }
@@ -698,7 +704,9 @@ static bool exec(NyxVM *vm, bool *halt)
         Func *f = AS_FUNC(fv);
         if (f->native) {
             Val r = V_NULL;
+            vm->native_depth++;
             bool ok = call_native_by_name(vm, f->native, args, argc, &r);
+            vm->native_depth--;
             free(args);
             if (!ok) return false;
             push(vm, r);
@@ -790,15 +798,26 @@ NyxVM *nyx_new(void)
     memset(vm, 0, sizeof *vm);
     vm->stack_cap = 256;
     vm->stack = nx_alloc((size_t)vm->stack_cap * sizeof(Val));
-    vm->global_index = dict_new();
+    nx_heap = NULL;
+    vm->global_index = dict_new();     /* постійний: ключі - константи */
     vm->exit_code = -1;
+    gc_init(&vm->heap);
+    vm->err_val = V_NULL;
     return vm;
 }
 
 void nyx_free(NyxVM *vm)
 {
     if (!vm) return;
-    /* E2: арена - об'єкти мови не звільняються (збирач - Фаза E3) */
+    /* купа програми - уся разом (постійні об'єкти живуть до кінця процесу) */
+    for (GcHdr *h = vm->heap.all; h;) {
+        GcHdr *n = h->next;
+        free_gc_obj(h);
+        h = n;
+    }
+    vm->heap.all = NULL;
+    free(vm->heap.gray);
+    if (nx_heap == &vm->heap) nx_heap = NULL;
     free(vm->err_msg);
     free(vm->final_error);
     free(vm);
@@ -806,11 +825,38 @@ void nyx_free(NyxVM *vm)
 
 const char *nyx_error(const NyxVM *vm) { return vm->final_error ? vm->final_error : ""; }
 
+void nyx_gc_set_budget(NyxVM *vm, unsigned budget_us) { vm->heap.budget_us = budget_us ? budget_us : 1; }
+void nyx_gc_set_stress(NyxVM *vm, int on) { vm->heap.stress = on; }
+
+int nyx_gc_step(NyxVM *vm, unsigned budget_us)
+{
+    if (vm->native_depth > 0) return 0;   /* не з колбека */
+    return gc_step(vm, (uint64_t)(budget_us ? budget_us : 1) * 1000u) ? 1 : 0;
+}
+
+void nyx_gc_collect(NyxVM *vm) { if (vm->native_depth == 0) gc_full(vm); else vm->heap.full_requested = true; }
+
+void nyx_gc_info(const NyxVM *vm, NyxGcInfo *out)
+{
+    const NxHeap *h = &vm->heap;
+    out->bytes = h->bytes;
+    out->peak_bytes = h->peak_bytes;
+    out->cycles = h->cycles;
+    out->steps = h->steps;
+    out->freed_objects = h->freed_objects;
+    out->fallbacks = h->fallbacks;
+    out->max_pause_us = (double)h->max_pause_ns / 1000.0;
+    out->total_pause_ms = (double)h->total_pause_ns / 1e6;
+    out->over_budget = h->over_budget;
+    out->assists = h->assists;
+}
+
 void nyx_set_alloc_limit(NyxVM *vm, long long max_objects) { vm->alloc_limit = max_objects > 0 ? max_objects : 0; }
 
 int nyx_run(NyxVM *vm)
 {
     if (!vm->loaded) return NYX_ERR_LOAD;
+    nx_heap = &vm->heap;
     vm->ip = 0;
     vm->cur = frame_new();
     /* як Run(): слоти 0 і 1 верхнього кадру - сама VM і таблиця функцій */
@@ -818,6 +864,7 @@ int nyx_run(NyxVM *vm)
     frame_set(&vm->cur, 0, MKPTR(TAG_OPAQUE, &o_vm));
     frame_set(&vm->cur, 1, MKPTR(TAG_OPAQUE, &o_nat));
     while (vm->ip < vm->code_len) {
+        if (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested) gc_safepoint(vm);
         int r = step(vm);
         if (r == ST_HALT) break;
         if (r == ST_ERROR) {

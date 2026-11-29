@@ -41,7 +41,7 @@ double as_double_raw(Val v)
 /* ---------- Рядки ---------- */
 Str *str_new(int32_t len)
 {
-    Str *s = nx_alloc(sizeof(Str) + (size_t)len * 2);
+    Str *s = gc_new(GT_STR, sizeof(Str) + (size_t)len * 2);
     s->len = len;
     s->hash = 0;
     return s;
@@ -198,19 +198,22 @@ Str *sb_done(SB *b)
 /* ---------- Масиви ---------- */
 Arr *arr_new(int32_t cap)
 {
-    Arr *a = nx_alloc(sizeof(Arr));
+    Arr *a = gc_new(GT_ARR, sizeof(Arr));
     a->len = 0;
     a->cap = cap > 0 ? cap : 4;
     a->items = nx_alloc((size_t)a->cap * sizeof(Val));
+    gc_account(a, (long long)a->cap * (long long)sizeof(Val));
     return a;
 }
 
 void arr_push(Arr *a, Val v)
 {
     if (a->len == a->cap) {
+        gc_account(a, (long long)a->cap * (long long)sizeof(Val));
         a->cap *= 2;
         a->items = nx_realloc(a->items, (size_t)a->cap * sizeof(Val));
     }
+    gc_barrier(a, v);
     a->items[a->len++] = v;
 }
 
@@ -240,7 +243,7 @@ static uint32_t key_hash(Val k)
 
 Dict *dict_new(void)
 {
-    Dict *d = nx_alloc(sizeof(Dict));
+    Dict *d = gc_new(GT_DICT, sizeof(Dict));
     memset(d, 0, sizeof *d);
     d->free_list = -1;
     return d;
@@ -256,6 +259,7 @@ static int32_t dict_find(Dict *d, Val key, uint32_t h)
 
 static void dict_resize(Dict *d, int32_t ncap)
 {
+    gc_account(d, (long long)(ncap - d->cap) * (long long)(sizeof(DEnt) + sizeof(int32_t)));
     d->ents = nx_realloc(d->ents, (size_t)ncap * sizeof(DEnt));
     free(d->buckets);
     d->buckets = nx_alloc((size_t)ncap * sizeof(int32_t));
@@ -281,6 +285,8 @@ void dict_set(Dict *d, Val key, Val val)
 {
     uint32_t h = key_hash(key);
     int32_t i = dict_find(d, key, h);
+    gc_barrier(d, key);
+    gc_barrier(d, val);
     if (i >= 0) { d->ents[i].val = val; return; }
     int32_t idx;
     if (d->free_count > 0) {
@@ -492,7 +498,7 @@ void sb_format_value(SB *b, Val v)
     if (IS_DICT(v)) {
         Val t;
         static Str *type_key;
-        if (!type_key) type_key = str_c("__type");
+        if (!type_key) type_key = str_perm("__type");
         if (dict_get(AS_DICT(v), strv(type_key), &t)) {
             sb_putc8(b, "<struct ");
             if (!IS_NULL(t)) sb_net_to_string(b, t);

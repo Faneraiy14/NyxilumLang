@@ -312,7 +312,10 @@ NATIVE(n_gc_stats)
     *out = MKPTR(TAG_DICT, d);
     return true;
 }
-NATIVE(n_gc_collect) { (void)vm; (void)args; (void)argc; *out = V_NULL; return true; }
+/* Збирати просто тут не можна: вбудована функція може бути викликана
+ * з колбека sort/mapArr, чиї проміжні значення живуть у змінних C.
+ * Повний цикл - на найближчій безпечній точці. */
+NATIVE(n_gc_collect) { (void)args; (void)argc; vm->heap.full_requested = true; *out = V_NULL; return true; }
 NATIVE(n_gc_limit)
 {
     double d = 0;
@@ -441,6 +444,7 @@ NATIVE(n_sort)
     Arr *a = arr_new(src->len);
     memcpy(a->items, src->items, (size_t)src->len * sizeof(Val));
     a->len = src->len;
+    gc_barrier_n(a, a->items, a->len);
     SortCtx c = { vm, NULL, false };
     if (argc >= 2 && !IS_NULL(args[1]) && !as_func(vm, args[1], &c.cmp)) return false;
     if (a->len > 1) {
@@ -1008,6 +1012,7 @@ NATIVE(n_insert)
     if (i < 0 || i > a->len) return vm_fail(vm, "Index must be within the bounds of the List. (Parameter 'index')");
     arr_push(a, V_NULL);
     memmove(a->items + i + 1, a->items + i, (size_t)(a->len - 1 - i) * sizeof(Val));
+    gc_barrier(a, args[2]);
     a->items[i] = args[2];
     *out = V_NULL;
     return true;
