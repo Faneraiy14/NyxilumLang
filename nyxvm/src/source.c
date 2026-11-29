@@ -6,7 +6,12 @@
  * за віртуальними шляхами:
  *   /mod/...  - тека вхідного файлу мода (вийти з неї не можна);
  *   /lib/...  - вшита стандартна бібліотека (тека lib/).
- * Байти .nxb - ті самі, що дає `nx build --bytecode` (C#). */
+ * Байти .nxb - ті самі, що дає `nx build --bytecode` (C#).
+ *
+ * nyx_compile_file_fs - режим господаря-інструмента (nx-next): шляхи
+ * справжні, без теки мода, import як у nx (nx_modules/, NX_PATH, "../").
+ * Вшита бібліотека тоді - за віртуальним префіксом EMB_LIB. Ядро й тут
+ * не питає ОС: поточну теку дає господар. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +26,12 @@ extern const int nx_stdlib_count;
 
 typedef struct {
     char *root;   /* тека мода з роздільником у кінці ("" - поточна), NULL - без теки */
+    bool fs;      /* nyx_compile_file_fs: справжні шляхи */
 } Host;
+
+/* Вшита бібліотека в режимі fs: шлях, якого не буває на диску ("/:" - не
+ * корінь диска Windows "/C:" і не звичайна тека POSIX). */
+#define EMB_LIB "/:nyxvm-lib/"
 
 static void set_error(NyxVM *vm, const char *prefix, const char *msg)
 {
@@ -56,12 +66,48 @@ static char *real_path(const Host *h, const char *vp)
     return p;
 }
 
-static const NxEmbedFile *lib_file(const char *vp)
+static const NxEmbedFile *lib_file(const Host *h, const char *vp)
 {
-    if (strncmp(vp, "/lib/", 5) != 0) return NULL;
+    const char *pre = h->fs ? EMB_LIB : "/lib/";
+    size_t pl = strlen(pre);
+    if (strncmp(vp, pre, pl) != 0) return NULL;
     for (int i = 0; i < nx_stdlib_count; i++)
-        if (!strcmp(nx_stdlib_files[i].name, vp + 5)) return &nx_stdlib_files[i];
+        if (!strcmp(nx_stdlib_files[i].name, vp + pl)) return &nx_stdlib_files[i];
     return NULL;
+}
+
+/* Режим fs: шлях компілятора (POSIX) <-> справжній. На Windows компілятор
+ * бачить "/C:/a/b" замість "C:\a\b" (modules.nx рахує корінь як "/"). */
+static char *to_vpath(const char *p)
+{
+    size_t n = strlen(p);
+    char *r = nx_alloc(n + 2), *o = r;
+#ifdef _WIN32
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') *o++ = '/';
+    for (const char *s = p; *s; s++) *o++ = *s == '\\' ? '/' : *s;
+#else
+    memcpy(o, p, n);
+    o += n;
+#endif
+    *o = 0;
+    return r;
+}
+
+static char *from_vpath(const char *vp)
+{
+    const char *p = vp;
+#ifdef _WIN32
+    if (p[0] == '/' && p[1] && p[2] == ':') p++;
+#endif
+    char *r = nx_alloc(strlen(p) + 1);
+    strcpy(r, p);
+    return r;
+}
+
+/* справжній шлях файлу, який просить компілятор; NULL - недоступний */
+static char *host_path(const Host *h, const char *vp)
+{
+    return h->fs ? from_vpath(vp) : real_path(h, vp);
 }
 
 /* nyxHostRead(path) -> текст або null */
@@ -70,14 +116,14 @@ static int host_read(NyxVM *c, int argc, const NyxVal *argv, NyxVal *ret, void *
     (void)argc;
     char *vp = val_utf8(argv[0]);
     if (!vp) return NYX_OK;
-    const NxEmbedFile *lf = lib_file(vp);
+    const NxEmbedFile *lf = lib_file((const Host *)ud, vp);
     Str *s = NULL;
     NxHeap *saved = nx_heap;
     nx_heap = &c->heap;
     if (lf) {
         s = nx_decode_text((const char *)lf->data, lf->len);
     } else {
-        char *rp = real_path((const Host *)ud, vp), *d;
+        char *rp = host_path((const Host *)ud, vp), *d;
         size_t n;
         if (rp && nx_is_regular_file(rp) && nx_read_all(rp, &d, &n)) {
             s = nx_decode_text(d, n);
@@ -98,9 +144,9 @@ static int host_exists(NyxVM *c, int argc, const NyxVal *argv, NyxVal *ret, void
     char *vp = val_utf8(argv[0]);
     bool ok = false;
     if (vp) {
-        if (lib_file(vp)) ok = true;
+        if (lib_file((const Host *)ud, vp)) ok = true;
         else {
-            char *rp = real_path((const Host *)ud, vp);
+            char *rp = host_path((const Host *)ud, vp);
             ok = rp && nx_is_regular_file(rp);
             free(rp);
         }
@@ -110,11 +156,17 @@ static int host_exists(NyxVM *c, int argc, const NyxVal *argv, NyxVal *ret, void
     return NYX_OK;
 }
 
-/* Текст -> байти .nxb (nx_alloc). Помилка - у vm (nyx_error), false. */
+/* Режим fs: що передати компілятору (шляхи - справжні, як дав господар) */
+typedef struct {
+    const char *path, *cwd, *nx_path, *stdlib_dir;
+} FsOpts;
+
+/* Текст -> байти .nxb (nx_alloc). Помилка - у vm (nyx_error), false.
+ * fs != NULL - режим nyx_compile_file_fs (root тоді не потрібен). */
 static bool compile(NyxVM *vm, const char *root, const char *name, const char *src, size_t len,
-                    unsigned char **out, size_t *out_len)
+                    const FsOpts *fs, unsigned char **out, size_t *out_len)
 {
-    Host h = { NULL };
+    Host h = { NULL, fs != NULL };
     if (root) {
         h.root = nx_alloc(strlen(root) + 1);
         strcpy(h.root, root);
@@ -130,21 +182,48 @@ static bool compile(NyxVM *vm, const char *root, const char *name, const char *s
         set_error(vm, "вшитий компілятор не запустився: ", nyx_error(c));
         goto done;
     }
-    NyxVal args[2], r;
+    NyxVal args[6], r;
+    int pins[6], nargs;
     NxHeap *saved = nx_heap;
     nx_heap = &c->heap;
     Str *text = nx_decode_text(src, len);
     nx_heap = saved;
     args[0] = strv(text);
-    int pin = nyx_pin(c, args[0]);
-    size_t nl = strlen(name);
-    char *vpath = nx_alloc(nl + 6);
-    memcpy(vpath, "/mod/", 5);
-    memcpy(vpath + 5, name, nl + 1);
-    args[1] = nyx_string(c, vpath);
-    free(vpath);
-    rc = nyx_call(c, "nyxEmbedCompile", 2, args, &r);
-    nyx_unpin(c, pin);
+    pins[0] = nyx_pin(c, args[0]);
+    if (fs) {
+        /* path, stdLibDir, nxPath, sep, cwd - у стилі POSIX */
+        const char *raw[5] = { fs->path, fs->stdlib_dir, fs->nx_path, NULL, fs->cwd };
+        for (int i = 0; i < 5; i++) {
+            if (i == 3) {
+#ifdef _WIN32
+                args[4] = nyx_string(c, ";");
+#else
+                args[4] = nyx_string(c, ":");
+#endif
+            } else if (i == 1 && !raw[1]) {
+                args[2] = nyx_string(c, EMB_LIB);
+            } else if (!raw[i] || (i == 2 && !*raw[i])) {
+                args[i + 1] = nyx_null();
+            } else {
+                char *vp = to_vpath(raw[i]);
+                args[i + 1] = nyx_string(c, vp);
+                free(vp);
+            }
+            pins[i + 1] = nyx_pin(c, args[i + 1]);
+        }
+        nargs = 6;
+        rc = nyx_call(c, "nyxEmbedCompileFs", 6, args, &r);
+    } else {
+        size_t nl = strlen(name);
+        char *vpath = nx_alloc(nl + 6);
+        memcpy(vpath, "/mod/", 5);
+        memcpy(vpath + 5, name, nl + 1);
+        args[1] = nyx_string(c, vpath);
+        free(vpath);
+        nargs = 1;
+        rc = nyx_call(c, "nyxEmbedCompile", 2, args, &r);
+    }
+    for (int i = 0; i < nargs; i++) nyx_unpin(c, pins[i]);
     if (rc != NYX_OK) {
         set_error(vm, "вшитий компілятор: ", nyx_error(c));
         goto done;
@@ -197,7 +276,22 @@ int nyx_compile_file(NyxVM *vm, const char *path, unsigned char **out, size_t *o
     const char *name;
     size_t len;
     if (!split_path(vm, path, &dir, &name, &src, &len)) return NYX_ERR_LOAD;
-    bool ok = compile(vm, dir, name, src, len, out, out_len);
+    bool ok = compile(vm, dir, name, src, len, NULL, out, out_len);
+    free(dir);
+    free(src);
+    return ok ? NYX_OK : NYX_ERR_LOAD;
+}
+
+int nyx_compile_file_fs(NyxVM *vm, const char *path, const char *cwd, const char *nx_path,
+                        const char *stdlib_dir, unsigned char **out, size_t *out_len)
+{
+    char *dir, *src;
+    const char *name;
+    size_t len;
+    if (!cwd) cwd = "/";
+    if (!split_path(vm, path, &dir, &name, &src, &len)) return NYX_ERR_LOAD;
+    FsOpts fs = { path, cwd, nx_path, stdlib_dir };
+    bool ok = compile(vm, NULL, name, src, len, &fs, out, out_len);
     free(dir);
     free(src);
     return ok ? NYX_OK : NYX_ERR_LOAD;
@@ -209,7 +303,7 @@ int nyx_load_source(NyxVM *vm, const char *name, const char *src, size_t len)
 {
     unsigned char *b;
     size_t n;
-    if (!compile(vm, NULL, name, src, len, &b, &n)) return NYX_ERR_LOAD;
+    if (!compile(vm, NULL, name, src, len, NULL, &b, &n)) return NYX_ERR_LOAD;
     int rc = nyx_load_bytes(vm, b, n);
     free(b);
     return rc;

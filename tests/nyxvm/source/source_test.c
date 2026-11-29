@@ -1,7 +1,9 @@
 /* Запуск з тексту .nx (Фаза E8): вшитий компілятор, import з теки мода й
  * зі вшитої стандартної бібліотеки, extern, помилка компіляції, спроба
  * вийти з теки мода, гаряче перезавантаження з тексту; файл у тексті
- * помилки й профайлер (Фаза E9).
+ * помилки й профайлер (Фаза E9). Режим господаря-інструмента
+ * nyx_compile_file_fs (H3, nx-next): "../", NX_PATH, вшита бібліотека;
+ * структури й мапи з C (nyx_struct_new, nyx_map_new, nyx_map_keys).
  * Запуск: source_test <тека tests/nyxvm/source> <тимчасова тека>  (крок у ci.yml) */
 #include "nyxvm.h"
 #include <stdio.h>
@@ -137,6 +139,92 @@ int main(int argc, char **argv)
     nyx_profile(vm, 0);
     const char *rep = nyx_profile_report(vm);
     CHECK(strstr(rep, " 177  fib\n") != NULL, "профіль:\n%s", rep);
+    nyx_free(vm);
+
+    /* 8. nyx_compile_file_fs: без теки мода - "../" працює, NX_PATH, вшита
+     * бібліотека (stdlib_dir NULL); для модів (nyx_load_source_file) - ні,
+     * див. 2. Потрібен абсолютний шлях тимчасової теки (поточну теку ядро
+     * не питає, а C11 її не дає) - з відносним перевірку пропускаємо. */
+    const char *tmp = argv[2];
+    int abs_tmp = tmp[0] == '/' || tmp[0] == '\\' || (tmp[0] && tmp[1] == ':');
+    if (abs_tmp) {
+        char pk[1024], mn[1024], sub[1024];
+        snprintf(pk, sizeof pk, "%s/nxfs_pkg.nx", tmp);
+        write_file(pk, "func zPakunka() { return \"z NX_PATH\" }\n");
+        snprintf(mn, sizeof mn, "%s/nxfs_main.nx", tmp);
+        write_file(mn, "import \"nxfs_pkg\"\nimport \"strings\"\nfunc go() { return padLeft(zPakunka(), 12, \"*\") }\n");
+        snprintf(sub, sizeof sub, "%s/nxfs_up.nx", tmp);
+        write_file(sub, "import \"nxfs_nema/../nxfs_pkg.nx\"\nfunc go() { return zPakunka() }\n");
+        vm = nyx_new();
+        b = NULL;
+        rc = nyx_compile_file_fs(vm, mn, tmp, tmp, NULL, &b, &n);
+        CHECK(rc == NYX_OK, "fs NX_PATH: %s", nyx_error(vm));
+        if (rc == NYX_OK) {
+            CHECK(nyx_load_bytes(vm, b, n) == NYX_OK && nyx_run(vm) == NYX_OK, "fs run: %s", nyx_error(vm));
+            s = call_str(vm, "go");
+            CHECK(!strcmp(s, "***z NX_PATH"), "fs go: %s", s);
+            nyx_bytes_free(b);
+        }
+        nyx_free(vm);
+        vm = nyx_new();
+        rc = nyx_compile_file_fs(vm, mn, tmp, NULL, NULL, &b, &n);   /* без NX_PATH - пакета нема */
+        CHECK(rc == NYX_ERR_LOAD && strstr(nyx_error(vm), "Пакет 'nxfs_pkg' не знайдено"), "fs без NX_PATH: %s", nyx_error(vm));
+        nyx_free(vm);
+        vm = nyx_new();
+        b = NULL;
+        rc = nyx_compile_file_fs(vm, sub, tmp, NULL, NULL, &b, &n);  /* ".." у шляху import */
+        CHECK(rc == NYX_OK, "fs \"../\": %s", nyx_error(vm));
+        if (rc == NYX_OK) {
+            CHECK(nyx_load_bytes(vm, b, n) == NYX_OK && nyx_run(vm) == NYX_OK, "fs run 2: %s", nyx_error(vm));
+            s = call_str(vm, "go");
+            CHECK(!strcmp(s, "z NX_PATH"), "fs go 2: %s", s);
+            nyx_bytes_free(b);
+        }
+        nyx_free(vm);
+        /* абсолютний шлях import: у fs - так, у мода - ні */
+        char ab[1024], text[1200];
+        snprintf(ab, sizeof ab, "%s/nxfs_abs.nx", tmp);
+        snprintf(text, sizeof text, "import \"%s\"\nfunc go() { return zPakunka() }\n", pk);
+        for (char *c = text; *c; c++) if (*c == '\\') *c = '/';
+        write_file(ab, text);
+        vm = nyx_new();
+        b = NULL;
+        rc = nyx_compile_file_fs(vm, ab, tmp, NULL, NULL, &b, &n);
+        CHECK(rc == NYX_OK, "fs абсолютний import: %s", nyx_error(vm));
+        nyx_bytes_free(b);
+        nyx_free(vm);
+        vm = nyx_new();
+        CHECK(nyx_load_source_file(vm, ab) == NYX_ERR_LOAD, "мод не мав вийти з теки");
+        nyx_free(vm);
+        remove(pk);
+        remove(mn);
+        remove(sub);
+        remove(ab);
+    } else {
+        printf("source_test: тимчасова тека відносна - nyx_compile_file_fs пропущено\n");
+    }
+
+    /* 9. Структура й мапа з C */
+    vm = nyx_new();
+    src = "func opys(s, m) { return typeOf(s) + \" \" + typeOf(m) + \" \" + s.pole + \" \" + mapGet(m, \"k\") }\n"
+          "func mapa() { var m = newMap()\n mapSet(m, \"a\", 1)\n mapSet(m, \"b\", 2)\n return m }\n";
+    rc = nyx_load_source(vm, "c.nx", src, strlen(src));
+    CHECK(rc == NYX_OK && nyx_run(vm) == NYX_OK, "c.nx: %s", nyx_error(vm));
+    NyxVal sm[2];
+    sm[0] = nyx_struct_new(vm);
+    int p0 = nyx_pin(vm, sm[0]);
+    sm[1] = nyx_map_new(vm);
+    int p1 = nyx_pin(vm, sm[1]);
+    CHECK(nyx_type(sm[0]) == NYX_T_STRUCT && nyx_type(sm[1]) == NYX_T_MAP, "типи %d %d", nyx_type(sm[0]), nyx_type(sm[1]));
+    nyx_field_set(vm, sm[0], "pole", nyx_number(7));
+    nyx_field_set(vm, sm[1], "k", nyx_string(vm, "v"));
+    CHECK(nyx_call(vm, "opys", 2, sm, &r) == NYX_OK && !strcmp(nyx_to_string(vm, r), "struct map 7 v"), "opys: %s %s", nyx_error(vm), nyx_to_string(vm, r));
+    nyx_unpin(vm, p0);
+    nyx_unpin(vm, p1);
+    CHECK(nyx_call(vm, "mapa", 0, NULL, &r) == NYX_OK, "mapa: %s", nyx_error(vm));
+    NyxVal keys = nyx_map_keys(vm, r);
+    CHECK(nyx_array_len(keys) == 2 && !strcmp(nyx_to_string(vm, nyx_array_get(keys, 1)), "b"), "ключі: %s", nyx_to_string(vm, keys));
+    CHECK(nyx_type(nyx_map_keys(vm, nyx_number(1))) == NYX_T_NULL, "ключі не мапи");
     nyx_free(vm);
 
     printf("source_test: перевірок %d, провалено %d\n", checks, fails);

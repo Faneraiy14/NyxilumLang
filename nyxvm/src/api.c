@@ -78,6 +78,30 @@ NyxVal nyx_array_get(NyxVal arr, int i)
     return AS_ARR(arr)->items[i];
 }
 
+NyxVal nyx_struct_new(NyxVM *vm)
+{
+    Dict *d;
+    IN_HEAP(vm, d = dict_new());
+    return MKPTR(TAG_DICT, d);
+}
+
+NyxVal nyx_map_new(NyxVM *vm)
+{
+    Dict *d;
+    IN_HEAP(vm, d = dict_new());
+    return MKPTR(TAG_MAP, d);
+}
+
+NyxVal nyx_map_keys(NyxVM *vm, NyxVal obj)
+{
+    if (!IS_DICT(obj) && !IS_MAP(obj)) return V_NULL;
+    Dict *d = AS_DICT(obj);
+    Arr *a;
+    IN_HEAP(vm, a = arr_new(dict_size(d) > 0 ? dict_size(d) : 1);
+            for (int32_t i = 0; i < d->count; i++) if (dict_live(d, i)) arr_push(a, d->ents[i].key));
+    return arrv(a);
+}
+
 int nyx_field_get(NyxVM *vm, NyxVal obj, const char *key, NyxVal *out)
 {
     if (!IS_DICT(obj) && !IS_MAP(obj)) return 0;

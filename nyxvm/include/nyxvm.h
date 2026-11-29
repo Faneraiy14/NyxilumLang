@@ -92,6 +92,12 @@ NyxVal nyx_array_new(NyxVM *vm);
 void nyx_array_push(NyxVM *vm, NyxVal arr, NyxVal v);
 int nyx_array_len(NyxVal arr);                        /* -1 - не масив */
 NyxVal nyx_array_get(NyxVal arr, int i);              /* null поза межами */
+/* Нова структура без типу (як результат gc_stats: typeOf - "struct",
+ * поля через r.поле) і нова мапа (як newMap()); заповнювати nyx_field_set.
+ * nyx_map_keys - масив ключів мапи чи полів структури (null - не вони). */
+NyxVal nyx_struct_new(NyxVM *vm);
+NyxVal nyx_map_new(NyxVM *vm);
+NyxVal nyx_map_keys(NyxVM *vm, NyxVal obj);
 /* Поле структури або значення мапи за рядковим ключем: 1 - є, 0 - нема. */
 int nyx_field_get(NyxVM *vm, NyxVal obj, const char *key, NyxVal *out);
 int nyx_field_set(NyxVM *vm, NyxVal obj, const char *key, NyxVal v);
@@ -177,6 +183,15 @@ int nyx_load_source_file(NyxVM *vm, const char *path);
 int nyx_reload_source_file(NyxVM *vm, const char *path);
 /* Лише компіляція: *out - байти .nxb, звільняти nyx_bytes_free. */
 int nyx_compile_file(NyxVM *vm, const char *path, unsigned char **out, size_t *out_len);
+/* Компіляція для господаря-інструмента (як `nx файл.nx`), без пісочниці
+ * теки мода: import бачить усю файлову систему - відносні шляхи ("../"),
+ * абсолютні, nx_modules/ з підйомом до кореня, NX_PATH (nx_path, розділювач
+ * ':' або ';' на Windows; NULL - нема). cwd - поточна тека (абсолютна) для
+ * відносних шляхів; ядро ОС не питає, тож її дає господар. stdlib_dir -
+ * тека стандартної бібліотеки (як lib/ поруч з nx), NULL - вшита. Для модів не
+ * годиться: їм - nyx_load_source_file. */
+int nyx_compile_file_fs(NyxVM *vm, const char *path, const char *cwd, const char *nx_path,
+                        const char *stdlib_dir, unsigned char **out, size_t *out_len);
 void nyx_bytes_free(unsigned char *bytes);
 
 /* ---------- Профайлер (Фаза E9) ----------
