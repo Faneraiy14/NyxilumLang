@@ -443,6 +443,7 @@ int nyx_coroutine(NyxVM *vm, const char *name, int argc, const NyxVal *argv, Nyx
     IN_HEAP(vm, f = gc_new(GT_FUNC, sizeof(Func)));
     memset(f, 0, sizeof *f);
     f->addr = as_int_raw(a);
+    f->gen = vm->gen;
     for (int32_t i = 0; i < vm->nfuncs; i++)
         if (vm->funcs[i].addr == f->addr) { f->name = vm->funcs[i].name; break; }
     return make_coro(vm, f, argc, argv, co);

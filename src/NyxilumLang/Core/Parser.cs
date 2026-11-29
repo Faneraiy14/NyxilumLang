@@ -425,6 +425,15 @@ public class Parser
             Advance();
             isVolatile = true;
         }
+        // "var state x" (Фаза E7) - так само за позицією; "var state = 1" -
+        // звичайна змінна з ім'ям state (після слова state немає імені)
+        bool isState = false;
+        if (!isVolatile && Peek().Type == TokenType.Identifier && Peek().Value == "state" &&
+            _pos + 1 < _tokens.Count && _tokens[_pos + 1].Type == TokenType.Identifier)
+        {
+            Advance();
+            isState = true;
+        }
 
         var name = ConsumeVarName("Очікується назва змінної");
 
@@ -442,7 +451,7 @@ public class Parser
             init = ParseExpression();
         }
 
-        return new VariableDeclaration(name.Value, init, type, isVolatile);
+        return new VariableDeclaration(name.Value, init, type, isVolatile, isState);
     }
 
     private IfStatement ParseIfStatement()

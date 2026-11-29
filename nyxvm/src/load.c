@@ -5,9 +5,9 @@
 #include <string.h>
 
 #define NXB_MAJOR 1
-#define NXB_OPCOUNT 67   /* скільки опкодів знає ця nyxvm (OpCode.HALT + 1) */
+#define NXB_OPCOUNT 68   /* скільки опкодів знає ця nyxvm (OpCode.STATE_SKIP + 1) */
 
-typedef struct Rd { const unsigned char *p; size_t n, pos; bool bad; } Rd;
+typedef struct Rd { const unsigned char *p; size_t n, pos; bool bad; uint32_t gen; } Rd;
 
 static bool need(Rd *r, size_t k)
 {
@@ -62,6 +62,7 @@ static Val rd_const(Rd *r, int depth)
         if (fl & 1) f->name = rd_str(r);
         if (fl & 2) f->native = rd_str(r);
         f->addr = (int32_t)rd_u32(r);
+        f->gen = r->gen;
         return MKPTR(TAG_FUNC, f);
     }
     case 6: {
@@ -102,7 +103,7 @@ int nyx_load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
 
 static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
 {
-    Rd r = { data, size, 0, false };
+    Rd r = { data, size, 0, false, vm->gen };
     if (size < 12 || memcmp(data, "NXB\0", 4) != 0) {
         load_fail(vm, "це не файл байткоду NyxilumLang (.nxb)");
         return NYX_ERR_LOAD;
@@ -185,14 +186,14 @@ bad:
     return NYX_ERR_LOAD;
 }
 
-int nyx_load_file(NyxVM *vm, const char *path)
+static bool read_whole_file(NyxVM *vm, const char *path, unsigned char **out, size_t *out_len)
 {
     FILE *f = fopen(path, "rb");
     if (!f) {
         char m[600];
         snprintf(m, sizeof m, "не вдалося відкрити файл '%s'", path);
         load_fail(vm, m);
-        return NYX_ERR_LOAD;
+        return false;
     }
     size_t cap = 1 << 16, len = 0;
     unsigned char *buf = nx_alloc(cap);
@@ -202,7 +203,72 @@ int nyx_load_file(NyxVM *vm, const char *path)
         if (len == cap) { cap *= 2; buf = nx_realloc(buf, cap); }
     }
     fclose(f);
+    *out = buf;
+    *out_len = len;
+    return true;
+}
+
+int nyx_load_file(NyxVM *vm, const char *path)
+{
+    unsigned char *buf;
+    size_t len;
+    if (!read_whole_file(vm, path, &buf, &len)) return NYX_ERR_LOAD;
     int rc = nyx_load_bytes(vm, buf, len);
+    free(buf);
+    return rc;
+}
+
+/* Гаряче перезавантаження (Фаза E7): новий байткод у тій самій VM.
+ * Глобальні лишаються, верхній рівень нової версії виконується знову:
+ * звичайні "var" отримують нові значення, "var state" (STATE_SKIP) -
+ * зберігають старі. Не завантажилось - працює стара версія. Старі
+ * постійні об'єкти (константи) живуть до nyx_free: на них можуть
+ * посилатися значення стану. */
+int nyx_reload_bytes(NyxVM *vm, const unsigned char *data, size_t size)
+{
+    if (!vm->loaded) return nyx_load_bytes(vm, data, size);
+    if (vm->api_depth > 0 || vm->ncalls > 0) {
+        load_fail(vm, "nyx_reload: не можна посеред виконання скрипта (лише між викликами)");
+        return NYX_ERR_LOAD;
+    }
+    uint8_t *code = vm->code; int32_t code_len = vm->code_len;
+    Val *consts = vm->consts; int32_t nconsts = vm->nconsts;
+    FuncAddr *funcs = vm->funcs; int32_t nfuncs = vm->nfuncs;
+    Dict *func_index = vm->func_index;
+    LineEnt *lines = vm->lines; int32_t nlines = vm->nlines;
+    struct ExternEnt *externs = vm->externs; int32_t nexterns = vm->nexterns;
+    NativeFn *native_cache = vm->native_cache;
+    int32_t *global_cache = vm->global_cache, *host_cache = vm->host_cache;
+    vm->code = NULL; vm->consts = NULL; vm->funcs = NULL; vm->lines = NULL;
+    vm->externs = NULL; vm->nexterns = 0;
+    vm->native_cache = NULL; vm->global_cache = NULL; vm->host_cache = NULL;
+    vm->loaded = false;
+    vm->gen++;
+    int rc = nyx_load_bytes(vm, data, size);
+    if (rc != NYX_OK) {
+        /* частково прочитане - геть, стара версія назад */
+        free(vm->code); free(vm->consts); free(vm->funcs); free(vm->lines);
+        free(vm->externs); free(vm->native_cache); free(vm->global_cache); free(vm->host_cache);
+        vm->code = code; vm->code_len = code_len; vm->consts = consts; vm->nconsts = nconsts;
+        vm->funcs = funcs; vm->nfuncs = nfuncs; vm->func_index = func_index;
+        vm->lines = lines; vm->nlines = nlines; vm->externs = externs; vm->nexterns = nexterns;
+        vm->native_cache = native_cache; vm->global_cache = global_cache; vm->host_cache = host_cache;
+        vm->gen--;
+        vm->loaded = true;
+        return rc;
+    }
+    free(code); free(consts); free(funcs); free(lines); free(externs);
+    free(native_cache); free(global_cache); free(host_cache);
+    vm->ran = false;
+    return nyx_run(vm);
+}
+
+int nyx_reload_file(NyxVM *vm, const char *path)
+{
+    unsigned char *buf;
+    size_t len;
+    if (!read_whole_file(vm, path, &buf, &len)) return NYX_ERR_LOAD;
+    int rc = nyx_reload_bytes(vm, buf, len);
     free(buf);
     return rc;
 }

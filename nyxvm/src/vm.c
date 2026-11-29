@@ -29,7 +29,8 @@ enum {
     OP_MAKE_CLOSURE, OP_CALL_VALUE,
     OP_GET_GLOBAL, OP_SET_GLOBAL,
     OP_POP,
-    OP_HALT
+    OP_HALT,
+    OP_STATE_SKIP   /* Фаза E7: "var state" вже має значення - за ініціалізатор */
 };
 
 #define MAX_CALL_DEPTH 10000
@@ -829,6 +830,7 @@ static bool exec(NyxVM *vm, bool *halt)
         Func *f = gc_new(GT_FUNC, sizeof(Func));
         memset(f, 0, sizeof *f);
         f->addr = addr;
+        f->gen = vm->gen;
         if (IS_ARR(lst)) {
             Arr *sl = AS_ARR(lst);
             f->cap_slots = nx_alloc((size_t)(sl->len + 1) * sizeof(int32_t));
@@ -871,6 +873,7 @@ static bool exec(NyxVM *vm, bool *halt)
             push(vm, r);
             break;
         }
+        if (!func_fresh(vm, f)) { free(args); return false; }
         if (!push_call(vm, f->addr)) { free(args); return false; }
         apply_captured(vm, f);
         for (int32_t i = 0; i < argc; i++) push(vm, args[i]);
@@ -897,6 +900,12 @@ static bool exec(NyxVM *vm, bool *halt)
     }
     case OP_POP: if (vm->sp > 0) vm->sp--; break;
     case OP_HALT: *halt = true; break;
+    case OP_STATE_SKIP: {
+        Global *g = global_at(vm, read_arg(vm));
+        int32_t t = read_arg(vm);
+        if (g->set) vm->ip = t;
+        break;
+    }
     case OP_MAX: case OP_MIN:
         if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false;
         push(vm, num(op == OP_MAX ? net_max(x, y) : net_min(x, y)));
@@ -929,9 +938,9 @@ static int32_t hfloor(NyxVM *vm)
 
 Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs)
 {
-    (void)vm;
     Coro *co = gc_new(GT_CORO, sizeof(Coro));
     memset(co, 0, sizeof *co);
+    co->gen = vm->gen;
     co->kind = OPQ_CORO;
     co->state = CO_NEW;
     co->fn = fn;
@@ -1093,6 +1102,17 @@ static int resume_check(NyxVM *vm, Coro *co, Val *x)
 {
     if (co->state == CO_DEAD) { vm_fail(vm, "resume: корутина вже завершилась"); return -1; }
     if (co->state == CO_RUN) { vm_fail(vm, "resume: корутина вже виконується"); return -1; }
+    if (co->gen != vm->gen) {
+        /* Фаза E7: скрипт перезавантажено. Ще не запущена - стартує з функції
+         * нової версії; призупинена посеред старого коду - мертва. */
+        if (co->state == CO_SUSP) {
+            co->state = CO_DEAD;
+            vm_fail(vm, "resume: корутина призупинена в попередній версії скрипта (до перезавантаження) - створіть її заново");
+            return -1;
+        }
+        if (!func_fresh(vm, co->fn)) return -1;
+        co->gen = vm->gen;
+    }
     if (co->wait_left > 0) {
         /* wait(сек): resume лише відлічує dt, код корутини не запускає */
         co->wait_left -= IS_DOUBLE(*x) ? as_double_raw(*x) : 0;
@@ -1220,6 +1240,22 @@ int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out)
 
 /* Крок як Step() у C#-VM: помилка при активному try - одразу до обробника. */
 
+/* ---------- Гаряче перезавантаження (Фаза E7) ---------- */
+/* Функція-значення, створене до перезавантаження: іменовану знаходимо за
+ * іменем у новій версії, лямбду - ні (її код міг змінитись як завгодно). */
+bool func_fresh(NyxVM *vm, Func *f)
+{
+    if (f->native || f->gen == vm->gen) return true;
+    Val a;
+    if (f->name && dict_get(vm->func_index, strv(f->name), &a)) {
+        f->addr = as_int_raw(a);
+        f->gen = vm->gen;
+        return true;
+    }
+    if (f->name) return vm_fail_str(vm, "Функції '", f->name, "' після перезавантаження скрипта нема");
+    return vm_fail(vm, "Лямбда створена в попередній версії скрипта (до перезавантаження) - створіть її заново");
+}
+
 /* ---------- Пісочниця (Фаза E6) ---------- */
 bool vm_allowed(NyxVM *vm, unsigned flag, const char *fn)
 {
@@ -1327,6 +1363,7 @@ static int step(NyxVM *vm)
 bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
 {
     if (f->native) return call_native_by_name(vm, f->native, args, argc, out);
+    if (!func_fresh(vm, f)) return false;
     /* рекурсія крізь колбек (f викликає mapArr(.., f)) росте на стеку C, а
      * не на стеку VM: без межі - переповнення стека й падіння програми
      * (стек потоку на Windows - 1 МБ). Фаза E6. */
@@ -1373,7 +1410,7 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
         /* скрипт -> C -> nyx_call -> скрипт -> ...: кадри на стеку C, як у колбеках */
         ok = vm->native_depth > NX_MAX_NATIVE_DEPTH
             ? vm_fail(vm, "Занадто глибока вкладеність викликів скрипт -> програма -> скрипт (понад %d)", NX_MAX_NATIVE_DEPTH)
-            : push_call(vm, f ? f->addr : addr);
+            : (!f || func_fresh(vm, f)) && push_call(vm, f ? f->addr : addr);
         if (ok) {
             if (f) apply_captured(vm, f);
             for (int i = 0; i < argc; i++) push(vm, args[i]);
@@ -1539,6 +1576,7 @@ int nyx_run(NyxVM *vm)
     if (!vm->loaded) return NYX_ERR_LOAD;
     nx_heap = &vm->heap;
     vm->ip = 0;
+    if (vm->cur.slots) frame_free(&vm->cur);   /* повторний запуск після nyx_reload_* */
     vm->cur = frame_new();
     /* як Run(): слоти 0 і 1 верхнього кадру - сама VM і таблиця функцій */
     static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };
@@ -1570,6 +1608,7 @@ int nyx_run(NyxVM *vm)
 }
 
 void nyx_allow(NyxVM *vm, unsigned flags) { vm->allow = flags & NYX_ALLOW_ALL; }
+
 
 void nyx_set_limits(NyxVM *vm, unsigned long long max_instructions, size_t max_memory_bytes)
 {

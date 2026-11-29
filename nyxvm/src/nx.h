@@ -94,6 +94,7 @@ typedef struct Func {
     int32_t ncap;         /* захоплені значення лямбди (слот -> значення) */
     int32_t *cap_slots;
     Val *cap_vals;
+    uint32_t gen;         /* версія коду (Фаза E7): після перезавантаження адреса стара */
 } Func;
 
 enum { OPQ_VM = 1, OPQ_NATIVES = 2, OPQ_HOST = 3, OPQ_CORO = 4 };
@@ -271,6 +272,7 @@ typedef struct Coro {
     Frame cur; bool has_cur;
     Handler *handlers; int32_t nhandlers;
     double wait_left;          /* wait(сек): скільки ще чекати */
+    uint32_t gen;              /* версія коду, у якій корутина почала виконуватись */
 } Coro;
 
 /* Корутина, що зараз виконується (вкладені resume - стек). INLINE: resume
@@ -356,6 +358,7 @@ struct NyxVM {
     unsigned long long insn_limit, insn_count;
     bool fatal;                /* помилка ліміту: try/catch її не ловить */
     bool guard;                /* є хоч один ліміт - step перевіряє перед інструкцією */
+    uint32_t gen;              /* версія коду: +1 на кожне nyx_reload_* (Фаза E7) */
     int api_depth;             /* вкладеність входів з C (ліміт інструкцій - на зовнішній) */
 };
 
@@ -377,6 +380,7 @@ Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs);
 int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out);
 void gc_regray(void *obj);            /* gc.c: чорний об'єкт знову сірий (змінився цілком) */
 bool vm_allowed(NyxVM *vm, unsigned flag, const char *fn);   /* пісочниця: false + помилка */
+bool func_fresh(NyxVM *vm, Func *f);                          /* E7: адреса з поточної версії коду */
 bool host_call(NyxVM *vm, HostFn *h, Val *args, int argc, Val *out);
 bool host_method(NyxVM *vm, Val obj, Str *mname, Val *args, int argc, Val *out);
 bool check_externs(NyxVM *vm);   /* false - vm->final_error */

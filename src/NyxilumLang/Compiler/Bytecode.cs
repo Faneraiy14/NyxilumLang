@@ -26,7 +26,12 @@ public enum OpCode : byte
     MAKE_CLOSURE, CALL_VALUE,
     GET_GLOBAL, SET_GLOBAL,
     POP,
-    HALT
+    HALT,
+    // Фаза E7: STATE_SKIP ім'я, адреса - глобальна "var state" уже має
+    // значення (з попередньої версії скрипта до гарячого перезавантаження)
+    // -> перейти за ініціалізатор. Після HALT, щоб номери старих опкодів
+    // не змінились.
+    STATE_SKIP
 }
 
 public class Bytecode

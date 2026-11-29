@@ -1719,6 +1719,15 @@ public partial class VirtualMachine
                 case OpCode.POP: if (_stack.Count > 0) _stack.Pop(); break;
 
                 case OpCode.HALT: return false;
+                case OpCode.STATE_SKIP:
+                    {
+                        // "var state": значення з попередньої версії скрипта
+                        // (гаряче перезавантаження у вбудованій VM) лишається
+                        var cell = CellAt(ReadArg());
+                        int target = ReadArg();
+                        if (cell.IsSet) _ip = target;
+                    }
+                    break;
             }
         return true;
     }

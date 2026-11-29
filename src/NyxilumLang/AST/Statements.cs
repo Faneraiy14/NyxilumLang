@@ -17,13 +17,17 @@ public class VariableDeclaration : StatementNode
     // (жоден шлях кодогену не переупорядковує/кешує читання-запис) -
     // чесно позначено, не приховано (дивись коментар над кодогеном).
     public bool IsVolatile { get; }
-    public VariableDeclaration(string name, ExpressionNode? init, string? type = null, bool isVolatile = false)
-    { Name = name; Initializer = init; TypeAnnotation = type; IsVolatile = isVolatile; }
+    // "var state x = 0" (EMBED_ROADMAP.md, Фаза E7): глобальна-стан. Після
+    // гарячого перезавантаження скрипта зберігає значення з попередньої
+    // версії (ініціалізатор пропускається), решта глобальних - заново.
+    public bool IsState { get; }
+    public VariableDeclaration(string name, ExpressionNode? init, string? type = null, bool isVolatile = false, bool isState = false)
+    { Name = name; Initializer = init; TypeAnnotation = type; IsVolatile = isVolatile; IsState = isState; }
     public override string ToString(int indent = 0)
     {
         var pad = new string(' ', indent);
         var typeStr = TypeAnnotation != null ? $": {TypeAnnotation}" : "";
-        var volStr = IsVolatile ? " volatile" : "";
+        var volStr = IsVolatile ? " volatile" : IsState ? " state" : "";
         return $"{pad}Var:{volStr} {Name}{typeStr}" + (Initializer != null ? $"\n{Initializer.ToString(indent + 2)}" : "");
     }
 }

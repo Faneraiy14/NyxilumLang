@@ -5,7 +5,12 @@
  *   cube [--frames N] [--ppm кадр.ppm] кубик.nxb
  *
  * --frames N - вийти після N кадрів (для CI); --ppm - зберегти останній
- * кадр. Код виходу: 0 - куб намальовано, 1 - помилка. */
+ * кадр. Код виходу: 0 - куб намальовано, 1 - помилка.
+ *
+ * Гаряче перезавантаження (Фаза E7): поки вікно відкрите, програма
+ * стежить за вмістом файлу .nxb; новий байткод (nx build --bytecode ...) підхоплює
+ * за чверть секунди без перезапуску, кут і лічильник кадрів (var state)
+ * не скидаються. Зіпсований файл - працює стара версія. */
 #include "nyxvm.h"
 #include "plat.h"
 #include <math.h>
@@ -30,6 +35,23 @@ static int f_time(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud
     (void)vm; (void)argc; (void)argv; (void)ud;
     *ret = nyx_number(plat_time() - g_t0);
     return NYX_OK;
+}
+
+/* Підпис файлу для стеження - хеш вмісту (FNV-1a) і розмір: час зміни
+ * файлової системи буває з точністю до секунди, а байткод - кілька КБ,
+ * тож прочитати його 4 рази на секунду нічого не коштує. */
+static int file_sig(const char *path, unsigned long long *hash, long long *size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned long long h = 1469598103934665603ULL;
+    long long n = 0;
+    int c;
+    while ((c = fgetc(f)) != EOF) { h = (h ^ (unsigned char)c) * 1099511628211ULL; n++; }
+    fclose(f);
+    *hash = h;
+    *size = n;
+    return 1;
 }
 
 /* ---------- методи об'єкта «Вікно» (argv[0] - саме вікно) ---------- */
@@ -145,7 +167,10 @@ int main(int argc, char **argv)
     int pin = nyx_pin(vm, win);
 
     int frames = 0, script_ok = 1;
-    double last = plat_time();
+    double last = plat_time(), last_check = last;
+    unsigned long long seen_hash = 0;
+    long long seen_size = 0;
+    file_sig(nxb, &seen_hash, &seen_size);
     while (plat_poll(g_plat)) {
         double now = plat_time(), dt = now - last;
         last = now;
@@ -158,6 +183,23 @@ int main(int argc, char **argv)
         }
         plat_present(g_plat);
         frames++;
+        /* стеження за скриптом: раз на чверть секунди */
+        unsigned long long hs;
+        long long sz;
+        if (now - last_check >= 0.25 && file_sig(nxb, &hs, &sz)) {
+            last_check = now;
+            if (hs != seen_hash || sz != seen_size) {
+                seen_hash = hs;
+                seen_size = sz;
+                if (nyx_reload_file(vm, nxb) == NYX_OK) {
+                    printf("[%.2f с] скрипт перезавантажено\n", now - g_t0);
+                    script_ok = 1;   /* виправлений скрипт оживає */
+                } else {
+                    fprintf(stderr, "[%.2f с] новий скрипт не завантажився, працює старий: %s\n", now - g_t0, nyx_error(vm));
+                }
+                fflush(stdout);
+            }
+        }
         if (max_frames && frames >= max_frames) break;
         /* залишок кадру (~16 мс) - збирачу частинами, решта - сон */
         double spent = plat_time() - now;

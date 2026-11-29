@@ -40,7 +40,7 @@ public static class BytecodeFile
         w.Write(Magic);
         w.Write(VersionMajor);
         w.Write(VersionMinor);
-        w.Write((uint)OpCode.HALT + 1);    // скільки опкодів знає компілятор
+        w.Write((uint)OpCode.STATE_SKIP + 1);    // скільки опкодів знає компілятор
 
         var code = bc.ToArray();
         w.Write((uint)code.Length);
@@ -88,7 +88,7 @@ public static class BytecodeFile
         if (major != VersionMajor)
             throw new InvalidDataException($"версія формату .nxb {major} не підтримується (ця nx читає {VersionMajor})");
         uint opCount = r.ReadUInt32();
-        if (opCount > (uint)OpCode.HALT + 1)
+        if (opCount > (uint)OpCode.STATE_SKIP + 1)
             throw new InvalidDataException("файл .nxb зібрано новішою nx (невідомі опкоди)");
 
         var bc = new Bytecode();

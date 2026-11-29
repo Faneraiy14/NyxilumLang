@@ -37,7 +37,8 @@ public class Formatter
             case VariableDeclaration varDecl:
                 var init = varDecl.Initializer != null ? $" = {FormatNode(varDecl.Initializer, 0)}" : "";
                 var type = varDecl.TypeAnnotation != null ? $": {varDecl.TypeAnnotation}" : "";
-                return $"{padding}var {varDecl.Name}{type}{init}";
+                var mod = varDecl.IsVolatile ? "volatile " : varDecl.IsState ? "state " : "";
+                return $"{padding}var {mod}{varDecl.Name}{type}{init}";
 
             case IfStatement ifStmt:
                 var cond = FormatNode(ifStmt.Condition, 0);

@@ -278,6 +278,19 @@ else
     fail=$((fail+1)); failed+=("test_try_loop_exit.nx — обробник try не знято")
 fi
 
+# var state (Фаза E7) - лише на верхньому рівні: у функції це помилка компіляції
+vs_dir=$(mktemp -d)
+printf 'func f() {\n    var state x = 1\n}\n' > "$vs_dir/s.nx"
+vs_out=$(timeout "$TIMEOUT_SEC" "$EXE" "$vs_dir/s.nx" 2>&1)
+rm -rf "$vs_dir"
+if echo "$vs_out" | grep -q "рядок 2: var state - лише на верхньому рівні файлу (змінна 'x')"; then
+    echo "✅ var state у функції — зрозуміла помилка компіляції"
+    pass=$((pass+1))
+else
+    echo "❌ var state у функції — несподіваний вивід: $vs_out"
+    fail=$((fail+1)); failed+=("var state у функції")
+fi
+
 echo
 echo "======================================"
 echo "Успішно: $pass | Провалено: $fail | Пропущено: $skip"

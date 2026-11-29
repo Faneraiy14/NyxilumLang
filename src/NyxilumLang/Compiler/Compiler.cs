@@ -527,6 +527,13 @@ public class Compiler
                 }
                 break;
             case VariableDeclaration v:
+                int stateSkip = -1;
+                if (v.IsState)
+                {
+                    if (!_atTopLevel) throw new Exception($"var state - лише на верхньому рівні файлу (змінна '{v.Name}')");
+                    _bytecode!.Emit(OpCode.STATE_SKIP, _bytecode.AddConstant(v.Name), 0);
+                    stateSkip = _bytecode.Code.Count - Bytecode.ArgSize;
+                }
                 if (v.Initializer != null) CompileExpression(v.Initializer);
                 else _bytecode!.Emit(OpCode.LOAD_CONST, _bytecode.AddConstant(0));
                 if (_atTopLevel)
@@ -535,6 +542,7 @@ public class Compiler
                     // не за номером слота (у кожної функції власна нумерація
                     // з нуля, спільного слота для глобальних не існує).
                     _bytecode!.Emit(OpCode.SET_GLOBAL, _bytecode.AddConstant(v.Name));
+                    if (stateSkip >= 0) PatchJump(stateSkip);
                 }
                 else
                 {

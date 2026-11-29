@@ -71,7 +71,7 @@ public static class AstSexprDumper
                 sb.Append("(expr@").Append(e.Line).Append(' '); Expr(sb, e.Expression, d); sb.Append(')'); break;
             case VariableDeclaration v:
                 sb.Append("(var@").Append(v.Line).Append(' ').Append(v.Name).Append(' '); Opt(sb, v.TypeAnnotation);
-                sb.Append(v.IsVolatile ? " volatile " : " ");
+                sb.Append(v.IsVolatile ? " volatile " : v.IsState ? " state " : " ");
                 if (v.Initializer == null) sb.Append('_'); else Expr(sb, v.Initializer, d);
                 sb.Append(')'); break;
             case IfStatement i:

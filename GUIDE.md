@@ -418,6 +418,25 @@ func main() {
 - `yield`/`wait` work in nested functions too, but not inside a callback of a built-in (`sort`, `mapArr`...). `try/catch` inside a coroutine survives pauses; an error the coroutine doesn't catch finishes it and is raised at the `resume` call as "у корутині, рядок N: ...".
 - From a C host the same is done with `nyx_coroutine` + `nyx_resume` (see [nyxvm/README.md](nyxvm/README.md)).
 
+### State that survives reloads (`var state`)
+
+When a script is embedded in a program (nyxvm), the program can hot-reload
+the changed script without restarting. The new code is used, the top level
+runs again, and globals declared with `var state` keep their values from the
+previous version:
+
+```nx
+var state score = 0        // after a reload - the old value
+var state player = newMap()
+var speed = 2.5            // ordinary: a fresh value from the code every time
+```
+
+In a normal run `var state` is an ordinary global. It is allowed only at the
+top level of a file; `state` without a name after it (`var state = 1`) is an
+ordinary variable named `state`. Lambdas and suspended coroutines from the
+old version give a clear error after a reload (create them again); named
+functions are found in the new version by name.
+
 ### Concurrency
 
 `spawn(fn, ...args)` launches a function value on a brand-new, fully
