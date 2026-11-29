@@ -1,0 +1,247 @@
+// sys/x25519 - обмін ключами X25519 (RFC 7748) у системному режимі x86-64. Частина свого TLS 1.3 (H4.3).
+//
+//   var shared = stackbuf(32)
+//   if !x25519(shared, myScalar32, theirPoint32) { ... }   // false - нульовий результат (§6.1)
+//   x25519Base(myPublic32, myScalar32)                     // скаляр на точку u = 9
+//
+// Поле GF(2^255 - 19): елемент - 15 «кінцівок» по 17 бітів у int64 (15 * 17 = 255), значення
+// x[0] + x[1]*2^17 + ... + x[14]*2^238. Добуток двох кінцівок < 2^40, сума 15 доданків
+// (з множником 19 за 2^255 = 19 mod p) < 2^49 - запас int64 великий, перенос лише після множення.
+// Кінцівки знакові: різниця може бути від'ємною, перенос - арифметичним зсувом.
+//
+// Сталий час: секретні дані (скаляр, точки, проміжні значення) не впливають ні на розгалуження,
+// ні на індекси масивів. Цикли мають сталі межі; обмін на сходах - через маску (_feCswap);
+// біт скаляра береться за публічним номером t; піднесення до степеня p-2 - за публічним показником.
+
+// o = a + b
+func _feAdd(o: ptr<int64>, a: ptr<int64>, b: ptr<int64>) {
+    for i in 0..15 {
+        o[i] = a[i] + b[i]
+    }
+}
+
+// o = a - b (кінцівки можуть стати від'ємними)
+func _feSub(o: ptr<int64>, a: ptr<int64>, b: ptr<int64>) {
+    for i in 0..15 {
+        o[i] = a[i] - b[i]
+    }
+}
+
+func _feCopy(o: ptr<int64>, a: ptr<int64>) {
+    for i in 0..15 {
+        o[i] = a[i]
+    }
+}
+
+// o = v (мале невід'ємне число, < 2^17)
+func _feSet(o: ptr<int64>, v: int64) {
+    o[0] = v
+    for i in 1..15 {
+        o[i] = 0
+    }
+}
+
+// один прохід переносу: кожна кінцівка - у [0, 2^17), перенос з останньої множиться на 19
+// і додається до x[0] (2^255 = 19 mod p)
+func _feCarry(x: ptr<int64>) {
+    for i in 0..14 {
+        var c = x[i] >> 17
+        x[i] = x[i] - (c << 17)
+        x[i + 1] = x[i + 1] + c
+    }
+    var top = x[14] >> 17
+    x[14] = x[14] - (top << 17)
+    x[0] = x[0] + top * 19
+}
+
+// o = a * b mod p (o може збігатися з a чи b)
+func _feMul(o: ptr<int64>, a: ptr<int64>, b: ptr<int64>) {
+    var c: [int64; 15]
+    // b19[j] = 19 * b[j]: доданки a[i]*b[j] з i + j >= 15 переходять на позицію i + j - 15 з множником 19
+    var b19: [int64; 15]
+    for j in 0..15 {
+        c[j] = 0
+        b19[j] = b[j] * 19
+    }
+    for i in 0..15 {
+        var ai = a[i]
+        var split = 15 - i
+        for j in 0..split {
+            c[i + j] = c[i + j] + ai * b[j]
+        }
+        for j in split..15 {
+            c[i + j - 15] = c[i + j - 15] + ai * b19[j]
+        }
+    }
+    // після двох проходів кінцівки в [0, 2^17), лише x[0] може відхилитися на кілька разів по 19
+    _feCarry(c)
+    _feCarry(c)
+    for i in 0..15 {
+        o[i] = c[i]
+    }
+}
+
+// o = a^2
+func _feSq(o: ptr<int64>, a: ptr<int64>) {
+    _feMul(o, a, a)
+}
+
+// o = z^(p-2) = 1/z (мала теорема Ферма; для z = 0 дає 0). Показник p - 2 = 2^255 - 21
+// публічний: усі біти 254..0 одиничні, крім бітів 4 і 2
+func _feInv(o: ptr<int64>, z: ptr<int64>) {
+    var r: [int64; 15]
+    _feCopy(r, z)          // біт 254
+    var i: int64 = 253
+    while i >= 0 {
+        _feSq(r, r)
+        if i != 4 && i != 2 {
+            _feMul(r, r, z)
+        }
+        i = i - 1
+    }
+    _feCopy(o, r)
+}
+
+// умовний обмін без розгалуження: swap = 1 - обміняти a і b, 0 - лишити
+func _feCswap(a: ptr<int64>, b: ptr<int64>, swap: int64) {
+    var mask = 0 - swap
+    for i in 0..15 {
+        var t = mask & (a[i] ^ b[i])
+        a[i] = a[i] ^ t
+        b[i] = b[i] ^ t
+    }
+}
+
+// 32 байти little-endian -> елемент поля; старший біт (255) ігнорується (RFC 7748 §5).
+// Неканонічні значення (від p до 2^255 - 1) приймаються як є - арифметика по модулю їх зводить.
+func _feFromBytes(o: ptr<int64>, s: ptr<uint8>) {
+    for i in 0..15 {
+        o[i] = 0
+    }
+    for bit in 0..255 {
+        var v = (int64(s[bit >> 3]) >> (bit & 7)) & 1
+        o[bit / 17] = o[bit / 17] | (v << (bit % 17))
+    }
+}
+
+// елемент поля -> 32 байти little-endian, канонічний вигляд (0 <= x < p)
+func _feToBytes(out: ptr<uint8>, a: ptr<int64>) {
+    var x: [int64; 15]
+    _feCopy(x, a)
+    // три проходи: усі кінцівки в [0, 2^17), значення в [0, 2^255)
+    _feCarry(x)
+    _feCarry(x)
+    _feCarry(x)
+    // x < 2^255 < 2p, тож досить двічі (вдруге - про запас) відняти p за умовою x >= p.
+    // x >= p  <=>  x + 19 >= 2^255: рахуємо t = x + 19, перенос із біта 255 - і є умова
+    for pass in 0..2 {
+        var t: [int64; 15]
+        _feCopy(t, x)
+        t[0] = t[0] + 19
+        for i in 0..14 {
+            var c = t[i] >> 17
+            t[i] = t[i] - (c << 17)
+            t[i + 1] = t[i + 1] + c
+        }
+        var ge = t[14] >> 17           // 1, якщо x >= p, інакше 0
+        t[14] = t[14] - (ge << 17)     // t = x + 19 - 2^255 = x - p
+        var mask = 0 - ge
+        for i in 0..15 {
+            x[i] = x[i] ^ (mask & (x[i] ^ t[i]))
+        }
+    }
+    for i in 0..32 {
+        out[i] = 0
+    }
+    for bit in 0..255 {
+        var v = (x[bit / 17] >> (bit % 17)) & 1
+        out[bit >> 3] = out[bit >> 3] | uint8(v << (bit & 7))
+    }
+}
+
+// X25519(scalar, u): сходи Монтгомері (RFC 7748 §5). Результат - у out32 (32 байти).
+// Повертає false, якщо результат - 32 нулі (точка малого порядку; TLS 1.3 вимагає відкинути, §6.1).
+func x25519(out32: ptr<uint8>, scalar32: ptr<uint8>, point32: ptr<uint8>) -> bool {
+    // обробка скаляра (clamping): скинути 3 молодші біти й біт 255, поставити біт 254
+    var k: [uint8; 32]
+    for i in 0..32 {
+        k[i] = scalar32[i]
+    }
+    k[0] = k[0] & 248
+    k[31] = (k[31] & 127) | 64
+
+    var x1: [int64; 15]
+    var x2: [int64; 15]
+    var z2: [int64; 15]
+    var x3: [int64; 15]
+    var z3: [int64; 15]
+    var a: [int64; 15]
+    var aa: [int64; 15]
+    var b: [int64; 15]
+    var bb: [int64; 15]
+    var e: [int64; 15]
+    var c: [int64; 15]
+    var d: [int64; 15]
+    var da: [int64; 15]
+    var cb: [int64; 15]
+    var a24: [int64; 15]
+    _feFromBytes(x1, point32)
+    _feSet(x2, 1)
+    _feSet(z2, 0)
+    _feCopy(x3, x1)
+    _feSet(z3, 1)
+    _feSet(a24, 121665)        // (A - 2) / 4, A = 486662; < 2^17 - одна кінцівка
+
+    var swap: int64 = 0
+    var t: int64 = 254
+    while t >= 0 {
+        var kt = (int64(k[t >> 3]) >> (t & 7)) & 1
+        swap = swap ^ kt
+        _feCswap(x2, x3, swap)
+        _feCswap(z2, z3, swap)
+        swap = kt
+
+        _feAdd(a, x2, z2)          // A = x_2 + z_2
+        _feSq(aa, a)               // AA = A^2
+        _feSub(b, x2, z2)          // B = x_2 - z_2
+        _feSq(bb, b)               // BB = B^2
+        _feSub(e, aa, bb)          // E = AA - BB
+        _feAdd(c, x3, z3)          // C = x_3 + z_3
+        _feSub(d, x3, z3)          // D = x_3 - z_3
+        _feMul(da, d, a)           // DA = D * A
+        _feMul(cb, c, b)           // CB = C * B
+        _feAdd(x3, da, cb)
+        _feSq(x3, x3)              // x_3 = (DA + CB)^2
+        _feSub(z3, da, cb)
+        _feSq(z3, z3)
+        _feMul(z3, z3, x1)         // z_3 = x_1 * (DA - CB)^2
+        _feMul(x2, aa, bb)         // x_2 = AA * BB
+        _feMul(z2, a24, e)
+        _feAdd(z2, z2, aa)
+        _feMul(z2, z2, e)          // z_2 = E * (AA + a24 * E)
+        t = t - 1
+    }
+    _feCswap(x2, x3, swap)
+    _feCswap(z2, z3, swap)
+
+    _feInv(z2, z2)
+    _feMul(x2, x2, z2)             // x_2 * z_2^(p-2)
+    _feToBytes(out32, x2)
+
+    // нульовий результат - без розгалуження за окремими байтами
+    var acc: uint8 = 0
+    for i in 0..32 {
+        acc = acc | out32[i]
+    }
+    return acc != 0
+}
+
+// X25519(scalar, 9) - відкритий ключ із приватного
+func x25519Base(out32: ptr<uint8>, scalar32: ptr<uint8>) -> bool {
+    var nine: [uint8; 32]
+    for i in 0..32 {
+        nine[i] = 0
+    }
+    nine[0] = 9
+    return x25519(out32, scalar32, nine)
+}
