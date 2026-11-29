@@ -46,9 +46,11 @@ check() {   # check <назва> <файл1> <файл2>
     else fail=$((fail + 1)); echo "  ПРОВАЛ $1"; diff "$2" "$3" | head -20; fi
 }
 
-wait_port() {   # чекати, поки сервер почне слухати (до 15 с)
+wait_port() {   # чекати, поки сервер почне слухати (до 15 с); C# HttpListener
+    # слухає лише першу адресу localhost - на деяких машинах це ::1
     for _ in $(seq 1 150); do
         (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+        (exec 3<>"/dev/tcp/::1/$1") 2>/dev/null && return 0
         sleep 0.1
     done
     return 1
