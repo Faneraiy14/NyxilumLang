@@ -360,6 +360,7 @@ struct NyxVM {
     bool guard;                /* є хоч один ліміт - step перевіряє перед інструкцією */
     uint32_t gen;              /* версія коду: +1 на кожне nyx_reload_* (Фаза E7) */
     int api_depth;             /* вкладеність входів з C (ліміт інструкцій - на зовнішній) */
+    int32_t invoke_hfloor;     /* обробники try нижче - поза поточним колбеком (vm_invoke) */
 };
 
 static inline bool is_host_obj(uint64_t v)

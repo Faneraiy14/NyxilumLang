@@ -931,9 +931,13 @@ static bool exec(NyxVM *vm, bool *halt)
  * вкладеного циклу: resume з байткоду переносить корутину на стеки VM і
  * повертається в головний цикл, тож у корутині працюють безпечні точки
  * збирача. yield знімає її шматок стану назад в об'єкт Coro. */
+/* Обробники try нижче межі не ловлять помилку тут: зовнішні для корутини
+ * або для колбека вбудованої функції (sort/mapArr/...) - помилка спершу
+ * виходить з вбудованої функції, а тоді її ловить зовнішній try. */
 static int32_t hfloor(NyxVM *vm)
 {
-    return vm->ncorun > 0 ? vm->coruns[vm->ncorun - 1].hfloor : 0;
+    int32_t f = vm->ncorun > 0 ? vm->coruns[vm->ncorun - 1].hfloor : 0;
+    return vm->invoke_hfloor > f ? vm->invoke_hfloor : f;
 }
 
 Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs)
@@ -1369,16 +1373,18 @@ bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
      * (стек потоку на Windows - 1 МБ). Фаза E6. */
     if (vm->native_depth > NX_MAX_NATIVE_DEPTH)
         return vm_fail(vm, "Занадто глибока вкладеність колбеків вбудованих функцій (понад %d) - рекурсія крізь sort/mapArr/filter?", NX_MAX_NATIVE_DEPTH);
-    int32_t saved = vm->ip, target = vm->ncalls;
+    int32_t saved = vm->ip, target = vm->ncalls, saved_floor = vm->invoke_hfloor;
     if (!push_call(vm, f->addr)) return false;
     /* InvokeFunctionValue бере new Frame() - те саме */
     apply_captured(vm, f);
     for (int i = 0; i < argc; i++) push(vm, args[i]);
+    vm->invoke_hfloor = vm->nhandlers;
     while (vm->ncalls > target) {
         int r = step(vm);
         if (r == ST_HALT) break;
-        if (r == ST_ERROR) return false;
+        if (r == ST_ERROR) { vm->invoke_hfloor = saved_floor; return false; }
     }
+    vm->invoke_hfloor = saved_floor;
     *out = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
     vm->ip = saved;
     return true;

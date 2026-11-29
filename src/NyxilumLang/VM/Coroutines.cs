@@ -92,6 +92,8 @@ public partial class VirtualMachine
         int savedIp = _ip, baseCalls = _callStack.Count, baseFrames = _frameStack.Count, baseStack = _stack.Count;
         var outer = _handlers.ToArray();   // зверху вниз
         _handlers.Clear();                 // обробники ззовні корутина не бачить
+        int savedFloor = _handlerFloor;    // і межа колбека зовнішнього коду теж не її
+        _handlerFloor = 0;
         _callStack.Push(savedIp);
         _frameStack.Push(_currentFrame);
         if (co.State == NxCoroutine.New)
@@ -145,6 +147,7 @@ public partial class VirtualMachine
             while (_callStack.Count > baseCalls) _callStack.Pop();
             while (_frameStack.Count > baseFrames) _currentFrame = _frameStack.Pop();
             RestoreHandlers(outer);
+            _handlerFloor = savedFloor;
             _ip = savedIp;
             _yieldPending = false;
             _coRunning.Pop();
@@ -181,6 +184,7 @@ public partial class VirtualMachine
                 co.Handlers[i] = (h.CatchAddr, h.VarSlot, h.StackDepth - baseStack, h.CallStackDepth - baseCalls, h.FrameStackDepth - baseFrames);
             }
             RestoreHandlers(outer);
+            _handlerFloor = savedFloor;
             _ip = savedIp;
             co.State = NxCoroutine.Suspended;
             return value;
@@ -189,6 +193,7 @@ public partial class VirtualMachine
         // Завершилась: RETURN уже повернув ip і кадр того, хто викликав resume.
         var result = _stack.Count > baseStack ? _stack.Pop() : null;
         RestoreHandlers(outer);
+        _handlerFloor = savedFloor;
         _ip = savedIp;
         co.State = NxCoroutine.Dead;
         co.Args = Array.Empty<object?>();

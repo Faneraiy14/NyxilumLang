@@ -192,6 +192,13 @@ public partial class VirtualMachine
         _ => v.ToString() ?? "null"
     };
 
+    // Обробники try нижче цієї межі належать коду ПОЗА поточним колбеком
+    // вбудованої функції (sort/mapArr/... через InvokeFunctionValue): помилку
+    // в колбеку вони ловлять лише після того, як вона вийде з вбудованої
+    // функції, а не посеред її вкладеного циклу (раніше розмотування
+    // всередині зрізало стек під ногами sort і catch не спрацьовував).
+    private int _handlerFloor;
+
     private void UnwindToHandler(object? errorValue)
     {
         var handler = _handlers.Pop();
@@ -1139,6 +1146,8 @@ public partial class VirtualMachine
         _ip = funcRef.Address;
 
         _invokeDepth++;
+        int savedFloor = _handlerFloor;
+        _handlerFloor = _handlers.Count;
         try
         {
             while (_callStack.Count > targetCallDepth)
@@ -1146,10 +1155,17 @@ public partial class VirtualMachine
                 if (!Step()) break;
             }
         }
-        finally
+        catch
         {
+            // НЕ finally: фільтри `catch ... when` зовнішнього Step .NET рахує
+            // в першому проході, ДО finally - вони б побачили ще внутрішню
+            // межу і пропустили помилку. catch + throw відновлює межу раніше.
             _invokeDepth--;
+            _handlerFloor = savedFloor;
+            throw;
         }
+        _invokeDepth--;
+        _handlerFloor = savedFloor;
 
         var result = _stack.Count > 0 ? _stack.Pop() : null;
         _ip = savedIp;
@@ -1312,14 +1328,16 @@ public partial class VirtualMachine
                 default: return StepRest(op);
             }
             }
-            catch (NxThrowException)
+            catch (NxThrowException) when (_handlers.Count <= _handlerFloor)
             {
                 // Явний throw без активного обробника — це вже вирішено в THROW
                 // (там або UnwindToHandler, або кидається саме цей виняток нагору,
-                // тому тут його просто пропускаємо далі, до Nx.cs).
+                // тому тут його просто пропускаємо далі, до Nx.cs). Якщо ж він
+                // вийшов з колбека вбудованої функції, а тут обробник є, -
+                // ловиться нижче, як будь-яка помилка вбудованої функції.
                 throw;
             }
-            catch (Exception ex) when (_handlers.Count > 0)
+            catch (Exception ex) when (_handlers.Count > _handlerFloor)
             {
                 // Внутрішня помилка VM (ділення на нуль, вихід за межі масиву,
                 // помилка нативної функції тощо) під час активного try —
@@ -1711,7 +1729,7 @@ public partial class VirtualMachine
                 case OpCode.THROW:
                     {
                         var thrown = _stack.Count > 0 ? _stack.Pop() : "помилка";
-                        if (_handlers.Count > 0) UnwindToHandler(thrown);
+                        if (_handlers.Count > _handlerFloor) UnwindToHandler(thrown);
                         else throw new NxThrowException(thrown?.ToString() ?? "помилка");
                     }
                     break;
