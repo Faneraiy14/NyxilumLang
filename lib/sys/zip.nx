@@ -26,7 +26,10 @@
 // Місцевий час - без libc: TZ або /etc/localtime (TZif v2+, правило з кінця файлу для років
 // після останнього переходу), як glibc; TZ без файлу - рядок POSIX ("EET-2EEST,M3.5.0/3,..."),
 // нічого - UTC. Неоднозначна година переведення годинника - як mktime у glibc (з її здогадом
-// за попереднім викликом). Лише Linux.
+// за попереднім викликом). На Windows (H5) - часовий пояс Windows (SystemTimeToTzSpecificLocalTime).
+// Windows: шляхи всередині - /X:/... ('\' і "C:\..." на вході зводяться до цього вигляду); файли -
+// CreateFileW зі спільним доступом замість flock; права Unix не ставляться, а в архів пишуться
+// 0644 (теки - 0755), як дає fileInfo прелюдії.
 import "std.nx"
 import "deflate.nx"
 
@@ -53,18 +56,53 @@ func _zipDup(s: ptr<uint8>) -> ptr<uint8> {
 
 // ---------- шляхи ----------
 func _zipCwd() -> ptr<uint8> {
-    var buf: ptr<uint8> = asptr(alloc(4096))
-    var r = syscall(79, buf, 4096)
-    if r <= 0 {
-        free(buf)
-        return asptr(0)
+    if isWindows() {
+        return cwd()
+    } else {
+        var buf: ptr<uint8> = asptr(alloc(4096))
+        var r = syscall(79, buf, 4096)
+        if r <= 0 {
+            free(buf)
+            return asptr(0)
+        }
+        return buf
     }
-    return buf
+    return asptr(0)
+}
+
+// Windows: '\' -> '/', "C:/..." -> "/C:/..." (alloc)
+func _zipWinNorm(p: ptr<uint8>) -> ptr<uint8> {
+    var n = strLen(p)
+    var o: ptr<uint8> = asptr(alloc(n + 2))
+    var k: int64 = 0
+    if n >= 2 && p[1] == 58 {
+        o[0] = 47
+        k = 1
+    }
+    for i in 0..n {
+        var c = p[i]
+        if c == 92 {
+            c = 47
+        }
+        o[k + i] = c
+    }
+    o[k + n] = 0
+    return o
 }
 
 // Path.GetFullPath на POSIX: від поточної теки, без "." і "..", без подвійних '/';
-// кінцевий '/' лишається (як у .NET)
+// кінцевий '/' лишається (як у .NET). Windows - те саме після _zipWinNorm.
 func _zipFullPath(p: ptr<uint8>) -> ptr<uint8> {
+    if isWindows() {
+        var wn = _zipWinNorm(p)
+        var wr = _zipFullPathU(wn)
+        free(wn)
+        return wr
+    }
+    return _zipFullPathU(p)
+}
+
+func _zipFullPathU(p: ptr<uint8>) -> ptr<uint8> {
     var all = strBufNew()
     var pl = strLen(p)
     if p[0] != 47 {
@@ -294,7 +332,12 @@ struct ZFile {
     func ZFile.read(buf: ptr<uint8>, n: int64) -> int64 {
         var got: int64 = 0
         while got < n {
-            var k = syscall(0, self.fd, buf + got, n - got)
+            var k: int64 = 0
+            if isWindows() {
+                k = fdRead(self.fd, buf + got, n - got)
+            } else {
+                k = syscall(0, self.fd, buf + got, n - got)
+            }
             if k == -4 {
                 continue
             }
@@ -316,7 +359,12 @@ struct ZFile {
     func ZFile.write(buf: ptr<uint8>, n: int64) -> ptr<uint8> {
         var put: int64 = 0
         while put < n {
-            var k = syscall(1, self.fd, buf + put, n - put)
+            var k: int64 = 0
+            if isWindows() {
+                k = fdWrite(self.fd, buf + put, n - put)
+            } else {
+                k = syscall(1, self.fd, buf + put, n - put)
+            }
             if k == -4 {
                 continue
             }
@@ -333,16 +381,31 @@ struct ZFile {
     }
 
     func ZFile.seek(pos: int64) -> bool {
-        return syscall(8, self.fd, pos, 0) >= 0
+        if isWindows() {
+            return fdSeek(self.fd, pos, 0) >= 0
+        } else {
+            return syscall(8, self.fd, pos, 0) >= 0
+        }
+        return false
     }
 
     func ZFile.size() -> int64 {
-        var st: ptr<uint8> = stackbuf(144)
-        if syscall(5, self.fd, st) != 0 {
-            return 0 - 1
+        if isWindows() {
+            var ws: ptr<int64> = asptr(stackbuf(8))
+            ws[0] = 0
+            if (wincall("GetFileSizeEx", self.fd, ws) & 4294967295) == 0 {
+                return 0 - 1
+            }
+            return ws[0]
+        } else {
+            var st: ptr<uint8> = stackbuf(144)
+            if syscall(5, self.fd, st) != 0 {
+                return 0 - 1
+            }
+            var sz: ptr<int64> = asptr(st + 48)
+            return sz[0]
         }
-        var sz: ptr<int64> = asptr(st + 48)
-        return sz[0]
+        return 0
     }
 
     func ZFile.close() {
@@ -376,7 +439,12 @@ func _zipOpen(path: ptr<uint8>, access: int64, mode: int64, share: int64, unixMo
     if um == 0 {
         um = 438       // 0666
     }
-    var fd = syscall(2, path, fl, um)
+    var fd: int64 = 0
+    if isWindows() {
+        fd = _zipWinOpen(path, access, mode, share)
+    } else {
+        fd = syscall(2, path, fl, um)
+    }
     if fd < 0 {
         var e = 0 - fd
         var dirErr = false
@@ -395,39 +463,96 @@ func _zipOpen(path: ptr<uint8>, access: int64, mode: int64, share: int64, unixMo
         err[0] = _zipIoErr(path, e, dirErr)
         return asptr(0)
     }
-    var st: ptr<uint8> = stackbuf(144)
-    if syscall(5, fd, st) == 0 {
-        var m: ptr<uint32> = asptr(st + 24)
-        if (m[0] & 61440) == 16384 {
-            fdClose(fd)
-            err[0] = _zipIoErr(path, 13, false)
-            return asptr(0)
+    if isWindows() {
+        // тека CreateFileW не відкривається (ERROR_ACCESS_DENIED - уже 13), блокування - через
+        // спільний доступ, CREATE_ALWAYS сам обрізає файл
+        var wf = new(ZFile)
+        wf.fd = fd
+        wf.path = _zipFullPath(path)
+        return wf
+    } else {
+        var st: ptr<uint8> = stackbuf(144)
+        if syscall(5, fd, st) == 0 {
+            var m: ptr<uint32> = asptr(st + 24)
+            if (m[0] & 61440) == 16384 {
+                fdClose(fd)
+                err[0] = _zipIoErr(path, 13, false)
+                return asptr(0)
+            }
         }
-    }
-    // блокування, як емулює .NET на Unix (flock, LOCK_SH 1 / LOCK_EX 2, LOCK_NB 4)
-    var op: int64 = 1
-    if share == _ZF_SHARE_NONE {
-        op = 2
-    }
-    if op == 2 || (access & _ZF_WRITE) == 0 {
-        if syscall(73, fd, op | 4) == -11 {
-            fdClose(fd)
-            err[0] = _zipIoErr(path, 11, false)
-            return asptr(0)
+        // блокування, як емулює .NET на Unix (flock, LOCK_SH 1 / LOCK_EX 2, LOCK_NB 4)
+        var op: int64 = 1
+        if share == _ZF_SHARE_NONE {
+            op = 2
         }
-    }
-    if mode == _ZF_CREATE {
-        var r = syscall(77, fd, 0)
-        if r != 0 {
-            fdClose(fd)
-            err[0] = _zipIoErr(path, 0 - r, false)
-            return asptr(0)
+        if op == 2 || (access & _ZF_WRITE) == 0 {
+            if syscall(73, fd, op | 4) == -11 {
+                fdClose(fd)
+                err[0] = _zipIoErr(path, 11, false)
+                return asptr(0)
+            }
         }
+        if mode == _ZF_CREATE {
+            var r = syscall(77, fd, 0)
+            if r != 0 {
+                fdClose(fd)
+                err[0] = _zipIoErr(path, 0 - r, false)
+                return asptr(0)
+            }
+        }
+        var f = new(ZFile)
+        f.fd = fd
+        f.path = _zipFullPath(path)
+        return f
     }
-    var f = new(ZFile)
-    f.fd = fd
-    f.path = _zipFullPath(path)
-    return f
+    return asptr(0)
+}
+
+// Windows: CreateFileW як FileStream (FileAccess, FileMode, FileShare); HANDLE або -errno
+func _zipWinOpen(path: ptr<uint8>, access: int64, mode: int64, share: int64) -> int64 {
+    if isWindows() {
+        var acc: int64 = 2147483648        // GENERIC_READ
+        if access == _ZF_WRITE {
+            acc = 1073741824               // GENERIC_WRITE
+        }
+        var disp: int64 = 3                // OPEN_EXISTING
+        if mode == _ZF_CREATE {
+            disp = 2                       // CREATE_ALWAYS
+        } else if mode == _ZF_CREATE_NEW {
+            disp = 1                       // CREATE_NEW
+        }
+        var sh: int64 = 0
+        if share == _ZF_SHARE_READ {
+            sh = 1                         // FILE_SHARE_READ
+        }
+        var w = __nx_wpath(path)
+        var h = wincall("CreateFileW", w, acc, sh, 0, disp, 128, 0)
+        var e = wincall("GetLastError") & 4294967295
+        free(w)
+        if h != -1 {
+            return h
+        }
+        if e == 2 || e == 3 || e == 123 || e == 161 {
+            return -2
+        }
+        if e == 5 {
+            return -13
+        }
+        if e == 32 || e == 33 {
+            return -11
+        }
+        if e == 80 || e == 183 {
+            return -17
+        }
+        if e == 112 {
+            return -28
+        }
+        if e == 206 {
+            return -36
+        }
+        return -5
+    }
+    return -38
 }
 
 // Directory.CreateDirectory: null - гаразд, інакше текст
@@ -454,7 +579,12 @@ func _zipMkdirs(p: ptr<uint8>) -> ptr<uint8> {
                 var code: int64 = 0
                 var fail = _zipPathKind(f) == 1
                 if !fail {
-                    var r = syscall(83, f, 511)
+                    var r: int64 = 0
+                    if isWindows() {
+                        r = makeDir(f)
+                    } else {
+                        r = syscall(83, f, 511)
+                    }
                     if r != 0 {
                         code = 0 - r
                         if code != 17 {
@@ -1058,6 +1188,11 @@ func _tzOff(t: int64, dst: ptr<bool>) -> int64 {
 
 // localtime: рік, місяць, день, година, хвилина, секунда у out[0..6]
 func _zipLocal(t: int64, out: ptr<int64>) {
+    if isWindows() {
+        if _zipWinLocal(t, out) {
+            return
+        }
+    }
     var dst = false
     var l = t + _tzOff(t, addr(dst))
     var days = _zipFloorDiv(l, 86400)
@@ -1071,6 +1206,16 @@ func _zipLocal(t: int64, out: ptr<int64>) {
 // mktime з tm_isdst = -1 (як glibc: здогад - зміщення з попереднього виклику; у «дірці» весняного
 // переведення - значення з літнім часом)
 func _zipMktime(y: int64, mo: int64, d: int64, h: int64, mi: int64, s: int64) -> int64 {
+    if isWindows() {
+        var wt: [int64; 6]
+        wt[0] = y
+        wt[1] = mo
+        wt[2] = d
+        wt[3] = h
+        wt[4] = mi
+        wt[5] = s
+        return _zipWinMktime(wt)
+    }
     var L = _zipDays(y, mo, d) * 86400 + h * 3600 + mi * 60 + s
     var dst = false
     var t = L - __zip_mk_guess
@@ -1100,6 +1245,53 @@ func _zipMktime(y: int64, mo: int64, d: int64, h: int64, mi: int64, s: int64) ->
         t = g
     }
     return t
+}
+
+// Windows: секунди з 1970 -> місцевий час (часовий пояс Windows); false - не вдалося
+func _zipWinLocal(t: int64, out: ptr<int64>) -> bool {
+    if isWindows() {
+        var ft: ptr<int64> = asptr(stackbuf(8))
+        ft[0] = (t + 11644473600) * 10000000
+        var st: ptr<uint16> = asptr(stackbuf(16))
+        var lt: ptr<uint16> = asptr(stackbuf(16))
+        if t < 0 - 11644473600 || (wincall("FileTimeToSystemTime", ft, st) & 4294967295) == 0 {
+            return false
+        }
+        if (wincall("SystemTimeToTzSpecificLocalTime", 0, st, lt) & 4294967295) == 0 {
+            return false
+        }
+        out[0] = int64(lt[0])
+        out[1] = int64(lt[1])
+        out[2] = int64(lt[3])
+        out[3] = int64(lt[4])
+        out[4] = int64(lt[5])
+        out[5] = int64(lt[6])
+        return true
+    }
+    return false
+}
+
+// Windows: місцевий час (tm[0..6]: рік ... секунда) -> секунди з 1970
+func _zipWinMktime(tm: ptr<int64>) -> int64 {
+    if isWindows() {
+        var lt: ptr<uint16> = asptr(stackbuf(16))
+        var st: ptr<uint16> = asptr(stackbuf(16))
+        memset(lt, 0, 16)
+        lt[0] = uint16(tm[0])
+        lt[1] = uint16(tm[1])
+        lt[3] = uint16(tm[2])
+        lt[4] = uint16(tm[3])
+        lt[5] = uint16(tm[4])
+        lt[6] = uint16(tm[5])
+        var ft: ptr<int64> = asptr(stackbuf(8))
+        ft[0] = 0
+        if (wincall("TzSpecificLocalTimeToSystemTime", 0, lt, st) & 4294967295) == 0 {
+            return _zipDays(tm[0], tm[1], tm[2]) * 86400 + tm[3] * 3600 + tm[4] * 60 + tm[5]
+        }
+        wincall("SystemTimeToFileTime", st, ft)
+        return _zipFloorDiv(ft[0], 10000000) - 11644473600
+    }
+    return 0
 }
 
 // ==================== Читання ====================
@@ -1600,12 +1792,26 @@ func _zipDosToTm(t: int64, out: ptr<int64>) {
 // час зміни файлу (місцевий), atime не чіпати (UTIME_OMIT)
 func _zipSetMtime(p: ptr<uint8>, tm: ptr<int64>) {
     var t = _zipMktime(tm[0], tm[1], tm[2], tm[3], tm[4], tm[5])
-    var ts: ptr<int64> = asptr(stackbuf(32))
-    ts[0] = 0
-    ts[1] = 1073741822
-    ts[2] = t
-    ts[3] = 0
-    syscall(280, -100, p, ts, 0)
+    if isWindows() {
+        // SetFileTime: лише час зміни (FILETIME - сотні нс з 1601)
+        var ft: ptr<int64> = asptr(stackbuf(8))
+        ft[0] = (t + 11644473600) * 10000000
+        var w = __nx_wpath(p)
+        var h = wincall("CreateFileW", w, 256, 7, 0, 3, 128, 0)
+        free(w)
+        if h != -1 {
+            wincall("SetFileTime", h, 0, 0, ft)
+            wincall("CloseHandle", h)
+        }
+        return
+    } else {
+        var ts: ptr<int64> = asptr(stackbuf(32))
+        ts[0] = 0
+        ts[1] = 1073741822
+        ts[2] = t
+        ts[3] = 0
+        syscall(280, -100, p, ts, 0)
+    }
 }
 
 // entry.ExtractToFile(dest, overwrite: true); null - гаразд
@@ -1976,7 +2182,13 @@ func _zipWFile(w: ptr<_ZipW>, path: ptr<uint8>, name: ptr<uint8>) -> ptr<uint8> 
     var st: ptr<uint8> = stackbuf(144)
     var mode: int64 = 0
     var mtime: int64 = 0
-    if syscall(5, src.fd, st) == 0 {
+    if isWindows() {
+        var fi: FileInfo
+        if fileInfo(path, fi) == 0 {
+            mode = int64(fi.mode)
+            mtime = fi.mtime
+        }
+    } else if syscall(5, src.fd, st) == 0 {
         var m: ptr<uint32> = asptr(st + 24)
         var mt: ptr<int64> = asptr(st + 88)
         mode = int64(m[0])
@@ -2205,15 +2417,24 @@ func _zipWFinish(w: ptr<_ZipW>) -> ptr<uint8> {
 
 // відкрити теку для getdents64; null - помилка (err[0])
 func _zipDirOpen(path: ptr<uint8>, err: ptr<ptr<uint8>>) -> ptr<Dir> {
-    var fd = syscall(2, path, 524288 | 65536, 0)
-    if fd < 0 {
-        err[0] = _zipIoErr(path, 0 - fd, true)
-        return asptr(0)
+    if isWindows() {
+        var wd = dirOpen(path)
+        if wd == null {
+            err[0] = _zipIoErr(path, 2, true)
+        }
+        return wd
+    } else {
+        var fd = syscall(2, path, 524288 | 65536, 0)
+        if fd < 0 {
+            err[0] = _zipIoErr(path, 0 - fd, true)
+            return asptr(0)
+        }
+        var d = new(Dir)
+        d.fd = fd
+        d.buf = asptr(alloc(32768))
+        return d
     }
-    var d = new(Dir)
-    d.fd = fd
-    d.buf = asptr(alloc(32768))
-    return d
+    return asptr(0)
 }
 
 // ZipFile.CreateFromDirectory: обхід у ширину, як FileSystemEnumerator

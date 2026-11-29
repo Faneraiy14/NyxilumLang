@@ -1,6 +1,121 @@
 // H4.1: sys/proc - запуск процесів (аргументи, оточення, тека), канали stdin/stdout/stderr,
 // код виходу й сигнал, kill, пошук у PATH. Тест запускається з NX_TEST_VAR=значення (run_systems.sh).
+// На Windows (H5) замість echo/cat/sleep/env/pwd тест запускає сам себе в ролі помічника
+// (`--помічник режим ...`), а procShell - через cmd.exe; вивід - 16_sys_proc.win.expected.
 import "sys/proc"
+
+// ---------- помічник (лише Windows): тест, запущений сам собою ----------
+// змінні, які wine додає кожному процесу сам (WINE*, SystemRoot, ...), - не з нашого оточення
+func helperWineVar(w: ptr<uint16>) -> bool {
+    var pre = stackbuf(32)
+    var k: int64 = 0
+    while k < 31 && w[k] != 0 && w[k] != 61 && w[k] < 128 {
+        pre[k] = uint8(w[k])
+        k = k + 1
+    }
+    pre[k] = 0
+    return strStarts(pre, "WINE") || strEq(pre, "SystemDrive") || strEq(pre, "SystemRoot") || strEq(pre, "PROCESSOR_ARCHITECTURE")
+}
+
+func helperEnv() {
+    // GetEnvironmentStringsW: лише змінні без '=' на початку (так Windows ховає теки дисків)
+    var blk: ptr<uint16> = asptr(0)
+    if isWindows() {
+        blk = asptr(wincall("GetEnvironmentStringsW"))
+    }
+    var w = blk
+    while w[0] != 0 {
+        var line = stackbuf(1024)
+        var n: int64 = 0
+        while w[n] != 0 {
+            n = n + 1
+        }
+        if w[0] != 61 && !helperWineVar(w) {
+            if isWindows() {
+                var k = wincall("WideCharToMultiByte", 65001, 0, w, n, line, 1000, 0, 0) & 4294967295
+                line[k] = 0
+            }
+            print(line)
+        }
+        w = w + n + 1
+    }
+}
+
+func helper() -> int32 {
+    var mode = arg(2)
+    if strEq(mode, "echo") {
+        // аргументи через пробіл, як echo
+        for i in 3..argCount() {
+            if i > 3 {
+                put(" ")
+            }
+            put(arg(i))
+        }
+        print("")
+    } else if strEq(mode, "outerr") {
+        fdWriteStr(1, "a\n")
+        fdWriteStr(2, "b\n")
+        fdWriteStr(1, "c\n")
+    } else if strEq(mode, "env3") {
+        var a = envGet("NX_A")
+        var t = envGet("NX_TEST_VAR")
+        if a != null {
+            put(a)
+        }
+        put("|")
+        if t != null {
+            put(t)
+        }
+        put("|")
+        if envGet("HOME") != null {
+            put("є")
+        }
+        print("")
+    } else if strEq(mode, "env") {
+        helperEnv()
+    } else if strEq(mode, "pwd") {
+        // /X:/тека -> /тека (літера диска - особливість Windows)
+        var d = cwd()
+        if d[0] == 47 && d[1] != 0 && d[2] == 58 {
+            d = d + 3
+        }
+        print(d)
+    } else if strEq(mode, "cat") {
+        var b = stackbuf(65536)
+        while true {
+            var r = fdRead(0, b, 65536)
+            if r <= 0 {
+                break
+            }
+            fdWrite(1, b, r)
+        }
+    } else if strEq(mode, "sleep") {
+        sleepMs(parseInt(arg(3)) * 1000)
+    } else if strEq(mode, "exit") {
+        return int32(parseInt(arg(3)))
+    }
+    return 0
+}
+
+// на Linux - програма prog, на Windows - цей тест у ролі помічника mode
+func cmd(prog: ptr<uint8>, mode: ptr<uint8>) -> ptr<ProcCmd> {
+    if !isWindows() {
+        return procNew(prog)
+    }
+    var c = procNew(exePath())
+    c.arg("--помічник")
+    c.arg(mode)
+    return c
+}
+
+// кількість відкритих хендлів процесу (Windows) - щоб перевірити, що вони не течуть
+func handleCount() -> int64 {
+    var n: int64 = 0
+    if isWindows() {
+        wincall("GetProcessHandleCount", -1, addr(n))
+    }
+    return n & 4294967295
+}
 
 func show(title: ptr<uint8>, p: ptr<Proc>) {
     put(title)
@@ -44,14 +159,24 @@ func readLn(p: ptr<Proc>, buf: ptr<uint8>) -> int64 {
 }
 
 func main() -> int32 {
+    if argCount() >= 3 && strEq(arg(1), "--помічник") {
+        return helper()
+    }
     // пошук у PATH
-    var sh = procFindInPath("sh")
-    print(sh != null && endsWith(sh, "/sh"))
-    print(procFindInPath("нема-такої-програми-nx") == null)
-    print(procFindInPath("/bin/sh") != null)
+    if isWindows() {
+        var cm = procFindInPath("cmd")
+        print(cm != null && endsWith(cm, "/cmd.exe"))
+        print(procFindInPath("нема-такої-програми-nx") == null)
+        print(procFindInPath(exePath()) != null)
+    } else {
+        var sh = procFindInPath("sh")
+        print(sh != null && endsWith(sh, "/sh"))
+        print(procFindInPath("нема-такої-програми-nx") == null)
+        print(procFindInPath("/bin/sh") != null)
+    }
 
     // аргументи з пробілами й кирилицею - як є, без оболонки
-    var c = procNew("echo")
+    var c = cmd("echo", "echo")
     c.arg("привіт  світ")
     c.arg("два")
     var p = procRun(c, asptr(0))
@@ -60,14 +185,20 @@ func main() -> int32 {
     c.release()
 
     // stdout і stderr окремо, код виходу
-    p = procShell("echo вивід; echo помилка >&2; exit 3")
+    if isWindows() {
+        p = procShell("echo out&>&2 echo err&exit 3")
+    } else {
+        p = procShell("echo вивід; echo помилка >&2; exit 3")
+    }
     show("sh", p)
     p.release()
 
     // stderr туди ж, куди stdout
-    c = procNew("sh")
-    c.arg("-c")
-    c.arg("echo a; echo b >&2; echo c")
+    c = cmd("sh", "outerr")
+    if !isWindows() {
+        c.arg("-c")
+        c.arg("echo a; echo b >&2; echo c")
+    }
     c.stderr(PROC_TO_STDOUT)
     p = procRun(c, asptr(0))
     show("2>&1", p)
@@ -75,9 +206,11 @@ func main() -> int32 {
     c.release()
 
     // оточення: успадковане + додане + замінене + прибране
-    c = procNew("sh")
-    c.arg("-c")
-    c.arg("echo \"$NX_A|$NX_TEST_VAR|\${HOME+є}\"")
+    c = cmd("sh", "env3")
+    if !isWindows() {
+        c.arg("-c")
+        c.arg("echo \"$NX_A|$NX_TEST_VAR|\${HOME+є}\"")
+    }
     c.env("NX_A", "1")
     c.env("NX_A", "нове")
     c.unsetEnv("HOME")
@@ -87,7 +220,7 @@ func main() -> int32 {
     c.release()
 
     // лише задане оточення
-    c = procNew("/usr/bin/env")
+    c = cmd("/usr/bin/env", "env")
     c.clearEnv()
     c.env("X", "1")
     c.env("Y", "два")
@@ -97,8 +230,12 @@ func main() -> int32 {
     c.release()
 
     // тека
-    c = procNew("pwd")
-    c.dir("/")
+    c = cmd("pwd", "pwd")
+    if isWindows() {
+        c.dir("/C:/")
+    } else {
+        c.dir("/")
+    }
     p = procRun(c, asptr(0))
     show("dir", p)
     p.release()
@@ -109,7 +246,7 @@ func main() -> int32 {
     for i in 0..300000 {
         big[i] = uint8(97 + i % 26)
     }
-    c = procNew("cat")
+    c = cmd("cat", "cat")
     p = procRun(c, big)
     put("cat: ")
     put(p.outLen)
@@ -120,7 +257,7 @@ func main() -> int32 {
     free(big)
 
     // діалог: пишемо рядок - читаємо відповідь, закриваємо stdin - процес виходить
-    c = procNew("cat")
+    c = cmd("cat", "cat")
     c.stdin(PROC_PIPE)
     c.stdout(PROC_PIPE)
     p = c.start()
@@ -140,7 +277,7 @@ func main() -> int32 {
     c.release()
 
     // kill: процес, що спить, вбиваємо сигналом
-    c = procNew("sleep")
+    c = cmd("sleep", "sleep")
     c.arg("30")
     p = c.start()
     print(p.running())
@@ -152,14 +289,21 @@ func main() -> int32 {
     c.release()
 
     // коди виходу
-    c = procNew("false")
+    c = cmd("false", "exit")
+    if isWindows() {
+        c.arg("1")
+    }
     p = procRun(c, asptr(0))
     print(p.code)
     p.release()
     c.release()
-    c = procNew("sh")
-    c.arg("-c")
-    c.arg("exit 255")
+    c = cmd("sh", "exit")
+    if isWindows() {
+        c.arg("255")
+    } else {
+        c.arg("-c")
+        c.arg("exit 255")
+    }
     c.stdout(PROC_NULL)
     p = c.start()
     print(p.wait())
@@ -171,7 +315,7 @@ func main() -> int32 {
     print(c.start() == null)
     print(c.err)
     c.release()
-    c = procNew("sh")
+    c = cmd("sh", "exit")
     c.dir("/нема/такої/теки")
     print(c.start() == null)
     print(c.err)
@@ -183,7 +327,10 @@ func main() -> int32 {
     c.release()
 
     // SIGPIPE вимкнено: запис у процес, що вже вийшов, дає -32
-    c = procNew("true")
+    c = cmd("true", "exit")
+    if isWindows() {
+        c.arg("0")
+    }
     c.stdin(PROC_PIPE)
     p = c.start()
     p.wait()
@@ -193,8 +340,14 @@ func main() -> int32 {
 
     // багато запусків поспіль - дескриптори не течуть
     var okAll = true
+    var h0 = handleCount()
     for i in 0..200 {
-        var q = procShell("echo $$ >/dev/null")
+        var q: ptr<Proc> = asptr(0)
+        if isWindows() {
+            q = procShell("echo x >NUL")
+        } else {
+            q = procShell("echo $$ >/dev/null")
+        }
         if q == null || q.code != 0 || q.outLen != 0 {
             okAll = false
         }
@@ -203,8 +356,12 @@ func main() -> int32 {
         }
     }
     print(okAll)
-    var fd = fileOpen("not_exec.txt")
-    print(fd < 10)
-    fdClose(fd)
+    if isWindows() {
+        print(handleCount() <= h0 + 4)
+    } else {
+        var fd = fileOpen("not_exec.txt")
+        print(fd < 10)
+        fdClose(fd)
+    }
     return 0
 }
