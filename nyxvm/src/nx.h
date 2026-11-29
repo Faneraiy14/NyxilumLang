@@ -317,6 +317,10 @@ typedef bool (*NativeFn)(NyxVM *vm, Val *args, int argc, Val *out);
 
 typedef struct Global { Str *name; Val val; bool set; } Global;
 
+/* Збирач можна запускати: немає C-кадрів, або всі вони оголосили, що їхні
+ * значення закріплені (nyx_native_gc_safe). */
+#define NX_GC_ALLOWED(vm) ((vm)->native_depth == (vm)->native_safe)
+
 struct NyxVM {
     /* програма */
     uint8_t *code; int32_t code_len;
@@ -356,6 +360,7 @@ struct NyxVM {
 
     NxHeap heap;
     int native_depth;          /* > 0 - всередині вбудованої функції */
+    int native_safe;           /* скільки з них (знизу) - nyx_native_gc_safe: збирач можна */
 
     /* вбудовування (Фаза E4, api.c) */
     HostFn *hostfns; int32_t nhost, host_cap;

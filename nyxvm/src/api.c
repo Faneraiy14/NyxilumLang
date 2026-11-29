@@ -276,7 +276,9 @@ static bool call_cfn(NyxVM *vm, const HostFn *h, bool method, Val *args, int arg
     free(vm->raise_msg);
     vm->raise_msg = NULL;
     vm->native_depth++;   /* збирач не працює, доки C тримає значення */
+    int saved_safe = vm->native_safe;
     int rc = h->fn(vm, argc, args, &ret, h->ud);
+    vm->native_safe = saved_safe;
     vm->native_depth--;
     if (rc != NYX_OK) {
         if (vm->raise_msg) return vm_fail(vm, "%s", vm->raise_msg);
@@ -490,7 +492,7 @@ int nyx_resume(NyxVM *vm, NyxVal co, NyxVal in, NyxVal *out)
     if (out) *out = V_NULL;
     Coro *c = as_coro(co);
     if (!c) { set_final_error(vm, "nyx_resume: значення не є корутиною"); return NYX_ERR_RUNTIME; }
-    if (!vm->ran) { set_final_error(vm, "спершу nyx_run: корутини виконуються після верхнього рівня"); return NYX_ERR_RUNTIME; }
+    if (!vm->ran && vm->native_depth == 0) { set_final_error(vm, "спершу nyx_run: корутини виконуються після верхнього рівня"); return NYX_ERR_RUNTIME; }
     int rc = vm_api_resume(vm, c, in, &r);
     if (rc == NYX_OK && out) *out = r;
     return rc;

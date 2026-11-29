@@ -1257,7 +1257,7 @@ static int resume_check(NyxVM *vm, Coro *co, Val *x)
 static bool run_sync(NyxVM *vm, Coro *co, bool safepoints)
 {
     while (co->state == CO_RUN) {
-        if (safepoints && vm->native_depth == 0 &&
+        if (safepoints && NX_GC_ALLOWED(vm) &&
             (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested))
             gc_safepoint(vm);
         int st = step(vm);
@@ -1407,7 +1407,7 @@ static bool limit_fail(NyxVM *vm, const char *msg)
  * сміття); у колбеку вбудованої функції збирати не можна - там межа 2x. */
 static bool memory_ok(NyxVM *vm)
 {
-    if (vm->native_depth == 0) {
+    if (NX_GC_ALLOWED(vm)) {
         gc_full(vm);
         return vm->heap.bytes <= vm->heap.mem_limit;
     }
@@ -1526,7 +1526,9 @@ bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
 int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val *out)
 {
     if (out) *out = V_NULL;
-    if (!vm->ran) {
+    /* з функції господаря під час виконання (напр. сервер, що викликає
+     * обробник, запущений з верхнього рівня) - можна і до кінця nyx_run */
+    if (!vm->ran && vm->native_depth == 0) {
         free(vm->final_error);
         static const char m[] = "спершу nyx_run: функції скрипта викликаються після виконання верхнього рівня";
         vm->final_error = nx_alloc(sizeof m);
@@ -1551,7 +1553,7 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
             if (f) apply_captured(vm, f);
             for (int i = 0; i < argc; i++) push(vm, args[i]);
             while (vm->ncalls > target) {
-                if (vm->native_depth == 0 &&
+                if (NX_GC_ALLOWED(vm) &&
                     (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested))
                     gc_safepoint(vm);
                 int st = step(vm);
@@ -1715,6 +1717,11 @@ void nyx_gc_info(const NyxVM *vm, NyxGcInfo *out)
 }
 
 void nyx_set_alloc_limit(NyxVM *vm, long long max_objects) { vm->alloc_limit = max_objects > 0 ? max_objects : 0; }
+
+void nyx_native_gc_safe(NyxVM *vm)
+{
+    if (vm->native_depth > 0 && vm->native_safe == vm->native_depth - 1) vm->native_safe++;
+}
 
 /* Службові об'єкти верхнього кадру: спільні для всіх VM, лише читання. */
 static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };

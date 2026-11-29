@@ -28,6 +28,35 @@ static const char *call_str(NyxVM *vm, const char *fn)
     return rc == NYX_OK ? nyx_to_string(vm, r) : "";
 }
 
+/* Довга функція господаря, що викликає скрипт багато разів (як httpServer):
+ * ud != NULL - з nyx_native_gc_safe. Об'єкти класу "смітник" рахують
+ * фіналізацію - чи працював збирач до повернення функції. */
+static int finalized_during, finalized_total;
+static void trash_fin(void *ptr, void *ud) { (void)ptr; (void)ud; finalized_total++; }
+static int f_trash(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
+{
+    (void)argc; (void)argv; (void)ud;
+    *ret = nyx_object(vm, nyx_class_find(vm, "смітник"), NULL);
+    return NYX_OK;
+}
+static int f_serve(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
+{
+    (void)argc;
+    int pin = nyx_pin(vm, argv[0]);
+    if (ud) nyx_native_gc_safe(vm);
+    int start = finalized_total;
+    double sum = 0;
+    for (int i = 0; i < 3000; i++) {
+        NyxVal a = nyx_number(i), r;
+        if (nyx_call_value(vm, nyx_pinned(vm, pin), 1, &a, &r) != NYX_OK) { nyx_unpin(vm, pin); return NYX_ERR_RUNTIME; }
+        sum += nyx_to_number(r);
+    }
+    finalized_during = finalized_total - start;
+    nyx_unpin(vm, pin);
+    *ret = nyx_number(sum);
+    return NYX_OK;
+}
+
 static void write_file(const char *p, const char *text)
 {
     FILE *f = fopen(p, "wb");
@@ -226,6 +255,28 @@ int main(int argc, char **argv)
     CHECK(nyx_array_len(keys) == 2 && !strcmp(nyx_to_string(vm, nyx_array_get(keys, 1)), "b"), "ключі: %s", nyx_to_string(vm, keys));
     CHECK(nyx_type(nyx_map_keys(vm, nyx_number(1))) == NYX_T_NULL, "ключі не мапи");
     nyx_free(vm);
+
+    /* обробник з функції господаря, викликаної з верхнього рівня (до кінця
+     * nyx_run), і збирач у вкладених викликах (nyx_native_gc_safe) */
+    for (int safe = 0; safe < 2; safe++) {
+        static const char srv[] =
+            "extern func смітник()\nextern func сервер(f)\n"
+            "func обробник(i) {\n    var a = [смітник(), смітник(), \"x\" + i]\n    return len(a)\n}\n"
+            "var разом = сервер(обробник)\n";
+        vm = nyx_new();
+        nyx_class_new(vm, "смітник", trash_fin, NULL);
+        nyx_register(vm, "смітник", 0, f_trash, NULL);
+        nyx_register(vm, "сервер", 1, f_serve, safe ? (void *)1 : NULL);
+        nyx_gc_set_stress(vm, 1);
+        finalized_total = finalized_during = 0;
+        CHECK(nyx_load_source(vm, "srv.nx", srv, sizeof srv - 1) == NYX_OK, "srv: %s", nyx_error(vm));
+        CHECK(nyx_run(vm) == NYX_OK, "сервер з верхнього рівня: %s", nyx_error(vm));
+        CHECK(nyx_get_global(vm, "разом", &r) && nyx_to_number(r) == 9000, "разом %g", nyx_to_number(r));
+        if (safe) CHECK(finalized_during > 5000, "nyx_native_gc_safe: збирач не працював (%d)", finalized_during);
+        else CHECK(finalized_during == 0, "без nyx_native_gc_safe збирач працював у вкладених (%d)", finalized_during);
+        nyx_free(vm);
+        CHECK(finalized_total == 6000, "фіналізовано %d з 6000", finalized_total);
+    }
 
     printf("source_test: перевірок %d, провалено %d\n", checks, fails);
     return fails ? 1 : 0;
