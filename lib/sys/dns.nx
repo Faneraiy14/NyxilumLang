@@ -1,4 +1,4 @@
-// sys/dns - ім'я хоста -> адреса IPv4 у системному режимі x86-64 (без libc, лише syscall).
+// sys/dns - ім'я хоста -> адреса IPv4 у системному режимі x86-64 (без libc: syscall Linux або Winsock на Windows).
 //
 //   var ip: uint32 = 0
 //   var r = dnsLookup("example.com", addr(ip))   // 0 - знайдено, інакше код помилки (< 0)
@@ -9,6 +9,11 @@
 // (рядки "nameserver a.b.c.d"; IPv6-сервери пропускаються). Кожен запит - з тайм-аутом
 // і повтором; ланцюжок CNAME розгортається (і в одній відповіді, і новими запитами).
 // Частини окремо: ipv4Parse/ipv4Format, dnsHostsLookup, dnsResolvConf, dnsQueryServer.
+//
+// Windows (--target windows-x64): той самий свій резолвер по UDP (Winsock), лише джерела інші:
+// файл hosts - %SystemRoot%\System32\drivers\etc\hosts (dnsHostsPath), сервери - з
+// GetNetworkParams (iphlpapi.dll; resolv.conf там нема). Системний DnsQuery не беремо, щоб
+// поведінка (тайм-аути, повтори, CNAME, коди помилок) була однакова на обох ОС.
 
 // коди помилок
 func dnsErrNoName() -> int64 {
@@ -414,7 +419,11 @@ func _dnsRandom16() -> int64 {
     var b = stackbuf(8)
     b[0] = 0
     b[1] = 0
-    if syscall(318, b, 2, 0) != 2 {
+    if isWindows() {
+        if !__nx_random(b, 2) {
+            return (monoNanos() / 1000) & 65535
+        }
+    } else if syscall(318, b, 2, 0) != 2 {
         return (monoNanos() / 1000) & 65535
     }
     return (int64(b[0]) << 8) | int64(b[1])
@@ -431,7 +440,11 @@ func _dnsExchange(fd: int64, name: ptr<uint8>, cur: ptr<uint8>, timeoutMs: int64
         return dnsErrBadName()
     }
     for attempt in 0..tries {
-        if syscall(44, fd, q, qn, 16384, 0, 0) != qn {
+        if isWindows() {
+            if __nx_send(fd, q, qn) != qn {
+                return dnsErrSocket()
+            }
+        } else if syscall(44, fd, q, qn, 16384, 0, 0) != qn {
             return dnsErrSocket()
         }
         var deadline = monoNanos() + timeoutMs * 1000000
@@ -440,7 +453,12 @@ func _dnsExchange(fd: int64, name: ptr<uint8>, cur: ptr<uint8>, timeoutMs: int64
             if left <= 0 || !pollIn(fd, left) {
                 break
             }
-            var r = syscall(45, fd, reply, 4096, 64, 0, 0)
+            var r: int64 = 0
+            if isWindows() {
+                r = __nx_recv(fd, reply, 4096)
+            } else {
+                r = syscall(45, fd, reply, 4096, 64, 0, 0)
+            }
             if r < 0 {
                 if r == -4 || r == -11 {
                     continue
@@ -467,13 +485,24 @@ func dnsQueryServer(server: uint32, port: int64, name: ptr<uint8>, timeoutMs: in
         return dnsErrBadName()
     }
     memcpy(cur, name, n + 1)
-    var fd = syscall(41, 2, 2 | 524288, 0)
+    var fd: int64 = 0
+    if isWindows() {
+        fd = __nx_socket(2, 2, 17)
+    } else {
+        fd = syscall(41, 2, 2 | 524288, 0)
+    }
     if fd < 0 {
         return dnsErrSocket()
     }
     var sa = stackbuf(16)
     __nx_sockaddr(sa, server, port)
-    if syscall(42, fd, sa, 16) < 0 {
+    var cr: int64 = 0
+    if isWindows() {
+        cr = __nx_connect(fd, sa, 16)
+    } else {
+        cr = syscall(42, fd, sa, 16)
+    }
+    if cr < 0 {
         fdClose(fd)
         return dnsErrSocket()
     }
@@ -491,7 +520,58 @@ func dnsQueryServer(server: uint32, port: int64, name: ptr<uint8>, timeoutMs: in
     return res
 }
 
-// повний пошук: числова адреса, localhost, /etc/hosts, сервери з /etc/resolv.conf
+var _dnsHostsPath: ptr<uint8> = null
+
+// системний файл hosts: /etc/hosts; на Windows - %SystemRoot%\System32\drivers\etc\hosts
+func dnsHostsPath() -> ptr<uint8> {
+    if isWindows() {
+        if _dnsHostsPath == null {
+            var root = envGet("SystemRoot")
+            if root == null {
+                root = "C:/Windows"
+            }
+            _dnsHostsPath = strCat(root, "/System32/drivers/etc/hosts")
+        }
+        return _dnsHostsPath
+    }
+    return "/etc/hosts"
+}
+
+// Windows: IPv4-адреси DNS-серверів системи (GetNetworkParams -> FIXED_INFO.DnsServerList,
+// список рядків "a.b.c.d"); скільки записано в servers
+func _dnsWinServers(servers: ptr<uint32>, limit: int64) -> int64 {
+    if isWindows() {
+        var len: int32 = 0
+        wincall("iphlpapi.dll!GetNetworkParams", 0, addr(len))
+        if len <= 0 {
+            return 0
+        }
+        var buf: ptr<uint8> = asptr(alloc(int64(len) + 16))
+        var n: int64 = 0
+        if (wincall("iphlpapi.dll!GetNetworkParams", buf, addr(len)) & 4294967295) == 0 {
+            // FIXED_INFO (x64): HostName[132], DomainName[132], CurrentDnsServer (8), DnsServerList
+            // з 272: IP_ADDR_STRING {Next (8), IpAddress[16], IpMask[16], Context}
+            var e: ptr<uint8> = buf + 272
+            var hops: int64 = 0
+            while e != null && n < limit && hops < 64 {
+                var ip: uint32 = 0
+                if ipv4Parse(e + 8, addr(ip)) && ip != 0 {
+                    servers[n] = ip
+                    n = n + 1
+                }
+                var nx: ptr<int64> = asptr(e)
+                e = asptr(nx[0])
+                hops = hops + 1
+            }
+        }
+        free(buf)
+        return n
+    }
+    return 0
+}
+
+// повний пошук: числова адреса, localhost, файл hosts, сервери з /etc/resolv.conf (на Windows -
+// з GetNetworkParams)
 func dnsLookup(name: ptr<uint8>, out: ptr<uint32>) -> int64 {
     if ipv4Parse(name, out) {
         return 0
@@ -500,14 +580,19 @@ func dnsLookup(name: ptr<uint8>, out: ptr<uint32>) -> int64 {
         out[0] = ipv4(127, 0, 0, 1)
         return 0
     }
-    if dnsHostsLookup("/etc/hosts", name, out) {
+    if dnsHostsLookup(dnsHostsPath(), name, out) {
         return 0
     }
     if dnsEncodeName(name, stackbuf(256)) < 0 {
         return dnsErrBadName()
     }
     var servers: [uint32; 8]
-    var ns = dnsResolvConf("/etc/resolv.conf", servers, 8)
+    var ns: int64 = 0
+    if isWindows() {
+        ns = _dnsWinServers(servers, 8)
+    } else {
+        ns = dnsResolvConf("/etc/resolv.conf", servers, 8)
+    }
     if ns == 0 {
         return -6
     }

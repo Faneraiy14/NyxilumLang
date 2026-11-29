@@ -1,4 +1,4 @@
-// sys/http - HTTP/1.1 клієнт і сервер у системному режимі x86-64 (без libc, лише syscall).
+// sys/http - HTTP/1.1 клієнт і сервер у системному режимі x86-64 (без libc: syscall Linux або Winsock на Windows).
 // https:// - через свій TLS 1.3 (sys/tls, без OpenSSL): перевірка сертифіката за системними CA
 // й іменем хоста; сервери лише з TLS 1.2 - чесна помилка.
 //
@@ -364,7 +364,12 @@ struct HttpConn {
             }
         }
         while true {
-            var r = syscall(0, self.fd, self.buf, self.cap)
+            var r: int64 = 0
+            if isWindows() {
+                r = fdRead(self.fd, self.buf, self.cap)   // сокет: прелюдія кличе recv
+            } else {
+                r = syscall(0, self.fd, self.buf, self.cap)
+            }
             if r == -4 {
                 continue
             }
@@ -488,7 +493,12 @@ struct HttpConn {
         }
         var done: int64 = 0
         while done < n {
-            var r = syscall(44, self.fd, p + done, n - done, 16384, 0, 0)
+            var r: int64 = 0
+            if isWindows() {
+                r = __nx_send(self.fd, p + done, n - done)   // SIGPIPE на Windows нема
+            } else {
+                r = syscall(44, self.fd, p + done, n - done, 16384, 0, 0)
+            }
             if r == -4 || r == -11 {
                 continue
             }
@@ -554,39 +564,46 @@ func httpConnStartTls(c: ptr<HttpConn>, host: ptr<uint8>) -> ptr<uint8> {
 
 // з'єднати сокет родини family з адресою sa (довжина salen) з тайм-аутом; fd або -errno
 func _httpDialSa(family: int64, sa: ptr<uint8>, salen: int64, timeoutMs: int64) -> int64 {
-    var fd = syscall(41, family, 1 | 524288 | 2048, 0)
-    if fd < 0 {
+    if isWindows() {
+        // те саме прелюдією Windows: неблокувальний connect + select, TCP_NODELAY
+        // (родина - з sa: AF_INET6 Linux 10 прелюдія сама міняє на 23)
+        return __nx_dial(sa, salen, timeoutMs)
+    } else {
+        var fd = syscall(41, family, 1 | 524288 | 2048, 0)
+        if fd < 0 {
+            return fd
+        }
+        var r = syscall(42, fd, sa, salen)
+        if r == -115 {
+            // EINPROGRESS: чекати готовності на запис (POLLOUT)
+            var p = stackbuf(8)
+            var pfd: ptr<int32> = asptr(p)
+            pfd[0] = int32(fd)
+            var ev: ptr<int16> = asptr(p + 4)
+            ev[0] = 4
+            ev[1] = 0
+            var pr = syscall(7, p, 1, timeoutMs)
+            if pr <= 0 {
+                fdClose(fd)
+                return -110
+            }
+            var soerr: int32 = 0
+            var slen: int32 = 4
+            syscall(55, fd, 1, 4, addr(soerr), addr(slen))
+            r = 0 - int64(soerr)
+        }
+        if r < 0 {
+            fdClose(fd)
+            return r
+        }
+        // назад у блокувальний режим (тайм-аути далі - через poll)
+        var fl = syscall(72, fd, 3, 0)
+        syscall(72, fd, 4, fl & ~2048)
+        var one: int32 = 1
+        syscall(54, fd, 6, 1, addr(one), 4)   // TCP_NODELAY
         return fd
     }
-    var r = syscall(42, fd, sa, salen)
-    if r == -115 {
-        // EINPROGRESS: чекати готовності на запис (POLLOUT)
-        var p = stackbuf(8)
-        var pfd: ptr<int32> = asptr(p)
-        pfd[0] = int32(fd)
-        var ev: ptr<int16> = asptr(p + 4)
-        ev[0] = 4
-        ev[1] = 0
-        var pr = syscall(7, p, 1, timeoutMs)
-        if pr <= 0 {
-            fdClose(fd)
-            return -110
-        }
-        var soerr: int32 = 0
-        var slen: int32 = 4
-        syscall(55, fd, 1, 4, addr(soerr), addr(slen))
-        r = 0 - int64(soerr)
-    }
-    if r < 0 {
-        fdClose(fd)
-        return r
-    }
-    // назад у блокувальний режим (тайм-аути далі - через poll)
-    var fl = syscall(72, fd, 3, 0)
-    syscall(72, fd, 4, fl & ~2048)
-    var one: int32 = 1
-    syscall(54, fd, 6, 1, addr(one), 4)   // TCP_NODELAY
-    return fd
+    return -1
 }
 
 // з'єднатися з host:port з тайм-аутом (ім'я - через sys/dns); fd або від'ємний код:
@@ -1668,8 +1685,12 @@ func _httpConnMain(arg: ptr<void>) -> int64 {
     var s = job.srv
     var c = httpConnNew(job.fd, s.timeoutMs)
     c.stop = addr(s.stop)
-    var one: int32 = 1
-    syscall(54, c.fd, 6, 1, addr(one), 4)   // TCP_NODELAY
+    if isWindows() {
+        __nx_nodelay(c.fd)
+    } else {
+        var one: int32 = 1
+        syscall(54, c.fd, 6, 1, addr(one), 4)   // TCP_NODELAY
+    }
     var line = strBufNew()
     while true {
         var req = new(HttpRequest)

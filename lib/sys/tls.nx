@@ -27,7 +27,7 @@ import "ed25519.nx"
 import "base64.nx"
 
 struct TlsConfig {
-    caFile: ptr<uint8>       // null - системний /etc/ssl/certs/ca-certificates.crt
+    caFile: ptr<uint8>       // null - системний /etc/ssl/certs/ca-certificates.crt (Windows: _tlsWinRoots)
     now: int64               // 0 - справжній час; інакше секунди Unix (для тестів)
 }
 
@@ -78,17 +78,25 @@ struct Tls {
     func Tls.readFull(p: ptr<uint8>, n: int64) -> bool {
         var got: int64 = 0
         while got < n {
-            var pf = stackbuf(8)
-            var fdp: ptr<int32> = asptr(pf)
-            fdp[0] = int32(self.fd)
-            var ev: ptr<int16> = asptr(pf + 4)
-            ev[0] = 1
-            ev[1] = 0
-            var pr = syscall(7, pf, 1, self.timeoutMs)
-            if pr <= 0 {
-                return self.fail("тайм-аут читання")
+            var r: int64 = 0
+            if isWindows() {
+                if !pollIn(self.fd, self.timeoutMs) {
+                    return self.fail("тайм-аут читання")
+                }
+                r = __nx_recv(self.fd, p + got, n - got)
+            } else {
+                var pf = stackbuf(8)
+                var fdp: ptr<int32> = asptr(pf)
+                fdp[0] = int32(self.fd)
+                var ev: ptr<int16> = asptr(pf + 4)
+                ev[0] = 1
+                ev[1] = 0
+                var pr = syscall(7, pf, 1, self.timeoutMs)
+                if pr <= 0 {
+                    return self.fail("тайм-аут читання")
+                }
+                r = syscall(0, self.fd, p + got, n - got)
             }
-            var r = syscall(0, self.fd, p + got, n - got)
             if r == -4 {
                 continue
             }
@@ -106,7 +114,12 @@ struct Tls {
     func Tls.writeAll(p: ptr<uint8>, n: int64) -> bool {
         var done: int64 = 0
         while done < n {
-            var r = syscall(1, self.fd, p + done, n - done)
+            var r: int64 = 0
+            if isWindows() {
+                r = __nx_send(self.fd, p + done, n - done)
+            } else {
+                r = syscall(1, self.fd, p + done, n - done)
+            }
             if r == -4 {
                 continue
             }
@@ -542,27 +555,100 @@ func tlsLoadRoots(path: ptr<uint8>) -> ptr<TlsRoots> {
     return r
 }
 
+// Корені CA на Windows. PEM-файла, як /etc/ssl/certs/ca-certificates.crt, там нема, тож:
+//  1. змінна NX_CA_FILE - свій PEM-файл (як TlsConfig.caFile, але без зміни програми);
+//  2. інакше системне сховище «ROOT» (crypt32.dll: CertOpenSystemStoreW +
+//     CertEnumCertificatesInStore). Звідти беремо ЛИШЕ байти DER сертифікатів - розбір
+//     і всю перевірку ланцюжка робить наш x509, як на Linux; криптографію Windows не кличемо.
+// Зауваження: Windows довантажує деякі корені на вимогу (Automatic Root Update), тож у сховищі
+// може не бути кореня, який є в Mozilla-списку; тоді - NX_CA_FILE або TlsConfig.caFile.
+func _tlsWinRoots() -> ptr<TlsRoots> {
+    if isWindows() {
+        var env = envGet("NX_CA_FILE")
+        if env != null {
+            return tlsLoadRoots(env)
+        }
+        var nm = stackbuf(16)
+        var w: ptr<uint16> = asptr(nm)
+        w[0] = 82   // "ROOT" UTF-16
+        w[1] = 79
+        w[2] = 79
+        w[3] = 84
+        w[4] = 0
+        var st = wincall("crypt32.dll!CertOpenSystemStoreW", 0, w)
+        if st == 0 {
+            return null
+        }
+        var r = new(TlsRoots)
+        var cap: int64 = 1024
+        r.ders = asptr(alloc(cap * 8))
+        r.lens = asptr(alloc(cap * 8))
+        r.certs = asptr(alloc(cap * 8))
+        r.count = 0
+        var ctx: int64 = 0
+        while r.count < cap {
+            ctx = wincall("crypt32.dll!CertEnumCertificatesInStore", st, ctx)
+            if ctx == 0 {
+                break
+            }
+            // CERT_CONTEXT: dwCertEncodingType (4 + вирівнювання), pbCertEncoded (8), cbCertEncoded (4)
+            var cc: ptr<int64> = asptr(ctx)
+            var dl = cc[2] & 4294967295
+            if dl <= 0 || dl > 65536 {
+                continue
+            }
+            var der: ptr<uint8> = asptr(alloc(dl))
+            memcpy(der, asptr(cc[1]), dl)
+            var c = new(X509)
+            if x509Parse(der, dl, c) {
+                r.ders[r.count] = der
+                r.lens[r.count] = dl
+                r.certs[r.count] = c
+                r.count = r.count + 1
+            } else {
+                free(c)
+                free(der)
+            }
+        }
+        if ctx != 0 {
+            wincall("crypt32.dll!CertFreeCertificateContext", ctx)
+        }
+        wincall("crypt32.dll!CertCloseStore", st, 0)
+        return r
+    }
+    return null
+}
+
 func _tlsNow(cfg: ptr<TlsConfig>) -> int64 {
     if cfg != null && cfg.now != 0 {
         return cfg.now
     }
-    var ts = stackbuf(16)
-    syscall(228, 0, ts)
-    var p: ptr<int64> = asptr(ts)
-    return p[0]
+    if isWindows() {
+        return nowNanos() / 1000000000
+    } else {
+        var ts = stackbuf(16)
+        syscall(228, 0, ts)
+        var p: ptr<int64> = asptr(ts)
+        return p[0]
+    }
+    return 0
 }
 
 func _tlsRandom(p: ptr<uint8>, n: int64) -> bool {
-    var got: int64 = 0
-    while got < n {
-        var r = syscall(318, p + got, n - got, 0)
-        if r == -4 {
-            continue
+    if isWindows() {
+        return __nx_random(p, n)
+    } else {
+        var got: int64 = 0
+        while got < n {
+            var r = syscall(318, p + got, n - got, 0)
+            if r == -4 {
+                continue
+            }
+            if r <= 0 {
+                return false
+            }
+            got = got + r
         }
-        if r <= 0 {
-            return false
-        }
-        got = got + r
     }
     return true
 }
@@ -661,7 +747,11 @@ func _tlsVerifyChain(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, host: ptr<uin
     if cfg != null && cfg.caFile != null {
         roots = tlsLoadRoots(cfg.caFile)
     } else if roots == null {
-        roots = tlsLoadRoots("/etc/ssl/certs/ca-certificates.crt")
+        if isWindows() {
+            roots = _tlsWinRoots()
+        } else {
+            roots = tlsLoadRoots("/etc/ssl/certs/ca-certificates.crt")
+        }
         _tlsSystemRoots = roots
     }
     if roots == null || roots.count == 0 {

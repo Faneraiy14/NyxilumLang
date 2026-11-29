@@ -46,6 +46,14 @@ func cname(rd: ptr<uint8>, target: ptr<uint8>) -> ptr<uint8> {
     return rd
 }
 
+func udpSendTo(fd: int64, p: ptr<uint8>, n: int64, to: ptr<uint8>) {
+    if isWindows() {
+        wincall("ws2_32.dll!sendto", fd, p, n, 0, to, 16)
+    } else {
+        syscall(44, fd, p, n, 0, to, 16)
+    }
+}
+
 func fakeDnsMain(arg: ptr<void>) -> int64 {
     var q = stackbuf(512)
     var b = stackbuf(1024)
@@ -58,7 +66,12 @@ func fakeDnsMain(arg: ptr<void>) -> int64 {
             continue
         }
         slen = 16
-        var n = syscall(45, fdns.fd, q, 512, 0, src, addr(slen))
+        var n: int64 = 0
+        if isWindows() {
+            n = __nx_i32(wincall("ws2_32.dll!recvfrom", fdns.fd, q, 512, 0, src, addr(slen)))
+        } else {
+            n = syscall(45, fdns.fd, q, 512, 0, src, addr(slen))
+        }
         if n < 12 {
             continue
         }
@@ -113,7 +126,7 @@ func fakeDnsMain(arg: ptr<void>) -> int64 {
             var bad = stackbuf(64)
             memcpy(bad, b, 12)
             bad[0] = bad[0] ^ 255
-            syscall(44, fdns.fd, bad, 12, 0, src, 16)
+            udpSendTo(fdns.fd, bad, 12, src)
             rd[0] = 172
             rd[1] = 16
             rd[2] = 0
@@ -137,7 +150,7 @@ func fakeDnsMain(arg: ptr<void>) -> int64 {
         b[6] = 0
         b[7] = uint8(an)
         if reply {
-            syscall(44, fdns.fd, b, p, 0, src, 16)
+            udpSendTo(fdns.fd, b, p, src)
         }
     }
     return 0
@@ -172,7 +185,13 @@ func testDns() {
     showIp("числова", dnsLookup("10.20.30.40", addr(ip)), ip)
     showIp("localhost", dnsLookup("localhost", addr(ip)), ip)
     showIp("LocalHost.", dnsLookup("LocalHost.", addr(ip)), ip)
-    print(dnsHostsLookup("/etc/hosts", "localhost", addr(ip)) && ip == ipv4(127, 0, 0, 1))
+    if isWindows() {
+        // у hosts Windows рядок localhost закоментовано (це ім'я розв'язує сама система) -
+        // перевіряємо лише, що шлях до системного hosts правильний
+        print(pathExists(dnsHostsPath()))
+    } else {
+        print(dnsHostsLookup(dnsHostsPath(), "localhost", addr(ip)) && ip == ipv4(127, 0, 0, 1))
+    }
     print(dnsLookup("погане..ім'я", addr(ip)) == dnsErrBadName())
 
     // свій файл hosts: коментарі, табуляції, псевдоніми, IPv6 - пропустити
@@ -205,10 +224,15 @@ func testDns() {
 
     // справжній обмін по UDP з тестовим сервером
     fdns = new(FakeDns)
-    fdns.fd = syscall(41, 2, 2, 0)
     var sa = stackbuf(16)
     __nx_sockaddr(sa, ipv4(127, 0, 0, 1), 0)
-    syscall(49, fdns.fd, sa, 16)
+    if isWindows() {
+        fdns.fd = __nx_socket(2, 2, 17)
+        wincall("ws2_32.dll!bind", fdns.fd, sa, 16)
+    } else {
+        fdns.fd = syscall(41, 2, 2, 0)
+        syscall(49, fdns.fd, sa, 16)
+    }
     fdns.port = sockPort(fdns.fd)
     var t = spawn(funcaddr(fakeDnsMain), asptr(0))
     var lo = ipv4(127, 0, 0, 1)

@@ -144,8 +144,13 @@ ELF; розкрутка пройдена (стадія 2 == стадія 3 == C#
   nxc.exe збирає сам себе - стадії 1 = 2 = 3, `.s` = C#; 22 системні тести на Windows
   дають `.expected` (зокрема потоки й усю криптографію TLS). У CI - job `windows-nxc`:
   справжня Windows запускає `.exe`, записані на Linux, і розкрутку nxc.exe. Попутно знайдено
-  й виправлено баг генератора (мітка memcpy `{done}0`). Ще нема на Windows: мережа (Winsock),
-  процеси (CreateProcess) - тести 11/16/18/19 поки лише на Linux.
+  й виправлено баг генератора (мітка memcpy `{done}0`). Мережа на Windows (теж 30.11): tcp*/pollIn
+  на ws2_32 (лінивий WSAStartup, коди WSA -> -errno Linux; fdRead/fdWrite/fdClose самі
+  впізнають сокет через SO_TYPE), DNS - свій резолвер (hosts Windows, сервери з
+  GetNetworkParams), випадковість - BCryptGenRandom, корені CA - caFile / NX_CA_FILE /
+  системне сховище ROOT (crypt32 дає лише DER-байти, перевіряє наш x509). HTTPS через свій
+  TLS під wine працює. win_cross: 26 з 26. Перший запуск CI на справжній Windows: nxc.exe
+  зібрав сам себе (стадії 1 = 2 = 3, .s = C#). Ще нема: процеси (CreateProcess) - тест 16.
 
 ## H6 — `nyxvm` на Nyx
 - VM переписується з C на Nyx (вказівники, структури, ручна пам'ять уже є в мові).
