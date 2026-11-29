@@ -23,7 +23,7 @@ public class NxCanvas
 
 public static class GraphicsModule
 {
-    // Крок A плану NyxilumEngine (22.09.2026) - кеш завантажених
+    // Крок A (22.09.2026) - кеш завантажених
     // зображень ЗА ШЛЯХОМ, щоб повторний loadImage() того самого
     // файлу в ігровому циклі (типово - на КОЖНОМУ кадрі, той самий
     // спрайт) не читав диск щоразу - лише при ПЕРШОМУ виклику для
@@ -127,7 +127,7 @@ public static class GraphicsModule
             return null;
         };
 
-        // loadImage/drawImage/playSound (Крок A плану NyxilumEngine,
+        // loadImage/drawImage/playSound (Крок A,
         // 22.09.2026) - передумова рушія: 2D-графіка вже вміла лише
         // суцільні фігури (drawRect/drawCircle/...), жодних зображень/
         // звуку не було зовсім. loadImage кешує за ШЛЯХОМ (_imageCache
