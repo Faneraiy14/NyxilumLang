@@ -245,12 +245,27 @@ struct Parser {
 
     func Parser.funcDecl(parentStruct: ptr<uint8>) -> ptr<Node> {
         self.advance()
-        var name = self.consume(TK_IDENT, "Очікується назва функції").val
+        var nameTok = self.consume(TK_IDENT, "Очікується назва функції")
+        var name = nameTok.val
         var structName = parentStruct
         if self.isP(".") {
             self.advance()
             structName = name
-            name = self.consume(TK_IDENT, "Очікується назва методу").val
+            nameTok = self.consume(TK_IDENT, "Очікується назва методу")
+            name = nameTok.val
+        }
+        // перевантаження операторів (Фаза E5): func Vec2.operator+(o) - метод "operator+"
+        var op: ptr<uint8> = null
+        if structName != null && nameTok.len == 8 && strEq(name, "operator") && self.peek().kind == TK_OP {
+            var opTok = self.advance()
+            op = opTok.val
+            if !isOverloadableOp(opTok) {
+                var oe = strBufNew()
+                oe.add("Оператор '")
+                oe.add(op)
+                oe.add("' не можна перевантажити (можна: + - * / % == !=)")
+                parseFailAt(oe.cstr(), opTok.line, opTok.col, "")
+            }
         }
         self.consume(TK_PUNCT, "Очікується '('")
         var f = nodeNew(N_FUNC)
@@ -289,6 +304,33 @@ struct Parser {
             f.flag = 1
         }
         f.b = self.block()
+        if op != null {
+            // параметрів без self: бінарний - рівно 1; унарний мінус - 0 ("operator neg")
+            var n = f.list.len - 1
+            var mn = strBufNew()
+            var minus = strLen(op) == 1 && op[0] == 45
+            if minus && n == 0 {
+                mn.add("operator neg")
+            } else if n != 1 {
+                var ae = strBufNew()
+                ae.add("operator")
+                ae.add(op)
+                ae.add(" у '")
+                ae.add(structName)
+                ae.add("' має приймати рівно 1 параметр")
+                if minus {
+                    ae.add(" (або 0 - унарний мінус)")
+                }
+                ae.add(", а не ")
+                ae.addInt(n)
+                ae.add(",")
+                parseFailAt(ae.cstr(), nameTok.line, nameTok.col, "")
+            } else {
+                mn.add("operator")
+                mn.add(op)
+            }
+            name = mn.cstr()
+        }
         if structName != null {
             var fb = strBufNew()
             fb.add(structName)
@@ -727,48 +769,7 @@ struct Parser {
             }
             var e = nodeNew(N_NAME)
             e.s1 = t.val
-            while true {
-                if self.isP(".") {
-                    self.advance()
-                    var m = nodeNew(N_MEMBER)
-                    m.a = e
-                    m.s2 = self.consume(TK_IDENT, "Очікується назва поля").val
-                    e = m
-                } else if self.isP("(") {
-                    self.advance()
-                    var args = self.args()
-                    if e.kind == N_MEMBER {
-                        var mc = nodeNew(N_MCALL)
-                        mc.a = e.a
-                        mc.s2 = e.s2
-                        mc.list = args
-                        e = mc
-                    } else if e.kind == N_NAME {
-                        var c = nodeNew(N_CALL)
-                        c.s1 = e.s1
-                        c.list = args
-                        e = c
-                    } else {
-                        var cv = nodeNew(N_CALLV)
-                        cv.a = e
-                        cv.list = args
-                        e = cv
-                    }
-                } else if self.isP("[") {
-                    self.advance()
-                    var outer2 = self.noStruct
-                    self.noStruct = false
-                    var ix = nodeNew(N_INDEX)
-                    ix.a = e
-                    ix.b = self.expression()
-                    self.noStruct = outer2
-                    self.consume(TK_PUNCT, "Очікується ']'")
-                    e = ix
-                } else {
-                    break
-                }
-            }
-            return e
+            return self.postfix(e)
         }
         if self.isP("(") {
             self.advance()
@@ -777,10 +778,58 @@ struct Parser {
             var pe = self.expression()
             self.noStruct = outer3
             self.consume(TK_PUNCT, "Очікується ')'")
-            return pe
+            return self.postfix(pe)
         }
         parseFailAt("Невідомий вираз", t.line, t.col, "")
         return asptr(0)
+    }
+
+    // Суфікси після первинного виразу: .поле, .метод(...), (...), [...];
+    // і після виразу в дужках (Фаза E5) - як ParsePostfix у Parser.cs.
+    func Parser.postfix(start: ptr<Node>) -> ptr<Node> {
+        var e = start
+        while true {
+            if self.isP(".") {
+                self.advance()
+                var m = nodeNew(N_MEMBER)
+                m.a = e
+                m.s2 = self.consume(TK_IDENT, "Очікується назва поля").val
+                e = m
+            } else if self.isP("(") {
+                self.advance()
+                var args = self.args()
+                if e.kind == N_MEMBER {
+                    var mc = nodeNew(N_MCALL)
+                    mc.a = e.a
+                    mc.s2 = e.s2
+                    mc.list = args
+                    e = mc
+                } else if e.kind == N_NAME {
+                    var c = nodeNew(N_CALL)
+                    c.s1 = e.s1
+                    c.list = args
+                    e = c
+                } else {
+                    var cv = nodeNew(N_CALLV)
+                    cv.a = e
+                    cv.list = args
+                    e = cv
+                }
+            } else if self.isP("[") {
+                self.advance()
+                var outer2 = self.noStruct
+                self.noStruct = false
+                var ix = nodeNew(N_INDEX)
+                ix.a = e
+                ix.b = self.expression()
+                self.noStruct = outer2
+                self.consume(TK_PUNCT, "Очікується ']'")
+                e = ix
+            } else {
+                break
+            }
+        }
+        return e
     }
 }
 
@@ -815,6 +864,18 @@ func isUpperFirst(s: ptr<uint8>) -> bool {
     }
     if cp >= 1120 && cp <= 1215 {
         return (cp & 1) == 0
+    }
+    return false
+}
+
+// оператори, які структура може перевантажити (як OverloadableOperators у Parser.cs)
+func isOverloadableOp(t: ptr<Token>) -> bool {
+    var v = t.val
+    if t.len == 1 {
+        return v[0] == 43 || v[0] == 45 || v[0] == 42 || v[0] == 47 || v[0] == 37
+    }
+    if t.len == 2 && v[1] == 61 {
+        return v[0] == 61 || v[0] == 33
     }
     return false
 }

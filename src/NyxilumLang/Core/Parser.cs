@@ -276,9 +276,10 @@ public class Parser
         string? overloadedOp = null;
         if (structName != null && name.Value == "operator" && Peek().Type == TokenType.Operator)
         {
-            overloadedOp = Advance().Value;
+            var opTok = Advance();
+            overloadedOp = opTok.Value;
             if (!OverloadableOperators.Contains(overloadedOp))
-                throw new Exception($"Оператор '{overloadedOp}' не можна перевантажити (можна: {string.Join(" ", OverloadableOperators)}) на рядку {name.Line}");
+                throw new Exception($"Оператор '{overloadedOp}' не можна перевантажити (можна: + - * / % == !=) на рядку {opTok.Line}, стовпець {opTok.Column}");
         }
 
         Consume(TokenType.Punctuation, "Очікується '('");
@@ -349,7 +350,7 @@ public class Parser
             if (overloadedOp == "-" && n == 0) methodName = "operator neg";
             else if (n != 1)
                 throw new Exception($"operator{overloadedOp} у '{structName}' має приймати рівно 1 параметр" +
-                    (overloadedOp == "-" ? " (або 0 - унарний мінус)" : "") + $", а не {n} (рядок {name.Line})");
+                    (overloadedOp == "-" ? " (або 0 - унарний мінус)" : "") + $", а не {n}, на рядку {name.Line}, стовпець {name.Column}");
             else methodName = "operator" + overloadedOp;
         }
         string fullName = structName != null ? $"{structName}.{methodName}" : methodName;
