@@ -1381,13 +1381,15 @@ public sealed class NativeCodegenX64
                 PopTo("%rdi");
                 if (n == "memset") { E("mov %rdi, %rdx"); E("rep stosb"); E("mov %rdx, %rax"); return T.VoidPtr; }
                 string back = NewLabel("mmback"), done = NewLabel("mmdone");
+                // мітка «прямого» шляху - з літерою в кінці: «{done}0» збігалася з іншою міткою
+                // (лічильник 246 + "0" = .Lmmdone2460), і великі програми не асемблювались
                 E("mov %rdi, %rdx");
                 E("cmp %rsi, %rdi");
-                E($"jbe {done}0");
+                E($"jbe {done}f");
                 E("lea (%rsi,%rcx), %rax");
                 E("cmp %rax, %rdi");
                 E($"jb {back}");
-                L($"{done}0");
+                L($"{done}f");
                 E("rep movsb");
                 E($"jmp {done}");
                 L(back);

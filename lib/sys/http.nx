@@ -1,5 +1,6 @@
 // sys/http - HTTP/1.1 клієнт і сервер у системному режимі x86-64 (без libc, лише syscall).
-// Без TLS: https:// дає чесну помилку (свій TLS - окремий крок H4.3).
+// https:// - через свій TLS 1.3 (sys/tls, без OpenSSL): перевірка сертифіката за системними CA
+// й іменем хоста; сервери лише з TLS 1.2 - чесна помилка.
 //
 // Клієнт:
 //   var r = httpGet("http://127.0.0.1:8080/шлях?a=1")
@@ -26,6 +27,7 @@
 
 import "std.nx"
 import "dns.nx"
+import "tls.nx"
 
 // ---------- дрібниці з рядками ----------
 
@@ -311,6 +313,7 @@ struct HttpConn {
     timedOut: bool       // останнє очікування скінчилось тайм-аутом
     eof: bool            // співрозмовник закрив з'єднання або помилка
     stop: ptr<int64>     // якщо не null і *stop != 0 - перестати чекати (зупинка сервера)
+    tls: ptr<Tls>        // не null - з'єднання через TLS (клієнт https/wss)
 
     // є непрочитані байти в буфері (або вдалося дочитати); false - тайм-аут, кінець чи зупинка
     func HttpConn.fill() -> bool {
@@ -320,6 +323,23 @@ struct HttpConn {
         }
         if self.eof {
             return false
+        }
+        if self.tls != null {
+            self.tls.timeoutMs = self.timeoutMs
+            var k = self.tls.read(self.buf, self.cap)
+            if k <= 0 {
+                if k < 0 && self.tls.err != null && strEq(self.tls.err, "тайм-аут читання") {
+                    self.tls.err = null
+                    self.tls.failed = false
+                    self.timedOut = true
+                    return false
+                }
+                self.eof = true
+                return false
+            }
+            self.pos = 0
+            self.len = k
+            return true
         }
         var waited: int64 = 0
         while true {
@@ -459,6 +479,13 @@ struct HttpConn {
 
     // записати все; false - з'єднання розірвано (MSG_NOSIGNAL: без SIGPIPE)
     func HttpConn.write(p: ptr<uint8>, n: int64) -> bool {
+        if self.tls != null {
+            if !self.tls.write(p, n) {
+                self.eof = true
+                return false
+            }
+            return true
+        }
         var done: int64 = 0
         while done < n {
             var r = syscall(44, self.fd, p + done, n - done, 16384, 0, 0)
@@ -484,6 +511,10 @@ struct HttpConn {
 
     // закрити сокет і звільнити буфер
     func HttpConn.close() {
+        if self.tls != null {
+            self.tls.close()
+            self.tls = null
+        }
         if self.fd >= 0 {
             fdClose(self.fd)
             self.fd = -1
@@ -501,6 +532,24 @@ func httpConnNew(fd: int64, timeoutMs: int64) -> ptr<HttpConn> {
     c.timeoutMs = timeoutMs
     c.stop = asptr(0)
     return c
+}
+
+// почати TLS на з'єднанні клієнта (host - ім'я для SNI й перевірки сертифіката);
+// null - успіх, інакше текст причини
+func httpConnStartTls(c: ptr<HttpConn>, host: ptr<uint8>) -> ptr<uint8> {
+    var to = c.timeoutMs
+    if to < 0 {
+        to = 30000
+    }
+    var t = tlsConnect(c.fd, host, to)
+    if t.err != null {
+        var sb = strBufNew()
+        sb.add("TLS: ")
+        sb.add(t.err)
+        return sb.dup()
+    }
+    c.tls = t
+    return asptr(0)
 }
 
 // з'єднати сокет родини family з адресою sa (довжина salen) з тайм-аутом; fd або -errno
@@ -1078,6 +1127,15 @@ func _httpExchange(o: ptr<_HttpOut>, u: ptr<HttpUrl>, opts: ptr<HttpOptions>, r:
         return false
     }
     var c = httpConnNew(fd, opts.timeoutMs)
+    if u.scheme == 2 {
+        var terr = httpConnStartTls(c, u.host)
+        if terr != null {
+            _httpFail(r, terr)
+            free(terr)
+            c.close()
+            return false
+        }
+    }
     var out = strBufNew()
     out.add(method)
     out.byte(32)
@@ -1230,13 +1288,8 @@ func httpRequestOpts(method: ptr<uint8>, url: ptr<uint8>, headers: ptr<HttpHeade
             _httpFail(r, perr)
             break
         }
-        if u.secure() {
-            _httpFail(r, "HTTPS у системному режимі ще не підтримано")
-            u.clear()
-            break
-        }
-        if u.scheme != 1 {
-            _httpFail(r, "URL має починатися з http://")
+        if u.scheme != 1 && u.scheme != 2 {
+            _httpFail(r, "URL має починатися з http:// або https://")
             u.clear()
             break
         }
