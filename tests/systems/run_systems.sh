@@ -72,7 +72,7 @@ PRE="$(cd ../.. && pwd)/src/NyxilumLang/Native/X64Prelude.nx"
 if "$NX" compile-native ../../selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/dev/null 2>&1; then
     cbad=""; cn=0
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*
-    for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx x509_dump.nx rsa_cross.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx; do
+    for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx x509_dump.nx rsa_cross.nx tls_get.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx; do
         n="${f%.nx}"; n="${n//\//_}"; o=""; [ -f "c/$n.c" ] && o="--obj"
         "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 $o >/dev/null 2>&1
         "$W/nxc" "$f" -o "$W/nx_$n.s" $o --prelude "$PRE" >/dev/null 2>&1

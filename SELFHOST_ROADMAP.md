@@ -101,7 +101,15 @@ ELF; розкрутка пройдена (стадія 2 == стадія 3 == C#
     (`openssl x509 -checkhost`), фазинг 5000 зіпсованих копій: без падінь і не приймаємо
     того, що відкидає OpenSSL (на 30 000 копіях — 0; знайдено й закрито 6 прогалин: OID,
     uniqueID, параметри RSA, UniversalString/BMPString, немінімальний INTEGER, 31 лютого).
-    Далі: ECDSA/Ed25519, ланцюжок, записи, рукостискання.
+    ECDSA P-256/P-384 і Ed25519 (`sys/ecmod`, `sys/ecdsa`, `sys/ed25519`; вектори RFC 6979 і
+    RFC 8032, тести 27–28, `sig_cross.sh` = OpenSSL на 4400+ перевірках). **Клієнт TLS 1.3**
+    (`sys/tls`): записи, рукостискання з X25519, HelloRetryRequest, усі три набори шифрів,
+    CertificateVerify (RSA-PSS, ECDSA, Ed25519), ланцюжок до кореневих CA системи
+    (строки, basicConstraints/pathLen, keyUsage, EKU, SAN), KeyUpdate. `tls_cross.sh` проти
+    `openssl s_server`: 15 сценаріїв, з них 7 — правильні відмови. Вручну: github.com,
+    google.com, example.com, letsencrypt.org, cloudflare.com — працює. Обмеження: лише TLS 1.3
+    (сервери тільки з TLS 1.2, як badssl.com, — відмова), без відновлення сесій і 0-RTT, без
+    сертифіката клієнта. Далі: HTTPS у sys/http і sys/ws, ШІ-аудит, прибрати OpenSSL/SChannel з nx-next.
     Перевірка свого TLS — трьома способами (рішення С 29.11.2026):
     1. офіційні тестові вектори для кожного примітива й рукостискання;
     2. звіряння з OpenSSL **лише в тестах і CI** як з еталоном (як C# для `nxc`): та сама

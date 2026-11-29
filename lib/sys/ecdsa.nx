@@ -1,0 +1,443 @@
+// sys/ecdsa - перевірка підписів ECDSA (лише відкритим ключем) на кривих P-256 (secp256r1) і
+// P-384 (secp384r1) у системному режимі x86-64. Частина свого TLS 1.3 (H4.3): CertificateVerify
+// з ecdsa_secp256r1_sha256 / ecdsa_secp384r1_sha384 і підписи сертифікатів.
+//
+//   var key = ecKey(ECDSA_P256(), pub, pubLen)       // pub - незжата точка 04 || X || Y
+//   var hash = stackbuf(32)
+//   sha256(msg, n, hash)
+//   if ecdsaVerify(key, hash, 32, sigDer, sigLen) { ... }
+//
+// За стандартами: SEC 1 v2 §4.1.4 (перевірка), §2.3.4 (точка), FIPS 186-4 §6.4 і D.1.2.3/D.1.2.4
+// (константи кривих; у тесті 27 перевірено обчисленням: G на кривій, n * G = нескінченність),
+// RFC 3279 §2.2.3 / RFC 8446 §4.2.3 (підпис - DER SEQUENCE { r INTEGER, s INTEGER }).
+// Відкидається: ключ не 04||X||Y потрібної довжини, X або Y >= p, точка не на кривій
+// (нескінченність незжатим записом не кодується - лише байтом 00, тож теж відмова); підпис не
+// строго DER (довжини, немінімальні чи від'ємні INTEGER, зайві байти всередині чи після),
+// r або s поза [1, n - 1]. Хеш довший за порядок обрізається до старших бітів (SEC 1 §4.1.4 п. 5;
+// для P-256 і P-384 довжина n кратна 8 - обрізання побайтове), коротший - як є.
+//
+// Арифметика - sys/ecmod (Монтгомері, 32-бітні кінцівки). Точки - якобіанові координати
+// (x = X/Z^2, y = Y/Z^3, нескінченність - Z = 0); формули для a = -3 - «dbl-2001-b» і
+// «add-2007-bl» (Explicit-Formulas Database, Bernstein-Lange), обидва порядки обчислено заново
+// за визначенням групового закону. u1*G + u2*Q - одним проходом (прийом Шаміра).
+// Сталий час не потрібен (усе публічне): розгалуження за бітами скалярів і за особливими
+// випадками додавання (P = Q, P = -Q, нескінченність) лишено.
+
+import "sha2.nx"
+import "asn1.nx"
+import "ecmod.nx"
+
+func ECDSA_P256() -> int64 {
+    return 1
+}
+func ECDSA_P384() -> int64 {
+    return 2
+}
+
+// відкритий ключ: крива і незжата точка 04 || X || Y
+struct EcKey {
+    curve: int64
+    pub: ptr<uint8>
+    pubLen: int64
+}
+
+func ecKey(curve: int64, pub: ptr<uint8>, pubLen: int64) -> ptr<EcKey> {
+    var k = new(EcKey)
+    k.curve = curve
+    k.pub = pub
+    k.pubLen = pubLen
+    return k
+}
+
+// параметри кривої y^2 = x^3 - 3x + b над GF(p) порядку n (кофактор 1)
+struct EcCurve {
+    k: int64            // кінцівок (8 або 12)
+    nb: int64           // байтів у координаті й скалярі (32 або 48)
+    p: ptr<EmMod>       // поле
+    n: ptr<EmMod>       // порядок групи
+    b: ptr<uint64>      // b у формі Монтгомері
+    g: ptr<uint64>      // G - якобіанова точка (36 кінцівок), у формі Монтгомері
+}
+
+var _ecP256: ptr<EcCurve> = null
+var _ecP384: ptr<EcCurve> = null
+
+// точка - 36 кінцівок: X з 0, Y з 12, Z з 24 (крок 12 для обох кривих)
+func _ecPt() -> ptr<uint64> {
+    var q: ptr<uint64> = asptr(alloc(36 * 8))
+    for i in 0..36 {
+        q[i] = 0
+    }
+    return q
+}
+
+func _ecHexM(f: ptr<EmMod>, o: ptr<uint64>, hex: ptr<uint8>) {
+    var b = stackbuf(48)
+    var n = fromHex(hex, b)
+    var t: [uint64; 14]
+    emFromBE(t, f.k, b, n)
+    f.toM(o, t)
+}
+
+func _ecMake(k: int64, p: ptr<uint8>, n: ptr<uint8>, b: ptr<uint8>, gx: ptr<uint8>, gy: ptr<uint8>) -> ptr<EcCurve> {
+    var c = new(EcCurve)
+    c.k = k
+    c.nb = k * 4
+    c.p = emNew(p, k)
+    c.n = emNew(n, k)
+    c.b = asptr(alloc(k * 8))
+    _ecHexM(c.p, c.b, b)
+    c.g = _ecPt()
+    _ecHexM(c.p, c.g, gx)
+    _ecHexM(c.p, c.g + 12, gy)
+    for j in 0..k {
+        c.g[24 + j] = c.p.one[j]
+    }
+    return c
+}
+
+// параметри кривої (створюються один раз); null - невідома крива
+func _ecCurve(id: int64) -> ptr<EcCurve> {
+    if id == 1 {
+        if _ecP256 == null {
+            // FIPS 186-4 D.1.2.3 (= SEC 2 §2.4.2 secp256r1)
+            _ecP256 = _ecMake(8, "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")
+        }
+        return _ecP256
+    }
+    if id == 2 {
+        if _ecP384 == null {
+            // FIPS 186-4 D.1.2.4 (= SEC 2 §2.5.1 secp384r1)
+            _ecP384 = _ecMake(12, "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff", "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973", "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef", "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7", "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f")
+        }
+        return _ecP384
+    }
+    return null
+}
+
+func _ecCopy(o: ptr<uint64>, a: ptr<uint64>) {
+    for i in 0..36 {
+        o[i] = a[i]
+    }
+}
+
+func _ecIsInf(c: ptr<EcCurve>, a: ptr<uint64>) -> bool {
+    return emIsZero(a + 24, c.k)
+}
+
+// o = 2a (якобіанові координати, a = -3; o може збігатися з a):
+//   delta = Z^2, gamma = Y^2, beta = X*gamma, alpha = 3(X - delta)(X + delta)
+//   X3 = alpha^2 - 8 beta, Z3 = (Y + Z)^2 - gamma - delta, Y3 = alpha(4 beta - X3) - 8 gamma^2
+func _ecDbl(c: ptr<EcCurve>, o: ptr<uint64>, a: ptr<uint64>) {
+    var f = c.p
+    var x = a
+    var y = a + 12
+    var z = a + 24
+    var delta: [uint64; 14]
+    var gamma: [uint64; 14]
+    var beta: [uint64; 14]
+    var alpha: [uint64; 14]
+    var t1: [uint64; 14]
+    var t2: [uint64; 14]
+    var x3: [uint64; 14]
+    var z3: [uint64; 14]
+    f.mul(delta, z, z)
+    f.mul(gamma, y, y)
+    f.mul(beta, x, gamma)
+    f.sub(t1, x, delta)
+    f.add(t2, x, delta)
+    f.mul(alpha, t1, t2)
+    f.add(t1, alpha, alpha)
+    f.add(alpha, t1, alpha)          // alpha = 3(X - delta)(X + delta)
+    f.mul(x3, alpha, alpha)
+    f.add(t1, beta, beta)            // 2 beta
+    f.add(t1, t1, t1)                // 4 beta
+    f.add(t2, t1, t1)                // 8 beta
+    f.sub(x3, x3, t2)
+    f.add(z3, y, z)
+    f.mul(z3, z3, z3)
+    f.sub(z3, z3, gamma)
+    f.sub(z3, z3, delta)
+    f.sub(t1, t1, x3)                // 4 beta - X3
+    f.mul(t1, alpha, t1)
+    f.mul(t2, gamma, gamma)
+    f.add(t2, t2, t2)
+    f.add(t2, t2, t2)
+    f.add(t2, t2, t2)                // 8 gamma^2
+    f.sub(o + 12, t1, t2)
+    for j in 0..c.k {
+        o[j] = x3[j]
+        o[24 + j] = z3[j]
+    }
+}
+
+// o = a + b (o може збігатися з a чи b):
+//   U1 = X1 Z2^2, U2 = X2 Z1^2, S1 = Y1 Z2^3, S2 = Y2 Z1^3, H = U2 - U1, r = 2(S2 - S1)
+//   H = 0: r = 0 - подвоєння, інакше нескінченність
+//   I = (2H)^2, J = H I, V = U1 I, X3 = r^2 - J - 2V, Y3 = r(V - X3) - 2 S1 J,
+//   Z3 = ((Z1 + Z2)^2 - Z1^2 - Z2^2) H
+func _ecAdd(c: ptr<EcCurve>, o: ptr<uint64>, a: ptr<uint64>, b: ptr<uint64>) {
+    if _ecIsInf(c, a) {
+        _ecCopy(o, b)
+        return
+    }
+    if _ecIsInf(c, b) {
+        _ecCopy(o, a)
+        return
+    }
+    var f = c.p
+    var k = c.k
+    var z1z1: [uint64; 14]
+    var z2z2: [uint64; 14]
+    var u1: [uint64; 14]
+    var u2: [uint64; 14]
+    var s1: [uint64; 14]
+    var s2: [uint64; 14]
+    var h: [uint64; 14]
+    var r: [uint64; 14]
+    var t: [uint64; 14]
+    var j: [uint64; 14]
+    var v: [uint64; 14]
+    var x3: [uint64; 14]
+    var y3: [uint64; 14]
+    var z3: [uint64; 14]
+    f.mul(z1z1, a + 24, a + 24)
+    f.mul(z2z2, b + 24, b + 24)
+    f.mul(u1, a, z2z2)
+    f.mul(u2, b, z1z1)
+    f.mul(s1, a + 12, b + 24)
+    f.mul(s1, s1, z2z2)
+    f.mul(s2, b + 12, a + 24)
+    f.mul(s2, s2, z1z1)
+    f.sub(h, u2, u1)
+    f.sub(r, s2, s1)
+    f.add(r, r, r)
+    if emIsZero(h, k) {
+        if emIsZero(r, k) {
+            _ecDbl(c, o, a)
+        } else {
+            for i in 0..36 {
+                o[i] = 0
+            }
+        }
+        return
+    }
+    f.add(t, h, h)
+    f.mul(t, t, t)                   // I
+    f.mul(j, h, t)                   // J
+    f.mul(v, u1, t)                  // V
+    f.mul(x3, r, r)
+    f.sub(x3, x3, j)
+    f.sub(x3, x3, v)
+    f.sub(x3, x3, v)
+    f.sub(t, v, x3)
+    f.mul(y3, r, t)
+    f.mul(t, s1, j)
+    f.add(t, t, t)
+    f.sub(y3, y3, t)
+    f.add(z3, a + 24, b + 24)
+    f.mul(z3, z3, z3)
+    f.sub(z3, z3, z1z1)
+    f.sub(z3, z3, z2z2)
+    f.mul(z3, z3, h)
+    for i in 0..k {
+        o[i] = x3[i]
+        o[12 + i] = y3[i]
+        o[24 + i] = z3[i]
+    }
+}
+
+// o = u1 * G + u2 * Q (u1, u2 - звичайні числа з k кінцівок; прийом Шаміра)
+func _ecMul2(c: ptr<EcCurve>, o: ptr<uint64>, u1: ptr<uint64>, q: ptr<uint64>, u2: ptr<uint64>) {
+    var gq = _ecPt()
+    _ecAdd(c, gq, c.g, q)
+    var r = _ecPt()
+    var i = c.k * 32 - 1
+    while i >= 0 {
+        _ecDbl(c, r, r)
+        var sel = emBit(u1, i) + 2 * emBit(u2, i)
+        if sel == 1 {
+            _ecAdd(c, r, r, c.g)
+        } else if sel == 2 {
+            _ecAdd(c, r, r, q)
+        } else if sel == 3 {
+            _ecAdd(c, r, r, gq)
+        }
+        i = i - 1
+    }
+    _ecCopy(o, r)
+    free(gq)
+    free(r)
+}
+
+// x, y (форма Монтгомері) на кривій: y^2 = x^3 - 3x + b
+func _ecOnCurve(c: ptr<EcCurve>, x: ptr<uint64>, y: ptr<uint64>) -> bool {
+    var f = c.p
+    var l: [uint64; 14]
+    var r: [uint64; 14]
+    var t: [uint64; 14]
+    f.mul(l, y, y)
+    f.mul(r, x, x)
+    f.mul(r, r, x)
+    f.add(t, x, x)
+    f.add(t, t, x)
+    f.sub(r, r, t)
+    f.add(r, r, c.b)
+    return emEq(l, r, c.k)
+}
+
+// відкритий ключ -> якобіанова точка (Z = 1); false - не 04||X||Y, X/Y >= p чи не на кривій
+func _ecLoadKey(c: ptr<EcCurve>, key: ptr<EcKey>, q: ptr<uint64>) -> bool {
+    var nb = c.nb
+    if key.pubLen != 1 + 2 * nb || key.pub[0] != 4 {
+        return false
+    }
+    var x: [uint64; 14]
+    var y: [uint64; 14]
+    emFromBE(x, c.k, key.pub + 1, nb)
+    emFromBE(y, c.k, key.pub + 1 + nb, nb)
+    if !emLt(x, c.p.m, c.k) || !emLt(y, c.p.m, c.k) {
+        return false
+    }
+    c.p.toM(q, x)
+    c.p.toM(q + 12, y)
+    for j in 0..c.k {
+        q[24 + j] = c.p.one[j]
+    }
+    return _ecOnCurve(c, q, q + 12)
+}
+
+// строгий DER INTEGER -> число з k кінцівок; false - не INTEGER, немінімальне, від'ємне чи
+// довше за nb байтів (тоді воно й так >= n)
+func _ecDerInt(sig: ptr<uint8>, end: int64, pos: int64, t: ptr<Der>, o: ptr<uint64>, c: ptr<EcCurve>) -> int64 {
+    var nx = derExpect(sig, end, pos, 2, t)
+    if nx < 0 || t.len < 1 {
+        return -1
+    }
+    var p = t.body
+    var n = t.len
+    if (p[0] & 128) != 0 {
+        return -1      // від'ємне
+    }
+    if n > 1 && p[0] == 0 && (p[1] & 128) == 0 {
+        return -1      // зайвий нульовий байт
+    }
+    if p[0] == 0 && n > 1 {
+        p = p + 1
+        n = n - 1
+    }
+    if n > c.nb {
+        return -1
+    }
+    emFromBE(o, c.k, p, n)
+    return nx
+}
+
+// 1 <= v < n
+func _ecInRange(c: ptr<EcCurve>, v: ptr<uint64>) -> bool {
+    return !emIsZero(v, c.k) && emLt(v, c.n.m, c.k)
+}
+
+// перевірка підпису ECDSA (SEC 1 §4.1.4): hash - дайджест повідомлення (SHA-256 для P-256,
+// SHA-384 для P-384 у TLS; довший обрізається), sig - DER. true - підпис правильний
+func ecdsaVerify(key: ptr<EcKey>, hash: ptr<uint8>, hashLen: int64, sig: ptr<uint8>, sigLen: int64) -> bool {
+    var c = _ecCurve(key.curve)
+    if c == null || hashLen < 0 {
+        return false
+    }
+    var k = c.k
+    // підпис: SEQUENCE рівно на весь буфер, усередині рівно два INTEGER
+    var t = new(Der)
+    var r: [uint64; 14]
+    var s: [uint64; 14]
+    var seqEnd = derExpect(sig, sigLen, 0, 48, t)
+    var p1: int64 = -1
+    var p2: int64 = -1
+    if seqEnd == sigLen {
+        p1 = _ecDerInt(sig, seqEnd, t.off, t, r, c)
+    }
+    if p1 >= 0 {
+        p2 = _ecDerInt(sig, seqEnd, p1, t, s, c)
+    }
+    free(t)
+    if p2 < 0 || p2 != seqEnd || !_ecInRange(c, r) || !_ecInRange(c, s) {
+        return false
+    }
+    var q = _ecPt()
+    if !_ecLoadKey(c, key, q) {
+        free(q)
+        return false
+    }
+    // e - старші біти хешу (не більше довжини n), за модулем n
+    var hl = hashLen
+    if hl > c.nb {
+        hl = c.nb
+    }
+    var e: [uint64; 14]
+    emFromBE(e, k, hash, hl)
+    c.n.reduce(e, e)
+    // w = s^-1 mod n (у формі Монтгомері); u1 = e w, u2 = r w - множення звичайного числа на
+    // число у формі Монтгомері дає звичайне
+    var w: [uint64; 14]
+    var u1: [uint64; 14]
+    var u2: [uint64; 14]
+    c.n.toM(w, s)
+    c.n.inv(w, w)
+    c.n.mul(u1, e, w)
+    c.n.mul(u2, r, w)
+    var x = _ecPt()
+    _ecMul2(c, x, u1, q, u2)
+    free(q)
+    if _ecIsInf(c, x) {
+        free(x)
+        return false
+    }
+    // афінне x = X / Z^2 -> звичайне число -> mod n; має дорівнювати r
+    var zi: [uint64; 14]
+    c.p.inv(zi, x + 24)
+    c.p.mul(zi, zi, zi)
+    c.p.mul(zi, x, zi)
+    c.p.fromM(zi, zi)
+    c.n.reduce(zi, zi)
+    free(x)
+    return emEq(zi, r, k)
+}
+
+// самоперевірка констант кривої: G на кривій, n * G = нескінченність, (n - 1) * G = -G
+func ecdsaSelfTest(curve: int64) -> bool {
+    var c = _ecCurve(curve)
+    if c == null {
+        return false
+    }
+    var k = c.k
+    if !_ecOnCurve(c, c.g, c.g + 12) {
+        return false
+    }
+    var zero: [uint64; 14]
+    for j in 0..k {
+        zero[j] = 0
+    }
+    var inf = _ecPt()
+    var x = _ecPt()
+    // n * G + 0 * G
+    _ecMul2(c, x, c.n.m, inf, zero)
+    var ok = _ecIsInf(c, x)
+    // (n - 1) * G: X/Z^2 = Gx, Y/Z^3 = -Gy
+    var nm1: [uint64; 14]
+    emSubSmall(nm1, c.n.m, 1, k)
+    _ecMul2(c, x, nm1, inf, zero)
+    var zi: [uint64; 14]
+    var z2: [uint64; 14]
+    var t: [uint64; 14]
+    c.p.inv(zi, x + 24)
+    c.p.mul(z2, zi, zi)
+    c.p.mul(t, x, z2)
+    ok = ok && emEq(t, c.g, k)
+    c.p.mul(z2, z2, zi)
+    c.p.mul(t, x + 12, z2)
+    c.p.add(t, t, c.g + 12)
+    ok = ok && emIsZero(t, k)
+    free(inf)
+    free(x)
+    return ok
+}
