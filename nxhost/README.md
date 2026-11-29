@@ -67,7 +67,13 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
 | Regex | `regexTest`, `regexMatch`, `regexFindAll`, `regexReplace` (сумісно з .NET) | `regex.c` |
 | БД NyxilumDb | `dbOpen`, `dbClose`, `dbSet`, `dbGet`, `dbHas`, `dbDelete`, `dbKeys`, `dbCount`, `dbCheckpoint` — формат файлів той самий, що в C# (журнал і знімок, відновлення після збою); хендл можна передати в `spawn` | `db.c` |
 | Архіви zip | `zipCreate`, `zipEntries`, `zipExtract`, `zipExtractEntry` — власні deflate/inflate (+ Deflate64), ZIP64, захист від zip-slip; архіви сумісні з C# в обидва боки, стиснені байти інші (свій компресор) | `zip.c`, `deflate.c` |
+| Мережа | `tcpConnect`, `tcpSend`, `tcpReceive`, `tcpStartTls`, `tcpClose`, `httpGet`, `httpPost`, `httpRequest`, `urlStatus`, `httpServer`, `wsConnect`, `wsSend`, `wsReceive`, `wsClose` — тексти помилок як у .NET; TLS: Linux — системний OpenSSL (завантажується під час роботи, `libssl.so.3`/`1.1`), Windows — SChannel; отже працюють `lib/postgres.nx`, `lib/mysql.nx`, `lib/telegram.nx`, `lib/discord.nx`, `lib/http_client.nx` | `net.c`, `net_tls.c`, `net_http.c`, `net_ws.c` |
 | Паралельність | `spawn`, `workerJoin`, `newChannel`, `channelSend`, `channelReceive` (воркер — нова VM у своєму потоці; функція, аргументи й глобальні копіюються, як у C#) | `concurrency.c` |
+
+Відмінності мережі від C#: неповний ланцюжок сертифіката — помилка
+  `PartialChain` (.NET докачує проміжний); проксі `HTTP(S)_PROXY`, IDN-хости,
+  HTTP/2 і конвеєрні запити до сервера не підтримано; на Windows SChannel —
+  до TLS 1.2; `POST` без `Content-Length` — відповідь 411 (C#-nx тут падає).
 
 Відмінності паралельності від C#: корутину чи
   об'єкт господаря (напр. хендл процесу) передати в інший потік не можна —
@@ -79,11 +85,6 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
 Виклик такої функції — помилка `Функція 'X' недоступна в nyxvm (її має
 надати програма-господар)`, а не тиха розбіжність.
 
-- **Мережа**: TCP/TLS (`tcpConnect`, `tcpSend`, `tcpReceive`, `tcpStartTls`,
-  `tcpClose`), HTTP-клієнт і сервер (`httpGet`, `httpPost`, `httpRequest`,
-  `urlStatus`, `httpServer`), WebSocket (`wsConnect`, `wsSend`, `wsReceive`,
-  `wsClose`) — отже й `lib/postgres.nx`, `lib/mysql.nx`, `lib/telegram.nx`,
-  `lib/discord.nx`, `lib/http_client.nx` (план — H3.2).
 - **Псевдотермінал**: `ptyStart`, `ptyRead`, `ptyWrite`, `ptyResize`,
   `ptyIsRunning`, `ptyExitCode`, `ptyKill`.
 - **GUI і графіка**: `gui*`, полотно `surface*`, `rgb`, `rgba`, `textWidth`,

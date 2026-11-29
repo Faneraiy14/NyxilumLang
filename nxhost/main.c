@@ -17,6 +17,7 @@
 #include "concurrency.h"
 #include "db.h"
 #include "zip.h"
+#include "net.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,6 +115,9 @@ static int compile_fs(NyxVM *vm, const char *path, unsigned char **b, size_t *n)
 
 static void register_all(NyxVM *vm)
 {
+    /* тести збирача (як у nyxvm_main): 1/2 - збирати на кожній безпечній точці */
+    const char *st = getenv("NX_GC_STRESS");
+    if (st && (*st == '1' || *st == '2')) nyx_gc_set_stress(vm, *st - '0');
     nxh_register_fs(vm);
     nxh_register_os(vm);
     nxh_register_time(vm);
@@ -121,6 +125,7 @@ static void register_all(NyxVM *vm)
     nxh_register_crypto(vm);
     nxh_register_db(vm);
     nxh_register_zip(vm);
+    nxh_register_net(vm);
     nxh_register_concurrency(vm);
 #ifndef NXH_NO_REGEX
     nxh_register_regex(vm);
@@ -236,6 +241,7 @@ static int cli_main(int argc, char **argv)
 {
     nxh_time_init();
     nxh_concurrency_set_worker_init(register_all);
+    nxh_net_set_worker_init(register_all);
 #ifdef _WIN32
     /* двійковий stdout: \n усередині тексту лишається \n, як у .NET;
      * кінець рядка print nyxvm пише сама як \r\n */
