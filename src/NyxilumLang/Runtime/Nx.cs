@@ -124,6 +124,36 @@ public class Nx
             return;
         }
 
+        // nx build --bytecode файл.nx [-o файл.nxb] - скомпілювати в байткод
+        // і записати у файл (формат - BYTECODE.md). Запуск: nx файл.nxb.
+        if (command == "build")
+        {
+            string? src = null, outPath = null;
+            bool bytecode = false;
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (args[i] == "--bytecode") bytecode = true;
+                else if (args[i] == "-o" && i + 1 < args.Length) outPath = args[++i];
+                else src ??= args[i];
+            }
+            if (!bytecode || src == null)
+            {
+                Console.WriteLine("Використання: nx build --bytecode файл.nx [-o файл.nxb]");
+                Environment.Exit(1);
+                return;
+            }
+            RunBuildBytecode(src, outPath ?? Path.ChangeExtension(src, ".nxb"));
+            return;
+        }
+
+        // nx run файл [аргументи] - те саме, що nx файл [аргументи]
+        // (і для .nx, і для .nxb).
+        if (command == "run" && args.Length > 1 && File.Exists(args[1]))
+        {
+            args = args.Skip(1).ToArray();
+            command = args[0];
+        }
+
         if (command == "install")
         {
             RunInstall(args.Length > 1 ? args[1] : null);
@@ -563,10 +593,33 @@ public class Nx
         RunFile(ide);
     }
 
+    private static void RunBuildBytecode(string src, string outPath)
+    {
+        try
+        {
+            var program = new Parser(new Lexer(File.ReadAllText(src, Encoding.UTF8)).Tokenize()).ParseProgram();
+            program = ModuleResolver.ResolveImports(program, src);
+            var bytecode = new Compiler.Compiler().Compile(program);
+            File.WriteAllBytes(outPath, Compiler.BytecodeFile.Serialize(bytecode));
+            Console.WriteLine($"Байткод записано: {outPath} ({bytecode.Code.Count} байт коду, {bytecode.Constants.Count} констант)");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Помилка збірки: {ex.Message}");
+            Environment.Exit(1);
+        }
+    }
+
     private static void RunFile(string path)
     {
         try
         {
+            // .nxb впізнаємо за сигнатурою "NXB\0", а не за розширенням
+            if (Compiler.BytecodeFile.HasMagic(path))
+            {
+                RunBytecode(Compiler.BytecodeFile.Load(path));
+                return;
+            }
             string code = File.ReadAllText(path, Encoding.UTF8);
             Execute(code, path);
         }
@@ -685,6 +738,11 @@ public class Nx
             }
         }
 
+        RunBytecode(bytecode);
+    }
+
+    private static void RunBytecode(Compiler.Bytecode bytecode)
+    {
         // Опційний ліміт на кількість NyxilumLang-виділень (масиви/структури/
         // мапи) за весь запуск — захист від некерованого циклу виділень
         // у .nx-скрипті, що інакше поклав би хост-процес.

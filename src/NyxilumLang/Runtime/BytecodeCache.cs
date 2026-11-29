@@ -15,7 +15,7 @@ namespace NyxilumLang.Runtime;
 // NX_NO_CACHE=1 - вимкнути.
 public static class BytecodeCache
 {
-    private const int FormatVersion = 1;
+    private const int FormatVersion = 2;
 
     public static bool Enabled => Environment.GetEnvironmentVariable("NX_NO_CACHE") != "1";
 
@@ -103,86 +103,15 @@ public static class BytecodeCache
         }
     }
 
+    // Сам байткод - у форматі .nxb (Compiler/BytecodeFile.cs): одна
+    // серіалізація на весь проєкт. До версії 2 кеш мав свою, яка не вміла
+    // int-констант і списків, тож програми з лямбдами чи `var x` без
+    // значення ніколи не кешувались.
     private static void WriteBytecode(BinaryWriter w, Bytecode bc)
     {
-        var code = bc.ToArray();
-        w.Write(code.Length);
-        w.Write(code);
-        w.Write(bc.Constants.Count);
-        foreach (var c in bc.Constants) WriteConst(w, c);
-        w.Write(bc.FunctionAddresses.Count);
-        foreach (var kv in bc.FunctionAddresses) { w.Write(kv.Key); w.Write(kv.Value); }
-        w.Write(bc.LineMap.Count);
-        foreach (var (off, line) in bc.LineMap) { w.Write(off); w.Write(line); }
-        w.Write(bc.VarDecls.Count);
-        foreach (var (off, slot, name) in bc.VarDecls) { w.Write(off); w.Write(slot); w.Write(name); }
+        w.Flush();
+        BytecodeFile.Write(w.BaseStream, bc);
     }
 
-    private static Bytecode ReadBytecode(BinaryReader r)
-    {
-        var bc = new Bytecode();
-        int n = r.ReadInt32();
-        bc.Code.AddRange(r.ReadBytes(n));
-        if (bc.Code.Count != n) throw new EndOfStreamException();
-        int consts = r.ReadInt32();
-        for (int i = 0; i < consts; i++) bc.Constants.Add(ReadConst(r)!);
-        int funcs = r.ReadInt32();
-        for (int i = 0; i < funcs; i++) bc.FunctionAddresses[r.ReadString()] = r.ReadInt32();
-        int lines = r.ReadInt32();
-        for (int i = 0; i < lines; i++) bc.LineMap.Add((r.ReadInt32(), r.ReadInt32()));
-        int vars = r.ReadInt32();
-        for (int i = 0; i < vars; i++) bc.VarDecls.Add((r.ReadInt32(), r.ReadInt32(), r.ReadString()));
-        return bc;
-    }
-
-    // Константи компілятора: null, рядок, число, bool, посилання на функцію,
-    // список (слоти захоплених змінних). Інший тип - виняток (кеш не пишеться).
-    private static void WriteConst(BinaryWriter w, object? c)
-    {
-        switch (c)
-        {
-            case null: w.Write((byte)0); break;
-            case string s: w.Write((byte)1); w.Write(s); break;
-            case double d: w.Write((byte)2); w.Write(d); break;
-            case bool b: w.Write((byte)3); w.Write(b); break;
-            case NxFunctionRef f when f.Captured == null:
-                w.Write((byte)4);
-                w.Write(f.Name ?? ""); w.Write(f.Name != null);
-                w.Write(f.NativeName ?? ""); w.Write(f.NativeName != null);
-                w.Write(f.Address);
-                break;
-            case List<object> list:
-                w.Write((byte)5);
-                w.Write(list.Count);
-                foreach (var x in list) WriteConst(w, x);
-                break;
-            default:
-                throw new NotSupportedException("константа " + c.GetType().Name);
-        }
-    }
-
-    private static object? ReadConst(BinaryReader r)
-    {
-        switch (r.ReadByte())
-        {
-            case 0: return null;
-            case 1: return r.ReadString();
-            case 2: return r.ReadDouble();
-            case 3: return r.ReadBoolean();
-            case 4:
-                {
-                    var name = r.ReadString(); bool hasName = r.ReadBoolean();
-                    var native = r.ReadString(); bool hasNative = r.ReadBoolean();
-                    return new NxFunctionRef { Name = hasName ? name : null, NativeName = hasNative ? native : null, Address = r.ReadInt32() };
-                }
-            case 5:
-                {
-                    int n = r.ReadInt32();
-                    var list = new List<object>(n);
-                    for (int i = 0; i < n; i++) list.Add(ReadConst(r)!);
-                    return list;
-                }
-            default: throw new InvalidDataException();
-        }
-    }
+    private static Bytecode ReadBytecode(BinaryReader r) => BytecodeFile.Read(r.BaseStream);
 }
