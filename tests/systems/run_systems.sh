@@ -59,7 +59,7 @@ if "$NX" compile-native ../../selfhost/dump_tokens.nx -o "$W/dt" --target linux-
         "$NX" dump-ast "$f" > "$W/pc.out" 2>&1; pce=$?
         "$W/da" "$f" > "$W/pn.out" 2>&1; pne=$?
         if [ $pce != $pne ] || ! cmp -s "$W/pc.out" "$W/pn.out"; then pbad="$pbad $f"; fi
-    done < <(cd ../.. && git ls-files '*.nx' | sed 's|^|../../|')
+    done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | sed 's|^|../../|')
     if [ -z "$lbad" ]; then ok "лексер на Nx = C# ($lt файлів)"; else bad "лексер на Nx" "$lbad"; fi
     if [ -z "$pbad" ]; then ok "парсер на Nx = C# ($lt файлів)"; else bad "парсер на Nx" "$pbad"; fi
 else bad "лексер/парсер на Nx" "selfhost/dump_*.nx не скомпілювались"; fi
