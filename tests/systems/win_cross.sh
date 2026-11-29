@@ -29,13 +29,15 @@ fi
 ok=0; n=0
 for f in tests/systems/[0-9][0-9]_*.nx; do
     b=$(basename "$f" .nx)
-    case $b in 03_*|06_*|11_*|16_*|18_*|19_*) continue ;; esac   # C-бібліотеки; мережа й процеси - ще не на Windows
+    case $b in 03_*|06_*) continue ;; esac   # лінкуються з C
+    case " ${WIN_SKIP:-11_files 16_sys_proc 18_sys_http 19_sys_ws} " in *" $b "*) continue ;; esac   # мережа й процеси - ще не на Windows
     n=$((n + 1))
     "$NX" compile-native "$f" -o "$W/$b.cs.s" --target windows-x64 >/dev/null 2>&1
     "$W/nxc" "$f" -o "$W/$b.s" --target windows-x64 >/dev/null 2>&1
     if ! cmp -s "$W/$b.s" "$W/$b.cs.s"; then echo "  ❌ $b: .s від nxc != C#"; fail=1; continue; fi
     "$W/nxc" --asm "$W/$b.s" -o "$W/$b.exe" --pe || { echo "  ❌ $b: PE"; fail=1; continue; }
-    out=$(cd "$W" && wrun "$b.exe" 2>&1 | tr -d '\r')
+    mkdir -p "$W/run_$b"; cp "$W/$b.exe" "$W/run_$b/"
+    out=$(cd "$W/run_$b" && NX_TEST_VAR=значення wrun "$b.exe" "перший аргумент" two 2>&1 | tr -d '\r')
     exp=tests/systems/$b.expected; [ -f tests/systems/$b.win.expected ] && exp=tests/systems/$b.win.expected
     if [ "$out" == "$(cat $exp)" ]; then ok=$((ok + 1)); else echo "  ❌ $b: вивід на Windows інший"; fail=1; fi
 done
