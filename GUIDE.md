@@ -42,6 +42,14 @@ it as plain text — escape the dollar sign: `\${`.
 print("Price: \${not interpolation}")   // Price: ${not interpolation}
 ```
 
+Strings compare with `<`, `>`, `<=`, `>=` by Unicode code point
+(byte-wise in UTF-8, like `strcmp`): uppercase Latin before lowercase,
+Latin before Cyrillic, `"10" < "9"`. A string against a number compares
+as numbers (`"5" < 10`).
+```nx
+print("apple" < "banana")   // True
+```
+
 ### Functions
 Functions are declared using `func`. The entry point is the `main` function.
 ```nx

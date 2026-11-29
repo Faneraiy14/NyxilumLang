@@ -1274,10 +1274,10 @@ public partial class VirtualMachine
                     break;
                 case OpCode.SUB: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x - y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("-", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 - y2)); } } break;
                 case OpCode.MUL: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x * y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("*", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 * y2)); } } break;
-                case OpCode.LT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a < b)); } break;
-                case OpCode.LTE: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a <= b)); } break;
-                case OpCode.GT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a > b)); } break;
-                case OpCode.GTE: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a >= b)); } break;
+                case OpCode.LT: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) < 0 : CmpNum(bo, ao, out var na) is var nb && na < nb)); } break;
+                case OpCode.LTE: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) <= 0 : CmpNum(bo, ao, out var na) is var nb && na <= nb)); } break;
+                case OpCode.GT: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) > 0 : CmpNum(bo, ao, out var na) is var nb && na > nb)); } break;
+                case OpCode.GTE: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) >= 0 : CmpNum(bo, ao, out var na) is var nb && na >= nb)); } break;
                 case OpCode.EQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("==", a, b)) break; _stack.Push(BoxBool(ValuesEqual(a, b))); } break;
                 case OpCode.NEQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("!=", a, b)) break; _stack.Push(BoxBool(!ValuesEqual(a, b))); } break;
                 case OpCode.NOT: _stack.Push(BoxBool(!PopBool())); break;
@@ -1413,10 +1413,10 @@ public partial class VirtualMachine
                 case OpCode.MOD: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x % y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("%", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 % y2)); } } break;
                 case OpCode.EQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("==", a, b)) break; _stack.Push(BoxBool(ValuesEqual(a, b))); } break;
                 case OpCode.NEQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("!=", a, b)) break; _stack.Push(BoxBool(!ValuesEqual(a, b))); } break;
-                case OpCode.LT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a < b)); } break;
-                case OpCode.LTE: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a <= b)); } break;
-                case OpCode.GT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a > b)); } break;
-                case OpCode.GTE: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a >= b)); } break;
+                case OpCode.LT: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) < 0 : CmpNum(bo, ao, out var na) is var nb && na < nb)); } break;
+                case OpCode.LTE: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) <= 0 : CmpNum(bo, ao, out var na) is var nb && na <= nb)); } break;
+                case OpCode.GT: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) > 0 : CmpNum(bo, ao, out var na) is var nb && na > nb)); } break;
+                case OpCode.GTE: { var bo = _stack.Pop(); var ao = _stack.Pop(); _stack.Push(BoxBool(ao is string sa && bo is string sb ? CompareCodePoints(sa, sb) >= 0 : CmpNum(bo, ao, out var na) is var nb && na >= nb)); } break;
                 case OpCode.AND: { var b = PopBool(); var a = PopBool(); _stack.Push(BoxBool(a && b)); } break;
                 case OpCode.OR: { var b = PopBool(); var a = PopBool(); _stack.Push(BoxBool(a || b)); } break;
                 case OpCode.NOT: _stack.Push(BoxBool(!PopBool())); break;
@@ -1930,6 +1930,34 @@ public partial class VirtualMachine
     // Швидкі шляхи: майже завжди значення вже double / bool - Convert (через
     // IConvertible, з перевірками типу) лише для решти.
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    // Порівняння рядків < > <= >=: за кодпоінтами Unicode - те саме, що
+    // побайтово в UTF-8 (як strcmp), однаково в обох VM. string.CompareOrdinal
+    // порівнює одиниці UTF-16 - сурогатні пари (емодзі) стали б меншими за
+    // U+E000..U+FFFF; тут перша відмінна одиниця переводиться в порядок
+    // кодпоінтів.
+    public static int CompareCodePoints(string a, string b)
+    {
+        int n = Math.Min(a.Length, b.Length);
+        for (int i = 0; i < n; i++)
+        {
+            int x = a[i], y = b[i];
+            if (x == y) continue;
+            if (x >= 0xD800) x = x <= 0xDFFF ? x + 0x2000 : x - 0x800;
+            if (y >= 0xD800) y = y <= 0xDFFF ? y + 0x2000 : y - 0x800;
+            return x < y ? -1 : 1;
+        }
+        return a.Length.CompareTo(b.Length);
+    }
+
+    // Числове порівняння, як раніше: спершу правий операнд (той самий текст
+    // помилки .NET, що й до порівняння рядків), повертає лівий у a.
+    private static double CmpNum(object b, object a, out double av)
+    {
+        double bv = b is double db ? db : Convert.ToDouble(b);
+        av = a is double da ? da : Convert.ToDouble(a);
+        return bv;
+    }
+
     private double PopNum()
     {
         var o = _stack.Pop();

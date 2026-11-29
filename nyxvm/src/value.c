@@ -57,6 +57,22 @@ FILE *nx_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 int nx_remove(const char *path) { return remove(path); }
 #endif
 
+/* Порівняння рядків < > за кодпоінтами (= побайтово в UTF-8), як
+ * CompareCodePoints у C#-VM: перша відмінна одиниця UTF-16 переводиться
+ * в порядок кодпоінтів (сурогатні пари - більші за U+E000..U+FFFF). */
+int str_cmp_cp(const Str *a, const Str *b)
+{
+    int32_t n = a->len < b->len ? a->len : b->len;
+    for (int32_t i = 0; i < n; i++) {
+        int x = a->s[i], y = b->s[i];
+        if (x == y) continue;
+        if (x >= 0xD800) x = x <= 0xDFFF ? x + 0x2000 : x - 0x800;
+        if (y >= 0xD800) y = y <= 0xDFFF ? y + 0x2000 : y - 0x800;
+        return x < y ? -1 : 1;
+    }
+    return a->len < b->len ? -1 : a->len > b->len;
+}
+
 /* ---------- Пам'ять ---------- */
 void *nx_alloc(size_t n)
 {

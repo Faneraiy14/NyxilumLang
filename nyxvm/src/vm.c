@@ -595,10 +595,46 @@ static bool exec(NyxVM *vm, bool *halt)
     case OP_MUL: ARITH("*", x * y); break;
     case OP_DIV: ARITH("/", x / y); break;
     case OP_MOD: ARITH("%", fmod(x, y)); break;
-    case OP_LT: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x < y)); break;
-    case OP_LTE: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x <= y)); break;
-    case OP_GT: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x > y)); break;
-    case OP_GTE: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x >= y)); break;
+    case OP_LT:
+        if (vm->sp >= 2 && IS_STR(vm->stack[vm->sp - 1]) && IS_STR(vm->stack[vm->sp - 2])) {
+            int c = str_cmp_cp(AS_STR(vm->stack[vm->sp - 2]), AS_STR(vm->stack[vm->sp - 1]));
+            vm->sp -= 2;
+            push(vm, BOOLV(c < 0));
+            break;
+        }
+        if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false;
+        push(vm, BOOLV(x < y));
+        break;
+    case OP_LTE:
+        if (vm->sp >= 2 && IS_STR(vm->stack[vm->sp - 1]) && IS_STR(vm->stack[vm->sp - 2])) {
+            int c = str_cmp_cp(AS_STR(vm->stack[vm->sp - 2]), AS_STR(vm->stack[vm->sp - 1]));
+            vm->sp -= 2;
+            push(vm, BOOLV(c <= 0));
+            break;
+        }
+        if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false;
+        push(vm, BOOLV(x <= y));
+        break;
+    case OP_GT:
+        if (vm->sp >= 2 && IS_STR(vm->stack[vm->sp - 1]) && IS_STR(vm->stack[vm->sp - 2])) {
+            int c = str_cmp_cp(AS_STR(vm->stack[vm->sp - 2]), AS_STR(vm->stack[vm->sp - 1]));
+            vm->sp -= 2;
+            push(vm, BOOLV(c > 0));
+            break;
+        }
+        if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false;
+        push(vm, BOOLV(x > y));
+        break;
+    case OP_GTE:
+        if (vm->sp >= 2 && IS_STR(vm->stack[vm->sp - 1]) && IS_STR(vm->stack[vm->sp - 2])) {
+            int c = str_cmp_cp(AS_STR(vm->stack[vm->sp - 2]), AS_STR(vm->stack[vm->sp - 1]));
+            vm->sp -= 2;
+            push(vm, BOOLV(c >= 0));
+            break;
+        }
+        if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false;
+        push(vm, BOOLV(x >= y));
+        break;
     case OP_EQ: case OP_NEQ:
         POP(b); POP(a);
         if (IS_DICT(a) || IS_DICT(b)) {

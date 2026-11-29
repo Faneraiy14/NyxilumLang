@@ -204,6 +204,7 @@ bool nx_is_regular_file(const char *p);
 FILE *nx_fopen(const char *path, const char *mode);   /* шлях UTF-8 і на Windows */
 int nx_remove(const char *path);
 bool nx_read_all(const char *p, char **data, size_t *len);   /* data - nx_alloc, звільняти free */
+int str_cmp_cp(const Str *a, const Str *b);   /* < > рядків: за кодпоінтами */
 Str *str_c(const char *s);                 /* з UTF-8 C-рядка */
 Str *str_concat(Str *a, Str *b);
 bool str_eq(const Str *a, const Str *b);
