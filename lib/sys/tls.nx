@@ -60,6 +60,9 @@ struct Tls {
     peerClosed: bool
     failed: bool
     sentHello: bool
+    done: bool               // рукостискання завершено успішно - лише тоді read/write
+    ccsCount: int64
+    kuCount: int64           // KeyUpdate поспіль без даних (захист від затоплення)
 
     // ---------- записи ----------
 
@@ -138,7 +141,8 @@ struct Tls {
             }
             if typ == 20 {
                 // ChangeCipherSpec - лише для сумісності, до кінця рукостискання, рівно 01
-                if len != 1 || self.rec[5] != 1 || self.wenc && self.renc && self.hs == null {
+                self.ccsCount = self.ccsCount + 1
+                if len != 1 || self.rec[5] != 1 || self.done || self.ccsCount > 2 {
                     return self.fail("неочікуваний ChangeCipherSpec")
                 }
                 continue
@@ -155,8 +159,8 @@ struct Tls {
                 self.ptPos = 0
                 self.ptType = typ
             } else {
-                if typ != 23 || len < 17 {
-                    return self.fail("очікувався зашифрований запис")
+                if typ != 23 || len < 17 || len - 16 > 16385 {
+                    return self.fail("очікувався зашифрований запис (до 2^14 + 1 байтів)")
                 }
                 var nn = stackbuf(12)
                 self.nonce(self.riv, self.rseq, nn)
@@ -192,6 +196,9 @@ struct Tls {
                 }
                 if self.pt[1] == 0 {
                     self.peerClosed = true
+                    if !self.done {
+                        return self.fail("сервер закрив з'єднання під час рукостискання")
+                    }
                     return false
                 }
                 var sb = strBufNew()
@@ -212,6 +219,9 @@ struct Tls {
 
     // надіслати запис типу typ (шифрує, якщо wenc)
     func Tls.writeRecord(typ: int64, p: ptr<uint8>, n: int64) -> bool {
+        if typ == 23 && (!self.wenc || !self.done) {
+            return self.fail("дані до завершення рукостискання")
+        }
         var buf: ptr<uint8> = asptr(alloc(n + 5 + 17 + 1))
         if !self.wenc {
             buf[0] = uint8(typ)
@@ -257,7 +267,18 @@ struct Tls {
         tlsTrafficKeys(self.alg, secret, self.keyLen, key, iv)
         if forRead {
             if self.riv != null {
+                memset(self.riv, 0, 12)
                 free(self.riv)
+            }
+            if self.rg != null {
+                self.rg.wipe()
+                free(self.rg)
+                self.rg = null
+            }
+            if self.rc != null {
+                self.rc.wipe()
+                free(self.rc)
+                self.rc = null
             }
             self.riv = iv
             self.rseq = 0
@@ -272,7 +293,18 @@ struct Tls {
             }
         } else {
             if self.wiv != null {
+                memset(self.wiv, 0, 12)
                 free(self.wiv)
+            }
+            if self.wg != null {
+                self.wg.wipe()
+                free(self.wg)
+                self.wg = null
+            }
+            if self.wc != null {
+                self.wc.wipe()
+                free(self.wc)
+                self.wc = null
             }
             self.wiv = iv
             self.wseq = 0
@@ -327,7 +359,7 @@ struct Tls {
     // ---------- дані ----------
 
     func Tls.write(p: ptr<uint8>, n: int64) -> bool {
-        if self.failed {
+        if self.failed || !self.done {
             return false
         }
         var off: int64 = 0
@@ -350,8 +382,15 @@ struct Tls {
 
     // до cap байтів даних; 0 - співрозмовник закрив (close_notify), -1 - помилка (див. err)
     func Tls.read(p: ptr<uint8>, cap: int64) -> int64 {
+        if !self.done {
+            return -1
+        }
         while true {
+            if self.failed {
+                return -1
+            }
             if self.ptType == 23 && self.ptPos < self.ptLen {
+                self.kuCount = 0
                 var k = self.ptLen - self.ptPos
                 if k > cap {
                     k = cap
@@ -390,6 +429,11 @@ struct Tls {
                             return -1
                         }
                         var req = self.hs.data[mm[1]]
+                        self.kuCount = self.kuCount + 1
+                        if req > 1 || self.kuCount > 32 {
+                            self.fail("зіпсований KeyUpdate або забагато поспіль")
+                            return -1
+                        }
                         var ns = stackbuf(64)
                         tlsExpandLabel(self.alg, self.rsecret, "traffic upd", null, ns, shaLen(self.alg))
                         self.setKeys(ns, true)
@@ -417,12 +461,16 @@ struct Tls {
     }
 
     func Tls.close() {
-        if !self.failed && self.wenc {
+        if !self.failed && self.wenc && self.done {
             var a = stackbuf(2)
             a[0] = 1
             a[1] = 0
             self.writeRecord(21, a, 2)
         }
+        memset(self.rsecret, 0, 64)
+        memset(self.wsecret, 0, 64)
+        self.done = false
+        self.failed = true
     }
 }
 
@@ -531,8 +579,16 @@ func _tlsBytesEq(a: ptr<uint8>, an: int64, b: ptr<uint8>, bn: int64) -> bool {
     return true
 }
 
+// скільки ще перевірок підпису дозволено на один ланцюжок (захист від перебору зловмисним
+// сервером: багато CA з тим самим іменем - знахідка ШІ-аудиту 30.11.2026)
+var _tlsSigBudget: int64 = 0
+
 // підпис сертифіката child ключем issuer
 func _tlsCertSigned(child: ptr<X509>, issuer: ptr<X509>) -> bool {
+    if _tlsSigBudget <= 0 {
+        return false
+    }
+    _tlsSigBudget = _tlsSigBudget - 1
     var h = stackbuf(64)
     var a = SHA256()
     var s = child.sigAlg
@@ -587,7 +643,7 @@ func _tlsVerifyEc(key: ptr<X509>, s: int64, msg: ptr<uint8>, mn: int64, sig: ptr
 
 // чи може cert бути видавцем (CA) з урахуванням кількості CA нижче (below)
 func _tlsCaOk(c: ptr<X509>, below: int64) -> bool {
-    if !c.hasBasic || !c.isCA {
+    if !c.hasBasic || !c.isCA || c.hasNameConstraints {
         return false
     }
     if c.hasKeyUsage && (c.keyUsage & 32) == 0 {
@@ -612,6 +668,7 @@ func _tlsVerifyChain(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, host: ptr<uin
         return t.fail("немає кореневих сертифікатів (CA)")
     }
     var now = _tlsNow(cfg)
+    _tlsSigBudget = 24
     var leaf = certs[0]
     if !x509MatchHost(leaf, host) {
         return t.fail("сертифікат не для цього імені хоста")
@@ -635,7 +692,7 @@ func _tlsVerifyChain(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, host: ptr<uin
                 if _tlsBytesEq(r.tbs, r.tbsLen, cur.tbs, cur.tbsLen) {
                     return true   // сервер надіслав сам корінь - він і є якір
                 }
-                if (!r.hasBasic || _tlsCaOk(r, depth)) && _tlsCertSigned(cur, r) {
+                if (!r.hasBasic || _tlsCaOk(r, depth)) && !r.hasNameConstraints && _tlsCertSigned(cur, r) {
                     return true
                 }
             }
@@ -666,20 +723,8 @@ func _tlsPut16(sb: ptr<StrBuf>, v: int64) {
 }
 
 func _tlsIsIp(host: ptr<uint8>) -> bool {
-    var i: int64 = 0
-    var colon = false
-    var alpha = false
-    while host[i] != 0 {
-        var c = host[i]
-        if c == 58 {
-            colon = true
-        }
-        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) {
-            alpha = true
-        }
-        i = i + 1
-    }
-    return colon || !alpha
+    var b = stackbuf(16)
+    return x509ParseIp(host, b) > 0
 }
 
 // ClientHello (повідомлення рукостискання цілком) у sb
@@ -757,7 +802,7 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
         _tlsHrrRandom = asptr(alloc(32))
         fromHex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c", _tlsHrrRandom)
     }
-    if n < 38 + 2 + 3 || p[0] != 3 || p[1] != 3 {
+    if n < 72 || p[0] != 3 || p[1] != 3 {
         return t.fail("зіпсований ServerHello")
     }
     out[1] = 0
@@ -813,9 +858,10 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
                     return t.fail("зіпсований HelloRetryRequest")
                 }
                 var g = int64(p[q]) * 256 + int64(p[q + 1])
-                if g != 29 {
-                    return t.fail("сервер хоче іншу групу ключів (є лише X25519)")
+                if g == 29 {
+                    return t.fail("HelloRetryRequest просить групу, ключ якої вже надіслано")
                 }
+                return t.fail("сервер хоче іншу групу ключів (є лише X25519)")
                 haveKey = true
             } else {
                 if ln != 36 || p[q] != 0 || p[q + 1] != 29 || p[q + 2] != 0 || p[q + 3] != 32 {
@@ -826,7 +872,7 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
             }
         } else if et == 44 && out[1] == 1 {
             bit = 4
-            if ln < 3 {
+            if ln < 3 || int64(p[q]) * 256 + int64(p[q + 1]) != ln - 2 {
                 return t.fail("зіпсований cookie")
             }
             out[2] = q + 2
@@ -845,6 +891,9 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
     }
     if !haveKey && out[1] == 0 {
         return t.fail("ServerHello без key_share")
+    }
+    if out[1] == 1 && out[3] == 0 {
+        return t.fail("HelloRetryRequest нічого не змінює")
     }
     return true
 }
@@ -1170,6 +1219,7 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     t.hsPos = 0
     t.ptLen = 0
     t.ptType = 0
+    t.done = true
     memset(early, 0, 64)
     memset(hsec, 0, 64)
     memset(chs, 0, 64)

@@ -93,6 +93,7 @@ struct X509 {
     sanCount: int64
     sanIps: ptr<StrBuf>      // iPAddress: 4 або 16 байтів кожна, підряд
     sanIpCount: int64
+    hasNameConstraints: bool // nameConstraints (критичне чи ні) - TLS такий CA не приймає
 }
 
 func _x509Fail(c: ptr<X509>, why: ptr<uint8>) -> bool {
@@ -412,7 +413,7 @@ func _x509Ext(buf: ptr<uint8>, ext: ptr<Der>, c: ptr<X509>, seen: ptr<int64>) ->
                 }
             }
             if q < xe {
-                if y.tag != 2 || q2 != xe || y.len < 1 || y.len > 2 || (y.body[0] & 128) != 0 {
+                if !derIntMinimal(y) || q2 != xe || y.len > 2 || (y.body[0] & 128) != 0 {
                     return _x509Fail(c, "basicConstraints: pathLen")
                 }
                 c.pathLen = int64(y.body[0])
@@ -424,6 +425,12 @@ func _x509Ext(buf: ptr<uint8>, ext: ptr<Der>, c: ptr<X509>, seen: ptr<int64>) ->
     } else if derOidIs(o, "551d0f") {
         bit = 2
         if derExpect(buf, ve, vb, 3, x) != ve || x.len < 2 || x.len > 3 || x.body[0] > 7 {
+            return _x509Fail(c, "keyUsage зіпсовано")
+        }
+        // DER: невикористані біти останнього байта - нулі, а сам останній байт не нульовий
+        // (інакше різні бібліотеки читають різні біти - знахідка ШІ-аудиту)
+        var lastB = int64(x.body[x.len - 1])
+        if (lastB & ((1 << int64(x.body[0])) - 1)) != 0 || lastB == 0 {
             return _x509Fail(c, "keyUsage зіпсовано")
         }
         // біт 0 - старший біт першого байта; переводимо в маску X509_KU_* (біт i -> 1 << i)
@@ -495,6 +502,11 @@ func _x509Ext(buf: ptr<uint8>, ext: ptr<Der>, c: ptr<X509>, seen: ptr<int64>) ->
         bit = 16   // subjectKeyIdentifier - не потрібен для перевірки
     } else if derOidIs(o, "551d23") {
         bit = 32   // authorityKeyIdentifier - теж
+    } else if derOidIs(o, "551d1e") {
+        // nameConstraints: не застосовуємо - тож позначаємо, і ланцюжок через такий CA
+        // відкидається (безпечна відмова замість мовчазного ігнорування некритичного)
+        bit = 64
+        c.hasNameConstraints = true
     } else if critical {
         return _x509Fail(c, "невідоме критичне розширення")
     }
@@ -689,7 +701,145 @@ func _x509NameMatch(pat: ptr<uint8>, pn: int64, host: ptr<uint8>, hn: int64) -> 
 
 // чи підходить сертифікат для імені хоста (RFC 6125 §6.4): лише dNSName з SAN; крапку в кінці
 // імені ігноруємо, регістр - теж. CN не дивимось (так роблять сучасні браузери й RFC 9525).
+// IPv4 (a.b.c.d) або IPv6 (з :: і без) -> байти в out; довжина 4/16 або 0 - не IP
+func x509ParseIp(s: ptr<uint8>, out: ptr<uint8>) -> int64 {
+    var n = strLen(s)
+    var colon = false
+    for i in 0..n {
+        if s[i] == 58 {
+            colon = true
+        }
+    }
+    if !colon {
+        var part: int64 = 0
+        var v: int64 = -1
+        var digits: int64 = 0
+        for i in 0..n + 1 {
+            var ch: int64 = 46
+            if i < n {
+                ch = int64(s[i])
+            }
+            if ch == 46 {
+                if digits == 0 || v > 255 || part > 3 {
+                    return 0
+                }
+                out[part] = uint8(v)
+                part = part + 1
+                v = -1
+                digits = 0
+            } else if ch >= 48 && ch <= 57 {
+                if digits > 0 && v == 0 {
+                    return 0   // провідний нуль (вісімкове тлумачення) - не приймаємо
+                }
+                if v < 0 {
+                    v = 0
+                }
+                v = v * 10 + ch - 48
+                digits = digits + 1
+                if digits > 3 {
+                    return 0
+                }
+            } else {
+                return 0
+            }
+        }
+        if part != 4 {
+            return 0
+        }
+        return 4
+    }
+    // IPv6: групи по 1-4 hex, один «::»
+    var w = stackbuf(16)
+    var cnt: int64 = 0
+    var gap: int64 = -1
+    var i: int64 = 0
+    if n >= 2 && s[0] == 58 && s[1] == 58 {
+        gap = 0
+        i = 2
+    } else if n >= 1 && s[0] == 58 {
+        return 0
+    }
+    while i < n {
+        var v: int64 = 0
+        var d: int64 = 0
+        while i < n && s[i] != 58 {
+            var ch = int64(s[i])
+            var x: int64 = -1
+            if ch >= 48 && ch <= 57 {
+                x = ch - 48
+            } else if ch >= 97 && ch <= 102 {
+                x = ch - 87
+            } else if ch >= 65 && ch <= 70 {
+                x = ch - 55
+            }
+            if x < 0 || d >= 4 {
+                return 0
+            }
+            v = v * 16 + x
+            d = d + 1
+            i = i + 1
+        }
+        if d == 0 || cnt >= 8 {
+            return 0
+        }
+        w[cnt * 2] = uint8(v >> 8)
+        w[cnt * 2 + 1] = uint8(v & 255)
+        cnt = cnt + 1
+        if i < n {
+            i = i + 1   // ':'
+            if i < n && s[i] == 58 {
+                if gap >= 0 {
+                    return 0
+                }
+                gap = cnt
+                i = i + 1
+            } else if i == n {
+                return 0   // ':' у кінці
+            }
+        }
+    }
+    if (gap < 0 && cnt != 8) || (gap >= 0 && cnt > 7) {
+        return 0
+    }
+    memset(out, 0, 16)
+    if gap < 0 {
+        memcpy(out, w, 16)
+    } else {
+        memcpy(out, w, gap * 2)
+        var tail = cnt - gap
+        memcpy(out + 16 - tail * 2, w + gap * 2, tail * 2)
+    }
+    return 16
+}
+
+// IP-адреса хоста дорівнює одному з iPAddress у SAN (RFC 6125/9525: IP - лише з iPAddress)
+func x509MatchIp(c: ptr<X509>, ip: ptr<uint8>, iplen: int64) -> bool {
+    var p = c.sanIps.data
+    var q: int64 = 0
+    while q < c.sanIps.len {
+        var l = int64(p[q])
+        if l == iplen {
+            var same = true
+            for k in 0..l {
+                if p[q + 1 + k] != ip[k] {
+                    same = false
+                }
+            }
+            if same {
+                return true
+            }
+        }
+        q = q + 1 + l
+    }
+    return false
+}
+
 func x509MatchHost(c: ptr<X509>, host: ptr<uint8>) -> bool {
+    var ipb = stackbuf(16)
+    var ipl = x509ParseIp(host, ipb)
+    if ipl > 0 {
+        return x509MatchIp(c, ipb, ipl)   // IP ніколи не звіряємо з dNSName (і шаблонами)
+    }
     var hn = strLen(host)
     if hn > 0 && host[hn - 1] == 46 {
         hn = hn - 1
