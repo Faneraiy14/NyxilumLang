@@ -847,7 +847,7 @@ static bool exec(NyxVM *vm, bool *halt)
         int32_t ni = read_arg(vm), argc = read_arg(vm);
         /* аргументи - зі стеку; більше, ніж на ньому є (+ запас на null), -
          * лише зіпсований .nxb, а без межі nx_alloc просив би гігабайти */
-        if (argc > vm->sp + 256) return vm_fail(vm, "файл .nxb зіпсований: %d аргументів виклику", argc);
+        if (argc < 0 || argc > vm->sp + 256) return vm_fail(vm, "файл .nxb зіпсований: %d аргументів виклику", argc);
         Val *args = nx_alloc((size_t)(argc > 0 ? argc : 1) * sizeof(Val));
         for (int32_t i = argc - 1; i >= 0; i--) args[i] = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
         /* спершу функції господаря (extern), потім вбудовані */
@@ -969,7 +969,7 @@ static bool exec(NyxVM *vm, bool *halt)
     }
     case OP_CALL_VALUE: {
         int32_t argc = read_arg(vm);
-        if (argc > vm->sp + 256) return vm_fail(vm, "файл .nxb зіпсований: %d аргументів виклику", argc);
+        if (argc < 0 || argc > vm->sp + 256) return vm_fail(vm, "файл .nxb зіпсований: %d аргументів виклику", argc);
         Val *args = nx_alloc((size_t)(argc > 0 ? argc : 1) * sizeof(Val));
         for (int32_t i = argc - 1; i >= 0; i--) args[i] = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
         Val fv;
