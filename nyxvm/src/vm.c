@@ -421,7 +421,7 @@ static bool call_native_by_name(NyxVM *vm, Str *name, Val *args, int argc, Val *
     if (h) return host_call(vm, h, args, argc, out);
     NativeFn fn = find_native(name);
     if (!fn) return vm_fail_str(vm, "The given key '", name, "' was not present in the dictionary.");
-    return fn(vm, args, argc, out);
+    return fn(vm, args, argc, out) && !vm->heap.bomb;
 }
 
 /* ---------- Перевантаження операторів (Фаза E5) ---------- */
@@ -520,6 +520,8 @@ static int32_t hfloor(NyxVM *vm);
 static void coro_suspend(NyxVM *vm);
 static void coro_finish(NyxVM *vm);
 static bool coro_fail(NyxVM *vm);
+static void api_enter(NyxVM *vm);
+static int api_leave(NyxVM *vm, int rc);
 
 /* Одна інструкція. false - помилка (vm->err_*), *halt - кінець програми. */
 static bool exec(NyxVM *vm, bool *halt)
@@ -546,7 +548,11 @@ static bool exec(NyxVM *vm, bool *halt)
                 if (!struct_op(vm, "+", a, b, &bb)) return false;
                 if (bb) break;
             }
-            if (IS_STR(a) || IS_STR(b)) push(vm, strv(str_concat(format_value(a), format_value(b))));
+            if (IS_STR(a) || IS_STR(b)) {
+                Str *t = str_concat(format_value(a), format_value(b));
+                if (vm->heap.bomb) return false;   /* "текст" + масив, що містить сам себе */
+                push(vm, strv(t));
+            }
             else {
                 if (!to_double(vm, a, &x) || !to_double(vm, b, &y)) return false;
                 push(vm, num(x + y));
@@ -611,11 +617,21 @@ static bool exec(NyxVM *vm, bool *halt)
         break;
     case OP_PRINT:
         POP(a);
-        if (!IS_NULL(a)) write_out_str(format_value(a));
+        if (!IS_NULL(a)) {
+            Str *t = format_value(a);
+            if (vm->heap.bomb) return false;   /* запобіжник: обрізаний текст не друкуємо, step зупинить */
+            write_out_str(t);
+        }
         write_out(NX_NEWLINE, sizeof NX_NEWLINE - 1);
         break;
-    case OP_READ_LINE: { Str *s = read_line(); push(vm, strv(s ? s : str_new(0))); break; }
+    case OP_READ_LINE: {
+        if (!vm_allowed(vm, NYX_ALLOW_STDIN, "readLine")) return false;
+        Str *s = read_line();
+        push(vm, strv(s ? s : str_new(0)));
+        break;
+    }
     case OP_READ_INT: case OP_READ_DOUBLE:
+        if (!vm_allowed(vm, NYX_ALLOW_STDIN, op == OP_READ_INT ? "readInt" : "readDouble")) return false;
         for (;;) {
             Str *s = read_line();
             if (!s) return vm_fail(vm, op == OP_READ_INT ? "Ввід закінчився: readInt() не отримав числа"
@@ -760,7 +776,7 @@ static bool exec(NyxVM *vm, bool *halt)
         vm->direct_call = false;
         vm->native_depth--;
         free(args);
-        if (!ok) return false;
+        if (!ok || vm->heap.bomb) return false;   /* запобіжник (E6): step дасть помилку */
         if (vm->skip_push) vm->skip_push = false;   /* resume: корутина вже на стеках */
         else push(vm, r);
         break;
@@ -1176,6 +1192,7 @@ int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out)
     *out = V_NULL;
     NxHeap *saved_heap = nx_heap;
     nx_heap = &vm->heap;
+    api_enter(vm);
     int32_t saved_ip = vm->ip, saved_sp = vm->sp, saved_nh = vm->nhandlers;
     bool ok = true;
     int c = resume_check(vm, co, &in);
@@ -1198,21 +1215,103 @@ int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out)
     vm->ip = saved_ip;
     flush_out();
     nx_heap = saved_heap;
-    return ok ? NYX_OK : NYX_ERR_RUNTIME;
+    return api_leave(vm, ok ? NYX_OK : NYX_ERR_RUNTIME);
 }
 
 /* Крок як Step() у C#-VM: помилка при активному try - одразу до обробника. */
 
+/* ---------- Пісочниця (Фаза E6) ---------- */
+bool vm_allowed(NyxVM *vm, unsigned flag, const char *fn)
+{
+    if (vm->allow & flag) return true;
+    const char *what = flag == NYX_ALLOW_FILES ? "файлів" : flag == NYX_ALLOW_STDIN ? "вводу (stdin)" : "завершення процесу";
+    const char *perm = flag == NYX_ALLOW_FILES ? "NYX_ALLOW_FILES" : flag == NYX_ALLOW_STDIN ? "NYX_ALLOW_STDIN" : "NYX_ALLOW_EXIT";
+    return vm_fail(vm, "%s: мод не має доступу до %s - програма не дала дозволу (%s)", fn, what, perm);
+}
+
+static bool limit_fail(NyxVM *vm, const char *msg)
+{
+    vm_fail(vm, "%s", msg);
+    vm->fatal = true;
+    return false;
+}
+
+/* Купа понад ліміт: на безпечній точці спершу повне збирання (може, це
+ * сміття); у колбеку вбудованої функції збирати не можна - там межа 2x. */
+static bool memory_ok(NyxVM *vm)
+{
+    if (vm->native_depth == 0) {
+        gc_full(vm);
+        return vm->heap.bytes <= vm->heap.mem_limit;
+    }
+    return vm->heap.bytes <= vm->heap.mem_limit * 2;
+}
+
+static void mem_limit_fail(NyxVM *vm)
+{
+    char m[160];
+    snprintf(m, sizeof m, "мод зупинено: пам'ять понад ліміт програми (%llu байт)", (unsigned long long)vm->heap.mem_limit);
+    limit_fail(vm, m);
+}
+
+/* Запобіжник спрацював у вбудованій функції - зупиняємо скрипт. */
+static void bomb_fail(NyxVM *vm)
+{
+    int k = vm->heap.bomb;
+    vm->heap.bomb = NX_BOMB_NONE;
+    if (k == NX_BOMB_MEM) mem_limit_fail(vm);
+    else if (k == NX_BOMB_LONG) vm_fail(vm, "Рядок задовгий (понад %d символів)", 1 << 29);
+    else vm_fail(vm, "Занадто глибока вкладеність даних (понад %d рівнів) - масив чи мапа містить сам себе?", NX_MAX_DEPTH);
+}
+
+/* Вхід з C (nyx_run/nyx_call/nyx_resume): ліміт інструкцій - на зовнішній. */
+static void api_enter(NyxVM *vm)
+{
+    if (vm->api_depth++ == 0) {
+        vm->insn_count = 0;
+        vm->fatal = false;
+        vm->heap.bomb = NX_BOMB_NONE;
+    }
+}
+
+static int api_leave(NyxVM *vm, int rc)
+{
+    vm->api_depth--;
+    if (rc == NYX_ERR_RUNTIME && vm->fatal) rc = NYX_ERR_LIMIT;
+    return rc;
+}
+
+/* Ліміти програми перед інструкцією; false - мод зупинено. Окремо від
+ * step: без лімітів швидкий шлях - одне читання vm->guard. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static bool guard_ok(NyxVM *vm)
+{
+    if (vm->insn_limit && ++vm->insn_count > vm->insn_limit) {
+        char m[256];
+        snprintf(m, sizeof m, "мод зупинено: понад %llu інструкцій за один виклик (ліміт програми) - нескінченний цикл?", vm->insn_limit);
+        return limit_fail(vm, m);
+    }
+    if (vm->heap.mem_limit && vm->heap.bytes > vm->heap.mem_limit && !memory_ok(vm)) {
+        mem_limit_fail(vm);
+        return false;
+    }
+    return true;
+}
+
 static int step(NyxVM *vm)
 {
     bool halt = false;
-    if (exec(vm, &halt)) {
+    if ((!vm->guard || guard_ok(vm)) && exec(vm, &halt)) {
         if (vm->yield_pending) coro_suspend(vm);
         return halt ? ST_HALT : ST_OK;
     }
+    if (vm->heap.bomb) bomb_fail(vm);
     if (vm->exiting) return ST_ERROR;
     for (;;) {
-        if (vm->nhandlers > hfloor(vm)) {
+        /* помилку ліміту try/catch мода не ловить */
+        if (!vm->fatal && vm->nhandlers > hfloor(vm)) {
             unwind_to_handler(vm, error_value(vm));
             return ST_OK;
         }
@@ -1228,6 +1327,11 @@ static int step(NyxVM *vm)
 bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
 {
     if (f->native) return call_native_by_name(vm, f->native, args, argc, out);
+    /* рекурсія крізь колбек (f викликає mapArr(.., f)) росте на стеку C, а
+     * не на стеку VM: без межі - переповнення стека й падіння програми
+     * (стек потоку на Windows - 1 МБ). Фаза E6. */
+    if (vm->native_depth > NX_MAX_NATIVE_DEPTH)
+        return vm_fail(vm, "Занадто глибока вкладеність колбеків вбудованих функцій (понад %d) - рекурсія крізь sort/mapArr/filter?", NX_MAX_NATIVE_DEPTH);
     int32_t saved = vm->ip, target = vm->ncalls;
     if (!push_call(vm, f->addr)) return false;
     /* InvokeFunctionValue бере new Frame() - те саме */
@@ -1258,6 +1362,7 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
     }
     NxHeap *saved_heap = nx_heap;
     nx_heap = &vm->heap;
+    api_enter(vm);
     int32_t saved_ip = vm->ip, saved_sp = vm->sp, saved_nh = vm->nhandlers, target = vm->ncalls;
     bool ok = true;
     Val r = V_NULL;
@@ -1265,7 +1370,10 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
         ok = call_native_by_name(vm, f->native, (Val *)args, argc, &r);
     } else {
         vm->ip = -1;   /* кадр, викликаний з C, - без рядка у traceback */
-        ok = push_call(vm, f ? f->addr : addr);
+        /* скрипт -> C -> nyx_call -> скрипт -> ...: кадри на стеку C, як у колбеках */
+        ok = vm->native_depth > NX_MAX_NATIVE_DEPTH
+            ? vm_fail(vm, "Занадто глибока вкладеність викликів скрипт -> програма -> скрипт (понад %d)", NX_MAX_NATIVE_DEPTH)
+            : push_call(vm, f ? f->addr : addr);
         if (ok) {
             if (f) apply_captured(vm, f);
             for (int i = 0; i < argc; i++) push(vm, args[i]);
@@ -1303,9 +1411,9 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
     vm->ip = saved_ip;
     flush_out();
     nx_heap = saved_heap;
-    if (!ok) return NYX_ERR_RUNTIME;
+    if (!ok) return api_leave(vm, NYX_ERR_RUNTIME);
     if (out) *out = r;
-    return NYX_OK;
+    return api_leave(vm, NYX_OK);
 }
 
 /* Глобальна змінна за іменем (nyx_get_global/nyx_set_global). Ключ
@@ -1436,6 +1544,7 @@ int nyx_run(NyxVM *vm)
     static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };
     frame_set(&vm->cur, 0, MKPTR(TAG_OPAQUE, &o_vm));
     frame_set(&vm->cur, 1, MKPTR(TAG_OPAQUE, &o_nat));
+    api_enter(vm);
     while (vm->ip < vm->code_len) {
         if (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested) gc_safepoint(vm);
         int r = step(vm);
@@ -1452,12 +1561,21 @@ int nyx_run(NyxVM *vm)
             free(vm->final_error);
             vm->final_error = str_to_utf8(m, NULL);
             flush_out();
-            return NYX_ERR_RUNTIME;
+            return api_leave(vm, NYX_ERR_RUNTIME);
         }
     }
     flush_out();
     vm->ran = true;
-    return NYX_OK;
+    return api_leave(vm, NYX_OK);
+}
+
+void nyx_allow(NyxVM *vm, unsigned flags) { vm->allow = flags & NYX_ALLOW_ALL; }
+
+void nyx_set_limits(NyxVM *vm, unsigned long long max_instructions, size_t max_memory_bytes)
+{
+    vm->insn_limit = max_instructions;
+    vm->heap.mem_limit = max_memory_bytes;
+    vm->guard = max_instructions || max_memory_bytes;
 }
 
 /* Код виходу, заданий exit(n) у скрипті; -1 - не викликався. */

@@ -36,7 +36,8 @@ typedef struct NyxVM NyxVM;
 enum {
     NYX_OK = 0,
     NYX_ERR_LOAD = 1,     /* файл не прочитався або це не .nxb */
-    NYX_ERR_RUNTIME = 2   /* помилка під час виконання (необроблений throw тощо) */
+    NYX_ERR_RUNTIME = 2,  /* помилка під час виконання (необроблений throw тощо) */
+    NYX_ERR_LIMIT = 3     /* мод зупинено: перевищив ліміт програми (nyx_set_limits) */
 };
 
 NyxVM *nyx_new(void);
@@ -128,6 +129,26 @@ int nyx_call(NyxVM *vm, const char *name, int argc, const NyxVal *argv, NyxVal *
 int nyx_call_value(NyxVM *vm, NyxVal fn, int argc, const NyxVal *argv, NyxVal *ret);
 int nyx_get_global(NyxVM *vm, const char *name, NyxVal *out);   /* 1 - є */
 void nyx_set_global(NyxVM *vm, const char *name, NyxVal v);
+
+/* ---------- Пісочниця для модів (Фаза E6) ----------
+ * За замовчуванням мод нічого не має з ОС: файли, stdin, exit() дають
+ * помилку «програма не дала дозволу» (print лишається). Програма дає
+ * дозволи сама: */
+enum {
+    NYX_ALLOW_FILES = 1,  /* readFile, writeFile, appendFile, readLines, fileExists, deleteFile */
+    NYX_ALLOW_STDIN = 2,  /* readLine, readInt, readDouble */
+    NYX_ALLOW_EXIT = 4,   /* exit(n) завершує виконання скрипта */
+    NYX_ALLOW_ALL = 7
+};
+void nyx_allow(NyxVM *vm, unsigned flags);
+/* Ліміти (0 - без ліміту, так за замовчуванням). Інструкції - на кожен
+ * вхід з C (nyx_run, nyx_call, nyx_call_value, nyx_resume) разом з
+ * колбеками й корутинами всередині: нескінченний цикл мода зупиняється.
+ * Пам'ять - купа VM у байтах. Перевищення: виклик повертає NYX_ERR_LIMIT
+ * з поясненням у nyx_error; try/catch мода цю помилку не ловить; VM
+ * лишається придатною (наступні виклики працюють, якщо мод не тримає
+ * пам'ять у глобальних). */
+void nyx_set_limits(NyxVM *vm, unsigned long long max_instructions, size_t max_memory_bytes);
 
 /* ---------- Корутини (Фаза E5) ----------
  * Сцена в скрипті - звичайний послідовний код з wait(сек)/yield(v);

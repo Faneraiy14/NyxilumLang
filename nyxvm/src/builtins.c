@@ -503,7 +503,7 @@ NATIVE(n_sort)
         intro_sort(&c, a->items, a->len, 2 * (lg + 1));
     }
     if (c.failed) {
-        if (vm->exiting) return false;
+        if (vm->exiting || vm->fatal) return false;   /* ліміт пісочниці - зі своїм текстом */
         return vm_fail(vm, "Failed to compare two elements in the array.");
     }
     *out = arrv(a);
@@ -590,8 +590,13 @@ static void json_str(SB *b, const Str *s)
     sb_putc(b, '"');
 }
 
-static void json_write(SB *b, Val v)
+static void json_write(SB *b, Val v, int depth)
 {
+    if (b->over) return;
+    if (depth > NX_MAX_DEPTH && (IS_ARR(v) || IS_MAP(v) || IS_DICT(v))) {   /* цикл у даних (Фаза E6) */
+        if (nx_heap && !nx_heap->bomb) nx_heap->bomb = NX_BOMB_DEEP;
+        return;
+    }
     if (IS_NULL(v)) sb_putc8(b, "null");
     else if (IS_BOOL(v)) sb_putc8(b, v == V_TRUE ? "true" : "false");
     else if (IS_DOUBLE(v)) sb_double(b, as_double_raw(v));
@@ -600,13 +605,13 @@ static void json_write(SB *b, Val v)
     else if (IS_ARR(v)) {
         Arr *a = AS_ARR(v);
         sb_putc(b, '[');
-        for (int32_t i = 0; i < a->len; i++) { if (i) sb_putc(b, ','); json_write(b, a->items[i]); }
+        for (int32_t i = 0; i < a->len && !b->over; i++) { if (i) sb_putc(b, ','); json_write(b, a->items[i], depth + 1); }
         sb_putc(b, ']');
     } else if (IS_MAP(v) || IS_DICT(v)) {
         Dict *d = AS_DICT(v);
         bool first = true;
         sb_putc(b, '{');
-        for (int32_t i = 0; i < d->count; i++) {
+        for (int32_t i = 0; i < d->count && !b->over; i++) {
             if (!dict_live(d, i)) continue;
             Val k = d->ents[i].key;
             if (IS_DICT(v) && IS_STR(k) && str_eq_c(AS_STR(k), "__type")) continue;
@@ -614,7 +619,7 @@ static void json_write(SB *b, Val v)
             first = false;
             json_str(b, str_arg(k));
             sb_putc(b, ':');
-            json_write(b, d->ents[i].val);
+            json_write(b, d->ents[i].val, depth + 1);
         }
         sb_putc(b, '}');
     } else json_str(b, str_arg(v));
@@ -625,7 +630,7 @@ NATIVE(n_toJson)
     SB b;
     NEED(1);
     sb_init(&b);
-    json_write(&b, args[0]);
+    json_write(&b, args[0], 0);
     *out = strv(sb_done(&b));
     return true;
 }
@@ -951,7 +956,8 @@ NATIVE(n_repeat)
     if (n < 0) return vm_fail(vm, "Specified argument was out of the range of valid values. (Parameter 'count')");
     SB b;
     sb_init(&b);
-    for (int32_t i = 0; i < n; i++) sb_putstr(&b, s);
+    if (s->len > 0)   /* порожній рядок n разів - порожній, без мільярдів ітерацій */
+        for (int32_t i = 0; i < n && !b.over; i++) sb_putstr(&b, s);
     *out = strv(sb_done(&b));
     return true;
 }
@@ -1165,6 +1171,7 @@ static bool file_not_found(NyxVM *vm, const char *p)
 
 NATIVE(n_readFile)
 {
+    if (!vm_allowed(vm, NYX_ALLOW_FILES, "readFile")) return false;
     NEED(1);
     char *p = path_arg(args[0]), *d;
     size_t n;
@@ -1177,6 +1184,7 @@ NATIVE(n_readFile)
 
 NATIVE(n_readLines)
 {
+    if (!vm_allowed(vm, NYX_ALLOW_FILES, "readLines")) return false;
     NEED(1);
     char *p = path_arg(args[0]), *d;
     size_t n;
@@ -1201,6 +1209,7 @@ NATIVE(n_readLines)
 
 static bool write_text(NyxVM *vm, Val *args, int argc, Val *out, const char *mode)
 {
+    if (!vm_allowed(vm, NYX_ALLOW_FILES, mode[0] == 'a' ? "appendFile" : "writeFile")) return false;
     NEED(2);
     char *p = path_arg(args[0]);
     size_t n;
@@ -1219,6 +1228,7 @@ NATIVE(n_appendFile) { return write_text(vm, args, argc, out, "ab"); }
 
 NATIVE(n_fileExists)
 {
+    if (!vm_allowed(vm, NYX_ALLOW_FILES, "fileExists")) return false;
     NEED(1);
     char *p = path_arg(args[0]);
     *out = BOOLV(is_regular_file(p));
@@ -1228,6 +1238,7 @@ NATIVE(n_fileExists)
 
 NATIVE(n_deleteFile)
 {
+    if (!vm_allowed(vm, NYX_ALLOW_FILES, "deleteFile")) return false;
     NEED(1);
     char *p = path_arg(args[0]);
     if (!is_regular_file(p)) { free(p); *out = V_FALSE; return true; }
@@ -1250,6 +1261,7 @@ NATIVE(n_printNoNewLine)
 NATIVE(n_exit)
 {
     int32_t code = 0;
+    if (!vm_allowed(vm, NYX_ALLOW_EXIT, "exit")) return false;
     NEED(1);
     (void)out;
     if (!trunc_to_int(vm, args[0], &code)) return false;

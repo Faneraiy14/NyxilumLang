@@ -157,7 +157,15 @@ typedef struct NxHeap {
     uint64_t alloc_mark;   /* alloc_total на момент останнього кроку */
     uint64_t cycle_alloc0; /* alloc_total на початку циклу */
     uint64_t assists;      /* кроків, що вийшли за бюджет, сплачуючи борг */
+    /* пісочниця (Фаза E6) */
+    size_t mem_limit;      /* 0 - без ліміту */
+    int bomb;              /* NX_BOMB_*: вбудована функція впоролась із запобіжником */
 } NxHeap;
+/* Запобіжники всередині вбудованих функцій: рядок не росте понад ліміт,
+ * друк/JSON не заходять глибше NX_MAX_DEPTH. VM перевіряє після інструкції. */
+enum { NX_BOMB_NONE = 0, NX_BOMB_MEM, NX_BOMB_LONG, NX_BOMB_DEEP };
+#define NX_MAX_DEPTH 2000
+#define NX_MAX_NATIVE_DEPTH 200   /* вкладені колбеки (vm_invoke): кожен - кадри на стеку C */
 
 /* Купа, у яку йдуть нові об'єкти; NULL - постійні (константи програми,
  * статичні рядки): без заголовка в списку, збирач їх не чіпає. */
@@ -203,7 +211,7 @@ static inline Val strv(Str *s) { return MKPTR(TAG_STR, s); }
 #define AS_FUNC(v) ((Func *)PTR(v))
 
 /* Будівник рядка UTF-16. */
-typedef struct SB { uint16_t *s; int32_t len, cap; } SB;
+typedef struct SB { uint16_t *s; int32_t len, cap; bool over; } SB;  /* over - запобіжник не дав рости (Фаза E6) */
 void sb_init(SB *b);
 void sb_putc(SB *b, uint16_t c);
 void sb_puts16(SB *b, const uint16_t *s, int32_t n);
@@ -342,6 +350,13 @@ struct NyxVM {
     Val yield_val, co_out;
     bool direct_call;          /* вбудовану функцію викликав сам CALL_NATIVE (не колбек) */
     bool skip_push;            /* resume (INLINE): CALL_NATIVE не кладе результат */
+
+    /* пісочниця (Фаза E6) */
+    unsigned allow;            /* NYX_ALLOW_*: що програма дала моду */
+    unsigned long long insn_limit, insn_count;
+    bool fatal;                /* помилка ліміту: try/catch її не ловить */
+    bool guard;                /* є хоч один ліміт - step перевіряє перед інструкцією */
+    int api_depth;             /* вкладеність входів з C (ліміт інструкцій - на зовнішній) */
 };
 
 static inline bool is_host_obj(uint64_t v)
@@ -361,6 +376,7 @@ void coro_free_parts(Coro *co);       /* для збирача: звільнит
 Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs);
 int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out);
 void gc_regray(void *obj);            /* gc.c: чорний об'єкт знову сірий (змінився цілком) */
+bool vm_allowed(NyxVM *vm, unsigned flag, const char *fn);   /* пісочниця: false + помилка */
 bool host_call(NyxVM *vm, HostFn *h, Val *args, int argc, Val *out);
 bool host_method(NyxVM *vm, Val obj, Str *mname, Val *args, int argc, Val *out);
 bool check_externs(NyxVM *vm);   /* false - vm->final_error */

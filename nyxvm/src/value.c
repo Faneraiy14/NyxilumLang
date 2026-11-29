@@ -158,23 +158,43 @@ char *str_to_utf8(const Str *s, size_t *out_len)
 }
 
 /* ---------- Будівник рядка ---------- */
-void sb_init(SB *b) { b->s = NULL; b->len = 0; b->cap = 0; }
+void sb_init(SB *b) { b->s = NULL; b->len = 0; b->cap = 0; b->over = false; }
 
-static void sb_grow(SB *b, int32_t need)
+/* Запобіжник (Фаза E6): join/replace/repeat/toJson можуть з малого входу
+ * за один виклик зробити гігантський рядок. Буфер не росте понад ліміт
+ * пам'яті VM (понад 2x - збирати посеред вбудованої функції не можна) і
+ * понад 2^29 символів (переповнення int32); тоді дописування ігнорується,
+ * а VM одразу після інструкції зупиняє скрипт помилкою. */
+#define SB_MAX_CHARS (1 << 29)
+static bool sb_grow(SB *b, int32_t need)
 {
-    if (b->len + need <= b->cap) return;
-    int32_t nc = b->cap ? b->cap * 2 : 16;
-    while (nc < b->len + need) nc *= 2;
+    if (b->over) return false;
+    if (need <= b->cap - b->len) return true;
+    if (need > SB_MAX_CHARS - b->len) {
+        b->over = true;
+        if (nx_heap) nx_heap->bomb = NX_BOMB_LONG;
+        return false;
+    }
+    int32_t nc = b->cap ? b->cap : 16;
+    while (nc < b->len + need) nc = nc > SB_MAX_CHARS / 2 ? SB_MAX_CHARS : nc * 2;
+    if (nx_heap && nx_heap->mem_limit) {
+        size_t lim = nx_heap->mem_limit * 2, used = nx_heap->bytes;
+        if ((size_t)nc * 2 > (used < lim ? lim - used : 0)) {
+            b->over = true;
+            nx_heap->bomb = NX_BOMB_MEM;
+            return false;
+        }
+    }
     b->s = nx_realloc(b->s, (size_t)nc * 2);
     b->cap = nc;
+    return true;
 }
 
-void sb_putc(SB *b, uint16_t c) { sb_grow(b, 1); b->s[b->len++] = c; }
+void sb_putc(SB *b, uint16_t c) { if (sb_grow(b, 1)) b->s[b->len++] = c; }
 
 void sb_puts16(SB *b, const uint16_t *s, int32_t n)
 {
-    if (n <= 0) return;
-    sb_grow(b, n);
+    if (n <= 0 || !sb_grow(b, n)) return;
     memcpy(b->s + b->len, s, (size_t)n * 2);
     b->len += n;
 }
@@ -469,24 +489,35 @@ Str *net_to_string(Val v)
     return sb_done(&b);
 }
 
+/* Глибина вкладеності друку (Фаза E6): масив, що містить сам себе, інакше
+ * переповнив би стек C. Одна VM - один потік, тож статичний лічильник. */
+static int fmt_depth;
+
 void sb_format_value(SB *b, Val v)
 {
     if (IS_NULL(v)) { sb_putc8(b, "null"); return; }
+    if ((IS_ARR(v) || IS_MAP(v)) && (fmt_depth >= NX_MAX_DEPTH || b->over)) {
+        if (fmt_depth >= NX_MAX_DEPTH && nx_heap && !nx_heap->bomb) nx_heap->bomb = NX_BOMB_DEEP;
+        return;
+    }
     if (IS_ARR(v)) {
         Arr *a = AS_ARR(v);
+        fmt_depth++;
         sb_putc(b, '[');
-        for (int32_t i = 0; i < a->len; i++) {
+        for (int32_t i = 0; i < a->len && !b->over; i++) {
             if (i) sb_putc8(b, ", ");
             sb_format_value(b, a->items[i]);
         }
         sb_putc(b, ']');
+        fmt_depth--;
         return;
     }
     if (IS_MAP(v)) {
         Dict *d = AS_DICT(v);
         bool first = true;
+        fmt_depth++;
         sb_putc(b, '{');
-        for (int32_t i = 0; i < d->count; i++) {
+        for (int32_t i = 0; i < d->count && !b->over; i++) {
             if (!dict_live(d, i)) continue;
             if (!first) sb_putc8(b, ", ");
             first = false;
@@ -495,6 +526,7 @@ void sb_format_value(SB *b, Val v)
             sb_format_value(b, d->ents[i].val);
         }
         sb_putc(b, '}');
+        fmt_depth--;
         return;
     }
     if (IS_DICT(v)) {

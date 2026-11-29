@@ -1,9 +1,13 @@
 /* nyxvm - запуск файлу байткоду: nyxvm програма.nxb
  * Поведінка як у `nx програма.nxb`: вивід програми в stdout, необроблена
  * помилка - "Runtime Error: ..." і код 1, exit(n) - код n.
- * NX_GC_MAX_OBJECTS - ліміт виділень (як у nx). */
+ * NX_GC_MAX_OBJECTS - ліміт виділень (як у nx).
+ * Пісочниця (Фаза E6): CLI - інструмент розробника, тож дозволено все;
+ * --sandbox забирає дозволи (як у вбудованій VM за замовчуванням),
+ * --max-insn N і --max-mem БАЙТИ - ліміти на виклик. Ліміт - код 3. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../include/nyxvm.h"
 #ifdef _WIN32
 #include <io.h>
@@ -17,8 +21,17 @@ int nyx_exit_code(const NyxVM *vm);
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fputs("Використання: nyxvm програма.nxb\n", stderr);
+    unsigned allow = NYX_ALLOW_ALL;
+    unsigned long long max_insn = 0, max_mem = 0;
+    int a = 1;
+    for (; a < argc && argv[a][0] == '-' && argv[a][1] == '-'; a++) {
+        if (!strcmp(argv[a], "--sandbox")) allow = 0;
+        else if (!strcmp(argv[a], "--max-insn") && a + 1 < argc) max_insn = strtoull(argv[++a], NULL, 10);
+        else if (!strcmp(argv[a], "--max-mem") && a + 1 < argc) max_mem = strtoull(argv[++a], NULL, 10);
+        else { fprintf(stderr, "Невідомий параметр: %s\n", argv[a]); return 2; }
+    }
+    if (a >= argc) {
+        fputs("Використання: nyxvm [--sandbox] [--max-insn N] [--max-mem БАЙТИ] програма.nxb\n", stderr);
         return 2;
     }
 #ifdef _WIN32
@@ -27,13 +40,15 @@ int main(int argc, char **argv)
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     NyxVM *vm = nyx_new();
+    nyx_allow(vm, allow);
+    nyx_set_limits(vm, max_insn, (size_t)max_mem);
     const char *lim = getenv("NX_GC_MAX_OBJECTS");
     if (lim && *lim) nyx_set_alloc_limit(vm, atoll(lim));
     const char *bud = getenv("NX_GC_BUDGET_US");
     if (bud && *bud) nyx_gc_set_budget(vm, (unsigned)atoi(bud));
     const char *st = getenv("NX_GC_STRESS");
     if (st && (*st == '1' || *st == '2')) nyx_gc_set_stress(vm, *st - '0');
-    if (nyx_load_file(vm, argv[1]) != NYX_OK) {
+    if (nyx_load_file(vm, argv[a]) != NYX_OK) {
         printf("Runtime Error: %s" NL, nyx_error(vm));
         return 1;
     }
@@ -47,10 +62,10 @@ int main(int argc, char **argv)
                 g.bytes, g.peak_bytes, g.cycles, g.steps, g.freed_objects, g.fallbacks, g.max_pause_us, g.over_budget, g.assists, g.total_pause_ms);
     }
     int code = nyx_exit_code(vm);
-    if (rc == NYX_ERR_RUNTIME) {
+    if (rc == NYX_ERR_RUNTIME || rc == NYX_ERR_LIMIT) {
         printf("Runtime Error: %s" NL, nyx_error(vm));
         fflush(stdout);
-        return 1;
+        return rc == NYX_ERR_LIMIT ? 3 : 1;
     }
     fflush(stdout);
     return code >= 0 ? code : 0;

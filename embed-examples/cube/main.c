@@ -112,6 +112,10 @@ int main(int argc, char **argv)
     if (!nxb) { fprintf(stderr, "використання: cube [--frames N] [--ppm файл] кубик.nxb\n"); return 1; }
 
     NyxVM *vm = nyx_new();
+    /* пісочниця (E6): дозволів на файли/stdin/exit не даємо (за замовчуванням
+     * їх нема); скрипт, що завис чи роздув пам'ять, зупиниться з помилкою,
+     * а вікно житиме далі. 5 млн інструкцій на кадр - з великим запасом. */
+    nyx_set_limits(vm, 5000000, (size_t)64 << 20);
     /* реєстрація - до завантаження: nyx_load_* звіряє extern-функції */
     nyx_register(vm, "заголовок", 1, f_title, NULL);
     nyx_register(vm, "час", 0, f_time, NULL);
