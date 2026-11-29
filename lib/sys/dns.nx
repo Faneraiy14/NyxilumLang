@@ -1,0 +1,523 @@
+// sys/dns - ім'я хоста -> адреса IPv4 у системному режимі x86-64 (без libc, лише syscall).
+//
+//   var ip: uint32 = 0
+//   var r = dnsLookup("example.com", addr(ip))   // 0 - знайдено, інакше код помилки (< 0)
+//   if r < 0 { print(dnsErrorText(r)) }
+//
+// Порядок, як у звичайного резолвера: числова адреса ("10.0.0.1") -> "localhost" (завжди
+// 127.0.0.1) -> /etc/hosts -> запит A-запису по UDP до серверів з /etc/resolv.conf
+// (рядки "nameserver a.b.c.d"; IPv6-сервери пропускаються). Кожен запит - з тайм-аутом
+// і повтором; ланцюжок CNAME розгортається (і в одній відповіді, і новими запитами).
+// Частини окремо: ipv4Parse/ipv4Format, dnsHostsLookup, dnsResolvConf, dnsQueryServer.
+
+// коди помилок
+func dnsErrNoName() -> int64 {
+    return -1
+}
+
+func dnsErrTimeout() -> int64 {
+    return -2
+}
+
+func dnsErrBadReply() -> int64 {
+    return -3
+}
+
+func dnsErrBadName() -> int64 {
+    return -4
+}
+
+func dnsErrSocket() -> int64 {
+    return -5
+}
+
+func dnsErrorText(code: int64) -> ptr<uint8> {
+    if code == -1 {
+        return "ім'я не знайдено"
+    }
+    if code == -2 {
+        return "DNS-сервер не відповів (тайм-аут)"
+    }
+    if code == -3 {
+        return "хибна відповідь DNS-сервера"
+    }
+    if code == -4 {
+        return "хибне ім'я хоста"
+    }
+    if code == -5 {
+        return "не вдалося відкрити UDP-сокет"
+    }
+    if code == -6 {
+        return "нема DNS-серверів у /etc/resolv.conf"
+    }
+    return "невідома помилка DNS"
+}
+
+// ---------- адреси ----------
+
+// "a.b.c.d" (рівно чотири числа 0..255, лише цифри) -> *out; false - не числова адреса
+func ipv4Parse(s: ptr<uint8>, out: ptr<uint32>) -> bool {
+    var v: uint32 = 0
+    var i: int64 = 0
+    for part in 0..4 {
+        if part > 0 {
+            if s[i] != 46 {
+                return false
+            }
+            i = i + 1
+        }
+        var n: int64 = 0
+        var digits: int64 = 0
+        while s[i] >= 48 && s[i] <= 57 {
+            n = n * 10 + int64(s[i]) - 48
+            digits = digits + 1
+            i = i + 1
+            if digits > 3 {
+                return false
+            }
+        }
+        if digits == 0 || n > 255 {
+            return false
+        }
+        v = (v << 8) | uint32(n)
+    }
+    if s[i] != 0 {
+        return false
+    }
+    out[0] = v
+    return true
+}
+
+// адреса як "a.b.c.d" у out (від 16 байтів); повертає довжину
+func ipv4Format(ip: uint32, out: ptr<uint8>) -> int64 {
+    var n: int64 = 0
+    for k in 0..4 {
+        if k > 0 {
+            out[n] = 46
+            n = n + 1
+        }
+        var b = int64((ip >> uint32(24 - k * 8)) & 255)
+        n = n + fmtInt(out + n, b)
+    }
+    out[n] = 0
+    return n
+}
+
+func _dnsLower(c: uint8) -> uint8 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+// імена однакові без огляду на регістр і крапку в кінці
+func _dnsNameEq(a: ptr<uint8>, b: ptr<uint8>) -> bool {
+    var na = strLen(a)
+    var nb = strLen(b)
+    if na > 0 && a[na - 1] == 46 {
+        na = na - 1
+    }
+    if nb > 0 && b[nb - 1] == 46 {
+        nb = nb - 1
+    }
+    if na != nb {
+        return false
+    }
+    for i in 0..na {
+        if _dnsLower(a[i]) != _dnsLower(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+func _dnsSpace(c: uint8) -> bool {
+    return c == 32 || c == 9 || c == 13
+}
+
+// ---------- /etc/hosts ----------
+
+// шукати ім'я у файлі формату hosts ("адреса ім'я псевдонім... # коментар");
+// рядки з IPv6-адресами пропускаються. true - знайдено, адреса в *out
+func dnsHostsLookup(path: ptr<uint8>, name: ptr<uint8>, out: ptr<uint32>) -> bool {
+    var n: int64 = 0
+    var data = fileReadAll(path, addr(n))
+    if data == null {
+        return false
+    }
+    var found = false
+    var i: int64 = 0
+    var tok = stackbuf(256)
+    while i < n && !found {
+        // один рядок: [i, e)
+        var e = i
+        while e < n && data[e] != 10 {
+            e = e + 1
+        }
+        var j = i
+        var ip: uint32 = 0
+        var haveIp = false
+        var first = true
+        while j < e {
+            while j < e && _dnsSpace(data[j]) {
+                j = j + 1
+            }
+            if j >= e || data[j] == 35 {
+                break
+            }
+            var t: int64 = 0
+            while j < e && !_dnsSpace(data[j]) && data[j] != 35 {
+                if t < 255 {
+                    tok[t] = data[j]
+                    t = t + 1
+                }
+                j = j + 1
+            }
+            tok[t] = 0
+            if first {
+                first = false
+                haveIp = ipv4Parse(tok, addr(ip))
+                if !haveIp {
+                    break
+                }
+            } else if _dnsNameEq(tok, name) {
+                out[0] = ip
+                found = true
+                break
+            }
+        }
+        i = e + 1
+    }
+    free(data)
+    return found
+}
+
+// ---------- /etc/resolv.conf ----------
+
+// IPv4-адреси з рядків "nameserver ..." у servers (до limit); повертає кількість
+func dnsResolvConf(path: ptr<uint8>, servers: ptr<uint32>, limit: int64) -> int64 {
+    var n: int64 = 0
+    var data = fileReadAll(path, addr(n))
+    if data == null {
+        return 0
+    }
+    var count: int64 = 0
+    var i: int64 = 0
+    var tok = stackbuf(64)
+    while i < n && count < limit {
+        var e = i
+        while e < n && data[e] != 10 {
+            e = e + 1
+        }
+        var j = i
+        while j < e && _dnsSpace(data[j]) {
+            j = j + 1
+        }
+        if e - j > 11 && strStarts(data + j, "nameserver") && _dnsSpace(data[j + 10]) {
+            j = j + 10
+            while j < e && _dnsSpace(data[j]) {
+                j = j + 1
+            }
+            var t: int64 = 0
+            while j < e && !_dnsSpace(data[j]) && data[j] != 35 && t < 63 {
+                tok[t] = data[j]
+                t = t + 1
+                j = j + 1
+            }
+            tok[t] = 0
+            var ip: uint32 = 0
+            if ipv4Parse(tok, addr(ip)) {
+                servers[count] = ip
+                count = count + 1
+            }
+        }
+        i = e + 1
+    }
+    free(data)
+    return count
+}
+
+// ---------- повідомлення DNS (RFC 1035) ----------
+
+// ім'я "a.b.c" -> мітки з довжинами й нуль у кінці (out - від 256 байтів); -1 - хибне ім'я
+func dnsEncodeName(name: ptr<uint8>, out: ptr<uint8>) -> int64 {
+    var n = strLen(name)
+    if n > 0 && name[n - 1] == 46 {
+        n = n - 1
+    }
+    if n == 0 || n > 253 {
+        return -1
+    }
+    var o: int64 = 0
+    var i: int64 = 0
+    while i <= n {
+        var s = i
+        while i < n && name[i] != 46 {
+            i = i + 1
+        }
+        var len = i - s
+        if len == 0 || len > 63 {
+            return -1
+        }
+        out[o] = uint8(len)
+        memcpy(out + o + 1, name + s, len)
+        o = o + 1 + len
+        i = i + 1
+    }
+    out[o] = 0
+    return o + 1
+}
+
+// ім'я з повідомлення msg (довжиною mlen) з позиції pos, зі стисненням (вказівники 0xC0);
+// крапкове ім'я - в out (від 256 байтів); повертає позицію після імені або -1
+func dnsDecodeName(msg: ptr<uint8>, mlen: int64, pos: int64, out: ptr<uint8>) -> int64 {
+    var o: int64 = 0
+    var after: int64 = -1
+    var jumps: int64 = 0
+    var p = pos
+    while true {
+        if p >= mlen {
+            return -1
+        }
+        var len = int64(msg[p])
+        if len == 0 {
+            p = p + 1
+            break
+        }
+        if (len & 192) == 192 {
+            if p + 1 >= mlen {
+                return -1
+            }
+            if after < 0 {
+                after = p + 2
+            }
+            jumps = jumps + 1
+            if jumps > 32 {
+                return -1
+            }
+            p = ((len & 63) << 8) | int64(msg[p + 1])
+            continue
+        }
+        if (len & 192) != 0 || p + 1 + len > mlen || o + len + 1 > 254 {
+            return -1
+        }
+        if o > 0 {
+            out[o] = 46
+            o = o + 1
+        }
+        memcpy(out + o, msg + p + 1, len)
+        o = o + len
+        p = p + 1 + len
+    }
+    out[o] = 0
+    if after < 0 {
+        after = p
+    }
+    return after
+}
+
+func _dnsU16(p: ptr<uint8>) -> int64 {
+    return (int64(p[0]) << 8) | int64(p[1])
+}
+
+// запит A-запису для name з номером id у buf; повертає довжину або -1
+func dnsBuildQuery(buf: ptr<uint8>, id: int64, name: ptr<uint8>) -> int64 {
+    memset(buf, 0, 12)
+    buf[0] = uint8((id >> 8) & 255)
+    buf[1] = uint8(id & 255)
+    buf[2] = 1          // RD: просимо рекурсію
+    buf[5] = 1          // одне питання
+    var n = dnsEncodeName(name, buf + 12)
+    if n < 0 {
+        return -1
+    }
+    var p = 12 + n
+    buf[p] = 0
+    buf[p + 1] = 1      // тип A
+    buf[p + 2] = 0
+    buf[p + 3] = 1      // клас IN
+    return p + 4
+}
+
+// розібрати відповідь: розгорнути CNAME від імені cur (його змінює - на кінець ланцюжка);
+// 0 - A знайдено (*out), 1 - лише CNAME (далі питати cur), інакше код помилки
+func dnsParseReply(msg: ptr<uint8>, mlen: int64, id: int64, cur: ptr<uint8>, out: ptr<uint32>) -> int64 {
+    if mlen < 12 || _dnsU16(msg) != id || (msg[2] & 128) == 0 {
+        return dnsErrBadReply()
+    }
+    var rcode = int64(msg[3] & 15)
+    if rcode == 3 {
+        return dnsErrNoName()
+    }
+    if rcode != 0 {
+        return dnsErrBadReply()
+    }
+    var qd = _dnsU16(msg + 4)
+    var an = _dnsU16(msg + 6)
+    var name = stackbuf(256)
+    var p: int64 = 12
+    for i in 0..qd {
+        p = dnsDecodeName(msg, mlen, p, name)
+        if p < 0 || p + 4 > mlen {
+            return dnsErrBadReply()
+        }
+        p = p + 4
+    }
+    var start = p
+    var changed = false
+    var hops: int64 = 0
+    while hops < 16 {
+        hops = hops + 1
+        var follow = false
+        p = start
+        for i in 0..an {
+            p = dnsDecodeName(msg, mlen, p, name)
+            if p < 0 || p + 10 > mlen {
+                return dnsErrBadReply()
+            }
+            var typ = _dnsU16(msg + p)
+            var cls = _dnsU16(msg + p + 2)
+            var rdlen = _dnsU16(msg + p + 8)
+            var rd = p + 10
+            if rd + rdlen > mlen {
+                return dnsErrBadReply()
+            }
+            p = rd + rdlen
+            if cls != 1 || !_dnsNameEq(name, cur) {
+                continue
+            }
+            if typ == 1 && rdlen == 4 {
+                out[0] = (uint32(msg[rd]) << 24) | (uint32(msg[rd + 1]) << 16) | (uint32(msg[rd + 2]) << 8) | uint32(msg[rd + 3])
+                return 0
+            }
+            if typ == 5 {
+                if dnsDecodeName(msg, mlen, rd, name) < 0 {
+                    return dnsErrBadReply()
+                }
+                memcpy(cur, name, strLen(name) + 1)
+                follow = true
+                changed = true
+                break
+            }
+        }
+        if !follow {
+            break
+        }
+    }
+    if changed {
+        return 1
+    }
+    return dnsErrNoName()
+}
+
+func _dnsRandom16() -> int64 {
+    var b = stackbuf(8)
+    b[0] = 0
+    b[1] = 0
+    if syscall(318, b, 2, 0) != 2 {
+        return (monoNanos() / 1000) & 65535
+    }
+    return (int64(b[0]) << 8) | int64(b[1])
+}
+
+// одна відповідь від сервера: надіслати запит до tries разів, кожен раз чекати timeoutMs.
+// 0 - A знайдено, 1 - CNAME (cur змінено), інакше код помилки
+func _dnsExchange(fd: int64, name: ptr<uint8>, cur: ptr<uint8>, timeoutMs: int64, tries: int64, out: ptr<uint32>) -> int64 {
+    var q = stackbuf(512)
+    var reply = stackbuf(4096)
+    var id = _dnsRandom16()
+    var qn = dnsBuildQuery(q, id, name)
+    if qn < 0 {
+        return dnsErrBadName()
+    }
+    for attempt in 0..tries {
+        if syscall(44, fd, q, qn, 16384, 0, 0) != qn {
+            return dnsErrSocket()
+        }
+        var deadline = monoNanos() + timeoutMs * 1000000
+        while true {
+            var left = (deadline - monoNanos()) / 1000000
+            if left <= 0 || !pollIn(fd, left) {
+                break
+            }
+            var r = syscall(45, fd, reply, 4096, 64, 0, 0)
+            if r < 0 {
+                if r == -4 || r == -11 {
+                    continue
+                }
+                // ICMP «порт недосяжний» - сервера нема; спробувати ще раз
+                break
+            }
+            // чужі або хибні датаграми (не наш номер) - ігнорувати й чекати далі
+            if r < 12 || _dnsU16(reply) != id {
+                continue
+            }
+            return dnsParseReply(reply, r, id, cur, out)
+        }
+    }
+    return dnsErrTimeout()
+}
+
+// A-запис для name від сервера server:port (UDP). Тайм-аут на кожну спробу - timeoutMs,
+// спроб - tries. CNAME розгортається до 8 нових запитів. 0 - адреса в *out
+func dnsQueryServer(server: uint32, port: int64, name: ptr<uint8>, timeoutMs: int64, tries: int64, out: ptr<uint32>) -> int64 {
+    var cur = stackbuf(256)
+    var n = strLen(name)
+    if n == 0 || n > 253 {
+        return dnsErrBadName()
+    }
+    memcpy(cur, name, n + 1)
+    var fd = syscall(41, 2, 2 | 524288, 0)
+    if fd < 0 {
+        return dnsErrSocket()
+    }
+    var sa = stackbuf(16)
+    __nx_sockaddr(sa, server, port)
+    if syscall(42, fd, sa, 16) < 0 {
+        fdClose(fd)
+        return dnsErrSocket()
+    }
+    var asked = stackbuf(256)
+    var res = dnsErrNoName()
+    for hop in 0..9 {
+        memcpy(asked, cur, strLen(cur) + 1)
+        res = _dnsExchange(fd, asked, cur, timeoutMs, tries, out)
+        if res != 1 {
+            break
+        }
+        res = dnsErrNoName()
+    }
+    fdClose(fd)
+    return res
+}
+
+// повний пошук: числова адреса, localhost, /etc/hosts, сервери з /etc/resolv.conf
+func dnsLookup(name: ptr<uint8>, out: ptr<uint32>) -> int64 {
+    if ipv4Parse(name, out) {
+        return 0
+    }
+    if _dnsNameEq(name, "localhost") {
+        out[0] = ipv4(127, 0, 0, 1)
+        return 0
+    }
+    if dnsHostsLookup("/etc/hosts", name, out) {
+        return 0
+    }
+    if dnsEncodeName(name, stackbuf(256)) < 0 {
+        return dnsErrBadName()
+    }
+    var servers: [uint32; 8]
+    var ns = dnsResolvConf("/etc/resolv.conf", servers, 8)
+    if ns == 0 {
+        return -6
+    }
+    var res = dnsErrTimeout()
+    for i in 0..ns {
+        res = dnsQueryServer(servers[i], 53, name, 2000, 2, out)
+        // «нема такого імені» - остаточна відповідь; тайм-аут чи збій - пробувати наступний сервер
+        if res == 0 || res == dnsErrNoName() {
+            return res
+        }
+    }
+    return res
+}
