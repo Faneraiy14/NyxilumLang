@@ -2,11 +2,15 @@
 //   nxc файл.nx -o вихід.s [--obj] [--prelude X64Prelude.nx]
 //   nxc файл.nx -o програма --elf [--listing файл]   - одразу статичний ELF власним асемблером (asm.nx)
 //   nxc --asm файл.s -o програма --elf [--listing файл] - лише асемблювати готовий .s
+//   nxc --bytecode файл.nx -o файл.nxb [--lib тека] - байткод .nxb, побайтово як
+//       `nx build --bytecode` (H2, bytecode.nx); стандартна бібліотека для import - --lib, або
+//       $NX_LIB, або lib/ поруч із nxc, або lib/ у поточній теці
 // Видає асемблер GNU as - той самий текст, що `nx compile-native файл.nx --target linux-x64`
 // кладе у вихід.s. Прелюдія: --prelude, або $NX_PRELUDE, або src/NyxilumLang/Native/X64Prelude.nx
 // відносно поточної теки.
 import "codegen_expr.nx"
 import "asm.nx"
+import "bytecode.nx"
 
 func readSource(path: ptr<uint8>, n: ptr<int64>) -> ptr<uint8> {
     var src = fileReadAll(path, n)
@@ -166,6 +170,68 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
     return o
 }
 
+// тека з виконуваним файлом (readlink /proc/self/exe) або null
+func exeDir() -> ptr<uint8> {
+    var buf: ptr<uint8> = asptr(alloc(4096))
+    var n = syscall(89, "/proc/self/exe", buf, 4095)
+    if n <= 0 {
+        return asptr(0)
+    }
+    buf[n] = 0
+    return bmDirName(buf)
+}
+
+// режим --bytecode: як RunBuildBytecode у Nx.cs (вивід, тексти помилок, код виходу)
+func buildBytecode(input: ptr<uint8>, output: ptr<uint8>, lib: ptr<uint8>) -> int32 {
+    __diag_head = "Помилка збірки: "
+    __diag_fd = 1
+    var lb = lib
+    if lb == null {
+        lb = envGet("NX_LIB")
+    }
+    if lb == null {
+        var ed = exeDir()
+        if ed != null && isDir(bmCombine(ed, "lib")) {
+            lb = bmCombine(ed, "lib")
+        } else if isDir("lib") {
+            lb = bmFullPath("lib")
+        }
+    }
+    bmStdLib = lb
+    bmNxPath = envGet("NX_PATH")
+    var n: int64 = 0
+    var src = fileReadAll(input, addr(n))
+    if src == null {
+        var e = strBufNew()
+        e.add("Could not find file '")
+        e.add(bmFullPath(input))
+        e.add("'.")
+        bmFail(e.cstr())
+    }
+    var program = parseBytes(src, n)
+    program = bmResolveImports(program, input)
+    bcCompile(program, bmEntryName, bmStmtFiles)
+    var out = bcSerialize()
+    if fileWriteAll(output, out.data, out.len) < 0 {
+        var we = strBufNew()
+        we.add("Could not write file '")
+        we.add(bmFullPath(output))
+        we.add("'.")
+        bmFail(we.cstr())
+    }
+    var m = strBufNew()
+    m.add("Байткод записано: ")
+    m.add(output)
+    m.add(" (")
+    m.addInt(bcCode.len)
+    m.add(" байт коду, ")
+    m.addInt(bcConsts.len)
+    m.add(" констант)")
+    m.byte(10)
+    fdWrite(1, m.data, m.len)
+    return 0
+}
+
 func main() -> int32 {
     var input: ptr<uint8> = asptr(0)
     var output: ptr<uint8> = asptr(0)
@@ -174,6 +240,8 @@ func main() -> int32 {
     var elf = false
     var asmIn = false
     var listing: ptr<uint8> = asptr(0)
+    var bytecode = false
+    var lib: ptr<uint8> = asptr(0)
     var i: int64 = 1
     while i < argCount() {
         var a = arg(i)
@@ -187,6 +255,11 @@ func main() -> int32 {
         } else if strEq(a, "--listing") && i + 1 < argCount() {
             i = i + 1
             listing = arg(i)
+        } else if strEq(a, "--bytecode") {
+            bytecode = true
+        } else if strEq(a, "--lib") && i + 1 < argCount() {
+            i = i + 1
+            lib = arg(i)
         } else if strEq(a, "--obj") {
             objOnly = true
         } else if strEq(a, "--prelude") && i + 1 < argCount() {
@@ -198,8 +271,11 @@ func main() -> int32 {
         i = i + 1
     }
     if input == null || output == null {
-        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--obj] [--prelude X64Prelude.nx] | -o програма --elf [--listing файл] | --asm файл.s -o програма --elf\n")
+        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--obj] [--prelude X64Prelude.nx] | -o програма --elf [--listing файл] | --asm файл.s -o програма --elf | --bytecode файл.nx -o файл.nxb [--lib тека]\n")
         return 2
+    }
+    if bytecode {
+        return buildBytecode(input, output, lib)
     }
     if asmIn {
         // готовий асемблер-текст -> ELF (nxc як асемблер)
