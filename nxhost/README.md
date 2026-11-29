@@ -1,0 +1,98 @@
+# nxhost — `nx-next`, nx на nyxvm
+
+`nx-next` запускає скрипти NyxilumLang на **nyxvm** (VM на чистому C11, тека
+`../nyxvm/`) замість C#-VM — без .NET. Це крок H3.1 з
+[SELFHOST_ROADMAP.md](../SELFHOST_ROADMAP.md). Окремий бінарник поруч із
+C#-`nx`: типовою `nx` лишається C#-версія, доки не вирішено інакше.
+
+`nxhost/` — програма-господар: вона дає скриптам через C API nyxvm
+(`nyx_register`) вбудовані функції, яких немає в ядрі (файли й теки, ОС,
+час, процеси, криптовипадковість, regex). Ядро nyxvm лишається чистим C11
+без ОС; системні виклики (POSIX на Linux, Win32 на Windows) — лише тут.
+
+## Запуск
+
+```
+nx-next файл.nx [аргументи]      # як nx файл.nx [аргументи]
+nx-next файл.nxb [аргументи]     # байткод (впізнається за сигнатурою NXB\0)
+nx-next run файл [аргументи]     # те саме
+nx-next build --bytecode файл.nx [-o файл.nxb]
+```
+
+Як у C#-`nx` (`Nx.cs`, `RunFile`): вивід програми — у stdout; необроблена
+помилка, помилка розбору чи компіляції — `Runtime Error: ...` і код 1;
+`exit(n)` — код n; нема файлу — `Error: Cannot find file '...'` і код 1.
+`import` — як у C#: відносно файлу (і `../`), абсолютні шляхи, `nx_modules/`
+з підйомом до кореня диска, `NX_PATH`, стандартна бібліотека з теки `lib/`
+поруч із `nx-next` (збірка копіює туди `../lib/*.nx`; якщо теки нема —
+вшита в nyxvm частина: bytes, collections, crypto, datetime, strings,
+testing, url, vec). Байти `.nxb` від `nx-next build` — ті самі, що від
+C#-`nx build --bytecode`. Дозволено все: це інструмент, а не пісочниця
+для модів. `NX_GC_MAX_OBJECTS` — як у `nx`.
+
+## Збірка
+
+Потрібні CMake і компілятор C11 (GCC, Clang або MSVC).
+
+```
+cmake -S nxhost -B nxhost/build -DCMAKE_BUILD_TYPE=Release
+cmake --build nxhost/build --config Release
+# бінарник: nxhost/build/nx-next (MSVC: nxhost/build/Release/nx-next.exe)
+```
+
+Порівняння з C#-`nx` на тестах мови (набір `tests/run_all.sh`):
+
+```
+NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash nxhost/run_compare.sh
+```
+
+Підсумок — «однаково N, різне M, не підтримано K». Обидва в CI: Linux
+(GCC, попередження = помилка, повний `run_compare.sh`) і Windows (MSVC,
+вибрані тести).
+
+## Що підтримано
+
+Усе ядро nyxvm (мова, рядки, масиви, мапи, математика, JSON, `readFile`/
+`writeFile`/`appendFile`/`readLines`/`fileExists`/`deleteFile`, `readLine`,
+корутини, `exit`) і вбудовані функції господаря — з тими самими іменами,
+аргументами, результатами й текстами помилок, що в C#:
+
+| Група | Функції | Файл |
+|---|---|---|
+| Файли й теки | `makeDir`, `dirExists`, `deleteDir`, `listDir`, `movePath`, `copyFile`, `fileModified` | `fs.c` |
+| ОС і середовище | `osPlatform`, `osArchitecture`, `osMemory`, `osCpuCount`, `osEnv`, `osCwd`, `osDiskFree`, `osProcessList`, `nxPath`, `scriptArgs`, `scriptDir` | `os.c` |
+| Час і дати | `now`, `today`, `timestamp`, `timeMs`, `sleep`, `formatDate`, `parseDate` (рядки формату .NET, InvariantCulture, місцевий часовий пояс) | `time.c` |
+| Процеси | `procRun`, `procStart` (опції `cwd`, `env`, `interactive`, `rawArgs`), `procWait`, `procIsRunning`, `procKill` (з усім деревом), `procPid`, `procExitCode`, `procOutput`, `procErrorOutput`, `procWrite`, `procCloseInput` | `proc.c` |
+| Криптографія | `secureRandomBytes` (генератор ОС), `pbkdf2Native` (PBKDF2-HMAC-SHA256) | `crypto.c` |
+| Regex | `regexTest`, `regexMatch`, `regexFindAll`, `regexReplace` (сумісно з .NET) | `regex.c` |
+
+## Ще не підтримано
+
+Виклик такої функції — помилка `Функція 'X' недоступна в nyxvm (її має
+надати програма-господар)`, а не тиха розбіжність.
+
+- **Мережа**: TCP/TLS (`tcpConnect`, `tcpSend`, `tcpReceive`, `tcpStartTls`,
+  `tcpClose`), HTTP-клієнт і сервер (`httpGet`, `httpPost`, `httpRequest`,
+  `urlStatus`, `httpServer`), WebSocket (`wsConnect`, `wsSend`, `wsReceive`,
+  `wsClose`) — отже й `lib/postgres.nx`, `lib/mysql.nx`, `lib/telegram.nx`,
+  `lib/discord.nx`, `lib/http_client.nx` (план — H3.2).
+- **БД** NyxilumDb: `dbOpen`, `dbClose`, `dbSet`, `dbGet`, `dbHas`,
+  `dbDelete`, `dbKeys`, `dbCount`, `dbCheckpoint` (H3.2).
+- **Архіви**: `zipExtract`, `zipEntries`, `zipExtractEntry`, `zipCreate` (H3.2).
+- **Паралельність**: `spawn`, `workerJoin`, `newChannel`, `channelSend`,
+  `channelReceive` — потрібна потокобезпечна nyxvm (H3.2).
+- **Псевдотермінал**: `ptyStart`, `ptyRead`, `ptyWrite`, `ptyResize`,
+  `ptyIsRunning`, `ptyExitCode`, `ptyKill`.
+- **GUI і графіка**: `gui*`, полотно `surface*`, `rgb`, `rgba`, `textWidth`,
+  `textHeight`, `clipboardGet`/`clipboardSet`, 2D/3D-канвас (`createCanvas`
+  тощо).
+- **Сповіщення**: `notify`.
+- **Пісочниця C#-`nx`** (`NX_SANDBOX=1`) — у `nx-next` дозволено все.
+- **Підкоманди `nx`**, крім запуску й `build --bytecode`: REPL, `format`,
+  `lint`, `check`, `ast`, `install`/`uninstall`/`update`, `ide`,
+  `compile-native`, `update-self`; кеш байткоду (`nx-next` щоразу
+  компілює заново — швидко, бо компілятор вшитий).
+
+Відомі дрібні відмінності від C#: друк і `typeOf` хендла процесу
+(`print(procStart(...))`) показують не .NET-ім'я типу; `osMemory` — робочий
+набір самого `nx-next` (у кілька разів менший, ніж у .NET-процесу).

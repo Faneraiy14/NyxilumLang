@@ -1,0 +1,51 @@
+cmake_minimum_required(VERSION 3.10)
+project(nxhost C)
+
+# nx-next - nx на nyxvm (SELFHOST_ROADMAP.md, H3). C11 + POSIX на Linux,
+# Win32 на Windows; ядро nyxvm (../nyxvm/src) - як є, без змін під ОС.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+set(NYXVM_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../nyxvm)
+file(GLOB NYXVM_SOURCES ${NYXVM_DIR}/src/*.c)
+add_library(nyxvm_core STATIC ${NYXVM_SOURCES})
+target_include_directories(nyxvm_core PUBLIC ${NYXVM_DIR}/include)
+
+set(NXHOST_SOURCES main.c util.c fs.c os.c time.c proc.c crypto.c)
+# regex.c - окремий модуль (сумісний з .NET у вжитому підмножині); поки
+# його нема, nx-next збирається без regex* (NXH_NO_REGEX)
+option(NXH_REGEX "regex* (nxhost/regex.c)" ON)
+if(NXH_REGEX AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/regex.c)
+  list(APPEND NXHOST_SOURCES regex.c)
+  set(NXH_HAVE_REGEX ON)
+endif()
+add_executable(nx-next ${NXHOST_SOURCES})
+target_link_libraries(nx-next PRIVATE nyxvm_core)
+if(NOT NXH_HAVE_REGEX)
+  target_compile_definitions(nx-next PRIVATE NXH_NO_REGEX)
+endif()
+
+if(MSVC)
+  target_compile_options(nyxvm_core PRIVATE /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
+  target_compile_options(nx-next PRIVATE /W4 /utf-8 /D_CRT_SECURE_NO_WARNINGS)
+  target_link_libraries(nx-next PRIVATE bcrypt psapi)
+elseif(WIN32)
+  # MinGW: wmain - через -municode
+  target_compile_options(nyxvm_core PRIVATE -Wall -Wextra)
+  target_compile_options(nx-next PRIVATE -Wall -Wextra)
+  target_link_options(nx-next PRIVATE -municode)
+  target_link_libraries(nx-next PRIVATE bcrypt psapi m)
+else()
+  target_compile_options(nyxvm_core PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(nx-next PRIVATE -Wall -Wextra -Wpedantic)
+  find_package(Threads REQUIRED)
+  target_link_libraries(nx-next PRIVATE Threads::Threads m)
+endif()
+
+# Стандартна бібліотека поруч із бінарником (lib/*.nx, як у збірці C#-nx):
+# import "postgres" тощо шукаються в ній, решта - вшиті в nyxvm.
+file(GLOB NX_STDLIB ${CMAKE_CURRENT_SOURCE_DIR}/../lib/*.nx)
+add_custom_command(TARGET nx-next POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:nx-next>/lib
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${NX_STDLIB} $<TARGET_FILE_DIR:nx-next>/lib)
