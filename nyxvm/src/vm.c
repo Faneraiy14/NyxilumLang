@@ -1,0 +1,843 @@
+/* Інтерпретатор nyxvm - побайтовий двійник VirtualMachine.cs.
+ * Помилки - кодом повернення (false + vm->err_msg), без longjmp:
+ * вкладені виклики з вбудованих функцій (sort, mapArr...) просто
+ * передають false нагору. */
+#include "nx.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <math.h>
+
+enum {
+    OP_LOAD_CONST, OP_LOAD_VAR, OP_STORE_VAR,
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD,
+    OP_EQ, OP_NEQ, OP_LT, OP_LTE, OP_GT, OP_GTE,
+    OP_AND, OP_OR, OP_NOT,
+    OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR, OP_BIT_NOT,
+    OP_JUMP, OP_JUMP_IF_FALSE, OP_CALL, OP_RETURN,
+    OP_PRINT,
+    OP_READ_LINE, OP_READ_INT, OP_READ_DOUBLE,
+    OP_READ_FILE, OP_WRITE_FILE, OP_APPEND_FILE, OP_FILE_EXISTS,
+    OP_SQRT, OP_ABS, OP_POW, OP_SIN, OP_COS, OP_TAN,
+    OP_ROUND, OP_FLOOR, OP_CEIL, OP_MAX, OP_MIN,
+    OP_TO_STRING, OP_TO_INT, OP_TO_DOUBLE, OP_LEN,
+    OP_ARRAY_NEW, OP_ARRAY_GET, OP_ARRAY_SET,
+    OP_STRUCT_NEW, OP_STRUCT_GET, OP_STRUCT_SET,
+    OP_CALL_NATIVE, OP_CALL_METHOD,
+    OP_TRY_BEGIN, OP_TRY_END, OP_THROW,
+    OP_MAKE_CLOSURE, OP_CALL_VALUE,
+    OP_GET_GLOBAL, OP_SET_GLOBAL,
+    OP_POP,
+    OP_HALT
+};
+
+#define MAX_CALL_DEPTH 10000
+
+/* ---------- Помилки ---------- */
+bool vm_fail(NyxVM *vm, const char *fmt, ...)
+{
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    free(vm->err_msg);
+    vm->err_msg = nx_alloc(strlen(buf) + 1);
+    strcpy(vm->err_msg, buf);
+    vm->err_is_throw = false;
+    return false;
+}
+
+static bool vm_fail_str(NyxVM *vm, const char *prefix, const Str *s, const char *suffix)
+{
+    char *u = str_to_utf8(s, NULL);
+    vm_fail(vm, "%s%s%s", prefix, u, suffix);
+    free(u);
+    return false;
+}
+
+bool vm_fail_cast(NyxVM *vm, Val v, const char *target)
+{
+    if (IS_NULL(v) || v == V_UNSET) return vm_fail(vm, "Object reference not set to an instance of an object.");
+    return vm_fail(vm, "Unable to cast object of type '%s' to type '%s'.", net_type_name(v), target);
+}
+
+/* ---------- Перетворення (Convert.* у .NET) ---------- */
+bool to_double(NyxVM *vm, Val v, double *out)
+{
+    if (IS_DOUBLE(v)) { *out = as_double_raw(v); return true; }
+    if (IS_INT(v)) { *out = as_int_raw(v); return true; }
+    if (IS_BOOL(v)) { *out = v == V_TRUE ? 1.0 : 0.0; return true; }
+    if (IS_NULL(v)) { *out = 0; return true; }
+    if (IS_STR(v)) {
+        if (parse_net_double(AS_STR(v), out)) return true;
+        return vm_fail_str(vm, "The input string '", AS_STR(v), "' was not in a correct format.");
+    }
+    return vm_fail_cast(vm, v, "System.IConvertible");
+}
+
+static bool ws_or_nul(uint16_t c) { return c == 0 || c == ' ' || (c >= 9 && c <= 13) || c == 0x85 || c == 0xA0; }
+
+bool to_bool(NyxVM *vm, Val v, bool *out)
+{
+    if (IS_BOOL(v)) { *out = v == V_TRUE; return true; }
+    if (IS_DOUBLE(v)) { *out = as_double_raw(v) != 0 || isnan(as_double_raw(v)); return true; }
+    if (IS_INT(v)) { *out = as_int_raw(v) != 0; return true; }
+    if (IS_NULL(v)) { *out = false; return true; }
+    if (IS_STR(v)) {
+        Str *s = AS_STR(v);
+        int32_t a = 0, b = s->len;
+        while (a < b && ws_or_nul(s->s[a])) a++;
+        while (b > a && ws_or_nul(s->s[b - 1])) b--;
+        static const char *W[2] = { "false", "true" };
+        for (int w = 0; w < 2; w++) {
+            int32_t n = (int32_t)strlen(W[w]);
+            if (b - a != n) continue;
+            int32_t i;
+            for (i = 0; i < n; i++) {
+                uint16_t c = s->s[a + i];
+                if (c >= 'A' && c <= 'Z') c = (uint16_t)(c + 32);
+                if (c != (uint16_t)W[w][i]) break;
+            }
+            if (i == n) { *out = w == 1; return true; }
+        }
+        return vm_fail_str(vm, "String '", s, "' was not recognized as a valid Boolean.");
+    }
+    return vm_fail_cast(vm, v, "System.IConvertible");
+}
+
+int32_t sat_int(double d)
+{
+    if (d != d) return 0;
+    if (d >= 2147483647.0) return 2147483647;
+    if (d <= -2147483648.0) return (int32_t)-2147483647 - 1;
+    return (int32_t)d;
+}
+
+bool trunc_to_int(NyxVM *vm, Val v, int32_t *out)
+{
+    double d;
+    if (!to_double(vm, v, &d)) return false;
+    *out = sat_int(d);
+    return true;
+}
+
+/* NxGc.RecordAllocation: ліміт перевіряється раз на 256 виділень. */
+bool record_alloc(NyxVM *vm)
+{
+    vm->allocated++;
+    if (++vm->since_check < 256) return true;
+    vm->since_check = 0;
+    if (vm->alloc_limit > 0 && vm->allocated > vm->alloc_limit)
+        return vm_fail(vm, "GC ліміт перевищено: виділено %lld об'єктів, ліміт %lld", vm->allocated, vm->alloc_limit);
+    return true;
+}
+
+/* ---------- Стек, кадри ---------- */
+static void push(NyxVM *vm, Val v)
+{
+    if (vm->sp == vm->stack_cap) {
+        vm->stack_cap *= 2;
+        vm->stack = nx_realloc(vm->stack, (size_t)vm->stack_cap * sizeof(Val));
+    }
+    vm->stack[vm->sp++] = v;
+}
+
+#define POP(dst) do { if (vm->sp == 0) return vm_fail(vm, "Stack empty"); (dst) = vm->stack[--vm->sp]; } while (0)
+
+/* Пул масивів слотів: після RETURN кадр ніхто не тримає (замикання
+ * копіюють значення). */
+static Val **slot_pool;
+static int32_t *slot_pool_cap;
+static int32_t slot_pool_n, slot_pool_max;
+
+static Frame frame_new(void)
+{
+    Frame f;
+    if (slot_pool_n > 0) {
+        slot_pool_n--;
+        f.slots = slot_pool[slot_pool_n];
+        f.cap = slot_pool_cap[slot_pool_n];
+    } else {
+        f.cap = 8;
+        f.slots = nx_alloc((size_t)f.cap * sizeof(Val));
+        for (int32_t i = 0; i < f.cap; i++) f.slots[i] = V_UNSET;
+    }
+    f.used = 0;
+    return f;
+}
+
+static void frame_free(Frame *f)
+{
+    for (int32_t i = 0; i < f->used; i++) f->slots[i] = V_UNSET;
+    if (slot_pool_n == slot_pool_max) {
+        slot_pool_max = slot_pool_max ? slot_pool_max * 2 : 64;
+        slot_pool = nx_realloc(slot_pool, (size_t)slot_pool_max * sizeof(Val *));
+        slot_pool_cap = nx_realloc(slot_pool_cap, (size_t)slot_pool_max * sizeof(int32_t));
+    }
+    slot_pool[slot_pool_n] = f->slots;
+    slot_pool_cap[slot_pool_n] = f->cap;
+    slot_pool_n++;
+}
+
+static void frame_set(Frame *f, int32_t idx, Val v)
+{
+    if (idx < 0) return;
+    if (idx >= f->cap) {
+        int32_t old = f->cap, nc = old * 2 > idx + 1 ? old * 2 : idx + 1;
+        f->slots = nx_realloc(f->slots, (size_t)nc * sizeof(Val));
+        for (int32_t i = old; i < nc; i++) f->slots[i] = V_UNSET;
+        f->cap = nc;
+    }
+    f->slots[idx] = v;
+    if (idx >= f->used) f->used = idx + 1;
+}
+
+static bool frame_get(const Frame *f, int32_t idx, Val *out)
+{
+    if (idx < 0 || idx >= f->cap || f->slots[idx] == V_UNSET) return false;
+    *out = f->slots[idx];
+    return true;
+}
+
+static bool push_call(NyxVM *vm, int32_t addr)
+{
+    if (vm->ncalls >= MAX_CALL_DEPTH)
+        return vm_fail(vm, "Перевищено максимальну глибину викликів (%d) — схоже на нескінченну рекурсію без умови виходу.", MAX_CALL_DEPTH);
+    if (vm->ncalls == vm->calls_cap) {
+        vm->calls_cap = vm->calls_cap ? vm->calls_cap * 2 : 64;
+        vm->calls = nx_realloc(vm->calls, (size_t)vm->calls_cap * sizeof(CallRec));
+    }
+    vm->calls[vm->ncalls].ret_ip = vm->ip;
+    vm->calls[vm->ncalls].frame = vm->cur;
+    vm->ncalls++;
+    vm->cur = frame_new();
+    vm->ip = addr;
+    return true;
+}
+
+static void apply_captured(NyxVM *vm, Func *f)
+{
+    for (int32_t i = 0; i < f->ncap; i++) frame_set(&vm->cur, f->cap_slots[i], f->cap_vals[i]);
+}
+
+/* ---------- Рядки джерела, traceback ---------- */
+static int line_at(NyxVM *vm, int32_t ip)
+{
+    for (int32_t i = vm->nlines - 1; i >= 0; i--)
+        if (vm->lines[i].off <= ip) return vm->lines[i].line;
+    return -1;
+}
+
+static Str *function_name_at(NyxVM *vm, int32_t ip)
+{
+    Str *best = NULL;
+    int32_t best_addr = -1;
+    for (int32_t i = 0; i < vm->nfuncs; i++)
+        if (vm->funcs[i].addr <= ip && vm->funcs[i].addr > best_addr) {
+            best_addr = vm->funcs[i].addr;
+            best = vm->funcs[i].name;
+        }
+    return best;
+}
+
+typedef struct TbFrame { Str *name; int line; } TbFrame;
+
+static bool tb_eq(TbFrame a, TbFrame b)
+{
+    if (a.line != b.line) return false;
+    if (!a.name || !b.name) return a.name == b.name;
+    return str_eq(a.name, b.name);
+}
+
+static void build_traceback(NyxVM *vm, SB *b)
+{
+    if (vm->ncalls == 0) return;
+    TbFrame *fr = nx_alloc((size_t)(vm->ncalls + 1) * sizeof(TbFrame));
+    int n = 0;
+    TbFrame t = { function_name_at(vm, vm->ip), line_at(vm, vm->ip) };
+    if (t.line > 0) fr[n++] = t;
+    for (int32_t i = vm->ncalls - 1; i >= 0; i--) {   /* Stack: від верхнього */
+        int32_t ret = vm->calls[i].ret_ip;
+        TbFrame u = { function_name_at(vm, ret), line_at(vm, ret) };
+        if (u.line <= 0) continue;
+        if (n > 0 && tb_eq(fr[n - 1], u)) continue;
+        fr[n++] = u;
+    }
+    /* дедублікація суміжних (перший кадр теж) */
+    if (n > 1) {
+        sb_putc8(b, "Traceback (найглибший виклик — останній):\n");
+        for (int i = n - 1; i >= 0; i--) {
+            char tmp[64];
+            snprintf(tmp, sizeof tmp, "  рядок %d, у ", fr[i].line);
+            sb_putc8(b, tmp);
+            if (fr[i].name) sb_putstr(b, fr[i].name);
+            else sb_putc8(b, "<основний код>");
+            sb_putc8(b, "()\n");
+        }
+    }
+    free(fr);
+}
+
+/* ---------- try/catch ---------- */
+static void unwind_to_handler(NyxVM *vm, Val err)
+{
+    Handler h = vm->handlers[--vm->nhandlers];
+    if (vm->sp > h.stack_depth) vm->sp = h.stack_depth;
+    while (vm->ncalls > h.call_depth) {
+        frame_free(&vm->cur);
+        vm->cur = vm->calls[--vm->ncalls].frame;
+    }
+    frame_set(&vm->cur, h.var_slot, IS_NULL(err) ? strv(str_new(0)) : err);
+    vm->ip = h.catch_addr;
+}
+
+/* Значення помилки для catch: кинуте значення як є, або
+ * "рядок N: " + текст внутрішньої помилки. */
+static Val error_value(NyxVM *vm)
+{
+    if (vm->err_is_throw) return vm->err_val;
+    SB b;
+    sb_init(&b);
+    int line = line_at(vm, vm->ip);
+    if (line > 0) { char t[48]; snprintf(t, sizeof t, "рядок %d: ", line); sb_putc8(&b, t); }
+    sb_putc8(&b, vm->err_msg ? vm->err_msg : "");
+    return strv(sb_done(&b));
+}
+
+/* ---------- Глобальні ---------- */
+static Global *global_at(NyxVM *vm, int32_t ci)
+{
+    if (ci >= 0 && ci < vm->nconsts && vm->global_cache[ci]) return &vm->globals[vm->global_cache[ci] - 1];
+    Val name = (ci >= 0 && ci < vm->nconsts) ? vm->consts[ci] : V_NULL;
+    Val idx;
+    int32_t gi;
+    if (dict_get(vm->global_index, name, &idx)) gi = as_int_raw(idx);
+    else {
+        if (vm->nglobals == vm->globals_cap) {
+            vm->globals_cap = vm->globals_cap ? vm->globals_cap * 2 : 16;
+            vm->globals = nx_realloc(vm->globals, (size_t)vm->globals_cap * sizeof(Global));
+        }
+        gi = vm->nglobals++;
+        vm->globals[gi].name = IS_STR(name) ? AS_STR(name) : NULL;
+        vm->globals[gi].val = V_NULL;
+        vm->globals[gi].set = false;
+        dict_set(vm->global_index, name, intv(gi));
+    }
+    if (ci >= 0 && ci < vm->nconsts) vm->global_cache[ci] = gi + 1;
+    return &vm->globals[gi];
+}
+
+/* ---------- Вивід ---------- */
+static char outbuf[1 << 16];
+static size_t outlen;
+
+void flush_out(void)
+{
+    if (outlen) { fwrite(outbuf, 1, outlen, stdout); outlen = 0; }
+    fflush(stdout);
+}
+
+void write_out(const char *s, size_t n)
+{
+    if (n > sizeof outbuf - outlen) {
+        if (outlen) { fwrite(outbuf, 1, outlen, stdout); outlen = 0; }
+        if (n > sizeof outbuf) { fwrite(s, 1, n, stdout); return; }
+    }
+    memcpy(outbuf + outlen, s, n);
+    outlen += n;
+}
+
+void write_out_str(const Str *s)
+{
+    size_t n;
+    char *u = str_to_utf8(s, &n);
+    write_out(u, n);
+    free(u);
+}
+
+/* ---------- Зчитування рядка stdin (Console.ReadLine) ---------- */
+static Str *read_line(void)
+{
+    flush_out();
+    size_t cap = 256, n = 0;
+    char *buf = nx_alloc(cap);
+    int c;
+    bool any = false;
+    while ((c = fgetc(stdin)) != EOF) {
+        any = true;
+        if (c == '\n') break;
+        if (n + 1 >= cap) { cap *= 2; buf = nx_realloc(buf, cap); }
+        buf[n++] = (char)c;
+    }
+    if (!any) { free(buf); return NULL; }
+    if (n > 0 && buf[n - 1] == '\r') n--;
+    Str *s = str_from_utf8(buf, n);
+    free(buf);
+    return s;
+}
+
+static int32_t read_arg(NyxVM *vm)
+{
+    const uint8_t *p = vm->code + vm->ip;
+    vm->ip += 4;
+    return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+
+static bool pop_num(NyxVM *vm, double *d)
+{
+    Val v;
+    POP(v);
+    if (IS_DOUBLE(v)) { *d = as_double_raw(v); return true; }
+    return to_double(vm, v, d);
+}
+
+static bool pop_bool(NyxVM *vm, bool *b)
+{
+    Val v;
+    POP(v);
+    if (v == V_TRUE) { *b = true; return true; }
+    if (v == V_FALSE) { *b = false; return true; }
+    return to_bool(vm, v, b);
+}
+
+static Val const_at(NyxVM *vm, int32_t i)
+{
+    return (i >= 0 && i < vm->nconsts) ? vm->consts[i] : V_NULL;
+}
+
+static Str *s_type_key(void)
+{
+    static Str *k;
+    if (!k) k = str_c("__type");
+    return k;
+}
+
+static bool call_native_by_name(NyxVM *vm, Str *name, Val *args, int argc, Val *out)
+{
+    NativeFn fn = find_native(name);
+    if (!fn) return vm_fail_str(vm, "The given key '", name, "' was not present in the dictionary.");
+    return fn(vm, args, argc, out);
+}
+
+/* Одна інструкція. false - помилка (vm->err_*), *halt - кінець програми. */
+static bool exec(NyxVM *vm, bool *halt)
+{
+    uint8_t op = vm->code[vm->ip++];
+    Val a, b, c;
+    double x, y;
+    bool bb;
+    switch (op) {
+    case OP_LOAD_CONST: push(vm, const_at(vm, read_arg(vm))); break;
+    case OP_LOAD_VAR: {
+        int32_t i = read_arg(vm);
+        push(vm, frame_get(&vm->cur, i, &a) ? a : intv(0));
+        break;
+    }
+    case OP_STORE_VAR: { int32_t i = read_arg(vm); POP(a); frame_set(&vm->cur, i, a); break; }
+    case OP_GET_GLOBAL: { Global *g = global_at(vm, read_arg(vm)); push(vm, g->set ? g->val : intv(0)); break; }
+    case OP_SET_GLOBAL: { Global *g = global_at(vm, read_arg(vm)); POP(a); g->val = a; g->set = true; break; }
+    case OP_ADD:
+        POP(b); POP(a);
+        if (IS_DOUBLE(a) && IS_DOUBLE(b)) push(vm, num(as_double_raw(a) + as_double_raw(b)));
+        else if (IS_STR(a) || IS_STR(b)) push(vm, strv(str_concat(format_value(a), format_value(b))));
+        else {
+            if (!to_double(vm, a, &x) || !to_double(vm, b, &y)) return false;
+            push(vm, num(x + y));
+        }
+        break;
+    case OP_SUB: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(x - y)); break;
+    case OP_MUL: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(x * y)); break;
+    case OP_DIV: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(x / y)); break;
+    case OP_MOD: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(fmod(x, y))); break;
+    case OP_LT: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x < y)); break;
+    case OP_LTE: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x <= y)); break;
+    case OP_GT: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x > y)); break;
+    case OP_GTE: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x >= y)); break;
+    case OP_EQ: POP(b); POP(a); push(vm, BOOLV(values_equal(a, b))); break;
+    case OP_NEQ: POP(b); POP(a); push(vm, BOOLV(!values_equal(a, b))); break;
+    case OP_AND: { bool p, q; if (!pop_bool(vm, &q) || !pop_bool(vm, &p)) return false; push(vm, BOOLV(p && q)); break; }
+    case OP_OR: { bool p, q; if (!pop_bool(vm, &q) || !pop_bool(vm, &p)) return false; push(vm, BOOLV(p || q)); break; }
+    case OP_NOT: if (!pop_bool(vm, &bb)) return false; push(vm, BOOLV(!bb)); break;
+    case OP_BIT_AND: case OP_BIT_OR: case OP_BIT_XOR: case OP_SHL: case OP_SHR: {
+        if (!pop_num(vm, &y)) return false;
+        uint32_t bi = (uint32_t)sat_int(y);
+        if (!pop_num(vm, &x)) return false;
+        uint32_t ai = (uint32_t)sat_int(x);
+        int32_t r;
+        switch (op) {
+        case OP_BIT_AND: r = (int32_t)(ai & bi); break;
+        case OP_BIT_OR: r = (int32_t)(ai | bi); break;
+        case OP_BIT_XOR: r = (int32_t)(ai ^ bi); break;
+        case OP_SHL: r = (int32_t)(ai << (bi & 31)); break;
+        default: {
+            int32_t sa = (int32_t)ai;
+            unsigned sh = bi & 31;
+            r = sa >= 0 ? (int32_t)((uint32_t)sa >> sh) : (int32_t)~(~(uint32_t)sa >> sh);
+        }
+        }
+        push(vm, num((double)r));
+        break;
+    }
+    case OP_BIT_NOT: if (!pop_num(vm, &x)) return false; push(vm, num((double)(int32_t)~(uint32_t)sat_int(x))); break;
+    case OP_JUMP: vm->ip = read_arg(vm); break;
+    case OP_JUMP_IF_FALSE: { int32_t t = read_arg(vm); if (!pop_bool(vm, &bb)) return false; if (!bb) vm->ip = t; break; }
+    case OP_CALL: { int32_t t = read_arg(vm); if (!push_call(vm, t)) return false; break; }
+    case OP_RETURN:
+        if (vm->ncalls > 0) {
+            Val r = V_NULL;
+            if (vm->sp > 0) r = vm->stack[--vm->sp];
+            while (vm->nhandlers > 0 && vm->handlers[vm->nhandlers - 1].call_depth >= vm->ncalls) vm->nhandlers--;
+            vm->ncalls--;
+            vm->ip = vm->calls[vm->ncalls].ret_ip;
+            frame_free(&vm->cur);
+            vm->cur = vm->calls[vm->ncalls].frame;
+            push(vm, r);
+        }
+        break;
+    case OP_PRINT:
+        POP(a);
+        if (!IS_NULL(a)) write_out_str(format_value(a));
+        write_out("\n", 1);
+        break;
+    case OP_READ_LINE: { Str *s = read_line(); push(vm, strv(s ? s : str_new(0))); break; }
+    case OP_READ_INT: case OP_READ_DOUBLE:
+        for (;;) {
+            Str *s = read_line();
+            if (!s) return vm_fail(vm, op == OP_READ_INT ? "Ввід закінчився: readInt() не отримав числа"
+                                                         : "Ввід закінчився: readDouble() не отримав числа");
+            double d;
+            if (op == OP_READ_INT) {
+                /* int.TryParse: пробіли з країв, знак, лише цифри, у межах int */
+                int32_t i0 = 0, n = s->len;
+                while (i0 < n && (s->s[i0] == ' ' || (s->s[i0] >= 9 && s->s[i0] <= 13))) i0++;
+                while (n > i0 && (s->s[n - 1] == ' ' || (s->s[n - 1] >= 9 && s->s[n - 1] <= 13))) n--;
+                bool neg = false, ok = i0 < n;
+                if (ok && (s->s[i0] == '-' || s->s[i0] == '+')) { neg = s->s[i0] == '-'; i0++; ok = i0 < n; }
+                long long v = 0;
+                for (int32_t i = i0; ok && i < n; i++) {
+                    if (s->s[i] < '0' || s->s[i] > '9') ok = false;
+                    else { v = v * 10 + (s->s[i] - '0'); if (v > 2147483648LL) ok = false; }
+                }
+                if (ok && (neg ? v <= 2147483648LL : v <= 2147483647LL)) { push(vm, num(neg ? -(double)v : (double)v)); break; }
+            } else if (parse_net_double(s, &d)) { push(vm, num(d)); break; }
+            write_out("Введіть число: ", strlen("Введіть число: "));
+        }
+        break;
+    case OP_SQRT: if (!pop_num(vm, &x)) return false; push(vm, num(sqrt(x))); break;
+    case OP_ABS: if (!pop_num(vm, &x)) return false; push(vm, num(fabs(x))); break;
+    case OP_POW: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(pow(x, y))); break;
+    case OP_SIN: if (!pop_num(vm, &x)) return false; push(vm, num(sin(x))); break;
+    case OP_COS: if (!pop_num(vm, &x)) return false; push(vm, num(cos(x))); break;
+    case OP_TAN: if (!pop_num(vm, &x)) return false; push(vm, num(tan(x))); break;
+    case OP_ROUND: if (!pop_num(vm, &x)) return false; push(vm, num(nearbyint(x))); break;
+    case OP_FLOOR: if (!pop_num(vm, &x)) return false; push(vm, num(floor(x))); break;
+    case OP_CEIL: if (!pop_num(vm, &x)) return false; push(vm, num(ceil(x))); break;
+    case OP_LEN:
+        POP(a);
+        if (IS_ARR(a)) push(vm, num(AS_ARR(a)->len));
+        else if (IS_STR(a)) push(vm, num(AS_STR(a)->len));
+        else if (IS_DICT(a)) push(vm, num(dict_size(AS_DICT(a))));
+        else push(vm, num(0));
+        break;
+    case OP_ARRAY_NEW: {
+        int32_t n = read_arg(vm);
+        if (n < 0 || n > vm->sp) return vm_fail(vm, "Stack empty");
+        Arr *arr = arr_new(n);
+        memcpy(arr->items, vm->stack + vm->sp - n, (size_t)n * sizeof(Val));
+        arr->len = n;
+        vm->sp -= n;
+        if (!record_alloc(vm)) return false;
+        push(vm, arrv(arr));
+        break;
+    }
+    case OP_ARRAY_GET: {
+        int32_t idx;
+        POP(b);
+        if (!trunc_to_int(vm, b, &idx)) return false;
+        POP(a);
+        if (IS_STR(a)) {
+            Str *s = AS_STR(a);
+            if (idx < 0 || idx >= s->len) return vm_fail(vm, "Індекс %d поза межами рядка (довжина %d).", idx, s->len);
+            push(vm, strv(str_from_utf16(&s->s[idx], 1)));
+            break;
+        }
+        if (!IS_ARR(a)) return vm_fail(vm, "Спроба звернутися до елемента масиву, але значення зліва - null або не масив.");
+        if (idx < 0 || idx >= AS_ARR(a)->len) return vm_fail(vm, "Індекс %d поза межами масиву (довжина %d).", idx, AS_ARR(a)->len);
+        push(vm, AS_ARR(a)->items[idx]);
+        break;
+    }
+    case OP_ARRAY_SET: {
+        int32_t idx;
+        POP(c); POP(b);
+        if (!trunc_to_int(vm, b, &idx)) return false;
+        POP(a);
+        if (!IS_ARR(a)) return vm_fail(vm, "Спроба присвоїти елемент масиву, але значення зліва - null або не масив.");
+        if (idx < 0 || idx >= AS_ARR(a)->len) return vm_fail(vm, "Індекс %d поза межами масиву (довжина %d).", idx, AS_ARR(a)->len);
+        AS_ARR(a)->items[idx] = c;
+        break;
+    }
+    case OP_STRUCT_NEW: {
+        int32_t n = read_arg(vm);
+        Dict *d = dict_new();
+        for (int32_t i = 0; i < n; i++) {
+            POP(b); POP(a);
+            if (!IS_STR(a)) return vm_fail_cast(vm, a, "System.String");
+            dict_set(d, a, b);
+        }
+        if (!record_alloc(vm)) return false;
+        push(vm, MKPTR(TAG_DICT, d));
+        break;
+    }
+    case OP_STRUCT_GET: {
+        POP(b); POP(a);
+        if (!IS_STR(b)) return vm_fail_cast(vm, b, "System.String");
+        if (!IS_DICT(a)) return vm_fail_str(vm, "Спроба звернутися до поля '", AS_STR(b), "', але значення зліва - null або не структура.");
+        if (!dict_get(AS_DICT(a), b, &c)) return vm_fail_str(vm, "У структурі немає поля '", AS_STR(b), "'.");
+        push(vm, c);
+        break;
+    }
+    case OP_STRUCT_SET: {
+        POP(c); POP(b); POP(a);
+        if (!IS_STR(b)) return vm_fail_cast(vm, b, "System.String");
+        if (!IS_DICT(a)) return vm_fail_str(vm, "Спроба присвоїти поле '", AS_STR(b), "', але значення зліва - null або не структура.");
+        dict_set(AS_DICT(a), b, c);
+        break;
+    }
+    case OP_CALL_NATIVE: {
+        int32_t ni = read_arg(vm), argc = read_arg(vm);
+        Val *args = nx_alloc((size_t)(argc > 0 ? argc : 1) * sizeof(Val));
+        for (int32_t i = argc - 1; i >= 0; i--) args[i] = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
+        NativeFn fn = (ni >= 0 && ni < vm->nconsts) ? vm->native_cache[ni] : NULL;
+        if (!fn) {
+            Val name = const_at(vm, ni);
+            if (!IS_STR(name)) { free(args); return vm_fail_cast(vm, name, "System.String"); }
+            fn = find_native(AS_STR(name));
+            if (!fn) {
+                free(args);
+                return vm_fail_str(vm, "Функція '", AS_STR(name), "' недоступна в nyxvm (її має надати програма-господар)");
+            }
+            if (ni >= 0 && ni < vm->nconsts) vm->native_cache[ni] = fn;
+        }
+        Val r = V_NULL;
+        bool ok = fn(vm, args, argc, &r);
+        free(args);
+        if (!ok) return false;
+        push(vm, r);
+        break;
+    }
+    case OP_CALL_METHOD: {
+        int32_t ni = read_arg(vm), argc = read_arg(vm);
+        Val mname = const_at(vm, ni);
+        if (argc < 0 || argc >= vm->sp) return vm_fail(vm, "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')");
+        Val obj = vm->stack[vm->sp - 1 - argc];
+        Val tv;
+        if (IS_DICT(obj) && dict_get(AS_DICT(obj), strv(s_type_key()), &tv)) {
+            Str *tn = net_to_string(tv);
+            if (!tn) return vm_fail(vm, "Object reference not set to an instance of an object.");
+            SB sb;
+            sb_init(&sb);
+            sb_putstr(&sb, tn);
+            sb_putc(&sb, '.');
+            sb_putstr(&sb, AS_STR(mname));
+            Str *full = sb_done(&sb);
+            Val addr;
+            if (!dict_get(vm->func_index, strv(full), &addr)) {
+                SB m;
+                sb_init(&m);
+                sb_putc8(&m, "Метод '");
+                sb_putstr(&m, AS_STR(mname));
+                sb_putc8(&m, "' не знайдено у структурі '");
+                sb_putstr(&m, tn);
+                sb_putc8(&m, "'");
+                Str *ms = sb_done(&m);
+                return vm_fail_str(vm, "", ms, "");
+            }
+            if (!push_call(vm, as_int_raw(addr))) return false;
+        } else {
+            return vm_fail_str(vm, "Спроба виклику методу '", AS_STR(mname), "' на об'єкті, що не є структурою");
+        }
+        break;
+    }
+    case OP_MAKE_CLOSURE: {
+        int32_t addr = read_arg(vm), si = read_arg(vm);
+        Val lst = const_at(vm, si);
+        Func *f = nx_alloc(sizeof(Func));
+        memset(f, 0, sizeof *f);
+        f->addr = addr;
+        if (IS_ARR(lst)) {
+            Arr *sl = AS_ARR(lst);
+            f->cap_slots = nx_alloc((size_t)(sl->len + 1) * sizeof(int32_t));
+            f->cap_vals = nx_alloc((size_t)(sl->len + 1) * sizeof(Val));
+            for (int32_t i = 0; i < sl->len; i++) {
+                double d;
+                if (!to_double(vm, sl->items[i], &d)) return false;
+                int32_t slot = (int32_t)nearbyint(d);
+                Val v;
+                if (frame_get(&vm->cur, slot, &v)) {
+                    int32_t k;
+                    for (k = 0; k < f->ncap && f->cap_slots[k] != slot; k++) {}
+                    f->cap_slots[k] = slot;
+                    f->cap_vals[k] = v;
+                    if (k == f->ncap) f->ncap++;
+                }
+            }
+        }
+        push(vm, MKPTR(TAG_FUNC, f));
+        break;
+    }
+    case OP_CALL_VALUE: {
+        int32_t argc = read_arg(vm);
+        Val *args = nx_alloc((size_t)(argc > 0 ? argc : 1) * sizeof(Val));
+        for (int32_t i = argc - 1; i >= 0; i--) args[i] = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
+        Val fv;
+        if (vm->sp == 0) { free(args); return vm_fail(vm, "Stack empty"); }
+        fv = vm->stack[--vm->sp];
+        if (!IS_FUNC(fv)) { free(args); return vm_fail_cast(vm, fv, "NyxilumLang.Runtime.NxFunctionRef"); }
+        Func *f = AS_FUNC(fv);
+        if (f->native) {
+            Val r = V_NULL;
+            bool ok = call_native_by_name(vm, f->native, args, argc, &r);
+            free(args);
+            if (!ok) return false;
+            push(vm, r);
+            break;
+        }
+        if (!push_call(vm, f->addr)) { free(args); return false; }
+        apply_captured(vm, f);
+        for (int32_t i = 0; i < argc; i++) push(vm, args[i]);
+        free(args);
+        break;
+    }
+    case OP_TRY_BEGIN: {
+        int32_t ca = read_arg(vm), slot = read_arg(vm);
+        if (vm->nhandlers == vm->handlers_cap) {
+            vm->handlers_cap = vm->handlers_cap ? vm->handlers_cap * 2 : 16;
+            vm->handlers = nx_realloc(vm->handlers, (size_t)vm->handlers_cap * sizeof(Handler));
+        }
+        Handler h = { ca, slot, vm->sp, vm->ncalls };
+        vm->handlers[vm->nhandlers++] = h;
+        break;
+    }
+    case OP_TRY_END: if (vm->nhandlers > 0) vm->nhandlers--; break;
+    case OP_THROW: {
+        Val t = vm->sp > 0 ? vm->stack[--vm->sp] : strv(str_c("помилка"));
+        if (vm->nhandlers > 0) { unwind_to_handler(vm, t); break; }
+        Str *s = net_to_string(t);
+        if (!s) s = str_c("помилка");
+        return vm_fail_str(vm, "", s, "");
+    }
+    case OP_POP: if (vm->sp > 0) vm->sp--; break;
+    case OP_HALT: *halt = true; break;
+    case OP_MAX: case OP_MIN:
+        if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false;
+        push(vm, num(op == OP_MAX ? net_max(x, y) : net_min(x, y)));
+        break;
+    case OP_TO_STRING: {
+        POP(a);
+        Str *s = net_to_string(a);
+        push(vm, strv(s ? s : str_c("null")));
+        break;
+    }
+    case OP_TO_INT: { int32_t i; POP(a); if (!trunc_to_int(vm, a, &i)) return false; push(vm, num(i)); break; }
+    case OP_TO_DOUBLE: POP(a); if (!to_double(vm, a, &x)) return false; push(vm, num(x)); break;
+    case OP_READ_FILE: case OP_WRITE_FILE: case OP_APPEND_FILE: case OP_FILE_EXISTS:
+        return vm_fail(vm, "Опкод %d (історичний файловий) nyxvm не підтримує", op);
+    default:
+        return vm_fail(vm, "Невідомий опкод %d", op);
+    }
+    return true;
+}
+
+/* Крок як Step() у C#-VM: помилка при активному try - одразу до обробника. */
+enum { ST_OK, ST_HALT, ST_ERROR };
+
+static int step(NyxVM *vm)
+{
+    bool halt = false;
+    if (exec(vm, &halt)) return halt ? ST_HALT : ST_OK;
+    if (vm->exiting) return ST_ERROR;
+    if (vm->nhandlers > 0) {
+        unwind_to_handler(vm, error_value(vm));
+        return ST_OK;
+    }
+    return ST_ERROR;
+}
+
+bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
+{
+    if (f->native) return call_native_by_name(vm, f->native, args, argc, out);
+    int32_t saved = vm->ip, target = vm->ncalls;
+    if (!push_call(vm, f->addr)) return false;
+    /* InvokeFunctionValue бере new Frame() - те саме */
+    apply_captured(vm, f);
+    for (int i = 0; i < argc; i++) push(vm, args[i]);
+    while (vm->ncalls > target) {
+        int r = step(vm);
+        if (r == ST_HALT) break;
+        if (r == ST_ERROR) return false;
+    }
+    *out = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
+    vm->ip = saved;
+    return true;
+}
+
+/* ---------- Публічне API ---------- */
+NyxVM *nyx_new(void)
+{
+    NyxVM *vm = nx_alloc(sizeof(NyxVM));
+    memset(vm, 0, sizeof *vm);
+    vm->stack_cap = 256;
+    vm->stack = nx_alloc((size_t)vm->stack_cap * sizeof(Val));
+    vm->global_index = dict_new();
+    vm->exit_code = -1;
+    return vm;
+}
+
+void nyx_free(NyxVM *vm)
+{
+    if (!vm) return;
+    /* E2: арена - об'єкти мови не звільняються (збирач - Фаза E3) */
+    free(vm->err_msg);
+    free(vm->final_error);
+    free(vm);
+}
+
+const char *nyx_error(const NyxVM *vm) { return vm->final_error ? vm->final_error : ""; }
+
+void nyx_set_alloc_limit(NyxVM *vm, long long max_objects) { vm->alloc_limit = max_objects > 0 ? max_objects : 0; }
+
+int nyx_run(NyxVM *vm)
+{
+    if (!vm->loaded) return NYX_ERR_LOAD;
+    vm->ip = 0;
+    vm->cur = frame_new();
+    /* як Run(): слоти 0 і 1 верхнього кадру - сама VM і таблиця функцій */
+    static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };
+    frame_set(&vm->cur, 0, MKPTR(TAG_OPAQUE, &o_vm));
+    frame_set(&vm->cur, 1, MKPTR(TAG_OPAQUE, &o_nat));
+    while (vm->ip < vm->code_len) {
+        int r = step(vm);
+        if (r == ST_HALT) break;
+        if (r == ST_ERROR) {
+            if (vm->exiting) break;
+            SB b;
+            sb_init(&b);
+            build_traceback(vm, &b);
+            int line = line_at(vm, vm->ip);
+            if (line > 0) { char t[48]; snprintf(t, sizeof t, "рядок %d: ", line); sb_putc8(&b, t); }
+            sb_putc8(&b, vm->err_msg ? vm->err_msg : "");
+            Str *m = sb_done(&b);
+            free(vm->final_error);
+            vm->final_error = str_to_utf8(m, NULL);
+            flush_out();
+            return NYX_ERR_RUNTIME;
+        }
+    }
+    flush_out();
+    return NYX_OK;
+}
+
+/* Код виходу, заданий exit(n) у скрипті; -1 - не викликався. */
+int nyx_exit_code(const NyxVM *vm) { return vm->exiting ? vm->exit_code : -1; }

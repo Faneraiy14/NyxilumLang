@@ -1,0 +1,235 @@
+/* Внутрішній заголовок nyxvm: значення, об'єкти, стан VM. */
+#ifndef NX_INTERNAL_H
+#define NX_INTERNAL_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include "../include/nyxvm.h"
+
+/* ---------- Значення: 64 біти, NaN-boxing ----------
+ * Звичайний double - число. NaN усередині VM завжди канонічний
+ * (0x7FF8...), тож верхні 16 біт 0xFFF9..0xFFFF вільні під теги
+ * (той самий розподіл, що в ARM64-бекенді, Фаза A2):
+ *   FFF9 - особливі: null 0, false 1, true 2, «незаданий слот» 3;
+ *          int32 = біт 32 + значення (лише 0 з `var x` / незаданої змінної -
+ *          у C#-VM це окремий тип int, і він видний: ключ мапи 0 != 0.0)
+ *   FFFA рядок, FFFB масив, FFFC мапа, FFFD функція, FFFE структура
+ *   (словник рядок -> значення), FFFF непрозорий об'єкт.
+ */
+typedef uint64_t Val;
+
+#define TAG_SPECIAL 0xFFF9u
+#define TAG_STR     0xFFFAu
+#define TAG_ARR     0xFFFBu
+#define TAG_MAP     0xFFFCu
+#define TAG_FUNC    0xFFFDu
+#define TAG_DICT    0xFFFEu
+#define TAG_OPAQUE  0xFFFFu
+
+#define V_NULL   ((Val)0xFFF9000000000000ull)
+#define V_FALSE  (V_NULL | 1u)
+#define V_TRUE   (V_NULL | 2u)
+#define V_UNSET  (V_NULL | 3u)
+#define V_INTBIT ((Val)1u << 32)
+#define CANON_NAN ((Val)0x7FF8000000000000ull)
+
+#define VTAG(v) ((unsigned)((v) >> 48))
+#define IS_DOUBLE(v) (VTAG(v) < TAG_SPECIAL)
+#define IS_INT(v) (VTAG(v) == TAG_SPECIAL && ((v) & V_INTBIT))
+#define IS_BOOL(v) ((v) == V_TRUE || (v) == V_FALSE)
+#define IS_NULL(v) ((v) == V_NULL)
+#define IS_STR(v) (VTAG(v) == TAG_STR)
+#define IS_ARR(v) (VTAG(v) == TAG_ARR)
+#define IS_MAP(v) (VTAG(v) == TAG_MAP)
+#define IS_FUNC(v) (VTAG(v) == TAG_FUNC)
+#define IS_DICT(v) (VTAG(v) == TAG_DICT)
+#define IS_OPAQUE(v) (VTAG(v) == TAG_OPAQUE)
+#define IS_NUMBER(v) (IS_DOUBLE(v) || IS_INT(v))
+#define PTR(v) ((void *)(uintptr_t)((v) & 0x0000FFFFFFFFFFFFull))
+#define MKPTR(tag, p) (((Val)(tag) << 48) | ((Val)(uintptr_t)(p) & 0x0000FFFFFFFFFFFFull))
+#define BOOLV(b) ((b) ? V_TRUE : V_FALSE)
+
+Val num(double d);
+double as_double_raw(Val v); /* лише для IS_DOUBLE */
+static inline Val intv(int32_t i) { return V_NULL | V_INTBIT | (uint32_t)i; }
+static inline int32_t as_int_raw(Val v) { return (int32_t)(uint32_t)v; }
+
+/* ---------- Об'єкти ---------- */
+typedef struct Str {
+    int32_t len;          /* у UTF-16 одиницях - як string.Length у C# */
+    uint32_t hash;        /* 0 - ще не пораховано */
+    uint16_t s[];
+} Str;
+
+typedef struct Arr {
+    int32_t len, cap;
+    Val *items;
+} Arr;
+
+/* Словник з порядком обходу точнісінько як у .NET Dictionary: записи в
+ * масиві за порядком додавання, видалені - у LIFO-список вільних, і
+ * наступне додавання займає останній звільнений запис. Від цього залежить
+ * вивід mapKeys/print(мапа)/toJson. Мапа (ключ - будь-яке значення) і
+ * структура (ключ - рядок) - той самий тип. */
+typedef struct DEnt {
+    Val key, val;
+    uint32_t hash;
+    int32_t next;         /* наступний у кошику; для вільних - наступний вільний */
+} DEnt;
+
+typedef struct Dict {
+    int32_t *buckets;     /* індекс+1, 0 - порожньо */
+    DEnt *ents;
+    int32_t count;        /* скільки записів використано в ents (з вільними) */
+    int32_t cap;
+    int32_t free_list;    /* -1 - нема */
+    int32_t free_count;
+} Dict;
+
+typedef struct Func {
+    Str *name;            /* своя функція (адреса валідна) */
+    Str *native;          /* посилання на вбудовану */
+    int32_t addr;
+    int32_t ncap;         /* захоплені значення лямбди (слот -> значення) */
+    int32_t *cap_slots;
+    Val *cap_vals;
+} Func;
+
+enum { OPQ_VM = 1, OPQ_NATIVES = 2 };
+typedef struct Opaque { int kind; } Opaque;
+
+/* ---------- Пам'ять (E2: арена, нічого не звільняє) ---------- */
+void *nx_alloc(size_t n);
+void *nx_realloc(void *p, size_t n);
+
+/* ---------- Рядки ---------- */
+Str *str_new(int32_t len);
+Str *str_from_utf16(const uint16_t *s, int32_t len);
+Str *str_from_utf8(const char *s, size_t n);
+Str *str_c(const char *s);                 /* з UTF-8 C-рядка */
+Str *str_concat(Str *a, Str *b);
+bool str_eq(const Str *a, const Str *b);
+uint32_t str_hash(Str *s);
+int str_cmp_ordinal(const Str *a, const Str *b);
+char *str_to_utf8(const Str *s, size_t *out_len); /* nx_alloc, з нулем у кінці */
+bool str_eq_c(const Str *s, const char *ascii);
+static inline Val strv(Str *s) { return MKPTR(TAG_STR, s); }
+#define AS_STR(v) ((Str *)PTR(v))
+#define AS_ARR(v) ((Arr *)PTR(v))
+#define AS_DICT(v) ((Dict *)PTR(v))
+#define AS_FUNC(v) ((Func *)PTR(v))
+
+/* Будівник рядка UTF-16. */
+typedef struct SB { uint16_t *s; int32_t len, cap; } SB;
+void sb_init(SB *b);
+void sb_putc(SB *b, uint16_t c);
+void sb_puts16(SB *b, const uint16_t *s, int32_t n);
+void sb_putstr(SB *b, const Str *s);
+void sb_putc8(SB *b, const char *ascii);  /* ASCII/UTF-8 */
+Str *sb_done(SB *b);
+
+/* ---------- Масиви, словники ---------- */
+Arr *arr_new(int32_t cap);
+void arr_push(Arr *a, Val v);
+static inline Val arrv(Arr *a) { return MKPTR(TAG_ARR, a); }
+
+Dict *dict_new(void);
+bool dict_get(Dict *d, Val key, Val *out);
+void dict_set(Dict *d, Val key, Val val);
+bool dict_remove(Dict *d, Val key);
+int32_t dict_size(const Dict *d);
+/* Обхід: for (i = 0; i < d->count; i++) if (dict_live(d, i)) ... */
+static inline bool dict_live(const Dict *d, int32_t i) { return d->ents[i].next >= -1; }
+
+/* ---------- Форматування й перетворення (як у C#-VM) ---------- */
+Str *fmt_double(double d);                 /* double.ToString() .NET */
+void sb_double(SB *b, double d);
+Str *format_value(Val v);                  /* FormatValue: print/toString/join/+ */
+void sb_format_value(SB *b, Val v);
+Str *net_to_string(Val v);                 /* object.ToString() (null -> NULL) */
+const char *net_type_name(Val v);          /* System.Double, ... для повідомлень */
+bool values_equal(Val a, Val b);           /* EQ/NEQ */
+bool parse_net_double(const Str *s, double *out); /* double.Parse(Invariant) */
+
+/* ---------- VM ---------- */
+typedef struct Frame {
+    Val *slots;
+    int32_t cap, used;
+} Frame;
+
+typedef struct CallRec { int32_t ret_ip; Frame frame; } CallRec;
+
+typedef struct Handler {
+    int32_t catch_addr, var_slot, stack_depth, call_depth;
+} Handler;
+
+typedef struct FuncAddr { Str *name; int32_t addr; } FuncAddr;
+typedef struct LineEnt { int32_t off, line; } LineEnt;
+
+typedef struct NyxVM NyxVM;
+typedef bool (*NativeFn)(NyxVM *vm, Val *args, int argc, Val *out);
+
+typedef struct Global { Str *name; Val val; bool set; } Global;
+
+struct NyxVM {
+    /* програма */
+    uint8_t *code; int32_t code_len;
+    Val *consts; int32_t nconsts;
+    FuncAddr *funcs; int32_t nfuncs;
+    Dict *func_index;          /* ім'я -> адреса (intv) */
+    LineEnt *lines; int32_t nlines;
+    NativeFn *native_cache;    /* за номером константи-імені */
+    int32_t *global_cache;     /* за номером константи-імені: індекс+1 у globals */
+    bool loaded;
+
+    /* стан виконання */
+    int32_t ip;
+    Val *stack; int32_t sp, stack_cap;
+    Frame cur;
+    CallRec *calls; int32_t ncalls, calls_cap;
+    Handler *handlers; int32_t nhandlers, handlers_cap;
+    Global *globals; int32_t nglobals, globals_cap;
+    Dict *global_index;        /* ім'я -> intv(індекс) */
+
+    /* помилка: або текст (внутрішня помилка VM), або кинуте значення */
+    bool err_is_throw;
+    Val err_val;
+    char *err_msg;             /* UTF-8 */
+    char *final_error;         /* для nyx_error */
+    int exit_code;             /* exit(n) зі скрипта: >= 0 */
+    bool exiting;
+
+    /* облік виділень (NxGc) */
+    long long allocated, since_check, alloc_limit;
+};
+
+/* Помилки: функції повертають false, текст - у vm->err_msg. */
+bool vm_fail(NyxVM *vm, const char *fmt, ...);
+bool vm_fail_cast(NyxVM *vm, Val v, const char *target);
+bool to_double(NyxVM *vm, Val v, double *out);  /* Convert.ToDouble */
+bool to_bool(NyxVM *vm, Val v, bool *out);      /* Convert.ToBoolean */
+bool trunc_to_int(NyxVM *vm, Val v, int32_t *out);
+int32_t sat_int(double d);                      /* (int)double у .NET 9+ */
+bool record_alloc(NyxVM *vm);
+bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out);
+
+/* Math.Max / Math.Min у .NET Core 3+ (NaN і -0.0 - як там) */
+static inline double net_max(double a, double b)
+{
+    if (a != b) { if (a == a) return b < a ? a : b; return a; }
+    return (b == 0 && 1 / b < 0) ? a : b;
+}
+static inline double net_min(double a, double b)
+{
+    if (a != b) { if (a == a) return a < b ? a : b; return a; }
+    return (a == 0 && 1 / a < 0) ? a : b;
+}
+
+/* Вбудовані функції */
+NativeFn find_native(const Str *name);
+void write_out(const char *s, size_t n);
+void write_out_str(const Str *s);
+void flush_out(void);
+
+#endif
