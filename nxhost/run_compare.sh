@@ -29,8 +29,9 @@ done
 # як у run_all.sh (+ test_try_loop_exit.nx звідти ж, але його порівнюємо)
 SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx"
 # вивід залежить від процесу, а не від мови: пам'ять процесу, кількість
-# процесів ОС і вільне місце на диску
-KNOWN_DIFF="${KNOWN_DIFF:-test_runtime.nx test_os_process_disk.nx}"
+# процесів ОС і вільне місце на диску; complex_demo друкує now() - два
+# запуски в різні секунди розходяться
+KNOWN_DIFF="${KNOWN_DIFF:-test_runtime.nx test_os_process_disk.nx complex_demo.nx}"
 SLOW="test_postgres.nx"
 TIMEOUT_SEC=25
 SLOW_TIMEOUT_SEC=180
