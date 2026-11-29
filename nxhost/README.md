@@ -67,8 +67,13 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
 | Regex | `regexTest`, `regexMatch`, `regexFindAll`, `regexReplace` (сумісно з .NET) | `regex.c` |
 | БД NyxilumDb | `dbOpen`, `dbClose`, `dbSet`, `dbGet`, `dbHas`, `dbDelete`, `dbKeys`, `dbCount`, `dbCheckpoint` — формат файлів той самий, що в C# (журнал і знімок, відновлення після збою); хендл можна передати в `spawn` | `db.c` |
 | Архіви zip | `zipCreate`, `zipEntries`, `zipExtract`, `zipExtractEntry` — власні deflate/inflate (+ Deflate64), ZIP64, захист від zip-slip; архіви сумісні з C# в обидва боки, стиснені байти інші (свій компресор) | `zip.c`, `deflate.c` |
-| Мережа | `tcpConnect`, `tcpSend`, `tcpReceive`, `tcpStartTls`, `tcpClose`, `httpGet`, `httpPost`, `httpRequest`, `urlStatus`, `httpServer`, `wsConnect`, `wsSend`, `wsReceive`, `wsClose` — тексти помилок як у .NET; TLS: Linux — системний OpenSSL (завантажується під час роботи, `libssl.so.3`/`1.1`), Windows — SChannel; отже працюють `lib/postgres.nx`, `lib/mysql.nx`, `lib/telegram.nx`, `lib/discord.nx`, `lib/http_client.nx` | `net.c`, `net_tls.c`, `net_http.c`, `net_ws.c` |
+| Мережа | `tcpConnect`, `tcpSend`, `tcpReceive`, `tcpStartTls`, `tcpClose`, `httpGet`, `httpPost`, `httpRequest`, `urlStatus`, `httpServer`, `wsConnect`, `wsSend`, `wsReceive`, `wsClose` — тексти помилок як у .NET; TLS — **тимчасово** через системний OpenSSL (Linux, завантажується під час роботи, `libssl.so.3`/`1.1`) і SChannel (Windows); буде замінено своїм TLS на Nyx після H4.3 (SELFHOST_ROADMAP), див. нижче; отже працюють `lib/postgres.nx`, `lib/mysql.nx`, `lib/telegram.nx`, `lib/discord.nx`, `lib/http_client.nx` | `net.c`, `net_tls.c`, `net_http.c`, `net_ws.c` |
 | Паралельність | `spawn`, `workerJoin`, `newChannel`, `channelSend`, `channelReceive` (воркер — нова VM у своєму потоці; функція, аргументи й глобальні копіюються, як у C#) | `concurrency.c` |
+
+TLS через OpenSSL/SChannel — перехідний крок, а не остаточне рішення: мова
+не має залежати від чужих бібліотек. Після H4.3 `nx-next` перейде на свій TLS 1.3
+на Nyx, код OpenSSL/SChannel буде видалено, а CI перевірятиме, що завантаження
+libssl ніде не лишилось.
 
 Відмінності мережі від C#: неповний ланцюжок сертифіката — помилка
   `PartialChain` (.NET докачує проміжний); проксі `HTTP(S)_PROXY`, IDN-хости,
