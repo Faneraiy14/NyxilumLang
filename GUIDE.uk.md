@@ -119,6 +119,32 @@ func main() {
 `func Структура.метод(...)` окремо від оголошення `struct`, доступ до
 поточного екземпляра — `self`, не `this`.
 
+### Перевантаження операторів
+Структура може визначити власні `+ - * / %`, унарний `-` і `== !=` — методами з назвою `operator<знак>`:
+
+```nx
+struct Гроші {
+    коп: f64
+}
+func Гроші.operator+(o) { return Гроші { коп: self.коп + o.коп } }
+func Гроші.operator*(k) { return Гроші { коп: self.коп * k } }
+func Гроші.operator-() { return Гроші { коп: -self.коп } }   // унарний мінус - без параметрів
+func Гроші.operator==(o) { return structName(o) == "Гроші" && self.коп == o.коп }
+func Гроші.operator!=(o) { return !(self == o) }
+
+func main() {
+    var ціна = Гроші { коп: 250 }
+    print((ціна * 3 + ціна).коп)   // 1000
+}
+```
+
+- Метод викликається, коли **лівий** операнд — структура: `v * 2` працює, `2 * v` — помилка з підказкою (для `-` і `/` обмін місцями дав би інший результат).
+- Бінарний оператор приймає рівно 1 параметр; правий операнд може бути будь-чим — перевіряй сам (`isNumber(o)`, `structName(o)`).
+- Без `operator==` структури порівнюються, як і раніше, за посиланням; `== null` / `!= null` метод не викликає.
+- Оператори успадковуються (`extends`), як і решта методів. `structName(v)` — ім'я структури значення або `null`.
+- Метод на результаті виразу в дужках теж працює: `(a + b).length()`.
+- Нативні бекенди (`compile-native`) перевантаження поки не підтримують — лише VM (`nx`, `nyxvm`).
+
 ### Успадкування (extends, super)
 ```nx
 struct Animal {
@@ -322,6 +348,18 @@ extern func малюватиКуб(вікно, кут)
   ```
 - **`lib/mysql.nx`** — клієнт MySQL / MariaDB на чистій NyxilumLang: `mysql_native_password` і `caching_sha2_password` (MySQL 8), AuthSwitch, TLS (`?ssl=true` / `?ssl=verify`), параметри `?` через prepared statements. `mysqlConnect(url)`, `mysqlQuery(db, sql, params)` -> масив мап, `mysqlExec` -> кількість змінених рядків, `mysqlInsert` -> id нового рядка, `mysqlClose`. DATE/DATETIME -> рядок `"YYYY-MM-DD HH:MM:SS"`. ⚠️ MySQL 8: перший вхід користувача після рестарту сервера вимагає `?ssl=true`.
 - **`lib/url.nx`** — `dbParseUrl(url, defaultPort, defaultUser)` і `urlPercentDecode(s)` (пароль з `@`/`:`/кирилицею - через `%40`, `%3A`, `%D0%9F`...).
+- **`lib/vec.nx`** — вектори й кватерніони для ігор, підключаються коротко: `import "vec"` (стандартна бібліотека шукається в теці `lib/` поруч із `nx`). `vec2(x, y)`, `vec3(x, y, z)`, `quat(x, y, z, w)`, `quatIdentity()`, `quatAxisAngle(вісь, кут)`; оператори `+ -` (вектор з вектором), `* /` (на число або покомпонентно), унарний `-`, `== !=`; методи `dot`, `cross` (vec3), `length`, `lengthSq`, `normalize`, `distance`, `lerp`, `angle`/`rotate` (vec2), `str`; кватерніон: `q * r` — композиція поворотів, `q * v` — поворот vec3, `conjugate`, `normalize`, `slerp(r, t)`. Кути — у радіанах. Створюй лише функціями (`vec2(...)`, не `Vec2 { ... }`) і не змінюй поля на місці (`v = v + d`, а не `v.x = ...`): тоді скрипти не доведеться міняти, якщо ці типи колись переїдуть у саму VM.
+  ```nx
+  import "vec"
+
+  func main() {
+      var pos = vec3(0, 0, 0)
+      var vel = vec3(1, 0, 0)
+      var q = quatAxisAngle(vec3(0, 1, 0), pi() / 2)
+      pos = pos + (q * vel) * 0.5
+      print(pos.str() + " " + pos.length())
+  }
+  ```
 
 ### Функції вищого порядку та JSON
 ```nx
@@ -336,6 +374,33 @@ mapSet(data, "name", "Святослав")
 print(toJson(data))              // {"name":"Святослав"}
 var back = fromJson("[1,2,3]")   // масив
 ```
+
+### Корутини (`coroutine`, `resume`, `yield`, `wait`)
+Корутина — функція, яку можна призупинити посередині й продовжити пізніше. Сюжетна сцена пишеться як звичайний послідовний код, а програма «прокручує» її щокадру:
+
+```nx
+func сцена(імя) {
+    print(імя + ": привіт")
+    wait(1.0)                    // віддати керування на 1 секунду
+    print(імя + ": минула секунда")
+    var відповідь = yield("питання")   // віддати значення, отримати наступне
+    return "кінець"
+}
+
+func main() {
+    var co = coroutine(сцена, "Ая")
+    while !coDone(co) {
+        var r = resume(co, 0.25)       // щокадру: dt = 0.25 с
+    }
+}
+```
+
+- `coroutine(f, ...аргументи)` — створює (ще не запускає); `f` — функція скрипта або лямбда.
+- `resume(co, x)` — виконує до наступного `yield`/`wait` чи кінця; повертає значення `yield(v)`, а наприкінці — результат функції. Усередині `yield()` повертає `x` наступного `resume`.
+- `wait(сек)` — пауза: наступні `resume(co, dt)` лише віднімають `dt` і код не запускають, доки час не вийде.
+- `coDone(co)` — чи корутина завершилась; `resume` завершеної — помилка.
+- `yield`/`wait` працюють і у вкладених функціях, але не в колбеку вбудованої функції (`sort`, `mapArr`...). `try/catch` усередині корутини переживає паузи; помилка, яку корутина не зловила, завершує її й летить з місця `resume` з текстом «у корутині, рядок N: ...».
+- Із програми на C те саме робить `nyx_coroutine` + `nyx_resume` (див. [nyxvm/README.md](nyxvm/README.md)).
 
 ### Конкурентність
 
@@ -514,7 +579,8 @@ func main() {
 ### Вбудовані функції
 - `print(val)` - вивід у консоль
 - `readLine()`, `readInt()`, `readDouble()` - читання з консолі
-- `sqrt(x)`, `sin(x)`, `cos(x)`, `tan(x)`, `pow(x,y)`, `abs(x)`, `round/floor/ceil(x)`, `clamp(x,min,max)` - математика
+- `sqrt(x)`, `sin(x)`, `cos(x)`, `tan(x)`, `asin/acos/atan(x)`, `atan2(y, x)`, `exp(x)`, `log(x)` (натуральний), `pow(x,y)`, `abs(x)`, `sign(x)` (-1/0/1), `round/floor/ceil(x)`, `clamp(x,min,max)`, `lerp(a, b, t)`, `pi()` - математика (кути в радіанах)
+- `structName(v)` - ім'я структури значення або `null`
 - `max/min(a,b)` або `max/min(arr)` - максимум/мінімум двох чисел або всього масиву
 - `toFixed(x,n)` - число як рядок з n знаками після коми, напр. `toFixed(3.14159, 2)` -> `"3.14"`
 - `readFile(path)`, `writeFile(path, content)`, `appendFile(path, content)`, `fileExists(path)`, `readLines(path)` - робота з файлами

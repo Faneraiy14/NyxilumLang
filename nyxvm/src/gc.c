@@ -83,6 +83,11 @@ static size_t obj_size(GcHdr *h)
     }
     case GT_FUNC: return sizeof(GcHdr) + sizeof(Func) + (size_t)((Func *)p)->ncap * (sizeof(Val) + sizeof(int32_t));
     case GT_HOST: return sizeof(GcHdr) + sizeof(HostObj);
+    case GT_CORO: {
+        Coro *c = p;
+        return sizeof(GcHdr) + sizeof(Coro) + (size_t)(c->nargs + c->nstack) * sizeof(Val)
+             + (size_t)c->ncalls * sizeof(CallRec) + (size_t)c->nhandlers * sizeof(Handler);
+    }
     }
     return sizeof(GcHdr);
 }
@@ -100,6 +105,7 @@ void free_gc_obj(GcHdr *h)
         if (o->cls && o->cls->finalize) o->cls->finalize(o->ptr, o->cls->ud);
         break;
     }
+    case GT_CORO: coro_free_parts(p); break;
     }
     free(h);
 }
@@ -135,7 +141,7 @@ void gc_mark_val(Val v)
         mark_hdr(HDR(PTR(v)));
         break;
     case TAG_OPAQUE:   /* статичні VM/таблиця функцій - без заголовка */
-        if (((Opaque *)PTR(v))->kind == OPQ_HOST) mark_hdr(HDR(PTR(v)));
+        if (((Opaque *)PTR(v))->kind == OPQ_HOST || ((Opaque *)PTR(v))->kind == OPQ_CORO) mark_hdr(HDR(PTR(v)));
         break;
     default: break;
     }
@@ -143,6 +149,22 @@ void gc_mark_val(Val v)
 
 /* Зачорнити один сірий запис; повертає виконану роботу в байтах
  * (скільки пам'яті проскановано) - у тих самих одиницях, що й борг. */
+static void coro_mark_frame(const Frame *f)
+{
+    for (int32_t i = 0; i < f->used && i < f->cap; i++) gc_mark_val(f->slots[i]);
+}
+
+/* Об'єкт змінився цілком (корутина зберегла в себе стан VM): якщо вже
+ * чорний посеред маркування - знову сірий, щоб збирач проглянув заново. */
+void gc_regray(void *obj)
+{
+    GcHdr *h = HDR(obj);
+    if (nx_heap && nx_heap->state == GCS_MARK && h->color == C_BLACK) {
+        h->color = C_GRAY;
+        gray_push(nx_heap, h, 0);
+    }
+}
+
 static size_t blacken(NxHeap *hp)
 {
     GrayEnt e = hp->gray[--hp->ngray];
@@ -174,6 +196,15 @@ static size_t blacken(NxHeap *hp)
         for (int32_t i = 0; i < f->ncap; i++) gc_mark_val(f->cap_vals[i]);
         return obj_size(h);
     }
+    case GT_CORO: {
+        Coro *c = p;
+        if (c->fn) mark_hdr(HDR(c->fn));
+        for (int32_t i = 0; i < c->nargs; i++) gc_mark_val(c->args[i]);
+        for (int32_t i = 0; i < c->nstack; i++) gc_mark_val(c->stack[i]);
+        for (int32_t i = 0; i < c->ncalls; i++) coro_mark_frame(&c->calls[i].frame);
+        if (c->has_cur) coro_mark_frame(&c->cur);
+        return obj_size(h);
+    }
     }
     return obj_size(h);
 }
@@ -191,6 +222,9 @@ static void mark_roots(NyxVM *vm)
     for (int32_t i = 0; i < vm->nglobals; i++) if (vm->globals[i].set) gc_mark_val(vm->globals[i].val);
     gc_mark_val(vm->err_val);
     for (int32_t i = 0; i < vm->npins; i++) gc_mark_val(vm->pins[i]);
+    for (int32_t i = 0; i < vm->ncorun; i++) mark_hdr(HDR(vm->coruns[i].co));
+    gc_mark_val(vm->yield_val);
+    gc_mark_val(vm->co_out);
     /* константи, імена функцій і глобальних - постійні, збирач їх не бачить */
 }
 

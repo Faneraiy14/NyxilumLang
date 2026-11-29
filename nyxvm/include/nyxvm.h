@@ -80,7 +80,7 @@ typedef uint64_t NyxVal;
 
 enum {
     NYX_T_NULL, NYX_T_BOOL, NYX_T_NUMBER, NYX_T_STRING, NYX_T_ARRAY,
-    NYX_T_MAP, NYX_T_STRUCT, NYX_T_FUNCTION, NYX_T_OBJECT
+    NYX_T_MAP, NYX_T_STRUCT, NYX_T_FUNCTION, NYX_T_OBJECT, NYX_T_COROUTINE
 };
 
 NyxVal nyx_null(void);
@@ -128,6 +128,24 @@ int nyx_call(NyxVM *vm, const char *name, int argc, const NyxVal *argv, NyxVal *
 int nyx_call_value(NyxVM *vm, NyxVal fn, int argc, const NyxVal *argv, NyxVal *ret);
 int nyx_get_global(NyxVM *vm, const char *name, NyxVal *out);   /* 1 - є */
 void nyx_set_global(NyxVM *vm, const char *name, NyxVal v);
+
+/* ---------- Корутини (Фаза E5) ----------
+ * Сцена в скрипті - звичайний послідовний код з wait(сек)/yield(v);
+ * програма щокадру прокручує її:
+ *   NyxVal co;
+ *   nyx_coroutine(vm, "сцена", 0, NULL, &co);
+ *   int pin = nyx_pin(vm, co);                 // C тримає між кадрами
+ *   ... щокадру:
+ *   if (!nyx_coroutine_done(nyx_pinned(vm, pin)))
+ *       nyx_resume(vm, nyx_pinned(vm, pin), nyx_number(dt), NULL);
+ * resume віддає код корутині до наступного yield/wait чи кінця; поки
+ * триває wait, лише відлічує dt. out - значення yield(v) або результат
+ * функції наприкінці. Помилка в корутині (NYX_ERR_RUNTIME, текст -
+ * nyx_error) робить її завершеною, VM живе далі. */
+int nyx_coroutine(NyxVM *vm, const char *name, int argc, const NyxVal *argv, NyxVal *co);
+int nyx_coroutine_value(NyxVM *vm, NyxVal fn, int argc, const NyxVal *argv, NyxVal *co);
+int nyx_resume(NyxVM *vm, NyxVal co, NyxVal in, NyxVal *out);
+int nyx_coroutine_done(NyxVal co);                    /* 1 - завершилась (або не корутина) */
 
 /* ---------- Об'єкти програми ----------
  * Непрозорий handle на C-дані з методами: у скрипті `вікно.малювати(кут)`.

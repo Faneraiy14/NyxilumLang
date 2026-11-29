@@ -108,6 +108,7 @@ int nyx_type(NyxVal v)
     if (IS_MAP(v)) return NYX_T_MAP;
     if (IS_DICT(v)) return NYX_T_STRUCT;
     if (IS_FUNC(v)) return NYX_T_FUNCTION;
+    if (as_coro(v)) return NYX_T_COROUTINE;
     return NYX_T_OBJECT;
 }
 
@@ -413,4 +414,64 @@ void api_free(NyxVM *vm)
     free(vm->pins);
     free(vm->tostr_buf);
     free(vm->raise_msg);
+}
+
+/* ---------- Корутини (Фаза E5) ---------- */
+static int make_coro(NyxVM *vm, Func *f, int argc, const NyxVal *argv, NyxVal *co)
+{
+    Coro *c;
+    IN_HEAP(vm, c = coro_new(vm, f, argv, argc));
+    *co = MKPTR(TAG_OPAQUE, c);
+    return NYX_OK;
+}
+
+int nyx_coroutine(NyxVM *vm, const char *name, int argc, const NyxVal *argv, NyxVal *co)
+{
+    *co = V_NULL;
+    if (!vm->loaded) { set_final_error(vm, "програму не завантажено"); return NYX_ERR_LOAD; }
+    Str *k = tmp_str(name);
+    Val a;
+    bool found = dict_get(vm->func_index, strv(k), &a);
+    tmp_free(k);
+    if (!found) {
+        char m[600];
+        snprintf(m, sizeof m, "функції '%s' у скрипті нема", name);
+        set_final_error(vm, m);
+        return NYX_ERR_RUNTIME;
+    }
+    Func *f;
+    IN_HEAP(vm, f = gc_new(GT_FUNC, sizeof(Func)));
+    memset(f, 0, sizeof *f);
+    f->addr = as_int_raw(a);
+    for (int32_t i = 0; i < vm->nfuncs; i++)
+        if (vm->funcs[i].addr == f->addr) { f->name = vm->funcs[i].name; break; }
+    return make_coro(vm, f, argc, argv, co);
+}
+
+int nyx_coroutine_value(NyxVM *vm, NyxVal fn, int argc, const NyxVal *argv, NyxVal *co)
+{
+    *co = V_NULL;
+    if (!IS_FUNC(fn) || AS_FUNC(fn)->native) {
+        set_final_error(vm, "nyx_coroutine_value: потрібна функція скрипта");
+        return NYX_ERR_RUNTIME;
+    }
+    return make_coro(vm, AS_FUNC(fn), argc, argv, co);
+}
+
+int nyx_resume(NyxVM *vm, NyxVal co, NyxVal in, NyxVal *out)
+{
+    NyxVal r = V_NULL;
+    if (out) *out = V_NULL;
+    Coro *c = as_coro(co);
+    if (!c) { set_final_error(vm, "nyx_resume: значення не є корутиною"); return NYX_ERR_RUNTIME; }
+    if (!vm->ran) { set_final_error(vm, "спершу nyx_run: корутини виконуються після верхнього рівня"); return NYX_ERR_RUNTIME; }
+    int rc = vm_api_resume(vm, c, in, &r);
+    if (rc == NYX_OK && out) *out = r;
+    return rc;
+}
+
+int nyx_coroutine_done(NyxVal co)
+{
+    Coro *c = as_coro(co);
+    return !c || c->state == CO_DEAD;
 }

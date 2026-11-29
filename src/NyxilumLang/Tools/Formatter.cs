@@ -67,7 +67,9 @@ public class Formatter
                 var paramsStr = string.Join(", ", func.Parameters.Select(p => $"{p.Name}: {p.Type}"));
                 var returnStr = func.ReturnType != null ? $" -> {func.ReturnType}" : "";
                 var funcBody = FormatNode(func.Body, indent);
-                return $"{padding}func {func.Name}({paramsStr}){returnStr} {funcBody}";
+                // унарний мінус зберігається як "operator neg" (Фаза E5), у тексті - operator-()
+                var funcName = func.Name.EndsWith(".operator neg") ? func.Name[..^4] + "-" : func.Name;
+                return $"{padding}func {funcName}({paramsStr}){returnStr} {funcBody}";
 
             case ExternFuncDeclaration ext:
                 var extParams = string.Join(", ", ext.Parameters.Select(p => p.Type == "any" ? p.Name : $"{p.Name}: {p.Type}"));

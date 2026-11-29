@@ -120,6 +120,32 @@ Struct fields must have a type (`x: i32`, not just `x`), a method is
 `func Struct.method(...)` declared separately from the `struct` block,
 and access to the current instance is `self`, not `this`.
 
+### Operator Overloading
+A struct can define its own `+ - * / %`, unary `-` and `== !=` as methods named `operator<sign>`:
+
+```nx
+struct Money {
+    cents: f64
+}
+func Money.operator+(o) { return Money { cents: self.cents + o.cents } }
+func Money.operator*(k) { return Money { cents: self.cents * k } }
+func Money.operator-() { return Money { cents: -self.cents } }   // unary minus - no parameters
+func Money.operator==(o) { return structName(o) == "Money" && self.cents == o.cents }
+func Money.operator!=(o) { return !(self == o) }
+
+func main() {
+    var price = Money { cents: 250 }
+    print((price * 3 + price).cents)   // 1000
+}
+```
+
+- The method is called when the **left** operand is a struct: `v * 2` works, `2 * v` is an error with a hint (swapping operands would change the result of `-` and `/`).
+- A binary operator takes exactly 1 parameter; the right operand can be anything - check it yourself (`isNumber(o)`, `structName(o)`).
+- Without `operator==` structs still compare by reference; `== null` / `!= null` never calls the method.
+- Operators are inherited (`extends`) like any other method. `structName(v)` returns the value's struct name or `null`.
+- A method call on a parenthesized expression works too: `(a + b).length()`.
+- Native backends (`compile-native`) don't support overloading yet - VM only (`nx`, `nyxvm`).
+
 ### Inheritance (extends, super)
 ```nx
 struct Animal {
@@ -338,6 +364,18 @@ A selective `import "lib/x.nx" { a, b }` merges the listed names together with e
   ```
 - **`lib/mysql.nx`** — MySQL / MariaDB client in pure NyxilumLang: `mysql_native_password` and `caching_sha2_password` (MySQL 8), AuthSwitch, TLS (`?ssl=true` / `?ssl=verify`), `?` parameters via prepared statements. `mysqlConnect(url)`, `mysqlQuery(db, sql, params)` -> array of maps, `mysqlExec` -> affected rows, `mysqlInsert` -> new row id, `mysqlClose`. DATE/DATETIME -> `"YYYY-MM-DD HH:MM:SS"` string. ⚠️ MySQL 8: a user's first login after a server restart requires `?ssl=true`.
 - **`lib/url.nx`** — `dbParseUrl(url, defaultPort, defaultUser)` and `urlPercentDecode(s)` (passwords with `@`/`:`/non-ASCII via `%40`, `%3A`, ...).
+- **`lib/vec.nx`** — vectors and quaternions for games, imported by short name: `import "vec"` (the standard library is looked up in the `lib/` folder next to `nx`). `vec2(x, y)`, `vec3(x, y, z)`, `quat(x, y, z, w)`, `quatIdentity()`, `quatAxisAngle(axis, angle)`; operators `+ -` (vector with vector), `* /` (by a number or component-wise), unary `-`, `== !=`; methods `dot`, `cross` (vec3), `length`, `lengthSq`, `normalize`, `distance`, `lerp`, `angle`/`rotate` (vec2), `str`; quaternion: `q * r` composes rotations, `q * v` rotates a vec3, `conjugate`, `normalize`, `slerp(r, t)`. Angles are in radians. Create values only with the functions (`vec2(...)`, not `Vec2 { ... }`) and don't mutate fields (`v = v + d`, not `v.x = ...`): then scripts won't need changes if these types ever move into the VM itself.
+  ```nx
+  import "vec"
+
+  func main() {
+      var pos = vec3(0, 0, 0)
+      var vel = vec3(1, 0, 0)
+      var q = quatAxisAngle(vec3(0, 1, 0), pi() / 2)
+      pos = pos + (q * vel) * 0.5
+      print(pos.str() + " " + pos.length())
+  }
+  ```
 
 ### Higher-Order Functions and JSON
 ```nx
@@ -352,6 +390,33 @@ mapSet(data, "name", "Sviatoslav")
 print(toJson(data))              // {"name":"Sviatoslav"}
 var back = fromJson("[1,2,3]")   // array
 ```
+
+### Coroutines (`coroutine`, `resume`, `yield`, `wait`)
+A coroutine is a function that can pause in the middle and continue later. A story scene is written as plain sequential code, and the host program "ticks" it every frame:
+
+```nx
+func scene(name) {
+    print(name + ": hello")
+    wait(1.0)                    // give control away for 1 second
+    print(name + ": a second passed")
+    var answer = yield("question")   // hand out a value, receive the next one
+    return "done"
+}
+
+func main() {
+    var co = coroutine(scene, "Aya")
+    while !coDone(co) {
+        var r = resume(co, 0.25)       // every frame: dt = 0.25 s
+    }
+}
+```
+
+- `coroutine(f, ...args)` creates one (doesn't start it); `f` is a script function or a lambda.
+- `resume(co, x)` runs it until the next `yield`/`wait` or the end; returns the `yield(v)` value, or the function's result at the end. Inside, `yield()` returns the `x` of the next `resume`.
+- `wait(sec)` pauses: subsequent `resume(co, dt)` calls only subtract `dt` and don't run any code until the time is up.
+- `coDone(co)` tells whether it finished; resuming a finished coroutine is an error.
+- `yield`/`wait` work in nested functions too, but not inside a callback of a built-in (`sort`, `mapArr`...). `try/catch` inside a coroutine survives pauses; an error the coroutine doesn't catch finishes it and is raised at the `resume` call as "у корутині, рядок N: ...".
+- From a C host the same is done with `nyx_coroutine` + `nyx_resume` (see [nyxvm/README.md](nyxvm/README.md)).
 
 ### Concurrency
 
@@ -532,7 +597,8 @@ func main() {
 ### Built-in Functions
 - `print(val)` - console output
 - `readLine()`, `readInt()`, `readDouble()` - read from the console
-- `sqrt(x)`, `sin(x)`, `cos(x)`, `tan(x)`, `pow(x,y)`, `abs(x)`, `round/floor/ceil(x)`, `clamp(x,min,max)` - math
+- `sqrt(x)`, `sin(x)`, `cos(x)`, `tan(x)`, `asin/acos/atan(x)`, `atan2(y, x)`, `exp(x)`, `log(x)` (natural), `pow(x,y)`, `abs(x)`, `sign(x)` (-1/0/1), `round/floor/ceil(x)`, `clamp(x,min,max)`, `lerp(a, b, t)`, `pi()` - math (angles in radians)
+- `structName(v)` - the value's struct name or `null`
 - `max/min(a,b)` or `max/min(arr)` - maximum/minimum of two numbers or of an entire array
 - `toFixed(x,n)` - number as a string with n digits after the decimal point, e.g. `toFixed(3.14159, 2)` -> `"3.14"`
 - `readFile(path)`, `writeFile(path, content)`, `appendFile(path, content)`, `fileExists(path)`, `readLines(path)` - file operations

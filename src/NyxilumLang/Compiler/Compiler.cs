@@ -81,27 +81,31 @@ public class Compiler
     // структури, тому знайде саме її перевизначення, не батьківське.
     private void ResolveInheritance()
     {
+        // Методи предка - усі скомпільовані функції "Предок.метод": і з тіла
+        // struct, і оголошені окремо (func Предок.метод(), зокрема
+        // operator+, Фаза E5). Раніше бралися лише методи з тіла struct, тож
+        // окремо оголошені нащадок не успадковував. Знімок ключів - до
+        // аліасів, щоб аліас одного нащадка не став "власним" методом.
+        var declared = _functions.Keys.Where(k => k.Contains('.')).ToList();
         foreach (var s in _structsByName.Values)
         {
             if (s.ParentName == null) continue;
 
-            var ownMethodNames = new HashSet<string>(s.Methods.Select(m => m.Name.Split('.')[^1]));
             var current = s.ParentName;
-            while (current != null && _structsByName.TryGetValue(current, out var ancestor))
+            var seen = new HashSet<string> { s.Name };
+            while (current != null && seen.Add(current) && _structsByName.TryGetValue(current, out var ancestor))
             {
-                foreach (var m in ancestor.Methods)
+                string prefix = current + ".";
+                foreach (var key in declared)
                 {
-                    var shortName = m.Name.Split('.')[^1];
-                    if (ownMethodNames.Contains(shortName)) continue;
+                    if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                    var shortName = key.Substring(prefix.Length);
                     string aliasKey = $"{s.Name}.{shortName}";
-                    // Уже проставлено ближчим предком у цьому ж проході - той має пріоритет.
+                    // Власний метод або вже проставлений ближчим предком - пріоритет у них.
                     if (_functions.ContainsKey(aliasKey)) continue;
-                    string sourceKey = $"{current}.{shortName}";
-                    if (_functions.TryGetValue(sourceKey, out int addr))
-                    {
-                        _functions[aliasKey] = addr;
-                        _bytecode!.FunctionAddresses[aliasKey] = addr;
-                    }
+                    int addr = _functions[key];
+                    _functions[aliasKey] = addr;
+                    _bytecode!.FunctionAddresses[aliasKey] = addr;
                 }
                 current = ancestor.ParentName;
             }
@@ -174,6 +178,8 @@ public class Compiler
         "deleteFile", "makeDir", "dirExists", "deleteDir", "listDir", "movePath", "copyFile", "fileModified",
         "sqrt", "abs", "pow", "sin", "cos", "tan",
         "round", "floor", "ceil", "max", "min", "clamp",
+        "asin", "acos", "atan", "atan2", "exp", "log", "sign", "lerp", "pi", "structName",
+        "coroutine", "resume", "yield", "wait", "coDone",
         "toString", "toInt", "toDouble", "toFixed", "len",
         "substring", "replace", "toUpper", "toLower", "contains", "startsWith", "endsWith", "split", "join",
         "trim", "repeat", "indexOf", "reverse", "utf8ByteCount",

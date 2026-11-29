@@ -1,5 +1,6 @@
 /* Тест C API nyxvm (Фаза E4): C-функції для скрипта, виклик скрипта з C,
- * помилки, об'єкти програми з методами й фіналізатором, закріплення.
+ * помилки, об'єкти програми з методами й фіналізатором, закріплення,
+ * корутини, які прокручує C (Фаза E5).
  * Збірка й запуск - крок «nyxvm C API» у .github/workflows/ci.yml. */
 #include "nyxvm.h"
 #include <math.h>
@@ -192,6 +193,54 @@ int main(int argc, char **argv)
     for (int i = 0; i < 100 && !nyx_gc_step(vm, 200); i++) {}
     nyx_gc_info(vm, &gi);
     CHECK(gi.cycles > 0, "збирач не завершив жодного циклу");
+
+    /* 13. Корутина-сцена: C прокручує її покроково, як щокадру */
+    {
+        NyxVal co, out;
+        args[0] = nyx_string(vm, "Ая");
+        CHECK(nyx_coroutine(vm, "сцена", 1, args, &co) == NYX_OK && nyx_type(co) == NYX_T_COROUTINE, "nyx_coroutine: %s", nyx_error(vm));
+        int cpin = nyx_pin(vm, co);
+        int frames = 0, yields = 0;
+        while (!nyx_coroutine_done(nyx_pinned(vm, cpin)) && frames < 100) {
+            nyx_gc_collect(vm);   /* збирач між кадрами: стан сцени живе в корутині */
+            int rc = nyx_resume(vm, nyx_pinned(vm, cpin), nyx_number(0.25), &out);
+            CHECK(rc == NYX_OK, "nyx_resume: %s", nyx_error(vm));
+            if (nyx_is_number(out)) yields++;
+            frames++;
+        }
+        /* кадр 1 - до wait; ще 4 кадри по 0.25 - секунда; потім 3 yield і кінець */
+        CHECK(frames == 8, "кадрів %d, а не 8", frames);
+        CHECK(yields == 3, "yield %d разів, а не 3", yields);
+        CHECK(nyx_type(out) == NYX_T_STRING && strcmp(nyx_to_string(vm, out), "кінець") == 0, "результат сцени: '%s'", nyx_to_string(vm, out));
+        CHECK(nyx_get_global(vm, "сценаЛог", &r) && nyx_array_len(r) == 5, "лог сцени: %d", nyx_array_len(r));
+        CHECK(strcmp(nyx_to_string(vm, nyx_array_get(r, 4)), "крок 2 dt=0.25") == 0, "'%s'", nyx_to_string(vm, nyx_array_get(r, 4)));
+        CHECK(nyx_resume(vm, nyx_pinned(vm, cpin), nyx_null(), NULL) == NYX_ERR_RUNTIME
+              && strstr(nyx_error(vm), "вже завершилась"), "resume завершеної: '%s'", nyx_error(vm));
+        nyx_unpin(vm, cpin);
+
+        /* помилка в корутині: корутина завершена, VM живе */
+        CHECK(nyx_coroutine(vm, "сценаЗПомилкою", 0, NULL, &co) == NYX_OK, "сценаЗПомилкою");
+        cpin = nyx_pin(vm, co);
+        int rc = NYX_OK;
+        for (int i = 0; i < 10 && rc == NYX_OK && !nyx_coroutine_done(nyx_pinned(vm, cpin)); i++)
+            rc = nyx_resume(vm, nyx_pinned(vm, cpin), nyx_number(0.2), NULL);
+        CHECK(rc == NYX_ERR_RUNTIME && strstr(nyx_error(vm), "у корутині, рядок") && strstr(nyx_error(vm), "Індекс 3"),
+              "помилка корутини: '%s'", nyx_error(vm));
+        CHECK(nyx_coroutine_done(nyx_pinned(vm, cpin)), "після помилки корутина не завершена");
+        nyx_unpin(vm, cpin);
+        args[0] = nyx_number(1); args[1] = nyx_number(2);
+        CHECK(nyx_call(vm, "сума", 2, args, &r) == NYX_OK && nyx_to_number(r) == 3, "VM після помилки корутини: %s", nyx_error(vm));
+
+        /* корутина, створена скриптом, - прокручує C */
+        CHECK(nyx_call(vm, "генератор", 0, NULL, &co) == NYX_OK && nyx_type(co) == NYX_T_COROUTINE, "генератор");
+        cpin = nyx_pin(vm, co);
+        double got[3] = { 0 };
+        for (int i = 0; i < 3; i++) { nyx_resume(vm, nyx_pinned(vm, cpin), nyx_null(), &out); got[i] = nyx_to_number(out); }
+        CHECK(got[0] == 7 && got[1] == 14 && got[2] == 21 && nyx_coroutine_done(nyx_pinned(vm, cpin)), "генератор: %g %g %g", got[0], got[1], got[2]);
+        nyx_unpin(vm, cpin);
+        CHECK(nyx_coroutine(vm, "немаТакої", 0, NULL, &co) == NYX_ERR_RUNTIME, "корутина з неіснуючої функції");
+        CHECK(nyx_resume(vm, nyx_number(1), nyx_null(), NULL) == NYX_ERR_RUNTIME, "resume не корутини");
+    }
 
     int before = finalized;
     nyx_free(vm);

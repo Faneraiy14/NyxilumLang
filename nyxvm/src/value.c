@@ -430,6 +430,7 @@ const char *net_type_name(Val v)
     if (IS_MAP(v)) return "NyxilumLang.Runtime.NxMap";
     if (IS_DICT(v)) return NET_DICT;
     if (IS_FUNC(v)) return "NyxilumLang.Runtime.NxFunctionRef";
+    if (as_coro(v)) return "NyxilumLang.VM.NxCoroutine";
     if (IS_OPAQUE(v))
         return ((Opaque *)PTR(v))->kind == OPQ_VM ? "NyxilumLang.VM.VirtualMachine"
              : "System.Collections.Generic.Dictionary`2[System.String,System.Func`2[System.Object[],System.Object]]";
@@ -454,6 +455,7 @@ static void sb_net_to_string(SB *b, Val v)
     else if (IS_INT(v)) { char t[16]; snprintf(t, sizeof t, "%d", (int)as_int_raw(v)); sb_putc8(b, t); }
     else if (IS_BOOL(v)) sb_putc8(b, v == V_TRUE ? "True" : "False");
     else if (IS_FUNC(v)) sb_func_name(b, AS_FUNC(v));
+    else if (as_coro(v)) sb_putc8(b, "<coroutine>");   /* NxCoroutine.ToString() */
     else sb_putc8(b, net_type_name(v));
 }
 

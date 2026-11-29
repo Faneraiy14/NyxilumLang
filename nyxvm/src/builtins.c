@@ -91,6 +91,55 @@ MATH1(n_tan, tan(x))
 MATH1(n_round, nearbyint(x))
 MATH1(n_floor, floor(x))
 MATH1(n_ceil, ceil(x))
+/* Фаза E5: як у C#-VM (sign: NaN -> 0; lerp - та сама формула) */
+MATH1(n_asin, asin(x))
+MATH1(n_acos, acos(x))
+MATH1(n_atan, atan(x))
+MATH1(n_exp, exp(x))
+MATH1(n_log, log(x))
+MATH1(n_sign, x > 0 ? 1.0 : x < 0 ? -1.0 : 0.0)
+
+NATIVE(n_atan2)
+{
+    double y = 0, x = 0;
+    NEED(2);
+    if (!num_arg(vm, args[0], &y) || !num_arg(vm, args[1], &x)) return false;
+    *out = num(atan2(y, x));
+    return true;
+}
+
+NATIVE(n_lerp)
+{
+    double a = 0, b = 0, t = 0;
+    NEED(3);
+    if (!num_arg(vm, args[0], &a) || !num_arg(vm, args[1], &b) || !num_arg(vm, args[2], &t)) return false;
+    /* кожен крок - окремим присвоєнням: на x87 (-m32) інакше проміжне
+     * значення лишається 80-бітним і результат відрізняється від C# */
+    double d = b - a;
+    double m = d * t;
+    *out = num(a + m);
+    return true;
+}
+
+/* ім'я структури (поле __type) або null - як StructTypeOf у C#-VM */
+NATIVE(n_structName)
+{
+    (void)vm;
+    *out = V_NULL;
+    Val tv;
+    if (argc > 0 && IS_DICT(args[0]) && dict_get(AS_DICT(args[0]), strv(str_c("__type")), &tv)) {
+        Str *t = net_to_string(tv);
+        if (t) *out = strv(t);
+    }
+    return true;
+}
+
+NATIVE(n_pi)
+{
+    (void)vm; (void)args; (void)argc;
+    *out = num(3.14159265358979323846);
+    return true;
+}
 
 NATIVE(n_pow)
 {
@@ -209,7 +258,8 @@ NATIVE(n_typeOf)
     Val v = args[0];
     const char *t = IS_ARR(v) ? "array" : IS_MAP(v) ? "map" : IS_FUNC(v) ? "function" : IS_DICT(v) ? "struct"
                   : IS_STR(v) ? "string" : IS_BOOL(v) ? "bool" : IS_NUMBER(v) ? "number" : IS_NULL(v) ? "null"
-                  : (IS_OPAQUE(v) && ((Opaque *)PTR(v))->kind == OPQ_VM) ? "VirtualMachine" : "Dictionary`2";
+                  : (IS_OPAQUE(v) && ((Opaque *)PTR(v))->kind == OPQ_VM) ? "VirtualMachine"
+                  : as_coro(v) ? "coroutine" : "Dictionary`2";
     *out = strv(str_c(t));
     return true;
 }
@@ -1214,7 +1264,10 @@ typedef struct NEnt { const char *name; NativeFn fn; } NEnt;
 static const NEnt NATIVES[] = {
     { "abs", n_abs }, { "sqrt", n_sqrt }, { "sin", n_sin }, { "cos", n_cos }, { "tan", n_tan },
     { "round", n_round }, { "floor", n_floor }, { "ceil", n_ceil }, { "pow", n_pow },
-    { "max", n_max }, { "min", n_min }, { "clamp", n_clamp }, { "toFixed", n_toFixed },
+    { "max", n_max }, { "min", n_min }, { "clamp", n_clamp },
+    { "asin", n_asin }, { "acos", n_acos }, { "atan", n_atan }, { "atan2", n_atan2 }, { "exp", n_exp },
+    { "log", n_log }, { "sign", n_sign }, { "lerp", n_lerp }, { "pi", n_pi }, { "structName", n_structName },
+    { "coroutine", n_coroutine }, { "resume", n_resume }, { "yield", n_yield }, { "wait", n_wait }, { "coDone", n_coDone }, { "toFixed", n_toFixed },
     { "randomInt", n_randomInt }, { "randomDouble", n_randomDouble },
     { "toString", n_toString }, { "toInt", n_toInt }, { "toDouble", n_toDouble }, { "typeOf", n_typeOf },
     { "isNumber", n_isNumber }, { "isString", n_isString }, { "isArray", n_isArray },

@@ -269,7 +269,18 @@ public class Parser
             structName = name.Value;
             name = Consume(TokenType.Identifier, "Очікується назва методу");
         }
-        
+
+        // Перевантаження операторів (Фаза E5): func Vec2.operator+(o) -
+        // метод з ім'ям "operator+". "operator" не ключове слово: особливе
+        // лише в позиції назви методу, коли за ним іде оператор.
+        string? overloadedOp = null;
+        if (structName != null && name.Value == "operator" && Peek().Type == TokenType.Operator)
+        {
+            overloadedOp = Advance().Value;
+            if (!OverloadableOperators.Contains(overloadedOp))
+                throw new Exception($"Оператор '{overloadedOp}' не можна перевантажити (можна: {string.Join(" ", OverloadableOperators)}) на рядку {name.Line}");
+        }
+
         Consume(TokenType.Punctuation, "Очікується '('");
         
         var parameters = new List<FunctionParameter>();
@@ -329,7 +340,19 @@ public class Parser
         }
 
         var body = ParseBlockStatement();
-        string fullName = structName != null ? $"{structName}.{name.Value}" : name.Value;
+        string methodName = name.Value;
+        if (overloadedOp != null)
+        {
+            // параметрів без self: бінарний оператор - рівно 1; унарний мінус -
+            // operator-() без параметрів, має окреме внутрішнє ім'я
+            int n = parameters.Count - 1;
+            if (overloadedOp == "-" && n == 0) methodName = "operator neg";
+            else if (n != 1)
+                throw new Exception($"operator{overloadedOp} у '{structName}' має приймати рівно 1 параметр" +
+                    (overloadedOp == "-" ? " (або 0 - унарний мінус)" : "") + $", а не {n} (рядок {name.Line})");
+            else methodName = "operator" + overloadedOp;
+        }
+        string fullName = structName != null ? $"{structName}.{methodName}" : methodName;
         return new FunctionDeclaration(fullName, parameters, body, returnType, isNaked);
     }
 
@@ -571,6 +594,9 @@ public class Parser
     // (жоден легітимний вираз так глибоко не вкладається), але ловить
     // втечу задовго до реального ризику для нативного стека.
     private const int MaxExpressionDepth = 500;
+
+    // Оператори, які структура може перевантажити (Фаза E5)
+    internal static readonly string[] OverloadableOperators = { "+", "-", "*", "/", "%", "==", "!=" };
     private int _expressionDepth;
 
     private ExpressionNode ParseExpression()
@@ -765,76 +791,7 @@ public class Parser
                 Consume(TokenType.Punctuation, "Очікується '}'");
                 return structInit;
             }
-            ExpressionNode expr = new VariableExpression(name);
-            while (true)
-            {
-                if (Peek().Type == TokenType.Punctuation && Peek().Value == ".")
-                {
-                    Advance();
-                    var fieldName = Consume(TokenType.Identifier, "Очікується назва поля");
-                    expr = new MemberAccessExpression(expr, fieldName.Value);
-                }
-                else if (Peek().Type == TokenType.Punctuation && Peek().Value == "(")
-                {
-                    Advance();
-                    var args = new List<ExpressionNode>();
-                    // Межу з "{" тіла умови тут однозначно визначає ")" —
-                    // struct-літерали як аргументи виклику знову дозволені.
-                    var outerNoStruct = _noStructLiteral;
-                    _noStructLiteral = false;
-                    try
-                    {
-                        while (Peek().Type != TokenType.Punctuation || Peek().Value != ")")
-                        {
-                            args.Add(ParseExpression());
-                            if (Peek().Type == TokenType.Punctuation && Peek().Value == ",") Advance();
-                        }
-                    }
-                    finally
-                    {
-                        _noStructLiteral = outerNoStruct;
-                    }
-                    Consume(TokenType.Punctuation, "Очікується ')'");
-                    
-                    if (expr is MemberAccessExpression mae)
-                    {
-                        expr = new MethodCallExpression(mae.Object, mae.Member, args);
-                    }
-                    else if (expr is VariableExpression ve)
-                    {
-                        var call = new CallExpression(ve.Name);
-                        call.Arguments.AddRange(args);
-                        expr = call;
-                    }
-                    else
-                    {
-                        // expr - уже РЕЗУЛЬТАТ попереднього виклику/індексації
-                        // (f()(), arr[0](), map()["f"]()) - це не ім'я, а
-                        // значення-функція, яке компілятор викличе через
-                        // CALL_VALUE, обчисливши expr як звичайний вираз.
-                        expr = new CallValueExpression(expr, args);
-                    }
-                }
-                else if (Peek().Type == TokenType.Punctuation && Peek().Value == "[")
-                {
-                    Advance();
-                    var outerNoStruct = _noStructLiteral;
-                    _noStructLiteral = false;
-                    ExpressionNode index;
-                    try
-                    {
-                        index = ParseExpression();
-                    }
-                    finally
-                    {
-                        _noStructLiteral = outerNoStruct;
-                    }
-                    Consume(TokenType.Punctuation, "Очікується ']'");
-                    expr = new IndexExpression(expr, index);
-                }
-                else break;
-            }
-            return expr;
+            return ParsePostfix(new VariableExpression(name));
         }
         if (token.Type == TokenType.Punctuation && token.Value == "(")
         {
@@ -851,8 +808,83 @@ public class Parser
                 _noStructLiteral = outerNoStruct;
             }
             Consume(TokenType.Punctuation, "Очікується ')'");
-            return expr;
+            return ParsePostfix(expr);
         }
         throw new Exception($"Невідомий вираз на рядку {token.Line}, стовпець {token.Column}");
+    }
+
+    // Суфікси після первинного виразу: .поле, .метод(...), (...), [...].
+    // Після виразу в дужках теж (Фаза E5): (a + b).length().
+    private ExpressionNode ParsePostfix(ExpressionNode expr)
+    {
+        while (true)
+        {
+            if (Peek().Type == TokenType.Punctuation && Peek().Value == ".")
+            {
+                Advance();
+                var fieldName = Consume(TokenType.Identifier, "Очікується назва поля");
+                expr = new MemberAccessExpression(expr, fieldName.Value);
+            }
+            else if (Peek().Type == TokenType.Punctuation && Peek().Value == "(")
+            {
+                Advance();
+                var args = new List<ExpressionNode>();
+                // Межу з "{" тіла умови тут однозначно визначає ")" —
+                // struct-літерали як аргументи виклику знову дозволені.
+                var outerNoStruct = _noStructLiteral;
+                _noStructLiteral = false;
+                try
+                {
+                    while (Peek().Type != TokenType.Punctuation || Peek().Value != ")")
+                    {
+                        args.Add(ParseExpression());
+                        if (Peek().Type == TokenType.Punctuation && Peek().Value == ",") Advance();
+                    }
+                }
+                finally
+                {
+                    _noStructLiteral = outerNoStruct;
+                }
+                Consume(TokenType.Punctuation, "Очікується ')'");
+                
+                if (expr is MemberAccessExpression mae)
+                {
+                    expr = new MethodCallExpression(mae.Object, mae.Member, args);
+                }
+                else if (expr is VariableExpression ve)
+                {
+                    var call = new CallExpression(ve.Name);
+                    call.Arguments.AddRange(args);
+                    expr = call;
+                }
+                else
+                {
+                    // expr - уже РЕЗУЛЬТАТ попереднього виклику/індексації
+                    // (f()(), arr[0](), map()["f"]()) - це не ім'я, а
+                    // значення-функція, яке компілятор викличе через
+                    // CALL_VALUE, обчисливши expr як звичайний вираз.
+                    expr = new CallValueExpression(expr, args);
+                }
+            }
+            else if (Peek().Type == TokenType.Punctuation && Peek().Value == "[")
+            {
+                Advance();
+                var outerNoStruct = _noStructLiteral;
+                _noStructLiteral = false;
+                ExpressionNode index;
+                try
+                {
+                    index = ParseExpression();
+                }
+                finally
+                {
+                    _noStructLiteral = outerNoStruct;
+                }
+                Consume(TokenType.Punctuation, "Очікується ']'");
+                expr = new IndexExpression(expr, index);
+            }
+            else break;
+        }
+        return expr;
     }
 }

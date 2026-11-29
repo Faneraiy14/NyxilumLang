@@ -416,12 +416,110 @@ static Str *s_type_key(void)
 
 static bool call_native_by_name(NyxVM *vm, Str *name, Val *args, int argc, Val *out)
 {
+    vm->direct_call = false;   /* виклик з колбека чи CALL_VALUE - не прямий */
     HostFn *h = host_find(vm, name);
     if (h) return host_call(vm, h, args, argc, out);
     NativeFn fn = find_native(name);
     if (!fn) return vm_fail_str(vm, "The given key '", name, "' was not present in the dictionary.");
     return fn(vm, args, argc, out);
 }
+
+/* ---------- Перевантаження операторів (Фаза E5) ---------- */
+/* Тип структури (поле __type) або NULL, якщо значення - не структура. */
+static Str *struct_type(Val v)
+{
+    Val tv;
+    if (!IS_DICT(v) || !dict_get(AS_DICT(v), strv(s_type_key()), &tv)) return NULL;
+    return net_to_string(tv);
+}
+
+static bool find_method(NyxVM *vm, Str *type, const char *method, int32_t *addr)
+{
+    SB sb;
+    sb_init(&sb);
+    sb_putstr(&sb, type);
+    sb_putc(&sb, '.');
+    sb_putc8(&sb, method);
+    Val a;
+    if (!dict_get(vm->func_index, strv(sb_done(&sb)), &a)) return false;
+    *addr = as_int_raw(a);
+    return true;
+}
+
+static bool op_fail(NyxVM *vm, const char *fmt, Str *type, const char *op)
+{
+    char *t = str_to_utf8(type, NULL);
+    vm_fail(vm, fmt, op, t, t, op);
+    free(t);
+    return false;
+}
+
+/* a op b, де хоч один операнд - словник. Як StructOp у C#-VM (тексти
+ * помилок однакові): структура ліворуч з методом operatorX - ставимо його
+ * виклик (self = a, аргумент = b), *done = true. *done = false - звичайна
+ * семантика оператора. false - помилка. */
+static bool struct_op(NyxVM *vm, const char *op, Val a, Val b, bool *done)
+{
+    *done = false;
+    Str *ta = struct_type(a), *tb = struct_type(b);
+    if (!ta && !tb) return true;
+    bool eq = op[0] == '=' || op[0] == '!';
+    if (eq && (IS_NULL(a) || IS_NULL(b))) return true;
+    char mname[16];
+    snprintf(mname, sizeof mname, "operator%s", op);
+    int32_t addr;
+    if (ta) {
+        if (find_method(vm, ta, mname, &addr)) {
+            push(vm, a);
+            push(vm, b);
+            *done = true;
+            return push_call(vm, addr);
+        }
+        if (eq || (op[0] == '+' && IS_STR(b))) return true;
+        return op_fail(vm, "Оператор '%s' не визначено для структури '%s' (потрібен метод func %s.operator%s(o))", ta, op);
+    }
+    if (eq || (op[0] == '+' && IS_STR(a))) return true;
+    double z;
+    if (op[0] == '-' && IS_NUMBER(a) && to_double(vm, a, &z) && z == 0) {
+        /* унарний мінус компілюється як 0 - x */
+        if (find_method(vm, tb, "operator neg", &addr)) {
+            push(vm, b);
+            *done = true;
+            return push_call(vm, addr);
+        }
+        char *t = str_to_utf8(tb, NULL);
+        vm_fail(vm, "Унарний '-' не визначено для структури '%s' (потрібен метод func %s.operator-())", t, t);
+        free(t);
+        return false;
+    }
+    char *t = str_to_utf8(tb, NULL);
+    vm_fail(vm, "Оператор '%s': структура '%s' праворуч, а ліворуч - ні; пиши структуру ліворуч (v * 2, а не 2 * v)", op, t);
+    free(t);
+    return false;
+}
+
+/* - * / %: числа, а для структур - їхній operatorX (Фаза E5). break
+ * усередині do-while - вихід без push: результат поверне метод. */
+#define ARITH(SYM, EXPR) do { \
+        POP(b); POP(a); \
+        if (IS_DOUBLE(a) && IS_DOUBLE(b)) { x = as_double_raw(a); y = as_double_raw(b); } \
+        else { \
+            if (IS_DICT(a) || IS_DICT(b)) { \
+                if (!struct_op(vm, SYM, a, b, &bb)) return false; \
+                if (bb) break; \
+            } \
+            if (!to_double(vm, b, &y) || !to_double(vm, a, &x)) return false; \
+        } \
+        push(vm, num(EXPR)); \
+    } while (0)
+
+/* корутини (нижче) - потрібні в exec і step */
+enum { ST_OK, ST_HALT, ST_ERROR };
+static int step(NyxVM *vm);
+static int32_t hfloor(NyxVM *vm);
+static void coro_suspend(NyxVM *vm);
+static void coro_finish(NyxVM *vm);
+static bool coro_fail(NyxVM *vm);
 
 /* Одна інструкція. false - помилка (vm->err_*), *halt - кінець програми. */
 static bool exec(NyxVM *vm, bool *halt)
@@ -443,22 +541,34 @@ static bool exec(NyxVM *vm, bool *halt)
     case OP_ADD:
         POP(b); POP(a);
         if (IS_DOUBLE(a) && IS_DOUBLE(b)) push(vm, num(as_double_raw(a) + as_double_raw(b)));
-        else if (IS_STR(a) || IS_STR(b)) push(vm, strv(str_concat(format_value(a), format_value(b))));
         else {
-            if (!to_double(vm, a, &x) || !to_double(vm, b, &y)) return false;
-            push(vm, num(x + y));
+            if (IS_DICT(a) || IS_DICT(b)) {
+                if (!struct_op(vm, "+", a, b, &bb)) return false;
+                if (bb) break;
+            }
+            if (IS_STR(a) || IS_STR(b)) push(vm, strv(str_concat(format_value(a), format_value(b))));
+            else {
+                if (!to_double(vm, a, &x) || !to_double(vm, b, &y)) return false;
+                push(vm, num(x + y));
+            }
         }
         break;
-    case OP_SUB: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(x - y)); break;
-    case OP_MUL: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(x * y)); break;
-    case OP_DIV: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(x / y)); break;
-    case OP_MOD: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, num(fmod(x, y))); break;
+    case OP_SUB: ARITH("-", x - y); break;
+    case OP_MUL: ARITH("*", x * y); break;
+    case OP_DIV: ARITH("/", x / y); break;
+    case OP_MOD: ARITH("%", fmod(x, y)); break;
     case OP_LT: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x < y)); break;
     case OP_LTE: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x <= y)); break;
     case OP_GT: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x > y)); break;
     case OP_GTE: if (!pop_num(vm, &y) || !pop_num(vm, &x)) return false; push(vm, BOOLV(x >= y)); break;
-    case OP_EQ: POP(b); POP(a); push(vm, BOOLV(values_equal(a, b))); break;
-    case OP_NEQ: POP(b); POP(a); push(vm, BOOLV(!values_equal(a, b))); break;
+    case OP_EQ: case OP_NEQ:
+        POP(b); POP(a);
+        if (IS_DICT(a) || IS_DICT(b)) {
+            if (!struct_op(vm, op == OP_EQ ? "==" : "!=", a, b, &bb)) return false;
+            if (bb) break;
+        }
+        push(vm, BOOLV(values_equal(a, b) == (op == OP_EQ)));
+        break;
     case OP_AND: { bool p, q; if (!pop_bool(vm, &q) || !pop_bool(vm, &p)) return false; push(vm, BOOLV(p && q)); break; }
     case OP_OR: { bool p, q; if (!pop_bool(vm, &q) || !pop_bool(vm, &p)) return false; push(vm, BOOLV(p || q)); break; }
     case OP_NOT: if (!pop_bool(vm, &bb)) return false; push(vm, BOOLV(!bb)); break;
@@ -496,6 +606,7 @@ static bool exec(NyxVM *vm, bool *halt)
             frame_free(&vm->cur);
             vm->cur = vm->calls[vm->ncalls].frame;
             push(vm, r);
+            if (vm->ncorun > 0 && vm->ncalls == vm->coruns[vm->ncorun - 1].base_calls) coro_finish(vm);
         }
         break;
     case OP_PRINT:
@@ -644,11 +755,14 @@ static bool exec(NyxVM *vm, bool *halt)
         }
         Val r = V_NULL;
         vm->native_depth++;
+        vm->direct_call = true;
         bool ok = fn(vm, args, argc, &r);
+        vm->direct_call = false;
         vm->native_depth--;
         free(args);
         if (!ok) return false;
-        push(vm, r);
+        if (vm->skip_push) vm->skip_push = false;   /* resume: корутина вже на стеках */
+        else push(vm, r);
         break;
     }
     case OP_CALL_METHOD: {
@@ -760,7 +874,7 @@ static bool exec(NyxVM *vm, bool *halt)
     case OP_TRY_END: if (vm->nhandlers > 0) vm->nhandlers--; break;
     case OP_THROW: {
         Val t = vm->sp > 0 ? vm->stack[--vm->sp] : strv(str_c("помилка"));
-        if (vm->nhandlers > 0) { unwind_to_handler(vm, t); break; }
+        if (vm->nhandlers > hfloor(vm)) { unwind_to_handler(vm, t); break; }
         Str *s = net_to_string(t);
         if (!s) s = str_c("помилка");
         return vm_fail_str(vm, "", s, "");
@@ -787,19 +901,328 @@ static bool exec(NyxVM *vm, bool *halt)
     return true;
 }
 
+/* ---------- Корутини (Фаза E5) ----------
+ * Як Coroutines.cs у C#-VM (поведінка й тексти помилок однакові), але без
+ * вкладеного циклу: resume з байткоду переносить корутину на стеки VM і
+ * повертається в головний цикл, тож у корутині працюють безпечні точки
+ * збирача. yield знімає її шматок стану назад в об'єкт Coro. */
+static int32_t hfloor(NyxVM *vm)
+{
+    return vm->ncorun > 0 ? vm->coruns[vm->ncorun - 1].hfloor : 0;
+}
+
+Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs)
+{
+    (void)vm;
+    Coro *co = gc_new(GT_CORO, sizeof(Coro));
+    memset(co, 0, sizeof *co);
+    co->kind = OPQ_CORO;
+    co->state = CO_NEW;
+    co->fn = fn;
+    if (nargs > 0) {
+        co->args = nx_alloc((size_t)nargs * sizeof(Val));
+        memcpy(co->args, args, (size_t)nargs * sizeof(Val));
+        co->nargs = nargs;
+    }
+    return co;
+}
+
+void coro_free_parts(Coro *co)
+{
+    free(co->args);
+    free(co->stack);
+    for (int32_t i = 0; i < co->ncalls; i++) frame_free(&co->calls[i].frame);
+    free(co->calls);
+    if (co->has_cur) frame_free(&co->cur);
+    free(co->handlers);
+    co->args = co->stack = NULL;
+    co->calls = NULL;
+    co->handlers = NULL;
+    co->nargs = co->nstack = co->ncalls = co->nhandlers = 0;
+    co->has_cur = false;
+}
+
+/* Перенести корутину на стеки VM і почати/продовжити (x - результат yield). */
+static bool coro_enter(NyxVM *vm, Coro *co, Val x, int mode, int native_base)
+{
+    CoRun r = { co, vm->ncalls, vm->sp, vm->nhandlers, native_base, mode };
+    if (!push_call(vm, co->state == CO_NEW ? co->fn->addr : co->ip)) return false;
+    if (co->state == CO_NEW) {
+        apply_captured(vm, co->fn);
+        for (int32_t i = 0; i < co->nargs; i++) push(vm, co->args[i]);
+    } else {
+        frame_free(&vm->cur);
+        if (vm->ncalls + co->ncalls > vm->calls_cap) {
+            while (vm->ncalls + co->ncalls > vm->calls_cap) vm->calls_cap *= 2;
+            vm->calls = nx_realloc(vm->calls, (size_t)vm->calls_cap * sizeof(CallRec));
+        }
+        if (co->ncalls > 0) memcpy(vm->calls + vm->ncalls, co->calls, (size_t)co->ncalls * sizeof(CallRec));
+        vm->ncalls += co->ncalls;
+        vm->cur = co->cur;
+        for (int32_t i = 0; i < co->nstack; i++) push(vm, co->stack[i]);
+        push(vm, x);
+        for (int32_t i = 0; i < co->nhandlers; i++) {
+            if (vm->nhandlers == vm->handlers_cap) {
+                vm->handlers_cap = vm->handlers_cap ? vm->handlers_cap * 2 : 16;
+                vm->handlers = nx_realloc(vm->handlers, (size_t)vm->handlers_cap * sizeof(Handler));
+            }
+            Handler h = co->handlers[i];
+            h.stack_depth += r.base_sp;
+            h.call_depth += r.base_calls;
+            vm->handlers[vm->nhandlers++] = h;
+        }
+        free(co->stack); co->stack = NULL; co->nstack = 0;
+        free(co->calls); co->calls = NULL; co->ncalls = 0;
+        free(co->handlers); co->handlers = NULL; co->nhandlers = 0;
+        co->has_cur = false;
+    }
+    co->state = CO_RUN;
+    if (vm->ncorun == vm->corun_cap) {
+        vm->corun_cap = vm->corun_cap ? vm->corun_cap * 2 : 8;
+        vm->coruns = nx_realloc(vm->coruns, (size_t)vm->corun_cap * sizeof(CoRun));
+    }
+    vm->coruns[vm->ncorun++] = r;
+    return true;
+}
+
+/* yield/wait: зняти шматок стану корутини в Coro і повернутися до resume. */
+static void coro_suspend(NyxVM *vm)
+{
+    vm->yield_pending = false;
+    CoRun r = vm->coruns[--vm->ncorun];
+    Coro *co = r.co;
+    Val yv = vm->yield_val;
+    vm->yield_val = V_NULL;
+    if (vm->sp > r.base_sp) vm->sp--;   /* null - результат yield(), покладений викликом */
+    co->ip = vm->ip;
+    co->nstack = vm->sp - r.base_sp;
+    if (co->nstack > 0) {
+        co->stack = nx_alloc((size_t)co->nstack * sizeof(Val));
+        memcpy(co->stack, vm->stack + r.base_sp, (size_t)co->nstack * sizeof(Val));
+    }
+    vm->sp = r.base_sp;
+    co->ncalls = vm->ncalls - r.base_calls - 1;
+    if (co->ncalls > 0) {
+        co->calls = nx_alloc((size_t)co->ncalls * sizeof(CallRec));
+        memcpy(co->calls, vm->calls + r.base_calls + 1, (size_t)co->ncalls * sizeof(CallRec));
+    }
+    co->cur = vm->cur;
+    co->has_cur = true;
+    vm->cur = vm->calls[r.base_calls].frame;
+    vm->ip = vm->calls[r.base_calls].ret_ip;
+    vm->ncalls = r.base_calls;
+    co->nhandlers = vm->nhandlers - r.hfloor;
+    if (co->nhandlers > 0) {
+        co->handlers = nx_alloc((size_t)co->nhandlers * sizeof(Handler));
+        for (int32_t i = 0; i < co->nhandlers; i++) {
+            Handler h = vm->handlers[r.hfloor + i];
+            h.stack_depth -= r.base_sp;
+            h.call_depth -= r.base_calls;
+            co->handlers[i] = h;
+        }
+    }
+    vm->nhandlers = r.hfloor;
+    co->state = CO_SUSP;
+    gc_regray(co);   /* значення переїхали з коренів у об'єкт */
+    if (r.mode == CORUN_INLINE) push(vm, yv);
+    else vm->co_out = yv;
+}
+
+/* Функція корутини повернулась (RETURN уже відновив ip і кадр викликача). */
+static void coro_finish(NyxVM *vm)
+{
+    CoRun r = vm->coruns[--vm->ncorun];
+    Coro *co = r.co;
+    vm->nhandlers = r.hfloor;
+    co->state = CO_DEAD;
+    coro_free_parts(co);
+    if (r.mode == CORUN_SYNC) vm->co_out = vm->sp > r.base_sp ? vm->stack[--vm->sp] : V_NULL;
+}
+
+/* Помилка, яку корутина не зловила: корутина мертва, стан VM - як до
+ * resume, текст - "у корутині, рядок N: ...". true - корутина була SYNC. */
+static bool coro_fail(NyxVM *vm)
+{
+    CoRun r = vm->coruns[--vm->ncorun];
+    int line = line_at(vm, vm->ip);
+    char *inner;
+    if (vm->err_is_throw) {
+        Str *s = net_to_string(vm->err_val);
+        inner = s ? str_to_utf8(s, NULL) : NULL;
+    } else if (vm->err_msg) {
+        inner = nx_alloc(strlen(vm->err_msg) + 1);
+        strcpy(inner, vm->err_msg);
+    } else inner = NULL;
+    if (line > 0) vm_fail(vm, "у корутині, рядок %d: %s", line, inner ? inner : "");
+    else vm_fail(vm, "у корутині: %s", inner ? inner : "");
+    free(inner);
+    int32_t ret_ip = vm->calls[r.base_calls].ret_ip;
+    while (vm->ncalls > r.base_calls) {
+        frame_free(&vm->cur);
+        vm->cur = vm->calls[--vm->ncalls].frame;
+    }
+    vm->ip = ret_ip;
+    vm->sp = r.base_sp;
+    vm->nhandlers = r.hfloor;
+    vm->yield_pending = false;
+    vm->yield_val = V_NULL;
+    r.co->state = CO_DEAD;
+    coro_free_parts(r.co);
+    return r.mode == CORUN_SYNC;
+}
+
+/* Спільна частина resume (з байткоду й з C): перевірки й таймер wait.
+ * 1 - запускати, 0 - ще чекає (результат null), -1 - помилка. */
+static int resume_check(NyxVM *vm, Coro *co, Val *x)
+{
+    if (co->state == CO_DEAD) { vm_fail(vm, "resume: корутина вже завершилась"); return -1; }
+    if (co->state == CO_RUN) { vm_fail(vm, "resume: корутина вже виконується"); return -1; }
+    if (co->wait_left > 0) {
+        /* wait(сек): resume лише відлічує dt, код корутини не запускає */
+        co->wait_left -= IS_DOUBLE(*x) ? as_double_raw(*x) : 0;
+        if (co->wait_left > 0) return 0;
+        co->wait_left = 0;
+        *x = V_NULL;
+    }
+    return 1;
+}
+
+static bool run_sync(NyxVM *vm, Coro *co, bool safepoints)
+{
+    while (co->state == CO_RUN) {
+        if (safepoints && vm->native_depth == 0 &&
+            (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested))
+            gc_safepoint(vm);
+        int st = step(vm);
+        if (st == ST_ERROR) return false;
+        if (st == ST_HALT) break;
+    }
+    return true;
+}
+
+bool n_coroutine(NyxVM *vm, Val *args, int argc, Val *out)
+{
+    if (argc < 1 || !IS_FUNC(args[0]) || AS_FUNC(args[0])->native)
+        return vm_fail(vm, "coroutine(f, ...): потрібна функція скрипта");
+    Coro *co = coro_new(vm, AS_FUNC(args[0]), args + 1, argc - 1);
+    *out = MKPTR(TAG_OPAQUE, co);
+    return true;
+}
+
+bool n_resume(NyxVM *vm, Val *args, int argc, Val *out)
+{
+    bool direct = vm->direct_call;
+    vm->direct_call = false;
+    Coro *co = argc > 0 ? as_coro(args[0]) : NULL;
+    if (!co) return vm_fail(vm, "resume(co, x): перший аргумент - корутина (coroutine(f))");
+    Val x = argc > 1 ? args[1] : V_NULL;
+    int c = resume_check(vm, co, &x);
+    if (c < 0) return false;
+    *out = V_NULL;
+    if (c == 0) return true;
+    if (direct) {
+        /* з байткоду: корутина виконується в головному циклі */
+        if (!coro_enter(vm, co, x, CORUN_INLINE, vm->native_depth - 1)) return false;
+        vm->skip_push = true;
+        return true;
+    }
+    /* з колбека вбудованої функції (mapArr(cos, resume)...): свій цикл */
+    if (!coro_enter(vm, co, x, CORUN_SYNC, vm->native_depth)) return false;
+    if (!run_sync(vm, co, false)) return false;
+    *out = vm->co_out;
+    vm->co_out = V_NULL;
+    return true;
+}
+
+static bool do_yield(NyxVM *vm, Val v, const char *what, double wait)
+{
+    if (vm->ncorun == 0)
+        return vm_fail(vm, "%s() можна лише всередині корутини (coroutine(f) + resume)", what);
+    CoRun *r = &vm->coruns[vm->ncorun - 1];
+    if (vm->native_depth != r->native_base + 1)
+        return vm_fail(vm, "%s() не можна з колбека вбудованої функції (sort, mapArr, filter...) - лише з коду самої корутини", what);
+    r->co->wait_left = wait;
+    vm->yield_pending = true;
+    vm->yield_val = v;
+    return true;
+}
+
+bool n_yield(NyxVM *vm, Val *args, int argc, Val *out)
+{
+    *out = V_NULL;
+    return do_yield(vm, argc > 0 ? args[0] : V_NULL, "yield", 0);
+}
+
+bool n_wait(NyxVM *vm, Val *args, int argc, Val *out)
+{
+    double sec = 0;
+    if (argc > 0 && !to_double(vm, args[0], &sec)) return false;
+    *out = V_NULL;
+    return do_yield(vm, V_NULL, "wait", sec);
+}
+
+bool n_coDone(NyxVM *vm, Val *args, int argc, Val *out)
+{
+    Coro *co = argc > 0 ? as_coro(args[0]) : NULL;
+    if (!co) return vm_fail(vm, "coDone(co): потрібна корутина");
+    *out = BOOLV(co->state == CO_DEAD);
+    return true;
+}
+
+/* nyx_resume: корутина з C. Як vm_api_call - помилка не лишає VM у
+ * зламаному стані, текст - у nyx_error. */
+int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out)
+{
+    *out = V_NULL;
+    NxHeap *saved_heap = nx_heap;
+    nx_heap = &vm->heap;
+    int32_t saved_ip = vm->ip, saved_sp = vm->sp, saved_nh = vm->nhandlers;
+    bool ok = true;
+    int c = resume_check(vm, co, &in);
+    if (c < 0) ok = false;
+    else if (c > 0) {
+        vm->ip = -1;   /* кадр, викликаний з C, - без рядка у traceback */
+        ok = coro_enter(vm, co, in, CORUN_SYNC, vm->native_depth) && run_sync(vm, co, true);
+        if (ok) { *out = vm->co_out; vm->co_out = V_NULL; }
+    }
+    if (!ok) {
+        free(vm->final_error);
+        vm->final_error = vm->exiting ? NULL : (vm->err_msg ? strcpy(nx_alloc(strlen(vm->err_msg) + 1), vm->err_msg) : NULL);
+        if (vm->exiting) {
+            static const char m[] = "скрипт викликав exit()";
+            vm->final_error = strcpy(nx_alloc(sizeof m), m);
+        }
+    }
+    vm->sp = saved_sp;
+    vm->nhandlers = saved_nh;
+    vm->ip = saved_ip;
+    flush_out();
+    nx_heap = saved_heap;
+    return ok ? NYX_OK : NYX_ERR_RUNTIME;
+}
+
 /* Крок як Step() у C#-VM: помилка при активному try - одразу до обробника. */
-enum { ST_OK, ST_HALT, ST_ERROR };
 
 static int step(NyxVM *vm)
 {
     bool halt = false;
-    if (exec(vm, &halt)) return halt ? ST_HALT : ST_OK;
-    if (vm->exiting) return ST_ERROR;
-    if (vm->nhandlers > 0) {
-        unwind_to_handler(vm, error_value(vm));
-        return ST_OK;
+    if (exec(vm, &halt)) {
+        if (vm->yield_pending) coro_suspend(vm);
+        return halt ? ST_HALT : ST_OK;
     }
-    return ST_ERROR;
+    if (vm->exiting) return ST_ERROR;
+    for (;;) {
+        if (vm->nhandlers > hfloor(vm)) {
+            unwind_to_handler(vm, error_value(vm));
+            return ST_OK;
+        }
+        /* усередині колбека вбудованої функції - помилка спершу виходить з
+         * неї (як виняток крізь нативний кадр у C#-VM) */
+        if (vm->ncorun == 0 || vm->native_depth != vm->coruns[vm->ncorun - 1].native_base) return ST_ERROR;
+        /* корутина помилку не зловила: вона мертва, а помилка летить далі
+         * з місця resume (SYNC - до того, хто запустив цикл) */
+        if (coro_fail(vm)) return ST_ERROR;
+    }
 }
 
 bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
@@ -965,6 +1388,7 @@ void nyx_free(NyxVM *vm)
     for (int32_t i = 0; i < vm->ncalls; i++) frame_free(&vm->calls[i].frame);
     free(vm->calls);
     free(vm->handlers);
+    free(vm->coruns);
     free(vm->globals);
     if (nx_heap == &vm->heap) nx_heap = NULL;
     free(vm->err_msg);

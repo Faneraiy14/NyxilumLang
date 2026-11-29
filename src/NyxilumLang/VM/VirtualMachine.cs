@@ -27,7 +27,7 @@ internal sealed class NxFormattedException : Exception
     public NxFormattedException(string message, Exception inner) : base(message, inner) { }
 }
 
-public class VirtualMachine
+public partial class VirtualMachine
 {
     // UTF-8 без BOM, і "зламаний" символ (половинка емодзі) стає �
     // замість винятку - файл користувача зберігається завжди.
@@ -228,6 +228,21 @@ public class VirtualMachine
             ? arrMin.Select(PopNumVal).Min()
             : Math.Min(PopNumVal(args[0]), PopNumVal(args[1]));
         _nativeFunctions["clamp"] = args => Math.Max(PopNumVal(args[1]), Math.Min(PopNumVal(args[2]), PopNumVal(args[0])));
+        // Фаза E5 (ігри): решта тригонометрії, exp/log, sign, lerp, pi.
+        // sign - не Math.Sign (той кидає виняток на NaN), а -1/0/1, NaN -> 0;
+        // lerp - саме a + (b - a) * t: nyxvm рахує тією ж формулою.
+        _nativeFunctions["asin"] = args => Math.Asin(PopNumVal(args[0]));
+        _nativeFunctions["acos"] = args => Math.Acos(PopNumVal(args[0]));
+        _nativeFunctions["atan"] = args => Math.Atan(PopNumVal(args[0]));
+        _nativeFunctions["atan2"] = args => Math.Atan2(PopNumVal(args[0]), PopNumVal(args[1]));
+        _nativeFunctions["exp"] = args => Math.Exp(PopNumVal(args[0]));
+        _nativeFunctions["log"] = args => Math.Log(PopNumVal(args[0]));
+        _nativeFunctions["sign"] = args => { var x = PopNumVal(args[0]); return x > 0 ? 1.0 : x < 0 ? -1.0 : 0.0; };
+        _nativeFunctions["lerp"] = args => { var a = PopNumVal(args[0]); var b = PopNumVal(args[1]); var t = PopNumVal(args[2]); return a + (b - a) * t; };
+        _nativeFunctions["pi"] = args => Math.PI;
+        RegisterCoroutineNatives();   // coroutine/resume/yield/wait/coDone (Coroutines.cs)
+        // ім'я структури значення (Фаза E5: оператор, що приймає різні типи) або null
+        _nativeFunctions["structName"] = args => StructTypeOf(args.Length > 0 ? args[0] : null);
         _nativeFunctions["toFixed"] = args => PopNumVal(args[0]).ToString("F" + TruncToInt(args[1]), System.Globalization.CultureInfo.InvariantCulture);
         
         // Random
@@ -276,6 +291,7 @@ public class VirtualMachine
             List<object> => "array",
             NxMap => "map",
             NxFunctionRef => "function",
+            NxCoroutine => "coroutine",
             NyxilumDbLib => "database",
             Dictionary<string, object> => "struct",
             string => "string",
@@ -1122,9 +1138,17 @@ public class VirtualMachine
         foreach (var a in args) _stack.Push(a);
         _ip = funcRef.Address;
 
-        while (_callStack.Count > targetCallDepth)
+        _invokeDepth++;
+        try
         {
-            if (!Step()) break;
+            while (_callStack.Count > targetCallDepth)
+            {
+                if (!Step()) break;
+            }
+        }
+        finally
+        {
+            _invokeDepth--;
         }
 
         var result = _stack.Count > 0 ? _stack.Pop() : null;
@@ -1211,18 +1235,19 @@ public class VirtualMachine
                         var b = _stack.Pop();
                         var a = _stack.Pop();
                         if (a is double da && b is double db) _stack.Push(Box(da + db));
+                        else if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("+", a, b)) { }
                         else if (a is string || b is string) _stack.Push(FormatValue(a) + FormatValue(b));
                         else _stack.Push(Box(Convert.ToDouble(a) + Convert.ToDouble(b)));
                     }
                     break;
-                case OpCode.SUB: { var b = PopNum(); var a = PopNum(); _stack.Push(Box(a - b)); } break;
-                case OpCode.MUL: { var b = PopNum(); var a = PopNum(); _stack.Push(Box(a * b)); } break;
+                case OpCode.SUB: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x - y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("-", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 - y2)); } } break;
+                case OpCode.MUL: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x * y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("*", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 * y2)); } } break;
                 case OpCode.LT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a < b)); } break;
                 case OpCode.LTE: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a <= b)); } break;
                 case OpCode.GT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a > b)); } break;
                 case OpCode.GTE: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a >= b)); } break;
-                case OpCode.EQ: { var b = _stack.Pop(); var a = _stack.Pop(); _stack.Push(BoxBool(ValuesEqual(a, b))); } break;
-                case OpCode.NEQ: { var b = _stack.Pop(); var a = _stack.Pop(); _stack.Push(BoxBool(!ValuesEqual(a, b))); } break;
+                case OpCode.EQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("==", a, b)) break; _stack.Push(BoxBool(ValuesEqual(a, b))); } break;
+                case OpCode.NEQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("!=", a, b)) break; _stack.Push(BoxBool(!ValuesEqual(a, b))); } break;
                 case OpCode.NOT: _stack.Push(BoxBool(!PopBool())); break;
                 case OpCode.JUMP_IF_FALSE:
                     {
@@ -1342,17 +1367,18 @@ public class VirtualMachine
                         // це робить print), а не валить програму NullReference:
                         // "текст" + f(), де f нічого не повернула, — надто
                         // звичайна ситуація, щоб бути аварійною.
-                        if (a is string || b is string) _stack.Push(FormatValue(a) + FormatValue(b));
+                        if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("+", a, b)) { }
+                        else if (a is string || b is string) _stack.Push(FormatValue(a) + FormatValue(b));
                         else if (a is double da && b is double db) _stack.Push(Box(da + db));
                         else _stack.Push(Box(Convert.ToDouble(a) + Convert.ToDouble(b)));
                     }
                     break;
-                case OpCode.SUB: { var b = PopNum(); var a = PopNum(); _stack.Push(Box(a - b)); } break;
-                case OpCode.MUL: { var b = PopNum(); var a = PopNum(); _stack.Push(Box(a * b)); } break;
-                case OpCode.DIV: { var b = PopNum(); var a = PopNum(); _stack.Push(Box(a / b)); } break;
-                case OpCode.MOD: { var b = PopNum(); var a = PopNum(); _stack.Push(Box(a % b)); } break;
-                case OpCode.EQ: { var b = _stack.Pop(); var a = _stack.Pop(); _stack.Push(BoxBool(ValuesEqual(a, b))); } break;
-                case OpCode.NEQ: { var b = _stack.Pop(); var a = _stack.Pop(); _stack.Push(BoxBool(!ValuesEqual(a, b))); } break;
+                case OpCode.SUB: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x - y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("-", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 - y2)); } } break;
+                case OpCode.MUL: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x * y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("*", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 * y2)); } } break;
+                case OpCode.DIV: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x / y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("/", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 / y2)); } } break;
+                case OpCode.MOD: { var bo = _stack.Pop(); var ao = _stack.Pop(); if (ao is double x && bo is double y) _stack.Push(Box(x % y)); else if ((ao is Dictionary<string, object> || bo is Dictionary<string, object>) && StructOp("%", ao, bo)) { } else { var y2 = PopNumVal(bo); var x2 = PopNumVal(ao); _stack.Push(Box(x2 % y2)); } } break;
+                case OpCode.EQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("==", a, b)) break; _stack.Push(BoxBool(ValuesEqual(a, b))); } break;
+                case OpCode.NEQ: { var b = _stack.Pop(); var a = _stack.Pop(); if ((a is Dictionary<string, object> || b is Dictionary<string, object>) && StructOp("!=", a, b)) break; _stack.Push(BoxBool(!ValuesEqual(a, b))); } break;
                 case OpCode.LT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a < b)); } break;
                 case OpCode.LTE: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a <= b)); } break;
                 case OpCode.GT: { var b = PopNum(); var a = PopNum(); _stack.Push(BoxBool(a > b)); } break;
@@ -1898,6 +1924,56 @@ public class VirtualMachine
     // false для числа з readInt(). При цьому < і > працювали правильно, бо
     // зводять обидва боки до double через PopNum - через цю різницю баг і був
     // непомітним: підказки "більше/менше" діяли, а перевірка на рівність ні.
+    // Перевантаження операторів (Фаза E5). a op b, де хоч один операнд - мапа:
+    // якщо це структура з методом operatorX, ставимо виклик цього методу
+    // (self = a, аргумент = b; результат повертає сам метод) і кажемо true.
+    // false - звичайна семантика оператора (== для структур - за посиланням,
+    // "текст" + структура - конкатенація). Тексти помилок = nyxvm (vm.c).
+    private bool StructOp(string op, object? a, object? b)
+    {
+        string? ta = StructTypeOf(a), tb = StructTypeOf(b);
+        if (ta == null && tb == null) return false;
+        bool eq = op == "==" || op == "!=";
+        if (eq && (a == null || b == null)) return false;
+        if (ta != null)
+        {
+            if (_functionAddresses.TryGetValue($"{ta}.operator{op}", out int addr))
+            {
+                _stack.Push(a!);
+                _stack.Push(b!);
+                CallMethodAt(addr);
+                return true;
+            }
+            if (eq || (op == "+" && b is string)) return false;
+            throw new Exception($"Оператор '{op}' не визначено для структури '{ta}' (потрібен метод func {ta}.operator{op}(o))");
+        }
+        if (eq || (op == "+" && a is string)) return false;
+        if (op == "-" && a != null && IsNumber(a) && Convert.ToDouble(a) == 0)
+        {
+            // унарний мінус компілюється як 0 - x
+            if (_functionAddresses.TryGetValue($"{tb}.operator neg", out int naddr))
+            {
+                _stack.Push(b!);
+                CallMethodAt(naddr);
+                return true;
+            }
+            throw new Exception($"Унарний '-' не визначено для структури '{tb}' (потрібен метод func {tb}.operator-())");
+        }
+        throw new Exception($"Оператор '{op}': структура '{tb}' праворуч, а ліворуч - ні; пиши структуру ліворуч (v * 2, а не 2 * v)");
+    }
+
+    private static string? StructTypeOf(object? v) =>
+        v is Dictionary<string, object> d && d.TryGetValue("__type", out var t) ? t?.ToString() : null;
+
+    private void CallMethodAt(int addr)
+    {
+        CheckCallDepth();
+        _callStack.Push(_ip);
+        _frameStack.Push(_currentFrame);
+        _currentFrame = new Frame();
+        _ip = addr;
+    }
+
     private static bool ValuesEqual(object? a, object? b)
     {
         if (a == null || b == null) return a == null && b == null;

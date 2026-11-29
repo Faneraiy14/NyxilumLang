@@ -233,7 +233,7 @@ public static class ModuleResolver
         if (importPath.EndsWith(".nx", StringComparison.OrdinalIgnoreCase))
             return Path.GetFullPath(Path.Combine(currentDir, importPath));
 
-        var found = PackageManager.FindPackageEntry(currentDir, importPath) ?? FindInNxPath(importPath);
+        var found = PackageManager.FindPackageEntry(currentDir, importPath) ?? FindInNxPath(importPath) ?? FindInStdLib(importPath);
         return found != null ? Path.GetFullPath(found) : Path.GetFullPath(Path.Combine(currentDir, importPath));
     }
 
@@ -241,6 +241,15 @@ public static class ModuleResolver
     // PATH: ':' або ';' на Windows). Так програма, що вбудовує мову, дає модам
     // свій модуль з extern-оголошеннями (import "<модуль>") без копіювання
     // в кожен мод: <тека>/<модуль>.nx або <тека>/<модуль>/main.nx.
+    // Стандартна бібліотека (Фаза E5): lib/<модуль>.nx поруч із nx (збірка
+    // копіює туди lib/*.nx репозиторію) - import "vec" без шляху. Шукається
+    // останньою: nx_modules/ і NX_PATH можуть підмінити модуль своїм.
+    private static string? FindInStdLib(string name)
+    {
+        var file = Path.Combine(AppContext.BaseDirectory, "lib", name + ".nx");
+        return File.Exists(file) ? file : null;
+    }
+
     private static string? FindInNxPath(string name)
     {
         var env = Environment.GetEnvironmentVariable("NX_PATH");

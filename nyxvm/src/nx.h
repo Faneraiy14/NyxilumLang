@@ -96,7 +96,7 @@ typedef struct Func {
     Val *cap_vals;
 } Func;
 
-enum { OPQ_VM = 1, OPQ_NATIVES = 2, OPQ_HOST = 3 };
+enum { OPQ_VM = 1, OPQ_NATIVES = 2, OPQ_HOST = 3, OPQ_CORO = 4 };
 typedef struct Opaque { int kind; } Opaque;
 
 /* C-функція господаря (Фаза E4, api.c) */
@@ -125,7 +125,7 @@ void *nx_realloc(void *p, size_t n);
  * C-стеку нема вбудованої функції (vm->native_depth == 0): тоді всі живі
  * значення - у коренях VM (стек, кадри, глобальні, константи), і жодне не
  * ховається в локальній змінній C. */
-enum { GT_STR = 1, GT_ARR, GT_DICT, GT_FUNC, GT_HOST };
+enum { GT_STR = 1, GT_ARR, GT_DICT, GT_FUNC, GT_HOST, GT_CORO };
 enum { C_WHITE0 = 0, C_WHITE1 = 1, C_GRAY = 2, C_BLACK = 3, C_PERM = 4 };
 enum { GCS_PAUSE = 0, GCS_MARK, GCS_SWEEP };
 
@@ -246,6 +246,42 @@ typedef struct Handler {
     int32_t catch_addr, var_slot, stack_depth, call_depth;
 } Handler;
 
+/* Корутина (Фаза E5): TAG_OPAQUE з kind = OPQ_CORO, живе в купі (GT_CORO).
+ * Поки призупинена - тут її шматок стану VM: значення стека, записи
+ * викликів (адреса повернення + кадр того, хто викликав), поточний кадр,
+ * обробники try (глибини - відносно основи). Поки виконується - усе це на
+ * стеках VM, а тут порожньо. */
+enum { CO_NEW = 0, CO_SUSP, CO_RUN, CO_DEAD };
+typedef struct Coro {
+    int kind;                  /* OPQ_CORO - як у Opaque */
+    int state;
+    Func *fn;
+    Val *args; int32_t nargs;
+    int32_t ip;
+    Val *stack; int32_t nstack;
+    CallRec *calls; int32_t ncalls;
+    Frame cur; bool has_cur;
+    Handler *handlers; int32_t nhandlers;
+    double wait_left;          /* wait(сек): скільки ще чекати */
+} Coro;
+
+/* Корутина, що зараз виконується (вкладені resume - стек). INLINE: resume
+ * з байткоду - корутина виконується прямо в головному циклі (працює й
+ * збирач), результат іде на стек. SYNC: resume з C чи з колбека - свій
+ * цикл, результат у vm->co_out. */
+enum { CORUN_INLINE = 0, CORUN_SYNC = 1 };
+typedef struct CoRun {
+    Coro *co;
+    int32_t base_calls, base_sp, hfloor;  /* обробники нижче hfloor - зовнішні, корутина їх не бачить */
+    int native_base;                      /* native_depth, на якій виконується тіло */
+    int mode;
+} CoRun;
+
+static inline Coro *as_coro(uint64_t v)
+{
+    return (VTAG(v) == TAG_OPAQUE && ((Opaque *)PTR(v))->kind == OPQ_CORO) ? (Coro *)PTR(v) : NULL;
+}
+
 typedef struct FuncAddr { Str *name; int32_t addr; } FuncAddr;
 typedef struct LineEnt { int32_t off, line; } LineEnt;
 
@@ -299,6 +335,13 @@ struct NyxVM {
     char *raise_msg;
     GcHdr *perm;               /* постійні об'єкти цієї VM */
     bool ran;                  /* nyx_run уже виконався */
+
+    /* корутини (Фаза E5) */
+    CoRun *coruns; int32_t ncorun, corun_cap;
+    bool yield_pending;        /* yield/wait викликано - призупинити після інструкції */
+    Val yield_val, co_out;
+    bool direct_call;          /* вбудовану функцію викликав сам CALL_NATIVE (не колбек) */
+    bool skip_push;            /* resume (INLINE): CALL_NATIVE не кладе результат */
 };
 
 static inline bool is_host_obj(uint64_t v)
@@ -308,6 +351,16 @@ static inline bool is_host_obj(uint64_t v)
 
 /* api.c: функція господаря за іменем (NULL - нема) і її виклик */
 HostFn *host_find(NyxVM *vm, Str *name);
+/* vm.c: корутини (Фаза E5) */
+bool n_coroutine(NyxVM *vm, Val *args, int argc, Val *out);
+bool n_resume(NyxVM *vm, Val *args, int argc, Val *out);
+bool n_yield(NyxVM *vm, Val *args, int argc, Val *out);
+bool n_wait(NyxVM *vm, Val *args, int argc, Val *out);
+bool n_coDone(NyxVM *vm, Val *args, int argc, Val *out);
+void coro_free_parts(Coro *co);       /* для збирача: звільнити буфери й кадри */
+Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs);
+int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out);
+void gc_regray(void *obj);            /* gc.c: чорний об'єкт знову сірий (змінився цілком) */
 bool host_call(NyxVM *vm, HostFn *h, Val *args, int argc, Val *out);
 bool host_method(NyxVM *vm, Val obj, Str *mname, Val *args, int argc, Val *out);
 bool check_externs(NyxVM *vm);   /* false - vm->final_error */
