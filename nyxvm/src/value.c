@@ -359,6 +359,23 @@ static void dict_resize(Dict *d, int32_t ncap)
     }
 }
 
+/* Значення за ASCII-ключем без створення рядка (ключ типу "__type"): хеш
+ * той самий, що в str_hash. Без кешованих рядків-ключів - нема й спільного
+ * між потоками стану (H3.2). */
+bool dict_get_c(Dict *d, const char *ascii, Val *out)
+{
+    uint32_t h = 2166136261u;
+    for (const char *p = ascii; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
+    if (!h) h = 1;
+    if (!d->cap) return false;
+    for (int32_t i = d->buckets[h % (uint32_t)d->cap] - 1; i >= 0; i = d->ents[i].next)
+        if (d->ents[i].hash == h && IS_STR(d->ents[i].key) && str_eq_c(AS_STR(d->ents[i].key), ascii)) {
+            *out = d->ents[i].val;
+            return true;
+        }
+    return false;
+}
+
 bool dict_get(Dict *d, Val key, Val *out)
 {
     int32_t i = dict_find(d, key, key_hash(key));
@@ -557,7 +574,7 @@ Str *net_to_string(Val v)
 
 /* Глибина вкладеності друку (Фаза E6): масив, що містить сам себе, інакше
  * переповнив би стек C. Одна VM - один потік, тож статичний лічильник. */
-static int fmt_depth;
+static NX_TLS int fmt_depth;
 
 void sb_format_value(SB *b, Val v)
 {
@@ -597,9 +614,7 @@ void sb_format_value(SB *b, Val v)
     }
     if (IS_DICT(v)) {
         Val t;
-        static Str *type_key;
-        if (!type_key) type_key = str_perm("__type");
-        if (dict_get(AS_DICT(v), strv(type_key), &t)) {
+        if (dict_get_c(AS_DICT(v), "__type", &t)) {
             sb_putc8(b, "<struct ");
             if (!IS_NULL(t)) sb_net_to_string(b, t);
             sb_putc(b, '>');

@@ -214,10 +214,15 @@ NATIVE(n_toFixed)
 }
 
 /* ---------- Випадкові числа (не криптостійкі, як Random) ---------- */
-static uint64_t rng_state;
+/* Стан - свій у кожного потоку (H3.2); адреса змінної потоку в зерні - щоб
+ * потоки, що стартували в ту саму мить, не мали однакових послідовностей. */
+static NX_TLS uint64_t rng_state;
 static uint64_t rng_next(void)
 {
-    if (!rng_state) rng_state = (uint64_t)time(NULL) * 6364136223846793005ull + (uint64_t)clock() + 1442695040888963407ull;
+    if (!rng_state)
+        rng_state = ((uint64_t)time(NULL) * 6364136223846793005ull + (uint64_t)clock() + 1442695040888963407ull)
+                    ^ ((uint64_t)(uintptr_t)&rng_state * 0x9E3779B97F4A7C15ull);
+    if (!rng_state) rng_state = 1;
     rng_state ^= rng_state << 13;
     rng_state ^= rng_state >> 7;
     rng_state ^= rng_state << 17;

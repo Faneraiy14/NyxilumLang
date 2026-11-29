@@ -18,8 +18,8 @@
 #include <string.h>
 #include <time.h>
 
-NxHeap *nx_heap;
-GcHdr **nx_perm_owner;
+NX_TLS NxHeap *nx_heap;
+NX_TLS GcHdr **nx_perm_owner;
 
 #define MIN_THRESHOLD ((size_t)1 << 20)   /* 1 МБ */
 #define STEP_BYTES ((size_t)64 << 10)     /* крок - після кожних 64 КБ виділень */
@@ -384,16 +384,4 @@ void gc_safepoint(NyxVM *vm)
     gc_step_assist(vm, (uint64_t)hp->budget_us * 1000u, debt > 1e15 ? (size_t)-1 : (size_t)debt);
     hp->alloc_mark = hp->alloc_total;
     if (hp->state != GCS_PAUSE) hp->next_step_at = hp->bytes + STEP_BYTES;
-}
-
-Str *str_perm(const char *s)
-{
-    NxHeap *saved = nx_heap;
-    GcHdr **so = nx_perm_owner;
-    nx_heap = NULL;
-    nx_perm_owner = NULL;
-    Str *r = str_c(s);
-    nx_heap = saved;
-    nx_perm_owner = so;
-    return r;
 }

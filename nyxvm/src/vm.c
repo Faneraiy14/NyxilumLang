@@ -398,8 +398,11 @@ static Global *global_at(NyxVM *vm, int32_t ci)
 }
 
 /* ---------- Вивід ---------- */
-static char outbuf[1 << 16];
-static size_t outlen;
+/* Буфер stdout - свій у кожного потоку (H3.2): print з VM у різних потоках
+ * не ділить стану; господар скидає його flush_out перед передачею керування
+ * іншому потоку (spawn, канал), щоб порядок рядків був причинно правильний. */
+static NX_TLS char outbuf[1 << 16];
+static NX_TLS size_t outlen;
 
 void flush_out(void)
 {
@@ -475,13 +478,6 @@ static Val const_at(NyxVM *vm, int32_t i)
     return (i >= 0 && i < vm->nconsts) ? vm->consts[i] : V_NULL;
 }
 
-static Str *s_type_key(void)
-{
-    static Str *k;
-    if (!k) k = str_perm("__type");
-    return k;
-}
-
 static bool call_native_by_name(NyxVM *vm, Str *name, Val *args, int argc, Val *out)
 {
     vm->direct_call = false;   /* виклик з колбека чи CALL_VALUE - не прямий */
@@ -497,7 +493,7 @@ static bool call_native_by_name(NyxVM *vm, Str *name, Val *args, int argc, Val *
 static Str *struct_type(Val v)
 {
     Val tv;
-    if (!IS_DICT(v) || !dict_get(AS_DICT(v), strv(s_type_key()), &tv)) return NULL;
+    if (!IS_DICT(v) || !dict_get_c(AS_DICT(v), "__type", &tv)) return NULL;
     return net_to_string(tv);
 }
 
@@ -902,7 +898,7 @@ static bool exec(NyxVM *vm, bool *halt)
         if (argc < 0 || argc >= vm->sp) return vm_fail(vm, "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')");
         Val obj = vm->stack[vm->sp - 1 - argc];
         Val tv;
-        if (IS_DICT(obj) && dict_get(AS_DICT(obj), strv(s_type_key()), &tv)) {
+        if (IS_DICT(obj) && dict_get_c(AS_DICT(obj), "__type", &tv)) {
             Str *tn = net_to_string(tv);
             if (!tn) return vm_fail(vm, "Object reference not set to an instance of an object.");
             SB sb;
@@ -1632,10 +1628,14 @@ NyxVM *nyx_new(void)
     memset(vm, 0, sizeof *vm);
     vm->stack_cap = 256;
     vm->stack = nx_alloc((size_t)vm->stack_cap * sizeof(Val));
-    nx_heap = NULL;
+    /* nyx_new можна викликати і з C-функції іншої VM (spawn): поточну купу
+     * потоку повертаємо як була */
+    NxHeap *saved = nx_heap;
     GcHdr **so = nx_perm_owner;
+    nx_heap = NULL;
     nx_perm_owner = &vm->perm;
     vm->global_index = dict_new();     /* постійний: ключі - константи */
+    nx_heap = saved;
     nx_perm_owner = so;
     vm->exit_code = -1;
     gc_init(&vm->heap);
@@ -1662,6 +1662,7 @@ void nyx_free(NyxVM *vm)
         h = n;
     }
     free(vm->code);
+    free(vm->image);
     free(vm->consts);
     free(vm->funcs);
     free(vm->lines);
@@ -1715,17 +1716,37 @@ void nyx_gc_info(const NyxVM *vm, NyxGcInfo *out)
 
 void nyx_set_alloc_limit(NyxVM *vm, long long max_objects) { vm->alloc_limit = max_objects > 0 ? max_objects : 0; }
 
-int nyx_run(NyxVM *vm)
+/* Службові об'єкти верхнього кадру: спільні для всіх VM, лише читання. */
+static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };
+
+static void top_frame(NyxVM *vm)
 {
-    if (!vm->loaded) return NYX_ERR_LOAD;
-    nx_heap = &vm->heap;
     vm->ip = 0;
     if (vm->cur.slots) frame_free(vm, &vm->cur);   /* повторний запуск після nyx_reload_* */
     vm->cur = frame_new(vm);
     /* як Run(): слоти 0 і 1 верхнього кадру - сама VM і таблиця функцій */
-    static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };
     frame_set(vm, &vm->cur, 0, MKPTR(TAG_OPAQUE, &o_vm));
     frame_set(vm, &vm->cur, 1, MKPTR(TAG_OPAQUE, &o_nat));
+}
+
+/* VM воркера (H3.2): як new VirtualMachine(parent, globals) у C# - верхній
+ * рівень не виконується, глобальні дає господар, функції вже можна кликати. */
+int nyx_ready(NyxVM *vm)
+{
+    if (!vm->loaded) return NYX_ERR_LOAD;
+    NxHeap *saved = nx_heap;
+    nx_heap = &vm->heap;
+    top_frame(vm);
+    nx_heap = saved;
+    vm->ran = true;
+    return NYX_OK;
+}
+
+int nyx_run(NyxVM *vm)
+{
+    if (!vm->loaded) return NYX_ERR_LOAD;
+    nx_heap = &vm->heap;
+    top_frame(vm);
     api_enter(vm);
     while (vm->ip < vm->code_len) {
         if (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested) gc_safepoint(vm);

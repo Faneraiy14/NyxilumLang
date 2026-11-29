@@ -107,6 +107,7 @@ struct NyxClass {
     struct NyxVM *vm;
     Str *name;
     void (*finalize)(void *ptr, void *ud);
+    void (*share)(void *ptr, void *ud);   /* nyx_class_shareable: +1 посилання (H3.2) */
     void *ud;
     HostFn *methods; int nmethods, cap;
 };
@@ -169,12 +170,20 @@ enum { NX_BOMB_NONE = 0, NX_BOMB_MEM, NX_BOMB_LONG, NX_BOMB_DEEP };
 #define NX_MAX_DEPTH 2000
 #define NX_MAX_NATIVE_DEPTH 200   /* вкладені колбеки (vm_invoke): кожен - кадри на стеку C */
 
+/* Стан «поточної VM» - свій у кожного потоку (H3.2): кілька VM можуть
+ * виконуватись у різних потоках одночасно, кожна - лише в одному потоці за
+ * раз. Спільного змінного стану між VM немає (див. NX_TLS). */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define NX_TLS __declspec(thread)
+#else
+#define NX_TLS _Thread_local
+#endif
 /* Купа, у яку йдуть нові об'єкти; NULL - постійні (константи програми,
  * статичні рядки): без заголовка в списку, збирач їх не чіпає. */
-extern NxHeap *nx_heap;
+extern NX_TLS NxHeap *nx_heap;
 /* Куди записувати постійні об'єкти (константи, імена) - список VM, що їх
  * звільняє nyx_free; NULL - назавжди (статичні службові рядки). */
-extern GcHdr **nx_perm_owner;
+extern NX_TLS GcHdr **nx_perm_owner;
 void *gc_new(int type, size_t size);
 void gc_account(void *obj, long long delta);  /* зміна розміру буферів */
 void gc_mark_val(Val v);
@@ -193,7 +202,6 @@ void gc_safepoint(struct NyxVM *vm);          /* крок, якщо назбир
 void gc_full(struct NyxVM *vm);
 void free_gc_obj(GcHdr *h);
 bool gc_step(struct NyxVM *vm, uint64_t budget_ns); /* true - цикл завершився */
-Str *str_perm(const char *s);                 /* постійний рядок */
 
 /* ---------- Рядки ---------- */
 Str *str_new(int32_t len);
@@ -234,6 +242,7 @@ static inline Val arrv(Arr *a) { return MKPTR(TAG_ARR, a); }
 
 Dict *dict_new(void);
 bool dict_get(Dict *d, Val key, Val *out);
+bool dict_get_c(Dict *d, const char *ascii, Val *out);   /* ASCII-ключ без створення рядка */
 void dict_set(Dict *d, Val key, Val val);
 bool dict_remove(Dict *d, Val key);
 int32_t dict_size(const Dict *d);
@@ -361,6 +370,7 @@ struct NyxVM {
     char *raise_msg;
     GcHdr *perm;               /* постійні об'єкти цієї VM */
     bool ran;                  /* nyx_run уже виконався */
+    uint8_t *image; size_t image_len;   /* копія завантаженого .nxb (H3.2: та сама програма у VM воркера) */
 
     /* корутини (Фаза E5) */
     CoRun *coruns; int32_t ncorun, corun_cap;

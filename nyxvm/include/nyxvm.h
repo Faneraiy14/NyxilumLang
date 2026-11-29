@@ -18,7 +18,8 @@
  *   nyx_free(vm);
  *
  * Помилка скрипта ніколи не валить програму: функція повертає код, а
- * текст (з traceback) - nyx_error(vm). Одна VM - один потік.
+ * текст (з traceback) - nyx_error(vm). Одна VM - один потік за раз; різні
+ * VM - у різних потоках одночасно (розділ «Потоки» нижче).
  */
 #ifndef NYXVM_H
 #define NYXVM_H
@@ -236,6 +237,41 @@ void *nyx_object_ptr(NyxVal v, const NyxClass *cls);  /* NULL - не об'єкт
 /* Ліміт кількості виділень масивів/структур/мап (як gc_limit у скрипті);
  * 0 - без ліміту. */
 void nyx_set_alloc_limit(NyxVM *vm, long long max_objects);
+
+/* ---------- Потоки (H3.2) ----------
+ * Різні VM можуть працювати в різних потоках одночасно (кожна VM - лише в
+ * одному потоці за раз; передати VM іншому потоку можна, якщо господар
+ * синхронізує передачу). Спільного змінного стану між VM немає. Потоки
+ * створює господар - ядро nyxvm лишається чистим C11 без ОС.
+ *
+ * NyxPack - глибока копія значення поза будь-якою купою: масиви, мапи,
+ * структури, функції з захопленими значеннями (цикли й спільні частини
+ * зберігаються). Пакувати - у потоці VM-джерела, розпаковувати - у потоці
+ * VM-одержувача; сам пакет ні до VM, ні до потоку не прив'язаний.
+ * Об'єкти програми переносяться лише класів, позначених
+ * nyx_class_shareable: пакет і кожна копія тримають посилання (retain),
+ * звільняє finalize класу; у VM-одержувачі шукається клас з тим самим
+ * ім'ям. Корутини й інші об'єкти - NULL і текст у nyx_error. */
+typedef struct NyxPack NyxPack;
+NyxPack *nyx_pack(NyxVM *vm, NyxVal v);
+NyxPack *nyx_pack_globals(NyxVM *vm);                 /* усі задані глобальні змінні */
+/* count_allocs - зарахувати масиви/мапи/структури копії до
+ * gc_stats().allocated (як DeepCopy у C#-nx). NYX_OK або помилка з nyx_error. */
+int nyx_unpack(NyxVM *vm, const NyxPack *p, int count_allocs, NyxVal *out);
+int nyx_unpack_globals(NyxVM *vm, const NyxPack *p, int count_allocs);
+void nyx_pack_free(NyxPack *p);
+int nyx_class_shareable(NyxClass *cls, void (*retain)(void *ptr, void *ud));
+NyxClass *nyx_class_find(NyxVM *vm, const char *name);   /* клас цієї VM за іменем, NULL - нема */
+/* Копія завантаженого .nxb (звільняти nyx_bytes_free), NULL - програми нема.
+ * VM воркера: nyx_new, ті самі nyx_register, nyx_load_bytes(копія),
+ * nyx_ready (верхній рівень НЕ виконується - глобальні дає господар через
+ * nyx_unpack_globals), далі nyx_call_value. */
+unsigned char *nyx_program_bytes(const NyxVM *vm, size_t *len);
+int nyx_ready(NyxVM *vm);
+/* Лічильник gc_stats().allocated: господар додає до нього лічильник
+ * воркера, коли той завершився (у C#-nx лічильник один на процес). */
+long long nyx_alloc_count(const NyxVM *vm);
+void nyx_alloc_count_add(NyxVM *vm, long long n);
 
 #ifdef __cplusplus
 }

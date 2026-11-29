@@ -194,6 +194,11 @@ static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
     /* кожна extern-функція файлу має бути зареєстрована програмою - інакше
      * скрипт не стартує (а не падає посеред роботи) */
     if (!check_externs(vm)) return NYX_ERR_LOAD;
+    /* копія файлу - для VM воркера з тією самою програмою (nyx_load_same) */
+    free(vm->image);
+    vm->image = nx_alloc(size ? size : 1);
+    memcpy(vm->image, data, size);
+    vm->image_len = size;
     vm->loaded = true;
     return NYX_OK;
 bad:
