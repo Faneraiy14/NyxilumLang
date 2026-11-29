@@ -148,51 +148,87 @@ static void push(NyxVM *vm, Val v)
 #define POP(dst) do { if (vm->sp == 0) return vm_fail(vm, "Stack empty"); (dst) = vm->stack[--vm->sp]; } while (0)
 
 /* Пул масивів слотів: після RETURN кадр ніхто не тримає (замикання
- * копіюють значення). */
-static Val **slot_pool;
-static int32_t *slot_pool_cap;
-static int32_t slot_pool_n, slot_pool_max;
+ * копіюють значення). Пул у кожної VM свій і обмежений: великі масиви
+ * (рідкісні функції з сотнями змінних) не тримаються, а звільняються. */
+#define SLOT_POOL_MAX 4096
+#define SLOT_POOL_BIG 1024
 
-static Frame frame_new(void)
+static Frame frame_new(NyxVM *vm)
 {
     Frame f;
-    if (slot_pool_n > 0) {
-        slot_pool_n--;
-        f.slots = slot_pool[slot_pool_n];
-        f.cap = slot_pool_cap[slot_pool_n];
+    if (vm->slot_pool_n > 0) {
+        vm->slot_pool_n--;
+        f.slots = vm->slot_pool[vm->slot_pool_n];
+        f.cap = vm->slot_pool_cap[vm->slot_pool_n];
     } else {
         f.cap = 8;
         f.slots = nx_alloc((size_t)f.cap * sizeof(Val));
         for (int32_t i = 0; i < f.cap; i++) f.slots[i] = V_UNSET;
+        vm->frame_bytes += (size_t)f.cap * sizeof(Val);
     }
     f.used = 0;
     return f;
 }
 
-static void frame_free(Frame *f)
+static void frame_free(NyxVM *vm, Frame *f)
 {
-    for (int32_t i = 0; i < f->used; i++) f->slots[i] = V_UNSET;
-    if (slot_pool_n == slot_pool_max) {
-        slot_pool_max = slot_pool_max ? slot_pool_max * 2 : 64;
-        slot_pool = nx_realloc(slot_pool, (size_t)slot_pool_max * sizeof(Val *));
-        slot_pool_cap = nx_realloc(slot_pool_cap, (size_t)slot_pool_max * sizeof(int32_t));
+    if (f->cap > SLOT_POOL_BIG || vm->slot_pool_n >= SLOT_POOL_MAX) {
+        vm->frame_bytes -= (size_t)f->cap * sizeof(Val);
+        free(f->slots);
+        f->slots = NULL;
+        return;
     }
-    slot_pool[slot_pool_n] = f->slots;
-    slot_pool_cap[slot_pool_n] = f->cap;
-    slot_pool_n++;
+    for (int32_t i = 0; i < f->used; i++) f->slots[i] = V_UNSET;
+    if (vm->slot_pool_n == vm->slot_pool_max) {
+        vm->slot_pool_max = vm->slot_pool_max ? vm->slot_pool_max * 2 : 64;
+        vm->slot_pool = nx_realloc(vm->slot_pool, (size_t)vm->slot_pool_max * sizeof(Val *));
+        vm->slot_pool_cap = nx_realloc(vm->slot_pool_cap, (size_t)vm->slot_pool_max * sizeof(int32_t));
+    }
+    vm->slot_pool[vm->slot_pool_n] = f->slots;
+    vm->slot_pool_cap[vm->slot_pool_n] = f->cap;
+    vm->slot_pool_n++;
+    f->slots = NULL;
 }
 
-static void frame_set(Frame *f, int32_t idx, Val v)
+/* Слотів локальних змінних у кадрі - не більше 65536: компілятор нумерує
+ * їх з нуля в межах функції, більший номер - зіпсований .nxb, і без межі
+ * один STORE_VAR просив би гігабайти (знайдено фазингом, SELFHOST_ROADMAP Q3). */
+#define NX_MAX_SLOT (1 << 16)
+
+static int32_t frame_grow_to(const Frame *f, int32_t idx)
 {
-    if (idx < 0) return;
+    return f->cap * 2 > idx + 1 ? f->cap * 2 : idx + 1;
+}
+
+static void frame_set(NyxVM *vm, Frame *f, int32_t idx, Val v)
+{
+    if (idx < 0 || idx >= NX_MAX_SLOT) return;
     if (idx >= f->cap) {
-        int32_t old = f->cap, nc = old * 2 > idx + 1 ? old * 2 : idx + 1;
+        int32_t old = f->cap, nc = frame_grow_to(f, idx);
         f->slots = nx_realloc(f->slots, (size_t)nc * sizeof(Val));
+        vm->frame_bytes += (size_t)(nc - old) * sizeof(Val);
         for (int32_t i = old; i < nc; i++) f->slots[i] = V_UNSET;
         f->cap = nc;
     }
     f->slots[idx] = v;
     if (idx >= f->used) f->used = idx + 1;
+}
+
+static void mem_limit_fail(NyxVM *vm);
+
+/* Перед записом у слот idx поточного кадру: зіпсований номер - помилка;
+ * ріст кадру рахується в ліміт пам'яті пісочниці (слоти не в купі збирача,
+ * а 10000 вкладених викликів з великими кадрами - це гігабайти). */
+static bool slot_ok(NyxVM *vm, int32_t idx)
+{
+    if (idx >= NX_MAX_SLOT) return vm_fail(vm, "файл .nxb зіпсований: слот змінної %d", idx);
+    if (idx < vm->cur.cap) return true;
+    size_t grow = (size_t)(frame_grow_to(&vm->cur, idx) - vm->cur.cap) * sizeof(Val);
+    if (vm->heap.mem_limit && vm->frame_bytes + grow > vm->heap.mem_limit) {
+        mem_limit_fail(vm);
+        return false;
+    }
+    return true;
 }
 
 static bool frame_get(const Frame *f, int32_t idx, Val *out)
@@ -213,7 +249,7 @@ static bool push_call(NyxVM *vm, int32_t addr)
     vm->calls[vm->ncalls].ret_ip = vm->ip;
     vm->calls[vm->ncalls].frame = vm->cur;
     vm->ncalls++;
-    vm->cur = frame_new();
+    vm->cur = frame_new(vm);
     vm->ip = addr;
     if (vm->prof) nx_prof_enter(vm, addr);
     return true;
@@ -221,7 +257,7 @@ static bool push_call(NyxVM *vm, int32_t addr)
 
 static void apply_captured(NyxVM *vm, Func *f)
 {
-    for (int32_t i = 0; i < f->ncap; i++) frame_set(&vm->cur, f->cap_slots[i], f->cap_vals[i]);
+    for (int32_t i = 0; i < f->ncap; i++) frame_set(vm, &vm->cur, f->cap_slots[i], f->cap_vals[i]);
 }
 
 /* ---------- Рядки джерела, traceback ---------- */
@@ -319,10 +355,10 @@ static void unwind_to_handler(NyxVM *vm, Val err)
     Handler h = vm->handlers[--vm->nhandlers];
     if (vm->sp > h.stack_depth) vm->sp = h.stack_depth;
     while (vm->ncalls > h.call_depth) {
-        frame_free(&vm->cur);
+        frame_free(vm, &vm->cur);
         vm->cur = vm->calls[--vm->ncalls].frame;
     }
-    frame_set(&vm->cur, h.var_slot, IS_NULL(err) ? strv(str_new(0)) : err);
+    frame_set(vm, &vm->cur, h.var_slot, IS_NULL(err) ? strv(str_new(0)) : err);
     vm->ip = h.catch_addr;
 }
 
@@ -569,7 +605,13 @@ static bool exec(NyxVM *vm, bool *halt)
         push(vm, frame_get(&vm->cur, i, &a) ? a : intv(0));
         break;
     }
-    case OP_STORE_VAR: { int32_t i = read_arg(vm); POP(a); frame_set(&vm->cur, i, a); break; }
+    case OP_STORE_VAR: {
+        int32_t i = read_arg(vm);
+        if (!slot_ok(vm, i)) return false;
+        POP(a);
+        frame_set(vm, &vm->cur, i, a);
+        break;
+    }
     case OP_GET_GLOBAL: { Global *g = global_at(vm, read_arg(vm)); push(vm, g->set ? g->val : intv(0)); break; }
     case OP_SET_GLOBAL: { Global *g = global_at(vm, read_arg(vm)); POP(a); g->val = a; g->set = true; break; }
     case OP_ADD:
@@ -678,7 +720,7 @@ static bool exec(NyxVM *vm, bool *halt)
             if (vm->prof) nx_prof_leave(vm);
             vm->ncalls--;
             vm->ip = vm->calls[vm->ncalls].ret_ip;
-            frame_free(&vm->cur);
+            frame_free(vm, &vm->cur);
             vm->cur = vm->calls[vm->ncalls].frame;
             push(vm, r);
             if (vm->ncorun > 0 && vm->ncalls == vm->coruns[vm->ncorun - 1].base_calls) coro_finish(vm);
@@ -807,6 +849,9 @@ static bool exec(NyxVM *vm, bool *halt)
     }
     case OP_CALL_NATIVE: {
         int32_t ni = read_arg(vm), argc = read_arg(vm);
+        /* аргументи - зі стеку; більше, ніж на ньому є (+ запас на null), -
+         * лише зіпсований .nxb, а без межі nx_alloc просив би гігабайти */
+        if (argc > vm->sp + 256) return vm_fail(vm, "файл .nxb зіпсований: %d аргументів виклику", argc);
         Val *args = nx_alloc((size_t)(argc > 0 ? argc : 1) * sizeof(Val));
         for (int32_t i = argc - 1; i >= 0; i--) args[i] = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
         /* спершу функції господаря (extern), потім вбудовані */
@@ -853,6 +898,7 @@ static bool exec(NyxVM *vm, bool *halt)
     case OP_CALL_METHOD: {
         int32_t ni = read_arg(vm), argc = read_arg(vm);
         Val mname = const_at(vm, ni);
+        if (!IS_STR(mname)) return vm_fail_cast(vm, mname, "System.String");
         if (argc < 0 || argc >= vm->sp) return vm_fail(vm, "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')");
         Val obj = vm->stack[vm->sp - 1 - argc];
         Val tv;
@@ -906,7 +952,10 @@ static bool exec(NyxVM *vm, bool *halt)
             for (int32_t i = 0; i < sl->len; i++) {
                 double d;
                 if (!to_double(vm, sl->items[i], &d)) return false;
-                int32_t slot = (int32_t)nearbyint(d);
+                d = nearbyint(d);
+                /* як Convert.ToInt32 у C#-VM (без UB на завеликому double) */
+                if (!(d > -2147483648.5 && d < 2147483647.5)) return vm_fail(vm, "Value was either too large or too small for an Int32.");
+                int32_t slot = (int32_t)d;
                 Val v;
                 if (frame_get(&vm->cur, slot, &v)) {
                     int32_t k;
@@ -924,6 +973,7 @@ static bool exec(NyxVM *vm, bool *halt)
     }
     case OP_CALL_VALUE: {
         int32_t argc = read_arg(vm);
+        if (argc > vm->sp + 256) return vm_fail(vm, "файл .nxb зіпсований: %d аргументів виклику", argc);
         Val *args = nx_alloc((size_t)(argc > 0 ? argc : 1) * sizeof(Val));
         for (int32_t i = argc - 1; i >= 0; i--) args[i] = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
         Val fv;
@@ -950,6 +1000,7 @@ static bool exec(NyxVM *vm, bool *halt)
     }
     case OP_TRY_BEGIN: {
         int32_t ca = read_arg(vm), slot = read_arg(vm);
+        if (slot >= NX_MAX_SLOT) return vm_fail(vm, "файл .nxb зіпсований: слот змінної %d", slot);
         if (vm->nhandlers == vm->handlers_cap) {
             vm->handlers_cap = vm->handlers_cap ? vm->handlers_cap * 2 : 16;
             vm->handlers = nx_realloc(vm->handlers, (size_t)vm->handlers_cap * sizeof(Handler));
@@ -1013,6 +1064,7 @@ Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs)
     Coro *co = gc_new(GT_CORO, sizeof(Coro));
     memset(co, 0, sizeof *co);
     co->gen = vm->gen;
+    co->vm = vm;
     co->kind = OPQ_CORO;
     co->state = CO_NEW;
     co->fn = fn;
@@ -1028,9 +1080,9 @@ void coro_free_parts(Coro *co)
 {
     free(co->args);
     free(co->stack);
-    for (int32_t i = 0; i < co->ncalls; i++) frame_free(&co->calls[i].frame);
+    for (int32_t i = 0; i < co->ncalls; i++) frame_free(co->vm, &co->calls[i].frame);
     free(co->calls);
-    if (co->has_cur) frame_free(&co->cur);
+    if (co->has_cur) frame_free(co->vm, &co->cur);
     free(co->handlers);
     co->args = co->stack = NULL;
     co->calls = NULL;
@@ -1053,7 +1105,7 @@ static bool coro_enter(NyxVM *vm, Coro *co, Val x, int mode, int native_base)
         apply_captured(vm, co->fn);
         for (int32_t i = 0; i < co->nargs; i++) push(vm, co->args[i]);
     } else {
-        frame_free(&vm->cur);
+        frame_free(vm, &vm->cur);
         if (vm->ncalls + co->ncalls > vm->calls_cap) {
             while (vm->ncalls + co->ncalls > vm->calls_cap) vm->calls_cap *= 2;
             vm->calls = nx_realloc(vm->calls, (size_t)vm->calls_cap * sizeof(CallRec));
@@ -1166,7 +1218,7 @@ static bool coro_fail(NyxVM *vm)
     free(file);
     int32_t ret_ip = vm->calls[r.base_calls].ret_ip;
     while (vm->ncalls > r.base_calls) {
-        frame_free(&vm->cur);
+        frame_free(vm, &vm->cur);
         vm->cur = vm->calls[--vm->ncalls].frame;
     }
     vm->ip = ret_ip;
@@ -1422,7 +1474,10 @@ static bool guard_ok(NyxVM *vm)
 static int step(NyxVM *vm)
 {
     bool halt = false;
-    if ((!vm->guard || guard_ok(vm)) && exec(vm, &halt)) {
+    /* адреса поза кодом (зіпсований .nxb: стрибок чи виклик кудись) - як
+     * IndexOutOfRangeException у C#-VM, а не читання чужої пам'яті */
+    if ((uint32_t)vm->ip >= (uint32_t)vm->code_len) vm_fail(vm, "Index was outside the bounds of the array.");
+    else if ((!vm->guard || guard_ok(vm)) && exec(vm, &halt)) {
         if (vm->yield_pending) coro_suspend(vm);
         return halt ? ST_HALT : ST_OK;
     }
@@ -1522,7 +1577,7 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
         free(vm->final_error);
         vm->final_error = str_to_utf8(m, NULL);
         while (vm->ncalls > target) {
-            frame_free(&vm->cur);
+            frame_free(vm, &vm->cur);
             vm->ncalls--;
             vm->cur = vm->calls[vm->ncalls].frame;
         }
@@ -1615,8 +1670,8 @@ void nyx_free(NyxVM *vm)
     free(vm->native_cache);
     free(vm->global_cache);
     free(vm->stack);
-    if (vm->cur.slots) frame_free(&vm->cur);
-    for (int32_t i = 0; i < vm->ncalls; i++) frame_free(&vm->calls[i].frame);
+    if (vm->cur.slots) frame_free(vm, &vm->cur);
+    for (int32_t i = 0; i < vm->ncalls; i++) frame_free(vm, &vm->calls[i].frame);
     free(vm->calls);
     free(vm->handlers);
     free(vm->coruns);
@@ -1624,6 +1679,9 @@ void nyx_free(NyxVM *vm)
     if (nx_heap == &vm->heap) nx_heap = NULL;
     free(vm->err_msg);
     free(vm->final_error);
+    for (int32_t i = 0; i < vm->slot_pool_n; i++) free(vm->slot_pool[i]);
+    free(vm->slot_pool);
+    free(vm->slot_pool_cap);
     free(vm);
 }
 
@@ -1662,12 +1720,12 @@ int nyx_run(NyxVM *vm)
     if (!vm->loaded) return NYX_ERR_LOAD;
     nx_heap = &vm->heap;
     vm->ip = 0;
-    if (vm->cur.slots) frame_free(&vm->cur);   /* повторний запуск після nyx_reload_* */
-    vm->cur = frame_new();
+    if (vm->cur.slots) frame_free(vm, &vm->cur);   /* повторний запуск після nyx_reload_* */
+    vm->cur = frame_new(vm);
     /* як Run(): слоти 0 і 1 верхнього кадру - сама VM і таблиця функцій */
     static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };
-    frame_set(&vm->cur, 0, MKPTR(TAG_OPAQUE, &o_vm));
-    frame_set(&vm->cur, 1, MKPTR(TAG_OPAQUE, &o_nat));
+    frame_set(vm, &vm->cur, 0, MKPTR(TAG_OPAQUE, &o_vm));
+    frame_set(vm, &vm->cur, 1, MKPTR(TAG_OPAQUE, &o_nat));
     api_enter(vm);
     while (vm->ip < vm->code_len) {
         if (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested) gc_safepoint(vm);

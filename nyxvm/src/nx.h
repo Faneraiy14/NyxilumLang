@@ -280,6 +280,7 @@ typedef struct Coro {
     Handler *handlers; int32_t nhandlers;
     double wait_left;          /* wait(сек): скільки ще чекати */
     uint32_t gen;              /* версія коду, у якій корутина почала виконуватись */
+    struct NyxVM *vm;          /* чия: кадри повертаються в її пул (збирач звільняє без vm) */
 } Coro;
 
 /* Корутина, що зараз виконується (вкладені resume - стек). INLINE: resume
@@ -325,6 +326,10 @@ struct NyxVM {
     Val *stack; int32_t sp, stack_cap;
     Frame cur;
     CallRec *calls; int32_t ncalls, calls_cap;
+    /* слоти кадрів: пул вільних масивів (свій у кожної VM - nyx_free його
+     * звільняє) і скільки байт слотів VM тримає зараз (для ліміту пам'яті) */
+    Val **slot_pool; int32_t *slot_pool_cap; int32_t slot_pool_n, slot_pool_max;
+    size_t frame_bytes;
     Handler *handlers; int32_t nhandlers, handlers_cap;
     Global *globals; int32_t nglobals, globals_cap;
     Dict *global_index;        /* ім'я -> intv(індекс) */
