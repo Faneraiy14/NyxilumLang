@@ -503,21 +503,13 @@ func httpConnNew(fd: int64, timeoutMs: int64) -> ptr<HttpConn> {
     return c
 }
 
-// з'єднатися з host:port з тайм-аутом (ім'я - через sys/dns); fd або від'ємний код:
-// -errno з connect або -1000 + код DNS
-func httpDial(host: ptr<uint8>, port: int64, timeoutMs: int64) -> int64 {
-    var ip: uint32 = 0
-    var dr = dnsLookup(host, addr(ip))
-    if dr < 0 {
-        return -1000 + dr
-    }
-    var fd = syscall(41, 2, 1 | 524288 | 2048, 0)
+// з'єднати сокет родини family з адресою sa (довжина salen) з тайм-аутом; fd або -errno
+func _httpDialSa(family: int64, sa: ptr<uint8>, salen: int64, timeoutMs: int64) -> int64 {
+    var fd = syscall(41, family, 1 | 524288 | 2048, 0)
     if fd < 0 {
         return fd
     }
-    var sa = stackbuf(16)
-    __nx_sockaddr(sa, ip, port)
-    var r = syscall(42, fd, sa, 16)
+    var r = syscall(42, fd, sa, salen)
     if r == -115 {
         // EINPROGRESS: чекати готовності на запис (POLLOUT)
         var p = stackbuf(8)
@@ -545,6 +537,38 @@ func httpDial(host: ptr<uint8>, port: int64, timeoutMs: int64) -> int64 {
     syscall(72, fd, 4, fl & ~2048)
     var one: int32 = 1
     syscall(54, fd, 6, 1, addr(one), 4)   // TCP_NODELAY
+    return fd
+}
+
+// з'єднатися з host:port з тайм-аутом (ім'я - через sys/dns); fd або від'ємний код:
+// -errno з connect або -1000 + код DNS.
+// Якщо адреса - петля IPv4 (127.x, напр. localhost) і там відмовили (ECONNREFUSED), пробуємо
+// петлю IPv6 ::1: деякі сервери (напр. .NET на «localhost») слухають лише її. Так робить і curl.
+func httpDial(host: ptr<uint8>, port: int64, timeoutMs: int64) -> int64 {
+    var ip: uint32 = 0
+    var dr = dnsLookup(host, addr(ip))
+    if dr < 0 {
+        return -1000 + dr
+    }
+    var sa = stackbuf(16)
+    __nx_sockaddr(sa, ip, port)
+    var fd = _httpDialSa(2, sa, 16, timeoutMs)
+    if fd == -111 && (ip >> 24) == 127 {
+        var s6 = stackbuf(28)
+        var i = 0
+        while i < 28 {
+            s6[i] = 0
+            i = i + 1
+        }
+        s6[0] = 10                           // AF_INET6 (little-endian u16)
+        s6[2] = uint8((port >> 8) & 255)     // порт - big-endian
+        s6[3] = uint8(port & 255)
+        s6[23] = 1                           // ::1
+        var fd6 = _httpDialSa(10, s6, 28, timeoutMs)
+        if fd6 >= 0 {
+            return fd6
+        }
+    }
     return fd
 }
 
