@@ -166,7 +166,12 @@ char *nxh_getenv(const char *name)
 
 const char *nxh_os_error(void)
 {
-    static char buf[1024];
+    /* свій буфер у кожного потоку (воркери spawn, H3.2) */
+#if defined(_MSC_VER) && !defined(__clang__)
+    static __declspec(thread) char buf[1024];
+#else
+    static _Thread_local char buf[1024];
+#endif
     wchar_t wbuf[512];
     DWORD e = GetLastError();
     DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, e, 0, wbuf, 511, NULL);

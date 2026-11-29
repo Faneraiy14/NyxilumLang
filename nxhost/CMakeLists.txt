@@ -12,7 +12,7 @@ file(GLOB NYXVM_SOURCES ${NYXVM_DIR}/src/*.c)
 add_library(nyxvm_core STATIC ${NYXVM_SOURCES})
 target_include_directories(nyxvm_core PUBLIC ${NYXVM_DIR}/include)
 
-set(NXHOST_SOURCES main.c util.c fs.c os.c time.c proc.c crypto.c)
+set(NXHOST_SOURCES main.c util.c fs.c os.c time.c proc.c crypto.c concurrency.c)
 # regex.c - окремий модуль (сумісний з .NET у вжитому підмножині); поки
 # його нема, nx-next збирається без regex* (NXH_NO_REGEX)
 option(NXH_REGEX "regex* (nxhost/regex.c)" ON)

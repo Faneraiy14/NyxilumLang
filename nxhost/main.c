@@ -14,6 +14,7 @@
  * lib/ поруч із nx-next (або вшита в nyxvm стандартна бібліотека).
  * Дозволено все (nyx_allow ALL): це інструмент, а не пісочниця для модів. */
 #include "host.h"
+#include "concurrency.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,6 +117,7 @@ static void register_all(NyxVM *vm)
     nxh_register_time(vm);
     nxh_register_proc(vm);
     nxh_register_crypto(vm);
+    nxh_register_concurrency(vm);
 #ifndef NXH_NO_REGEX
     nxh_register_regex(vm);
 #endif
@@ -229,6 +231,7 @@ static int run_file(const char *path)
 static int cli_main(int argc, char **argv)
 {
     nxh_time_init();
+    nxh_concurrency_set_worker_init(register_all);
 #ifdef _WIN32
     /* двійковий stdout: \n усередині тексту лишається \n, як у .NET;
      * кінець рядка print nyxvm пише сама як \r\n */

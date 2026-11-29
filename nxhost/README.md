@@ -65,6 +65,12 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
 | Процеси | `procRun`, `procStart` (опції `cwd`, `env`, `interactive`, `rawArgs`), `procWait`, `procIsRunning`, `procKill` (з усім деревом), `procPid`, `procExitCode`, `procOutput`, `procErrorOutput`, `procWrite`, `procCloseInput` | `proc.c` |
 | Криптографія | `secureRandomBytes` (генератор ОС), `pbkdf2Native` (PBKDF2-HMAC-SHA256) | `crypto.c` |
 | Regex | `regexTest`, `regexMatch`, `regexFindAll`, `regexReplace` (сумісно з .NET) | `regex.c` |
+| Паралельність | `spawn`, `workerJoin`, `newChannel`, `channelSend`, `channelReceive` (воркер — нова VM у своєму потоці; функція, аргументи й глобальні копіюються, як у C#) | `concurrency.c` |
+
+Відмінності паралельності від C#: корутину чи
+  об'єкт господаря (напр. хендл процесу) передати в інший потік не можна —
+  помилка; `print`/`typeOf` хендлів воркера й каналу — інше ім'я типу; `exit(n)`
+  у воркері завершує весь процес.
 
 ## Ще не підтримано
 
@@ -79,8 +85,6 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
 - **БД** NyxilumDb: `dbOpen`, `dbClose`, `dbSet`, `dbGet`, `dbHas`,
   `dbDelete`, `dbKeys`, `dbCount`, `dbCheckpoint` (H3.2).
 - **Архіви**: `zipExtract`, `zipEntries`, `zipExtractEntry`, `zipCreate` (H3.2).
-- **Паралельність**: `spawn`, `workerJoin`, `newChannel`, `channelSend`,
-  `channelReceive` — потрібна потокобезпечна nyxvm (H3.2).
 - **Псевдотермінал**: `ptyStart`, `ptyRead`, `ptyWrite`, `ptyResize`,
   `ptyIsRunning`, `ptyExitCode`, `ptyKill`.
 - **GUI і графіка**: `gui*`, полотно `surface*`, `rgb`, `rgba`, `textWidth`,

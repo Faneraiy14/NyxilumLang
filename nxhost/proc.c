@@ -54,7 +54,9 @@ typedef struct Proc {
 #endif
 } Proc;
 
-static NyxClass *g_cls;
+/* Клас хендла - свій у кожній VM (воркери spawn мають свої VM, H3.2), тож
+ * не глобальна змінна, а пошук у VM за іменем. */
+#define PROC_CLS(vm) nyx_class_find((vm), "ProcHandle")
 
 #ifdef _WIN32
 #define LOCK(p) EnterCriticalSection(&(p)->lock)
@@ -262,7 +264,7 @@ static void proc_finalize(void *ptr, void *ud)
 
 static int get_proc(NyxVM *vm, NyxVal v, Proc **out)
 {
-    *out = nyx_object_ptr(v, g_cls);
+    *out = nyx_object_ptr(v, PROC_CLS(vm));
     if (*out) return NYX_OK;
     if (nyx_type(v) == NYX_T_NULL) return nyx_raise(vm, "Object reference not set to an instance of an object.");
     return nyx_raise(vm, "Unable to cast object to type 'NyxilumLang.Runtime.Modules.ProcessModule+ProcHandle'.");
@@ -812,7 +814,7 @@ NXH_FN(n_procStart)
     Proc *p;
     int rc = do_start(vm, argc, argv, &p);
     if (rc != NYX_OK) return rc;
-    *ret = nyx_object(vm, g_cls, p);
+    *ret = nyx_object(vm, PROC_CLS(vm), p);
     return NYX_OK;
 }
 
@@ -822,7 +824,7 @@ NXH_FN(n_procRun)
     Proc *p;
     int rc = do_start(vm, argc, argv, &p);
     if (rc != NYX_OK) return rc;
-    NyxVal h = nyx_object(vm, g_cls, p);   /* збирач звільнить разом з об'єктом */
+    NyxVal h = nyx_object(vm, PROC_CLS(vm), p);   /* збирач звільнить разом з об'єктом */
     (void)h;
     check_exit(p, 1);
     wait_streams(p);
@@ -962,7 +964,7 @@ void nxh_register_proc(NyxVM *vm)
 #ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);   /* запис у закритий ввід процесу - не смерть nx-next */
 #endif
-    g_cls = nyx_class_new(vm, "ProcHandle", proc_finalize, NULL);
+    nyx_class_new(vm, "ProcHandle", proc_finalize, NULL);
     nyx_register(vm, "procStart", -1, n_procStart, NULL);
     nyx_register(vm, "procRun", -1, n_procRun, NULL);
     nyx_register(vm, "procWait", -1, n_procWait, NULL);
