@@ -1,0 +1,296 @@
+// sys/rsa - перевірка підписів RSA (RFC 8017): RSASSA-PKCS1-v1_5 і RSASSA-PSS з SHA-256/384/512.
+// Частина свого TLS 1.3 (H4.3): CertificateVerify (rsa_pss_rsae_*) і підписи сертифікатів
+// (sha256WithRSAEncryption тощо). Лише перевірка публічним ключем; підписування немає.
+//
+//   var key = rsaKey(n, nLen, e, eLen)                    // байти big-endian (провідні нулі DER дозволено)
+//   rsaVerifyPkcs1(key, SHA256(), hash, sig, sigLen)      // hash - дайджест повідомлення (shaLen байтів)
+//   rsaVerifyPss(key, SHA256(), hash, sig, sigLen)        // MGF1 з тим самим хешем, сіль = довжина хешу (TLS 1.3)
+//   rsaVerifyPssSalt(key, alg, hash, sig, sigLen, -1)     // сіль будь-якої довжини (визначається з EM)
+//   rsaVerifyPssSalt(key, alg, hash, sig, sigLen, 20)     // сіль рівно 20 байтів
+//   rsaKeyFree(key)                                       // ключ не копіює n і e - звільняє лише себе
+//
+// Суворо за RFC 8017:
+// - модуль 1024..8192 бітів, непарний; e непарне, 3 <= e < n;
+// - довжина підпису = довжина модуля в байтах (§8.1.2 крок 1, §8.2.2 крок 1), s < n (§5.2.2);
+// - PKCS#1 v1.5 (§8.2.2, §9.2): очікуване EM = 00 01 FF..FF 00 DigestInfo будується повністю й
+//   порівнюється з m байт у байт. DigestInfo - еталонні префікси DER з §9.2 примітки 1 (з NULL);
+//   ASN.1 не розбирається, тож «сміття після DigestInfo» (Bleichenbacher 2006, e = 3) неможливе;
+// - PSS (§9.1.2): 0xbc у кінці, нульові старші 8*emLen - emBits бітів, PS з нулів і 0x01,
+//   H = Hash(00*8 || mHash || salt).
+//
+// Сталий час не гарантується (розгалуження за даними): усі вхідні дані перевірки - публічні.
+// Чужого коду немає: усе написано за текстом RFC 8017.
+import "sha2.nx"
+import "bignum.nx"
+
+// Публічний ключ RSA: вказівники на чужі байти (не копіюються)
+struct RsaKey {
+    n: ptr<uint8>
+    nLen: int64
+    e: ptr<uint8>
+    eLen: int64
+}
+
+func rsaKey(n: ptr<uint8>, nLen: int64, e: ptr<uint8>, eLen: int64) -> ptr<RsaKey> {
+    var k = new(RsaKey)
+    k.n = n
+    k.nLen = nLen
+    k.e = e
+    k.eLen = eLen
+    return k
+}
+
+func rsaKeyFree(k: ptr<RsaKey>) {
+    free(k)
+}
+
+// кількість провідних нульових байтів
+func _rsaLead(p: ptr<uint8>, n: int64) -> int64 {
+    var i: int64 = 0
+    while i < n && p[i] == 0 {
+        i = i + 1
+    }
+    return i
+}
+
+// довжина модуля в байтах без провідних нулів (k у RFC 8017)
+func rsaModLen(key: ptr<RsaKey>) -> int64 {
+    return key.nLen - _rsaLead(key.n, key.nLen)
+}
+
+// довжина модуля в бітах (modBits)
+func rsaModBits(key: ptr<RsaKey>) -> int64 {
+    var off = _rsaLead(key.n, key.nLen)
+    var k = key.nLen - off
+    if k == 0 {
+        return 0
+    }
+    var top = int64(key.n[off])
+    var b: int64 = 0
+    while top != 0 {
+        b = b + 1
+        top = top >> 1
+    }
+    return (k - 1) * 8 + b
+}
+
+// чи придатний ключ: модуль 1024..8192 бітів і непарний; e непарне, 3 <= e < n
+func rsaKeyValid(key: ptr<RsaKey>) -> bool {
+    var bits = rsaModBits(key)
+    if bits < 1024 || bits > 8192 {
+        return false
+    }
+    if (key.n[key.nLen - 1] & 1) == 0 {
+        return false
+    }
+    var eo = _rsaLead(key.e, key.eLen)
+    var el = key.eLen - eo
+    if el == 0 || (key.e[key.eLen - 1] & 1) == 0 {
+        return false
+    }
+    if el == 1 && key.e[eo] < 3 {
+        return false
+    }
+    // e < n: порівняння байтів без провідних нулів
+    var no = _rsaLead(key.n, key.nLen)
+    var k = key.nLen - no
+    if el > k {
+        return false
+    }
+    if el == k {
+        for i in 0..k {
+            if key.e[eo + i] != key.n[no + i] {
+                return key.e[eo + i] < key.n[no + i]
+            }
+        }
+        return false
+    }
+    return true
+}
+
+// RSAVP1 (§5.2.2) з перевірками довжини (§8.x.2 крок 1): m = s^e mod n у k байтах (виділяються,
+// звільняє викликач); null - ключ не годиться, довжина підпису не k або s >= n
+func _rsaPublic(key: ptr<RsaKey>, sig: ptr<uint8>, sigLen: int64) -> ptr<uint8> {
+    if !rsaKeyValid(key) {
+        return null
+    }
+    var no = _rsaLead(key.n, key.nLen)
+    var k = key.nLen - no
+    if sigLen != k {
+        return null
+    }
+    var limbs = (k + 3) / 4
+    var nb = bnNew(limbs)
+    var sb = bnNew(limbs)
+    var mb = bnNew(limbs)
+    bnFromBytes(nb, limbs, key.n + no, k)
+    bnFromBytes(sb, limbs, sig, k)
+    var em: ptr<uint8> = null
+    if bnCmp(sb, nb, limbs) < 0 {
+        var eo = _rsaLead(key.e, key.eLen)
+        if bnModExp(mb, sb, key.e + eo, key.eLen - eo, nb, limbs) {
+            em = asptr(alloc(k))
+            if !bnToBytes(mb, limbs, em, k) {
+                free(em)
+                em = null
+            }
+        }
+    }
+    free(nb)
+    free(sb)
+    free(mb)
+    return em
+}
+
+// префікс DigestInfo (DER) для хешу alg - RFC 8017 §9.2, примітка 1; null - невідомий алгоритм
+func _rsaDigestInfo(alg: int64) -> ptr<uint8> {
+    if alg == 1 {
+        return "3031300d060960864801650304020105000420"
+    }
+    if alg == 2 {
+        return "3041300d060960864801650304020205000430"
+    }
+    if alg == 3 {
+        return "3051300d060960864801650304020305000440"
+    }
+    return null
+}
+
+// RSASSA-PKCS1-v1_5 (§8.2.2): hash - дайджест повідомлення хешем alg (shaLen(alg) байтів)
+func rsaVerifyPkcs1(key: ptr<RsaKey>, alg: int64, hash: ptr<uint8>, sig: ptr<uint8>, sigLen: int64) -> bool {
+    var pre = _rsaDigestInfo(alg)
+    if pre == null {
+        return false
+    }
+    var em = _rsaPublic(key, sig, sigLen)
+    if em == null {
+        return false
+    }
+    var k = sigLen
+    var hl = shaLen(alg)
+    var tl = 19 + hl
+    var ok = false
+    // §9.2 крок 3: emLen >= tLen + 11 (щонайменше 8 байтів FF)
+    if k >= tl + 11 {
+        // очікуване EM = 00 01 FF..FF 00 || DigestInfo-префікс || H
+        var want: ptr<uint8> = asptr(alloc(k))
+        want[0] = 0
+        want[1] = 1
+        for i in 2..(k - tl - 1) {
+            want[i] = 255
+        }
+        want[k - tl - 1] = 0
+        fromHex(pre, want + (k - tl))
+        memcpy(want + (k - hl), hash, hl)
+        ok = ctEqual(em, want, k)
+        free(want)
+    }
+    free(em)
+    return ok
+}
+
+// MGF1 (RFC 8017 §B.2.1) з хешем alg: len байтів маски з зерна seed (sn байтів)
+func mgf1(alg: int64, seed: ptr<uint8>, sn: int64, out: ptr<uint8>, len: int64) {
+    var hl = shaLen(alg)
+    var blk = stackbuf(64)
+    var cnt = stackbuf(4)
+    var done: int64 = 0
+    var counter: int64 = 0
+    while done < len {
+        cnt[0] = uint8((counter >> 24) & 255)
+        cnt[1] = uint8((counter >> 16) & 255)
+        cnt[2] = uint8((counter >> 8) & 255)
+        cnt[3] = uint8(counter & 255)
+        var c = shaNew(alg)
+        c.update(seed, sn)
+        c.update(cnt, 4)
+        c.final(blk)
+        var t = len - done
+        if t > hl {
+            t = hl
+        }
+        memcpy(out + done, blk, t)
+        done = done + t
+        counter = counter + 1
+    }
+}
+
+// EMSA-PSS-VERIFY (§9.1.2) над em (emLen байтів); saltLen < 0 - будь-яка довжина солі
+func _rsaPssCheck(alg: int64, mHash: ptr<uint8>, em: ptr<uint8>, emLen: int64, emBits: int64, saltLen: int64) -> bool {
+    var hl = shaLen(alg)
+    // крок 3: emLen >= hLen + sLen + 2
+    if emLen < hl + 2 {
+        return false
+    }
+    if saltLen >= 0 && emLen < hl + saltLen + 2 {
+        return false
+    }
+    // крок 4: останній байт 0xbc
+    if em[emLen - 1] != 0xbc {
+        return false
+    }
+    var dbLen = emLen - hl - 1
+    var h = em + dbLen
+    // крок 6: старші 8*emLen - emBits бітів maskedDB мають бути нулями
+    var top = 8 * emLen - emBits
+    var keep = 255 >> top
+    if (int64(em[0]) & (255 - keep)) != 0 {
+        return false
+    }
+    // кроки 7-9: DB = maskedDB xor MGF1(H), старші біти обнулити
+    var db: ptr<uint8> = asptr(alloc(dbLen))
+    mgf1(alg, h, hl, db, dbLen)
+    for i in 0..dbLen {
+        db[i] = db[i] ^ em[i]
+    }
+    db[0] = uint8(int64(db[0]) & keep)
+    // крок 10: PS із нулів, потім 0x01, далі сіль
+    var p: int64 = 0
+    while p < dbLen && db[p] == 0 {
+        p = p + 1
+    }
+    var ok = false
+    if p < dbLen && db[p] == 1 {
+        var sl = dbLen - p - 1
+        if saltLen < 0 || sl == saltLen {
+            // кроки 11-14: H' = Hash(00*8 || mHash || salt) і порівняння з H
+            var c = shaNew(alg)
+            var z = stackbuf(8)
+            memset(z, 0, 8)
+            c.update(z, 8)
+            c.update(mHash, hl)
+            c.update(db + p + 1, sl)
+            var h2 = stackbuf(64)
+            c.final(h2)
+            ok = ctEqual(h, h2, hl)
+        }
+    }
+    free(db)
+    return ok
+}
+
+// RSASSA-PSS (§8.1.2), MGF1 з тим самим хешем alg; saltLen < 0 - сіль будь-якої довжини
+func rsaVerifyPssSalt(key: ptr<RsaKey>, alg: int64, hash: ptr<uint8>, sig: ptr<uint8>, sigLen: int64, saltLen: int64) -> bool {
+    if alg < 1 || alg > 3 {
+        return false
+    }
+    var em = _rsaPublic(key, sig, sigLen)
+    if em == null {
+        return false
+    }
+    var k = sigLen
+    var emBits = rsaModBits(key) - 1
+    var emLen = (emBits + 7) / 8
+    var ok = false
+    // §8.1.2 крок 2c: I2OSP(m, emLen) - якщо emLen = k - 1, старший байт m має бути нулем
+    if emLen == k || em[0] == 0 {
+        ok = _rsaPssCheck(alg, hash, em + (k - emLen), emLen, emBits, saltLen)
+    }
+    free(em)
+    return ok
+}
+
+// RSASSA-PSS для TLS 1.3 (rsa_pss_rsae_*, RFC 8446 §4.2.3): сіль рівно довжини хешу
+func rsaVerifyPss(key: ptr<RsaKey>, alg: int64, hash: ptr<uint8>, sig: ptr<uint8>, sigLen: int64) -> bool {
+    return rsaVerifyPssSalt(key, alg, hash, sig, sigLen, shaLen(alg))
+}

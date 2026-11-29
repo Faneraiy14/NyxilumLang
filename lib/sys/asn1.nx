@@ -1,0 +1,214 @@
+// sys/asn1 - читання ASN.1 DER (X.690) у системному режимі x86-64: основа для X.509 у своєму
+// TLS (H4.3). Читач СУВОРИЙ: лише DER - визначена довжина, мінімальне кодування довжини,
+// однобайтові теги, нічого за межами батьківського елемента. Сертифікат від зловмисника - це
+// ворожі байти: кожен вихід за межі = відмова, а не «спробуємо зрозуміти».
+//
+//   var t = new(Der)
+//   var pos = derRead(buf, end, pos, t)      // наступний елемент; -1 - зіпсовано
+//   t.tag, t.body, t.len, t.next             // тег, тіло, довжина тіла, позиція після елемента
+//   derExpect(buf, end, pos, tag, t)         // те саме, але тег мусить бути саме tag
+//   derTime(t, out)                          // UTCTime/GeneralizedTime -> секунди Unix
+//   derOidIs(t, "2a864886f70d010101")        // OID дорівнює заданому (hex тіла)
+
+import "sha2.nx"
+
+struct Der {
+    tag: int64          // байт тегу (0x30 SEQUENCE, 0x02 INTEGER, 0xa0 [0] ...)
+    start: int64        // позиція тегу
+    body: ptr<uint8>    // тіло
+    off: int64          // позиція тіла
+    len: int64          // довжина тіла
+    next: int64         // позиція після елемента
+}
+
+func DER_INT() -> int64 {
+    return 2
+}
+func DER_BITS() -> int64 {
+    return 3
+}
+func DER_OCTETS() -> int64 {
+    return 4
+}
+func DER_NULL() -> int64 {
+    return 5
+}
+func DER_OID() -> int64 {
+    return 6
+}
+func DER_SEQ() -> int64 {
+    return 48
+}
+func DER_SET() -> int64 {
+    return 49
+}
+
+// прочитати елемент з buf[pos..end); -1, якщо байти не є коректним DER або виходять за end
+func derRead(buf: ptr<uint8>, end: int64, pos: int64, t: ptr<Der>) -> int64 {
+    if pos < 0 || pos + 2 > end {
+        return -1
+    }
+    var tag = int64(buf[pos])
+    if (tag & 31) == 31 {
+        return -1   // багатобайтові теги в X.509 не потрібні
+    }
+    var l = int64(buf[pos + 1])
+    var p = pos + 2
+    if l >= 128 {
+        var nb = l - 128
+        if nb == 0 || nb > 4 || p + nb > end {
+            return -1   // невизначена довжина (BER) або завелика
+        }
+        if buf[p] == 0 {
+            return -1   // немінімально: зайвий нульовий байт
+        }
+        l = 0
+        for i in 0..nb {
+            l = l * 256 + int64(buf[p + i])
+        }
+        if l < 128 {
+            return -1   // немінімально: мало б бути короткою формою
+        }
+        p = p + nb
+    }
+    if l > end - p {
+        return -1
+    }
+    if tag == 6 {
+        // OID: непорожній, кожен підідентифікатор мінімальний (не починається з 0x80),
+        // останній байт завершує підідентифікатор (старший біт 0)
+        if l == 0 || (buf[p + l - 1] & 128) != 0 {
+            return -1
+        }
+        var startSub = true
+        for i in 0..l {
+            if startSub && buf[p + i] == 128 {
+                return -1
+            }
+            startSub = (buf[p + i] & 128) == 0
+        }
+    }
+    t.tag = tag
+    t.start = pos
+    t.body = buf + p
+    t.off = p
+    t.len = l
+    t.next = p + l
+    return t.next
+}
+
+// те саме, але з обов'язковим тегом
+func derExpect(buf: ptr<uint8>, end: int64, pos: int64, tag: int64, t: ptr<Der>) -> int64 {
+    var r = derRead(buf, end, pos, t)
+    if r < 0 || t.tag != tag {
+        return -1
+    }
+    return r
+}
+
+// INTEGER у мінімальному DER-кодуванні (без зайвого 00 чи ff на початку)
+func derIntMinimal(t: ptr<Der>) -> bool {
+    if t.tag != 2 || t.len < 1 {
+        return false
+    }
+    if t.len > 1 {
+        if t.body[0] == 0 && t.body[1] < 128 {
+            return false
+        }
+        if t.body[0] == 255 && t.body[1] >= 128 {
+            return false
+        }
+    }
+    return true
+}
+
+// OID (тіло) дорівнює hex-рядку
+func derOidIs(t: ptr<Der>, hex: ptr<uint8>) -> bool {
+    if t.tag != 6 || t.len * 2 != strLen(hex) {
+        return false
+    }
+    var b = stackbuf(64)
+    if t.len > 64 {
+        return false
+    }
+    fromHex(hex, b)
+    for i in 0..t.len {
+        if t.body[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func _derDigits(p: ptr<uint8>, n: int64) -> int64 {
+    var v: int64 = 0
+    for i in 0..n {
+        var c = int64(p[i])
+        if c < 48 || c > 57 {
+            return -1
+        }
+        v = v * 10 + c - 48
+    }
+    return v
+}
+
+// дні від 1970-01-01 для дати григоріанського календаря (алгоритм «days from civil»)
+func _derDays(y0: int64, m: int64, d: int64) -> int64 {
+    var y = y0
+    if m <= 2 {
+        y = y - 1
+    }
+    var era = y / 400
+    var yoe = y - era * 400
+    var mp = (m + 9) % 12
+    var doy = (153 * mp + 2) / 5 + d - 1
+    var doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+// UTCTime (YYMMDDHHMMSSZ, RFC 5280: YY < 50 -> 20YY) або GeneralizedTime (YYYYMMDDHHMMSSZ) ->
+// секунди Unix у out; false - інший формат (дробові секунди й часові пояси RFC 5280 забороняє)
+func derTime(t: ptr<Der>, out: ptr<int64>) -> bool {
+    var p = t.body
+    var y: int64 = 0
+    var q: ptr<uint8> = p
+    if t.tag == 23 && t.len == 13 {
+        y = _derDigits(p, 2)
+        if y < 0 {
+            return false
+        }
+        if y < 50 {
+            y = y + 2000
+        } else {
+            y = y + 1900
+        }
+        q = p + 2
+    } else if t.tag == 24 && t.len == 15 {
+        y = _derDigits(p, 4)
+        q = p + 4
+    } else {
+        return false
+    }
+    if q[10] != 90 {
+        return false   // має закінчуватись на Z
+    }
+    var mo = _derDigits(q, 2)
+    var d = _derDigits(q + 2, 2)
+    var h = _derDigits(q + 4, 2)
+    var mi = _derDigits(q + 6, 2)
+    var s = _derDigits(q + 8, 2)
+    var mdays: int64 = 31
+    if mo == 4 || mo == 6 || mo == 9 || mo == 11 {
+        mdays = 30
+    } else if mo == 2 {
+        mdays = 28
+        if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+            mdays = 29
+        }
+    }
+    if y < 0 || mo < 1 || mo > 12 || d < 1 || d > mdays || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 {
+        return false
+    }
+    out[0] = _derDays(y, mo, d) * 86400 + h * 3600 + mi * 60 + s
+    return true
+}
