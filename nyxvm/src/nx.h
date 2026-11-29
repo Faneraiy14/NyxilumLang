@@ -226,6 +226,15 @@ static inline double net_min(double a, double b)
     return (a == 0 && 1 / a < 0) ? a : b;
 }
 
+/* Кінець рядка print - як Environment.NewLine у .NET. Лише він; \n усередині
+ * тексту пишеться як є, тож stdout має бути в двійковому режимі
+ * (на Windows це робить tools/nyxvm_main.c; для господаря - E4). */
+#ifdef _WIN32
+#define NX_NEWLINE "\r\n"
+#else
+#define NX_NEWLINE "\n"
+#endif
+
 /* Вбудовані функції */
 NativeFn find_native(const Str *name);
 void write_out(const char *s, size_t n);

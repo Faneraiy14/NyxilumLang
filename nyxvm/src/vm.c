@@ -499,7 +499,7 @@ static bool exec(NyxVM *vm, bool *halt)
     case OP_PRINT:
         POP(a);
         if (!IS_NULL(a)) write_out_str(format_value(a));
-        write_out("\n", 1);
+        write_out(NX_NEWLINE, sizeof NX_NEWLINE - 1);
         break;
     case OP_READ_LINE: { Str *s = read_line(); push(vm, strv(s ? s : str_new(0))); break; }
     case OP_READ_INT: case OP_READ_DOUBLE:
