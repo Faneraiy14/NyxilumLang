@@ -19,6 +19,7 @@
 #include <time.h>
 
 NxHeap *nx_heap;
+GcHdr **nx_perm_owner;
 
 #define MIN_THRESHOLD ((size_t)1 << 20)   /* 1 МБ */
 #define STEP_BYTES ((size_t)64 << 10)     /* крок - після кожних 64 КБ виділень */
@@ -56,7 +57,8 @@ void *gc_new(int type, size_t size)
         if (nx_heap->bytes > nx_heap->peak_bytes) nx_heap->peak_bytes = nx_heap->bytes;
     } else {
         h->color = C_PERM;
-        h->next = NULL;
+        if (nx_perm_owner) { h->next = *nx_perm_owner; *nx_perm_owner = h; }
+        else h->next = NULL;
     }
     return h + 1;
 }
@@ -80,6 +82,7 @@ static size_t obj_size(GcHdr *h)
         return sizeof(GcHdr) + sizeof(Dict) + (size_t)d->cap * (sizeof(DEnt) + sizeof(int32_t));
     }
     case GT_FUNC: return sizeof(GcHdr) + sizeof(Func) + (size_t)((Func *)p)->ncap * (sizeof(Val) + sizeof(int32_t));
+    case GT_HOST: return sizeof(GcHdr) + sizeof(HostObj);
     }
     return sizeof(GcHdr);
 }
@@ -92,6 +95,11 @@ void free_gc_obj(GcHdr *h)
     case GT_ARR: free(((Arr *)p)->items); break;
     case GT_DICT: free(((Dict *)p)->ents); free(((Dict *)p)->buckets); break;
     case GT_FUNC: free(((Func *)p)->cap_slots); free(((Func *)p)->cap_vals); break;
+    case GT_HOST: {
+        HostObj *o = p;
+        if (o->cls && o->cls->finalize) o->cls->finalize(o->ptr, o->cls->ud);
+        break;
+    }
     }
     free(h);
 }
@@ -111,9 +119,9 @@ static void gray_push(NxHeap *hp, GcHdr *h, int32_t pos)
 static void mark_hdr(GcHdr *h)
 {
     if (h->color > C_WHITE1) return;   /* сірий, чорний або постійний */
-    /* рядок дітей не має - одразу чорний, без сірого стека (інакше
-     * мільйон рядків = мегабайти realloc-ів стека посеред кроку) */
-    if (h->type == GT_STR) { h->color = C_BLACK; return; }
+    /* рядок і об'єкт програми дітей не мають - одразу чорні, без сірого
+     * стека (інакше мільйон рядків = мегабайти realloc-ів стека посеред кроку) */
+    if (h->type == GT_STR || h->type == GT_HOST) { h->color = C_BLACK; return; }
     h->color = C_GRAY;
     gray_push(nx_heap, h, 0);
 }
@@ -125,6 +133,9 @@ void gc_mark_val(Val v)
     switch (VTAG(v)) {
     case TAG_STR: case TAG_ARR: case TAG_MAP: case TAG_FUNC: case TAG_DICT:
         mark_hdr(HDR(PTR(v)));
+        break;
+    case TAG_OPAQUE:   /* статичні VM/таблиця функцій - без заголовка */
+        if (((Opaque *)PTR(v))->kind == OPQ_HOST) mark_hdr(HDR(PTR(v)));
         break;
     default: break;
     }
@@ -179,6 +190,7 @@ static void mark_roots(NyxVM *vm)
     for (int32_t i = 0; i < vm->ncalls; i++) mark_frame(&vm->calls[i].frame);
     for (int32_t i = 0; i < vm->nglobals; i++) if (vm->globals[i].set) gc_mark_val(vm->globals[i].val);
     gc_mark_val(vm->err_val);
+    for (int32_t i = 0; i < vm->npins; i++) gc_mark_val(vm->pins[i]);
     /* константи, імена функцій і глобальних - постійні, збирач їх не бачить */
 }
 
@@ -343,8 +355,11 @@ void gc_safepoint(NyxVM *vm)
 Str *str_perm(const char *s)
 {
     NxHeap *saved = nx_heap;
+    GcHdr **so = nx_perm_owner;
     nx_heap = NULL;
+    nx_perm_owner = NULL;
     Str *r = str_c(s);
     nx_heap = saved;
+    nx_perm_owner = so;
     return r;
 }

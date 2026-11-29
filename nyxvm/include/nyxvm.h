@@ -6,13 +6,25 @@
  *
  * Фаза E2: ядро мови і "чисті" вбудовані функції (рядки, масиви, мапи,
  * математика, JSON, файли через stdio). Фаза E3: інкрементальний збирач
- * сміття з бюджетом часу на крок. Повний C API для вбудовування
- * (виклик функцій скрипта, реєстрація C-функцій, об'єкти програми) - Фаза E4.
+ * сміття з бюджетом часу на крок. Фаза E4: C API для вбудовування -
+ * C-функції для скрипта, виклик функцій скрипта, об'єкти програми.
+ *
+ * Звичайний порядок:
+ *   NyxVM *vm = nyx_new();
+ *   nyx_register(vm, "малюватиКуб", 2, my_draw, NULL);   // ДО завантаження
+ *   if (nyx_load_file(vm, "мод.nxb") != NYX_OK) puts(nyx_error(vm));
+ *   nyx_run(vm);                        // верхній рівень скрипта (і main)
+ *   nyx_call(vm, "кадр", 1, &dt, NULL); // щокадру
+ *   nyx_free(vm);
+ *
+ * Помилка скрипта ніколи не валить програму: функція повертає код, а
+ * текст (з traceback) - nyx_error(vm). Одна VM - один потік.
  */
 #ifndef NYXVM_H
 #define NYXVM_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +70,76 @@ int nyx_gc_step(NyxVM *vm, unsigned budget_us);   /* 1 - цикл заверши
 void nyx_gc_collect(NyxVM *vm);                   /* повний цикл */
 void nyx_gc_info(const NyxVM *vm, NyxGcInfo *out);
 void nyx_gc_set_stress(NyxVM *vm, int on);        /* повний цикл на кожній безпечній точці - для тестів */
+
+/* ---------- Значення (Фаза E4) ----------
+ * NyxVal - значення мови (64 біти, вміст непрозорий). Значення, отримані
+ * в C-функції як аргументи чи створені в ній, живі до її повернення;
+ * результат nyx_call - до наступного входу в VM. Щоб тримати довше -
+ * nyx_pin (тоді збирач його не чіпає) і nyx_unpin. */
+typedef uint64_t NyxVal;
+
+enum {
+    NYX_T_NULL, NYX_T_BOOL, NYX_T_NUMBER, NYX_T_STRING, NYX_T_ARRAY,
+    NYX_T_MAP, NYX_T_STRUCT, NYX_T_FUNCTION, NYX_T_OBJECT
+};
+
+NyxVal nyx_null(void);
+NyxVal nyx_bool(int b);
+NyxVal nyx_number(double d);
+NyxVal nyx_string(NyxVM *vm, const char *utf8);
+NyxVal nyx_array_new(NyxVM *vm);
+void nyx_array_push(NyxVM *vm, NyxVal arr, NyxVal v);
+int nyx_array_len(NyxVal arr);                        /* -1 - не масив */
+NyxVal nyx_array_get(NyxVal arr, int i);              /* null поза межами */
+/* Поле структури або значення мапи за рядковим ключем: 1 - є, 0 - нема. */
+int nyx_field_get(NyxVM *vm, NyxVal obj, const char *key, NyxVal *out);
+int nyx_field_set(NyxVM *vm, NyxVal obj, const char *key, NyxVal v);
+
+int nyx_type(NyxVal v);                               /* NYX_T_... */
+int nyx_is_number(NyxVal v);
+double nyx_to_number(NyxVal v);                       /* 0 - не число */
+int nyx_to_bool(NyxVal v);                            /* істинність як в if */
+/* Текст значення, як його надрукував би print (UTF-8). Буфер належить VM
+ * і живе до наступного виклику nyx_to_string. */
+const char *nyx_to_string(NyxVM *vm, NyxVal v);
+
+int nyx_pin(NyxVM *vm, NyxVal v);                     /* номер закріплення */
+NyxVal nyx_pinned(const NyxVM *vm, int pin);
+void nyx_unpin(NyxVM *vm, int pin);
+
+/* ---------- C-функції для скрипта ----------
+ * У скрипті - `extern func ім'я(параметри)` (зазвичай у модулі програми,
+ * який мод імпортує). Реєструвати ДО nyx_load_*: завантаження звіряє
+ * кожну extern-функцію файлу з зареєстрованими (ім'я і кількість
+ * аргументів) і без збігу не запускає скрипт - NYX_ERR_LOAD з поясненням.
+ * arity -1 - будь-яка кількість.
+ * C-функція повертає NYX_OK (результат - у *ret, типово null) або
+ * nyx_raise(vm, "текст") - це помилка скрипта, яку ловить try/catch. */
+typedef int (*NyxCFunction)(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud);
+
+int nyx_register(NyxVM *vm, const char *name, int arity, NyxCFunction fn, void *ud);
+int nyx_raise(NyxVM *vm, const char *message);        /* завжди NYX_ERR_RUNTIME */
+
+/* ---------- Виклик скрипта з C ----------
+ * Після nyx_run (глобальні змінні вже ініціалізовані). ret може бути NULL.
+ * Помилка не ламає VM: наступні виклики працюють. */
+int nyx_has_function(const NyxVM *vm, const char *name);
+int nyx_call(NyxVM *vm, const char *name, int argc, const NyxVal *argv, NyxVal *ret);
+int nyx_call_value(NyxVM *vm, NyxVal fn, int argc, const NyxVal *argv, NyxVal *ret);
+int nyx_get_global(NyxVM *vm, const char *name, NyxVal *out);   /* 1 - є */
+void nyx_set_global(NyxVM *vm, const char *name, NyxVal v);
+
+/* ---------- Об'єкти програми ----------
+ * Непрозорий handle на C-дані з методами: у скрипті `вікно.малювати(кут)`.
+ * Метод отримує argv[0] = сам об'єкт, далі аргументи; arity - без self.
+ * finalize (може бути NULL) викликається, коли збирач звільняє об'єкт
+ * або при nyx_free. */
+typedef struct NyxClass NyxClass;
+
+NyxClass *nyx_class_new(NyxVM *vm, const char *name, void (*finalize)(void *ptr, void *ud), void *ud);
+int nyx_class_method(NyxClass *cls, const char *name, int arity, NyxCFunction fn, void *ud);
+NyxVal nyx_object(NyxVM *vm, NyxClass *cls, void *ptr);
+void *nyx_object_ptr(NyxVal v, const NyxClass *cls);  /* NULL - не об'єкт цього класу */
 
 /* Ліміт кількості виділень масивів/структур/мап (як gc_limit у скрипті);
  * 0 - без ліміту. */

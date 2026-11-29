@@ -220,3 +220,18 @@ public class ThrowStatement : StatementNode
         return $"{pad}Throw: {Value}";
     }
 }
+// extern func ім'я(параметри) - функцію дає програма-господар, що вбудовує
+// мову (nyxvm, EMBED_ROADMAP.md Фаза E4). Тіла нема; компілятор видає
+// CALL_NATIVE з цим ім'ям, а .nxb несе список extern-функцій з кількістю
+// параметрів - nyxvm звіряє його з зареєстрованими C-функціями ще при
+// завантаженні.
+public class ExternFuncDeclaration : StatementNode
+{
+    public string Name { get; }
+    public List<FunctionParameter> Parameters { get; }
+    public string? ReturnType { get; }
+    public ExternFuncDeclaration(string name, List<FunctionParameter> parameters, string? returnType = null)
+    { Name = name; Parameters = parameters; ReturnType = returnType; }
+    public override string ToString(int indent = 0)
+        => $"{new string(' ', indent)}ExternFunc {Name}({string.Join(", ", Parameters.Select(p => p.Name))})";
+}

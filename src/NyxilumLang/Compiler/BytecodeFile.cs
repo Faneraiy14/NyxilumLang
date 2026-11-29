@@ -19,7 +19,7 @@ public static class BytecodeFile
 {
     public static readonly byte[] Magic = { (byte)'N', (byte)'X', (byte)'B', 0 };
     public const ushort VersionMajor = 1;   // несумісна зміна формату
-    public const ushort VersionMinor = 0;   // сумісне доповнення
+    public const ushort VersionMinor = 1;   // сумісне доповнення (1.1 - розділ extern)
 
     // Строгий UTF-8: рядок з «поодиноким» сурогатом не можна записати без
     // втрати - краще помилка на build, ніж тихо інший вивід у nyxvm.
@@ -57,6 +57,11 @@ public static class BytecodeFile
 
         w.Write((uint)bc.VarDecls.Count);
         foreach (var (off, slot, name) in bc.VarDecls) { w.Write(off); w.Write(slot); WriteStr(w, name); }
+
+        // 1.1: extern-функції (ім'я, кількість параметрів). У кінці файлу -
+        // читач 1.0 його просто не читає.
+        w.Write((uint)bc.Externs.Count);
+        foreach (var (name, arity) in bc.Externs) { WriteStr(w, name); w.Write(arity); }
         w.Flush();
     }
 
@@ -79,7 +84,7 @@ public static class BytecodeFile
         if (!r.ReadBytes(4).AsSpan().SequenceEqual(Magic))
             throw new InvalidDataException("це не файл байткоду NyxilumLang (.nxb)");
         ushort major = r.ReadUInt16();
-        r.ReadUInt16(); // minor - доповнення, які старий читач може ігнорувати
+        ushort minor = r.ReadUInt16(); // доповнення, які старий читач може ігнорувати
         if (major != VersionMajor)
             throw new InvalidDataException($"версія формату .nxb {major} не підтримується (ця nx читає {VersionMajor})");
         uint opCount = r.ReadUInt32();
@@ -103,6 +108,12 @@ public static class BytecodeFile
 
         uint vars = r.ReadUInt32();
         for (uint i = 0; i < vars; i++) { int off = r.ReadInt32(); int slot = r.ReadInt32(); bc.VarDecls.Add((off, slot, ReadStr(r))); }
+
+        if (minor >= 1)
+        {
+            uint ext = r.ReadUInt32();
+            for (uint i = 0; i < ext; i++) { var name = ReadStr(r); bc.Externs.Add((name, r.ReadInt32())); }
+        }
         return bc;
     }
 

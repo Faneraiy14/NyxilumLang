@@ -97,7 +97,7 @@ public static class ModuleResolver
                     ? $"Файл модуля не знайдено: {fullPath}"
                     : $"Пакет '{importPath}' не знайдено в nx_modules/ " +
                       $"(шукано від {Path.GetDirectoryName(fullPath)} до кореня диска). " +
-                      $"Встанови його: nx install <owner/repo>");
+                      $"Встанови його: nx install <owner/repo> або додай теку з ним у NX_PATH");
         }
 
         ctx.InProgress.Add(fullPath);
@@ -118,6 +118,7 @@ public static class ModuleResolver
     private static string? DeclName(StatementNode stmt) => stmt switch
     {
         FunctionDeclaration f => f.Name,
+        ExternFuncDeclaration e => e.Name,
         StructDeclaration s => s.Name,
         VariableDeclaration v => v.Name,
         _ => null,
@@ -232,7 +233,25 @@ public static class ModuleResolver
         if (importPath.EndsWith(".nx", StringComparison.OrdinalIgnoreCase))
             return Path.GetFullPath(Path.Combine(currentDir, importPath));
 
-        var found = PackageManager.FindPackageEntry(currentDir, importPath);
+        var found = PackageManager.FindPackageEntry(currentDir, importPath) ?? FindInNxPath(importPath);
         return found != null ? Path.GetFullPath(found) : Path.GetFullPath(Path.Combine(currentDir, importPath));
+    }
+
+    // NX_PATH - теки, де шукати модулі після nx_modules/ (розділювач - як у
+    // PATH: ':' або ';' на Windows). Так програма, що вбудовує мову, дає модам
+    // свій модуль з extern-оголошеннями (import "<модуль>") без копіювання
+    // в кожен мод: <тека>/<модуль>.nx або <тека>/<модуль>/main.nx.
+    private static string? FindInNxPath(string name)
+    {
+        var env = Environment.GetEnvironmentVariable("NX_PATH");
+        if (string.IsNullOrEmpty(env)) return null;
+        foreach (var dir in env.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var file = Path.Combine(dir, name + ".nx");
+            if (File.Exists(file)) return file;
+            var pkg = Path.Combine(dir, name, "main.nx");
+            if (File.Exists(pkg)) return pkg;
+        }
+        return null;
     }
 }

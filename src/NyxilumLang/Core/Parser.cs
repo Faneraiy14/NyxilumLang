@@ -94,6 +94,7 @@ public class Parser
         var stmt = token.Type switch
         {
             TokenType.Keyword when token.Value == "func" => ParseFunctionDeclaration(),
+            TokenType.Keyword when token.Value == "extern" => ParseExternDeclaration(),
             TokenType.Keyword when token.Value == "var" => ParseVariableDeclaration(),
             TokenType.Keyword when token.Value == "if" => ParseIfStatement(),
             TokenType.Keyword when token.Value == "while" => ParseWhileStatement(),
@@ -114,6 +115,33 @@ public class Parser
         // а не намагання відстежити кожну під-виразну позицію.
         if (stmt != null) stmt.Line = token.Line;
         return stmt;
+    }
+
+    // extern func ім'я(a, b: тип) [-> тип] - без тіла.
+    private ExternFuncDeclaration ParseExternDeclaration()
+    {
+        Advance(); // 'extern'
+        var kw = Peek();
+        if (kw.Type != TokenType.Keyword || kw.Value != "func")
+            throw new Exception($"Рядок {kw.Line}: після 'extern' очікується 'func'");
+        Advance();
+        var name = Consume(TokenType.Identifier, "Очікується назва extern-функції");
+        Consume(TokenType.Punctuation, "Очікується '('");
+        var parameters = new List<FunctionParameter>();
+        while (Peek().Type != TokenType.Punctuation || Peek().Value != ")")
+        {
+            if (Peek().Type == TokenType.Punctuation && Peek().Value == ",") { Advance(); continue; }
+            var pName = ConsumeVarName("Очікується назва параметра");
+            string pType = "any";
+            if (Peek().Type == TokenType.Punctuation && Peek().Value == ":") { Advance(); pType = ParseType(); }
+            parameters.Add(new FunctionParameter(pName.Value, pType));
+        }
+        Consume(TokenType.Punctuation, "Очікується ')'");
+        string? returnType = null;
+        if (Peek().Type == TokenType.Operator && Peek().Value == "->") { Advance(); returnType = ParseType(); }
+        if (Peek().Type == TokenType.Punctuation && Peek().Value == "{")
+            throw new Exception($"Рядок {Peek().Line}: extern-функція '{name.Value}' не має тіла - її дає програма-господар");
+        return new ExternFuncDeclaration(name.Value, parameters, returnType);
     }
 
     private BreakStatement ParseBreakStatement()

@@ -89,10 +89,14 @@ static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size);
  * живе стільки ж, скільки програма, збирач його не чіпає. */
 int nyx_load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
 {
+    if (vm->loaded) return load_fail(vm, "програму вже завантажено (одна програма на VM)"), NYX_ERR_LOAD;
     NxHeap *saved = nx_heap;
+    GcHdr **so = nx_perm_owner;
     nx_heap = NULL;
+    nx_perm_owner = &vm->perm;
     int rc = load_bytes(vm, data, size);
     nx_heap = saved;
+    nx_perm_owner = so;
     return rc;
 }
 
@@ -105,7 +109,7 @@ static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
     }
     r.pos = 4;
     uint16_t major = rd_u16(&r);
-    rd_u16(&r);
+    uint16_t minor = rd_u16(&r);
     if (major != NXB_MAJOR) {
         char m[128];
         snprintf(m, sizeof m, "версія формату .nxb %u не підтримується (ця nyxvm читає %d)", major, NXB_MAJOR);
@@ -152,12 +156,28 @@ static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
 
     n = rd_u32(&r);   /* змінні - лише для налагоджувача, пропускаємо */
     for (uint32_t i = 0; i < n && !r.bad; i++) { rd_u32(&r); rd_u32(&r); rd_str(&r); }
+
+    if (minor >= 1) {   /* 1.1: extern-функції (ім'я, кількість аргументів) */
+        n = rd_u32(&r);
+        if (n > size) goto bad;
+        vm->externs = nx_alloc((size_t)(n ? n : 1) * sizeof(*vm->externs));
+        vm->nexterns = (int32_t)n;
+        for (uint32_t i = 0; i < n && !r.bad; i++) {
+            vm->externs[i].name = rd_str(&r);
+            vm->externs[i].arity = (int32_t)rd_u32(&r);
+        }
+    }
     if (r.bad) goto bad;
 
     vm->native_cache = nx_alloc((size_t)(vm->nconsts + 1) * sizeof(NativeFn));
     memset(vm->native_cache, 0, (size_t)(vm->nconsts + 1) * sizeof(NativeFn));
     vm->global_cache = nx_alloc((size_t)(vm->nconsts + 1) * sizeof(int32_t));
     memset(vm->global_cache, 0, (size_t)(vm->nconsts + 1) * sizeof(int32_t));
+    vm->host_cache = nx_alloc((size_t)(vm->nconsts + 1) * sizeof(int32_t));
+    memset(vm->host_cache, 0, (size_t)(vm->nconsts + 1) * sizeof(int32_t));
+    /* кожна extern-функція файлу має бути зареєстрована програмою - інакше
+     * скрипт не стартує (а не падає посеред роботи) */
+    if (!check_externs(vm)) return NYX_ERR_LOAD;
     vm->loaded = true;
     return NYX_OK;
 bad:

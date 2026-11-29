@@ -816,6 +816,16 @@ public class VirtualMachine
     private static int TruncToInt(object val) => (int)Convert.ToDouble(val);
 
     private readonly List<(int Offset, int Line)> _lineMap;
+    private readonly HashSet<string> _externNames = new(StringComparer.Ordinal);
+
+    // Вбудована функція за іменем для посилання-значення (var f = sqrt).
+    private Func<object[], object?> NativeByName(string name)
+    {
+        if (_nativeFunctions.TryGetValue(name, out var fn)) return fn;
+        throw new Exception(_externNames.Contains(name)
+            ? $"extern-функцію '{name}' дає програма-господар (nyxvm), у nx її нема"
+            : $"Функція '{name}' недоступна на цій платформі");
+    }
 
     public VirtualMachine(Bytecode bytecode, IReadOnlyDictionary<string, object>? initialGlobals = null)
     {
@@ -824,6 +834,7 @@ public class VirtualMachine
         _functionAddresses = bytecode.FunctionAddresses;
         _lineMap = bytecode.LineMap;
         _varDecls = bytecode.VarDecls;
+        foreach (var (n, _) in bytecode.Externs) _externNames.Add(n);
         _debug = Environment.GetEnvironmentVariable("NX_DEBUG") == "1";
         if (_debug) foreach (var (off, _) in _lineMap) _lineStarts.Add(off);
         InitGlobals(initialGlobals);
@@ -841,6 +852,7 @@ public class VirtualMachine
         _constants = template._constants;
         _functionAddresses = template._functionAddresses;
         _lineMap = template._lineMap;
+        _externNames = template._externNames;
         InitGlobals(initialGlobals);
     }
 
@@ -1096,7 +1108,7 @@ public class VirtualMachine
     {
         if (funcRef.NativeName != null)
         {
-            return _nativeFunctions[funcRef.NativeName](args);
+            return NativeByName(funcRef.NativeName)(args);
         }
 
         int savedIp = _ip;
@@ -1131,7 +1143,7 @@ public class VirtualMachine
         Current = this;
 
         if (funcRef.NativeName != null)
-            return _nativeFunctions[funcRef.NativeName](args);
+            return NativeByName(funcRef.NativeName)(args);
 
         int targetCallDepth = _callStack.Count;
         _callStack.Push(_ip);
@@ -1561,7 +1573,9 @@ public class VirtualMachine
                         {
                             var name = (string)_constants[nameIdx];
                             if (!_nativeFunctions.TryGetValue(name, out native))
-                                throw new Exception($"Функція '{name}' недоступна на цій платформі (потребує Windows — GUI/графіка на Windows Forms)");
+                                throw new Exception(_externNames.Contains(name)
+                                    ? $"extern-функцію '{name}' дає програма-господар (nyxvm), у nx її нема"
+                                    : $"Функція '{name}' недоступна на цій платформі (потребує Windows — GUI/графіка на Windows Forms)");
                             if (nameIdx < _nativeCache.Length) _nativeCache[nameIdx] = native;
                         }
                         // Компілятор реєструє gui*/canvas*-функції як "оголошені"
@@ -1635,7 +1649,7 @@ public class VirtualMachine
                         {
                             // Посилання на нативну функцію - немає байткод-адреси,
                             // викликаємо напряму, як CALL_NATIVE.
-                            var nativeResult = _nativeFunctions[funcRef.NativeName](callArgs);
+                            var nativeResult = NativeByName(funcRef.NativeName)(callArgs);
                             _stack.Push(nativeResult!);
                             break;
                         }

@@ -34,6 +34,8 @@ public class Bytecode
     public List<byte> Code { get; } = new();
     public List<object> Constants { get; } = new();
     public Dictionary<string, int> FunctionAddresses { get; } = new();
+    // extern-функції (ім'я, кількість параметрів) у порядку оголошення
+    public List<(string Name, int Arity)> Externs { get; } = new();
 
     // Розмір операнда інструкції в байтах. Було 2 (16 біт) - адреси
     // переходів і викликів "загорталися", щойно програма переростала

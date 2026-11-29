@@ -96,8 +96,21 @@ typedef struct Func {
     Val *cap_vals;
 } Func;
 
-enum { OPQ_VM = 1, OPQ_NATIVES = 2 };
+enum { OPQ_VM = 1, OPQ_NATIVES = 2, OPQ_HOST = 3 };
 typedef struct Opaque { int kind; } Opaque;
+
+/* C-функція господаря (Фаза E4, api.c) */
+typedef struct HostFn { Str *name; int arity; NyxCFunction fn; void *ud; } HostFn;
+struct NyxClass {
+    struct NyxVM *vm;
+    Str *name;
+    void (*finalize)(void *ptr, void *ud);
+    void *ud;
+    HostFn *methods; int nmethods, cap;
+};
+/* Об'єкт програми: TAG_OPAQUE з kind = OPQ_HOST, живе в купі (GT_HOST). */
+typedef struct HostObj { int kind; struct NyxClass *cls; void *ptr; } HostObj;
+static inline bool is_host_obj(uint64_t v);
 
 /* ---------- Пам'ять ---------- */
 void *nx_alloc(size_t n);
@@ -112,7 +125,7 @@ void *nx_realloc(void *p, size_t n);
  * C-стеку нема вбудованої функції (vm->native_depth == 0): тоді всі живі
  * значення - у коренях VM (стек, кадри, глобальні, константи), і жодне не
  * ховається в локальній змінній C. */
-enum { GT_STR = 1, GT_ARR, GT_DICT, GT_FUNC };
+enum { GT_STR = 1, GT_ARR, GT_DICT, GT_FUNC, GT_HOST };
 enum { C_WHITE0 = 0, C_WHITE1 = 1, C_GRAY = 2, C_BLACK = 3, C_PERM = 4 };
 enum { GCS_PAUSE = 0, GCS_MARK, GCS_SWEEP };
 
@@ -149,6 +162,9 @@ typedef struct NxHeap {
 /* Купа, у яку йдуть нові об'єкти; NULL - постійні (константи програми,
  * статичні рядки): без заголовка в списку, збирач їх не чіпає. */
 extern NxHeap *nx_heap;
+/* Куди записувати постійні об'єкти (константи, імена) - список VM, що їх
+ * звільняє nyx_free; NULL - назавжди (статичні службові рядки). */
+extern GcHdr **nx_perm_owner;
 void *gc_new(int type, size_t size);
 void gc_account(void *obj, long long delta);  /* зміна розміру буферів */
 void gc_mark_val(Val v);
@@ -271,7 +287,33 @@ struct NyxVM {
 
     NxHeap heap;
     int native_depth;          /* > 0 - всередині вбудованої функції */
+
+    /* вбудовування (Фаза E4, api.c) */
+    HostFn *hostfns; int32_t nhost, host_cap;
+    Dict *host_index;          /* ім'я -> intv(індекс у hostfns), постійний */
+    int32_t *host_cache;       /* за номером константи-імені: індекс+1 */
+    struct ExternEnt { Str *name; int32_t arity; } *externs; int32_t nexterns;
+    struct NyxClass **classes; int32_t nclasses, classes_cap;
+    Val *pins; int32_t npins, pins_cap, pin_free;
+    char *tostr_buf;
+    char *raise_msg;
+    GcHdr *perm;               /* постійні об'єкти цієї VM */
+    bool ran;                  /* nyx_run уже виконався */
 };
+
+static inline bool is_host_obj(uint64_t v)
+{
+    return VTAG(v) == TAG_OPAQUE && ((Opaque *)PTR(v))->kind == OPQ_HOST;
+}
+
+/* api.c: функція господаря за іменем (NULL - нема) і її виклик */
+HostFn *host_find(NyxVM *vm, Str *name);
+bool host_call(NyxVM *vm, HostFn *h, Val *args, int argc, Val *out);
+bool host_method(NyxVM *vm, Val obj, Str *mname, Val *args, int argc, Val *out);
+bool check_externs(NyxVM *vm);   /* false - vm->final_error */
+int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val *out);
+Global *global_by_name(NyxVM *vm, const char *name, bool create);
+void api_free(NyxVM *vm);
 
 /* Помилки: функції повертають false, текст - у vm->err_msg. */
 bool vm_fail(NyxVM *vm, const char *fmt, ...);

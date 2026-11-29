@@ -256,6 +256,13 @@ listed name doesn't exist in the file — that's an error right at startup
 pulled in, even if not listed — so a public function from the same file
 can call its internal helper regardless of what the caller actually imports.
 
+### Host functions (`extern func`)
+When the language is embedded in a C/C++ program via `nyxvm` ([nyxvm/README.md](nyxvm/README.md)), some functions are provided by that program. A script declares them without a body:
+```nx
+extern func drawCube(window, angle)
+```
+Usually the program ships these declarations as a separate module and the script (a mod) just writes `import "window"`; the compiler looks for modules in `nx_modules/` and in the directories listed in `NX_PATH`. The compiler checks the argument count, and `nyxvm` checks every `extern` function against the ones the program registered while loading — on a mismatch the script does not start. `nx` (the C# VM) has no such functions: calling one is an error.
+
 ### Standard Library (`lib/`)
 The `lib/` directory at the repo root contains ready-made `.nx` modules —
 pulled in with a regular `import` using a relative path (`../lib/...` from

@@ -416,6 +416,8 @@ static Str *s_type_key(void)
 
 static bool call_native_by_name(NyxVM *vm, Str *name, Val *args, int argc, Val *out)
 {
+    HostFn *h = host_find(vm, name);
+    if (h) return host_call(vm, h, args, argc, out);
     NativeFn fn = find_native(name);
     if (!fn) return vm_fail_str(vm, "The given key '", name, "' was not present in the dictionary.");
     return fn(vm, args, argc, out);
@@ -611,6 +613,24 @@ static bool exec(NyxVM *vm, bool *halt)
         int32_t ni = read_arg(vm), argc = read_arg(vm);
         Val *args = nx_alloc((size_t)(argc > 0 ? argc : 1) * sizeof(Val));
         for (int32_t i = argc - 1; i >= 0; i--) args[i] = vm->sp > 0 ? vm->stack[--vm->sp] : V_NULL;
+        /* спершу функції господаря (extern), потім вбудовані */
+        if (vm->nhost > 0 && ni >= 0 && ni < vm->nconsts) {
+            int32_t hi = vm->host_cache[ni];
+            if (hi == 0) {
+                Val nm = vm->consts[ni];
+                HostFn *hf = IS_STR(nm) ? host_find(vm, AS_STR(nm)) : NULL;
+                hi = hf ? (int32_t)(hf - vm->hostfns) + 1 : -1;
+                vm->host_cache[ni] = hi;
+            }
+            if (hi > 0) {
+                Val r = V_NULL;
+                bool ok = host_call(vm, &vm->hostfns[hi - 1], args, argc, &r);
+                free(args);
+                if (!ok) return false;
+                push(vm, r);
+                break;
+            }
+        }
         NativeFn fn = (ni >= 0 && ni < vm->nconsts) ? vm->native_cache[ni] : NULL;
         if (!fn) {
             Val name = const_at(vm, ni);
@@ -659,6 +679,15 @@ static bool exec(NyxVM *vm, bool *halt)
                 return vm_fail_str(vm, "", ms, "");
             }
             if (!push_call(vm, as_int_raw(addr))) return false;
+        } else if (is_host_obj(obj)) {
+            Val *args = nx_alloc((size_t)(argc + 1) * sizeof(Val));
+            memcpy(args, vm->stack + vm->sp - 1 - argc, (size_t)(argc + 1) * sizeof(Val));
+            vm->sp -= argc + 1;
+            Val r = V_NULL;
+            bool ok = host_method(vm, obj, AS_STR(mname), args, argc + 1, &r);
+            free(args);
+            if (!ok) return false;
+            push(vm, r);
         } else {
             return vm_fail_str(vm, "Спроба виклику методу '", AS_STR(mname), "' на об'єкті, що не є структурою");
         }
@@ -791,6 +820,104 @@ bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
     return true;
 }
 
+/* Виклик функції скрипта з C (nyx_call/nyx_call_value). f - значення-
+ * функція або NULL (тоді addr). Помилка не лишає VM у зламаному стані:
+ * кадри, стек і обробники повертаються як були. */
+int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val *out)
+{
+    if (out) *out = V_NULL;
+    if (!vm->ran) {
+        free(vm->final_error);
+        static const char m[] = "спершу nyx_run: функції скрипта викликаються після виконання верхнього рівня";
+        vm->final_error = nx_alloc(sizeof m);
+        memcpy(vm->final_error, m, sizeof m);
+        return NYX_ERR_RUNTIME;
+    }
+    NxHeap *saved_heap = nx_heap;
+    nx_heap = &vm->heap;
+    int32_t saved_ip = vm->ip, saved_sp = vm->sp, saved_nh = vm->nhandlers, target = vm->ncalls;
+    bool ok = true;
+    Val r = V_NULL;
+    if (f && f->native) {
+        ok = call_native_by_name(vm, f->native, (Val *)args, argc, &r);
+    } else {
+        vm->ip = -1;   /* кадр, викликаний з C, - без рядка у traceback */
+        ok = push_call(vm, f ? f->addr : addr);
+        if (ok) {
+            if (f) apply_captured(vm, f);
+            for (int i = 0; i < argc; i++) push(vm, args[i]);
+            while (vm->ncalls > target) {
+                if (vm->native_depth == 0 &&
+                    (vm->heap.bytes >= vm->heap.next_step_at || vm->heap.stress || vm->heap.full_requested))
+                    gc_safepoint(vm);
+                int st = step(vm);
+                if (st == ST_HALT) break;
+                if (st == ST_ERROR) { ok = false; break; }
+            }
+        }
+        if (ok) r = vm->sp > saved_sp ? vm->stack[--vm->sp] : V_NULL;
+    }
+    if (!ok) {
+        SB b;
+        sb_init(&b);
+        if (!vm->exiting) {
+            build_traceback(vm, &b);
+            int line = line_at(vm, vm->ip);
+            if (line > 0) { char t[48]; snprintf(t, sizeof t, "рядок %d: ", line); sb_putc8(&b, t); }
+            sb_putc8(&b, vm->err_msg ? vm->err_msg : "");
+        } else sb_putc8(&b, "скрипт викликав exit()");
+        Str *m = sb_done(&b);
+        free(vm->final_error);
+        vm->final_error = str_to_utf8(m, NULL);
+        while (vm->ncalls > target) {
+            frame_free(&vm->cur);
+            vm->ncalls--;
+            vm->cur = vm->calls[vm->ncalls].frame;
+        }
+    }
+    vm->sp = saved_sp;
+    vm->nhandlers = saved_nh;
+    vm->ip = saved_ip;
+    flush_out();
+    nx_heap = saved_heap;
+    if (!ok) return NYX_ERR_RUNTIME;
+    if (out) *out = r;
+    return NYX_OK;
+}
+
+/* Глобальна змінна за іменем (nyx_get_global/nyx_set_global). Ключ
+ * пошуку тимчасовий (щокадрові виклики не мусять нічого накопичувати);
+ * нова змінна отримує постійне ім'я цієї VM. */
+Global *global_by_name(NyxVM *vm, const char *name, bool create)
+{
+    NxHeap *saved = nx_heap;
+    GcHdr **so = nx_perm_owner;
+    nx_heap = NULL;
+    nx_perm_owner = NULL;
+    Str *tmp = str_c(name);
+    Val idx;
+    bool found = dict_get(vm->global_index, strv(tmp), &idx);
+    free(HDR(tmp));
+    if (!found && create) {
+        nx_perm_owner = &vm->perm;
+        Str *k = str_c(name);
+        if (vm->nglobals == vm->globals_cap) {
+            vm->globals_cap = vm->globals_cap ? vm->globals_cap * 2 : 16;
+            vm->globals = nx_realloc(vm->globals, (size_t)vm->globals_cap * sizeof(Global));
+        }
+        int32_t ng = vm->nglobals++;
+        vm->globals[ng].name = k;
+        vm->globals[ng].val = V_NULL;
+        vm->globals[ng].set = false;
+        dict_set(vm->global_index, strv(k), intv(ng));
+        idx = intv(ng);
+        found = true;
+    }
+    nx_heap = saved;
+    nx_perm_owner = so;
+    return found ? &vm->globals[as_int_raw(idx)] : NULL;
+}
+
 /* ---------- Публічне API ---------- */
 NyxVM *nyx_new(void)
 {
@@ -799,7 +926,10 @@ NyxVM *nyx_new(void)
     vm->stack_cap = 256;
     vm->stack = nx_alloc((size_t)vm->stack_cap * sizeof(Val));
     nx_heap = NULL;
+    GcHdr **so = nx_perm_owner;
+    nx_perm_owner = &vm->perm;
     vm->global_index = dict_new();     /* постійний: ключі - константи */
+    nx_perm_owner = so;
     vm->exit_code = -1;
     gc_init(&vm->heap);
     vm->err_val = V_NULL;
@@ -817,6 +947,25 @@ void nyx_free(NyxVM *vm)
     }
     vm->heap.all = NULL;
     free(vm->heap.gray);
+    api_free(vm);
+    /* постійні об'єкти цієї VM (константи, імена) і буфери програми */
+    for (GcHdr *h = vm->perm; h;) {
+        GcHdr *n = h->next;
+        free_gc_obj(h);
+        h = n;
+    }
+    free(vm->code);
+    free(vm->consts);
+    free(vm->funcs);
+    free(vm->lines);
+    free(vm->native_cache);
+    free(vm->global_cache);
+    free(vm->stack);
+    if (vm->cur.slots) frame_free(&vm->cur);
+    for (int32_t i = 0; i < vm->ncalls; i++) frame_free(&vm->calls[i].frame);
+    free(vm->calls);
+    free(vm->handlers);
+    free(vm->globals);
     if (nx_heap == &vm->heap) nx_heap = NULL;
     free(vm->err_msg);
     free(vm->final_error);
@@ -883,6 +1032,7 @@ int nyx_run(NyxVM *vm)
         }
     }
     flush_out();
+    vm->ran = true;
     return NYX_OK;
 }
 

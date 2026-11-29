@@ -69,6 +69,11 @@ public class Formatter
                 var funcBody = FormatNode(func.Body, indent);
                 return $"{padding}func {func.Name}({paramsStr}){returnStr} {funcBody}";
 
+            case ExternFuncDeclaration ext:
+                var extParams = string.Join(", ", ext.Parameters.Select(p => p.Type == "any" ? p.Name : $"{p.Name}: {p.Type}"));
+                var extRet = ext.ReturnType != null ? $" -> {ext.ReturnType}" : "";
+                return $"{padding}extern func {ext.Name}({extParams}){extRet}";
+
             case PrintStatement print:
                 var printExpr = FormatNode(print.Expression, 0);
                 return $"{padding}print({printExpr})";

@@ -216,6 +216,33 @@ public class Compiler
     // program (напр. REPL: кожен рядок компілюється окремим викликом
     // Compile(), тож глобальна var з попереднього рядка інакше виглядала б
     // "не оголошеною" для компілятора, хоч у VM (Globals) її значення вже є.
+    // extern func: ім'я -> кількість параметрів (Фаза E4).
+    private readonly Dictionary<string, int> _externs = new(StringComparer.Ordinal);
+
+    private void RegisterExterns(List<StatementNode> statements)
+    {
+        foreach (var stmt in statements)
+        {
+            if (stmt is not ExternFuncDeclaration e) continue;
+            string where = e.Line > 0 ? $"рядок {e.Line}: " : "";
+            int arity = e.Parameters.Count;
+            if (_externs.TryGetValue(e.Name, out int prev))
+            {
+                // той самий модуль, імпортований двічі, - нормально; різна
+                // кількість параметрів - ні
+                if (prev != arity)
+                    throw new Exception($"{where}extern-функцію '{e.Name}' оголошено двічі з різною кількістю параметрів ({prev} і {arity})");
+                continue;
+            }
+            if (_functions.ContainsKey(e.Name))
+                throw new Exception($"{where}'{e.Name}' оголошено і як extern, і як звичайну функцію");
+            if (_builtins.Contains(e.Name))
+                throw new Exception($"{where}extern-функція '{e.Name}' збігається з вбудованою функцією мови");
+            _externs[e.Name] = arity;
+            _bytecode!.Externs.Add((e.Name, arity));
+        }
+    }
+
     public Bytecode Compile(ProgramNode program, IEnumerable<string>? knownGlobals = null)
     {
         _bytecode = new Bytecode();
@@ -239,6 +266,7 @@ public class Compiler
 
         // Реєструємо всі функції (включаючи вкладені) перед компіляцією
         RegisterFunctions(program.Statements);
+        RegisterExterns(program.Statements);
 
         if (knownGlobals != null)
             foreach (var name in knownGlobals) _globalNames.Add(name);
@@ -441,7 +469,7 @@ public class Compiler
             // глобальна змінна робила auto-call неможливим, а явний виклик
             // main() з коду верхнього рівня — єдина альтернатива - раніше
             // зациклював програму (окрема причина, вже виправлена вище).
-            if (!(stmt is FunctionDeclaration) && !(stmt is StructDeclaration) && !(stmt is VariableDeclaration))
+            if (!(stmt is FunctionDeclaration) && !(stmt is StructDeclaration) && !(stmt is VariableDeclaration) && !(stmt is ExternFuncDeclaration))
                 return true;
         }
         return false;
@@ -469,6 +497,9 @@ public class Compiler
         switch (stmt)
         {
             case FunctionDeclaration f:
+                break;
+            case ExternFuncDeclaration:
+                if (!_atTopLevel) throw new Exception("extern func - лише на верхньому рівні файлу");
                 break;
             case PrintStatement p:
                 CompileExpression(p.Expression);
@@ -721,7 +752,7 @@ public class Compiler
                     _pendingFunctionRefs.Add((funcRef, resolvedRefName));
                     _bytecode.Emit(OpCode.LOAD_CONST, constIdx);
                 }
-                else if (_builtins.Contains(v.Name))
+                else if (_builtins.Contains(v.Name) || _externs.ContainsKey(v.Name))
                 {
                     // Посилання на НАТИВНУ функцію як значення (напр. var f = sqrt).
                     // У нативних функцій немає адреси в байткоді - викликаються
@@ -864,6 +895,14 @@ public class Compiler
                             foreach (var arg in c.Arguments) CompileExpression(arg);
                             _bytecode!.Emit(OpCode.CALL, 0);
                             _pendingCalls.Add((_bytecode.Code.Count - Bytecode.ArgSize, resolvedName));
+                        }
+                        else if (_externs.TryGetValue(c.FunctionName, out int externArity))
+                        {
+                            if (c.Arguments.Count != externArity)
+                                throw new Exception($"extern-функція '{c.FunctionName}' чекає {externArity} арг., а передано {c.Arguments.Count}");
+                            foreach (var arg in c.Arguments) CompileExpression(arg);
+                            int externConst = _bytecode!.AddConstant(c.FunctionName);
+                            _bytecode.Emit(OpCode.CALL_NATIVE, externConst, c.Arguments.Count);
                         }
                         else if (_builtins.Contains(c.FunctionName))
                         {

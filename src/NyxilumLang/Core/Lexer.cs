@@ -9,7 +9,7 @@ public class Lexer
     private readonly List<Token> _tokens = new();
     private readonly HashSet<string> _keywords = new()
     {
-        "func", "var", "if", "else", "while", "for", "return",
+        "func", "extern", "var", "if", "else", "while", "for", "return",
         "break", "continue",
         "true", "false", "null", "print", "in",
         "struct", "self", "import", "extends", "super",
