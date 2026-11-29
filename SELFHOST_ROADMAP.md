@@ -69,6 +69,14 @@ ELF; розкрутка пройдена (стадія 2 == стадія 3 == C#
     виходу, kill); `sys/json` (розбір і запис); `sys/dns`, `sys/http` (клієнт і сервер),
     `sys/ws` (WebSocket) — без TLS; перехресні тести з C#-`nx`.
   - **H4.2**: `sys/regex` (підмножина .NET, як `nxhost/regex.c`), `sys/zip` (deflate/inflate).
+    **Зроблено (30.11.2026)**: `lib/sys/regex.nx`, `lib/sys/zip.nx`, `lib/sys/deflate.nx`.
+    `tests/systems/regex_cross.sh` — проти .NET Regex (C#-nx) і `nxhost/regex.c` на ~80 тис.
+    випадків фазингу, тестах `regex_test`, таблицях Юнікоду й ліміті кроків (18 з 18);
+    `zip_sys_cross.sh` — проти ZipFile .NET, unzip, Python zipfile й Info-ZIP, зокрема ZIP64,
+    zip-slip і зіпсовані архіви (20 з 20). `nxc` дає той самий `.s`, що C#, і на драйверах
+    тестів `lib/sys` (run_systems). Урок: на одному випадковому шаблоні сам .NET Regex їсть
+    пам'ять без меж (з'їв 11 ГБ, OOM-killer убив сесію разом із терміналом) — купа C#-еталону
+    тепер обмежена `DOTNET_GCHeapHardLimit`, такі випадки не рахуються.
   - **H4.3**: `sys/tls` — свій TLS 1.3 у рамках вище (примітиви з векторами → рукостискання
     за RFC 8448 → X.509 і ланцюжок → HTTPS у `sys/http`/`sys/ws`). Після нього TLS у
     `nx-next` (зараз — системний OpenSSL/SChannel як перехідний крок C-господаря) теж

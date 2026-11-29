@@ -1,0 +1,1431 @@
+// sys/deflate - deflate (RFC 1951) для системного режиму x86-64 (H4.2): import "sys/deflate"
+// Порт nxhost/deflate.c: розпакування (і Deflate64, метод 9 ZIP), стиснення, CRC-32. Лише власний
+// код, без сторонніх бібліотек; байти стиснення - ті самі, що в nx-next.
+//
+//   var c = crc32(0, data, n)                    // CRC-32 (ZIP/zlib); частинами: crc32(c, ще, m)
+//   var outLen: int64 = 0
+//   var z = deflateBuf(data, n, addr(outLen))    // сирий потік deflate (alloc; free)
+//   var r = inflateBuf(z, outLen, false)         // ptr<Inflated>: r.data, r.len, r.status, r.used
+//   if r.status != INF_OK { ... }                // INF_EOF - вхід обірвався (r.data - що встигли)
+//   inflatedFree(r)
+//
+// Потоково (розмір не обмежений пам'яттю) - колбеки через funcaddr:
+//   func rd(ctx: ptr<void>, buf: ptr<uint8>, cap: int64) -> int64   // байтів; 0 - кінець; <0 - помилка
+//   func wr(ctx: ptr<void>, p: ptr<uint8>, n: int64) -> int64       // 0 - далі; 1 - досить; <0 - помилка
+//   inflateStream(false, funcaddr(rd), funcaddr(wr), ctx)           // INF_OK / INF_EOF / INF_STOP / ...
+//   deflateStream(funcaddr(rd), funcaddr(wr), ctx)                  // 0 або -1
+//
+// Розпакування перевіряє те саме, що zlib (нею розпаковує .NET): перевантажений чи неповний код
+// Хаффмана, повтор довжини без попередньої, відстань далі початку виходу, зарезервований тип блоку -
+// INF_DATA. Обрізаний вхід - не помилка, а INF_EOF (як DeflateStream: віддає, що встиг).
+// Стиснення - LZ77 з ланцюжками хешів і лінивим пошуком (параметри рівня 6 zlib, як
+// CompressionLevel.Optimal у .NET); для кожного блоку - найменший з трьох: динамічні коди,
+// фіксовані, без стиснення. Байти не збігаються з zlib, але це звичайний deflate.
+// inflateBuf: r.used - скільки байтів входу з'їв потік (для gzip: далі - CRC і довжина).
+
+var INF_OK: int64 = 0      // дійшли до останнього блоку
+var INF_EOF: int64 = 1     // вхід скінчився раніше (обрізаний потік)
+var INF_STOP: int64 = 2    // wr сказав «досить»
+var INF_DATA: int64 = 3    // зіпсовані дані
+var INF_IO: int64 = 4      // помилка rd/wr
+var INF_MEM: int64 = 5
+
+// ---------- CRC-32 ----------
+var __crc_tab: ptr<uint32> = null
+
+func _crcTable() -> ptr<uint32> {
+    if __crc_tab != null {
+        return __crc_tab
+    }
+    // 8 таблиць по 256 (slice-by-8): t[k*256 + b]
+    var t: ptr<uint32> = asptr(alloc(8 * 1024))
+    for i in 0..256 {
+        var c = uint32(i)
+        for k in 0..8 {
+            if (c & 1) != 0 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        t[i] = c
+    }
+    for i in 0..256 {
+        var c = t[i]
+        for k in 1..8 {
+            c = t[int64(c & 255)] ^ (c >> 8)
+            t[k * 256 + i] = c
+        }
+    }
+    __crc_tab = t
+    return t
+}
+
+// CRC-32 (поліном 0xEDB88320): crc = 0 на початку, далі частинами
+func crc32(crc: uint32, p: ptr<uint8>, n: int64) -> uint32 {
+    var t = _crcTable()
+    var c = ~crc
+    var i: int64 = 0
+    var q: ptr<uint32> = asptr(p)
+    while i + 8 <= n {
+        var a = c ^ q[0]
+        var b = q[1]
+        c = t[1792 + int64(a & 255)] ^ t[1536 + int64((a >> 8) & 255)] ^ t[1280 + int64((a >> 16) & 255)] ^ t[1024 + int64(a >> 24)] ^ t[768 + int64(b & 255)] ^ t[512 + int64((b >> 8) & 255)] ^ t[256 + int64((b >> 16) & 255)] ^ t[int64(b >> 24)]
+        q = q + 2
+        i = i + 8
+    }
+    while i < n {
+        c = t[int64((c ^ uint32(p[i])) & 255)] ^ (c >> 8)
+        i = i + 1
+    }
+    return ~c
+}
+
+// ---------- спільні таблиці ----------
+var __dfl_len_base: ptr<int64> = null    // 29
+var __dfl_len_extra: ptr<int64> = null   // 29
+var __dfl_dist_base: ptr<int64> = null   // 32
+var __dfl_dist_extra: ptr<int64> = null  // 32
+var __dfl_cl_order: ptr<int64> = null    // 19
+
+func _dflTables() {
+    if __dfl_cl_order != null {
+        return
+    }
+    var lb: ptr<int64> = asptr(alloc(29 * 8))
+    var le: ptr<int64> = asptr(alloc(29 * 8))
+    var base: int64 = 3
+    for i in 0..28 {
+        var e: int64 = 0
+        if i >= 8 {
+            e = (i - 4) / 4
+        }
+        lb[i] = base
+        le[i] = e
+        base = base + (1 << e)
+    }
+    lb[28] = 258
+    le[28] = 0
+    var db: ptr<int64> = asptr(alloc(32 * 8))
+    var de: ptr<int64> = asptr(alloc(32 * 8))
+    base = 1
+    for i in 0..32 {
+        var e: int64 = 0
+        if i >= 4 {
+            e = (i - 2) / 2
+        }
+        db[i] = base
+        de[i] = e
+        base = base + (1 << e)
+    }
+    var co: ptr<int64> = asptr(alloc(19 * 8))
+    var order = "qrsaihjgkflemdncobp"   // 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15 ('a' + n)
+    for i in 0..19 {
+        co[i] = int64(order[i]) - 97
+    }
+    __dfl_len_base = lb
+    __dfl_len_extra = le
+    __dfl_dist_base = db
+    __dfl_dist_extra = de
+    __dfl_cl_order = co
+}
+
+func _dflRev(v: int64, n: int64) -> int64 {
+    var r: int64 = 0
+    var x = v
+    var k = n
+    while k > 0 {
+        r = (r << 1) | (x & 1)
+        x = x >> 1
+        k = k - 1
+    }
+    return r
+}
+
+// ==================== Розпакування ====================
+// вікно 64 КБ - вистачає і для Deflate64
+struct Inf {
+    rd: ptr<void>
+    wr: ptr<void>
+    ctx: ptr<void>
+    inb: ptr<uint8>      // 16384
+    inPos: int64
+    inLen: int64
+    inEof: bool
+    bitbuf: uint64
+    bitcnt: int64
+    win: ptr<uint8>      // 65536
+    wpos: int64
+    wflush: int64
+    total: int64         // скільки байтів уже розпаковано
+    status: int64        // INF_STOP / INF_IO - зупинитись
+    litT: ptr<uint16>    // запис: (символ << 4) | довжина; 0 - нема такого коду
+    distT: ptr<uint16>
+    clT: ptr<uint16>
+    litBits: int64
+    distBits: int64
+    clBits: int64
+    inRead: int64        // скільки байтів віддав rd
+
+    func Inf.refill() {
+        while self.bitcnt <= 56 {
+            if self.inPos == self.inLen {
+                if self.inEof {
+                    return
+                }
+                var n = callptr(self.rd, self.ctx, self.inb, 16384)
+                if n <= 0 {
+                    if n < 0 {
+                        self.status = INF_IO
+                    }
+                    self.inEof = true
+                    return
+                }
+                self.inRead = self.inRead + n
+                self.inLen = n
+                self.inPos = 0
+            }
+            self.bitbuf = self.bitbuf | (uint64(self.inb[self.inPos]) << uint64(self.bitcnt))
+            self.inPos = self.inPos + 1
+            self.bitcnt = self.bitcnt + 8
+        }
+    }
+
+    // є n бітів?
+    func Inf.need(n: int64) -> bool {
+        if self.bitcnt < n {
+            self.refill()
+        }
+        return self.bitcnt >= n
+    }
+
+    func Inf.bits(n: int64) -> int64 {
+        var v = int64(self.bitbuf & ((uint64(1) << uint64(n)) - 1))
+        self.bitbuf = self.bitbuf >> uint64(n)
+        self.bitcnt = self.bitcnt - n
+        return v
+    }
+
+    // символ або -INF_EOF / -INF_DATA
+    func Inf.decode(t: ptr<uint16>, tb: int64) -> int64 {
+        if self.bitcnt < tb {
+            self.refill()
+        }
+        var e = int64(t[int64(self.bitbuf & ((uint64(1) << uint64(tb)) - 1))])
+        if e == 0 {
+            if self.bitcnt >= tb {
+                return 0 - INF_DATA
+            }
+            return 0 - INF_EOF
+        }
+        var l = e & 15
+        if l > self.bitcnt {
+            return 0 - INF_EOF
+        }
+        self.bitbuf = self.bitbuf >> uint64(l)
+        self.bitcnt = self.bitcnt - l
+        return e >> 4
+    }
+
+    func Inf.flush() {
+        if self.status != 0 || self.wpos == self.wflush {
+            self.wflush = self.wpos
+            return
+        }
+        var r = callptr(self.wr, self.ctx, self.win + self.wflush, self.wpos - self.wflush)
+        if r < 0 {
+            self.status = INF_IO
+        } else if r > 0 {
+            self.status = INF_STOP
+        }
+        self.wflush = self.wpos
+    }
+
+    // вікно заповнене: віддати й почати з початку
+    func Inf.wrap() {
+        self.flush()
+        self.wpos = 0
+        self.wflush = 0
+    }
+}
+
+// kind 0 - коди довжин (неповний набір заборонено), 1 - літерали/відстані (неповний дозволено лише
+// для єдиного коду довжини 1) - правила zlib. Повертає кількість бітів таблиці або -1.
+func _infBuild(storage: ptr<uint16>, lens: ptr<uint8>, n: int64, kind: int64) -> int64 {
+    var count: [int64; 16]
+    var next: [int64; 16]
+    var maxl: int64 = 0
+    for i in 0..n {
+        var l = int64(lens[i])
+        count[l] = count[l] + 1
+    }
+    count[0] = 0
+    for l in 1..16 {
+        if count[l] != 0 {
+            maxl = l
+        }
+    }
+    if maxl == 0 {
+        // жодного коду: будь-яке звертання - помилка
+        storage[0] = 0
+        storage[1] = 0
+        return 1
+    }
+    var left: int64 = 1
+    for l in 1..16 {
+        left = left << 1
+        left = left - count[l]
+        if left < 0 {
+            return 0 - 1    // перевантажений
+        }
+    }
+    if left > 0 && (kind == 0 || maxl != 1) {
+        return 0 - 1        // неповний
+    }
+    var code: int64 = 0
+    next[0] = 0
+    for l in 1..16 {
+        code = (code + count[l - 1]) << 1
+        next[l] = code
+    }
+    var size = 1 << maxl
+    memset(storage, 0, size * 2)
+    for i in 0..n {
+        var l = int64(lens[i])
+        if l == 0 {
+            continue
+        }
+        var r = _dflRev(next[l], l)
+        next[l] = next[l] + 1
+        var v = uint16((i << 4) | l)
+        var step = 1 << l
+        var j = r
+        while j < size {
+            storage[j] = v
+            j = j + step
+        }
+    }
+    return maxl
+}
+
+func _infBlock(s: ptr<Inf>, d64: bool) -> int64 {
+    var win = s.win
+    var lb = __dfl_len_base
+    var le = __dfl_len_extra
+    var db = __dfl_dist_base
+    var de = __dfl_dist_extra
+    var maxDs: int64 = 30
+    if d64 {
+        maxDs = 32
+    }
+    while true {
+        var sym = s.decode(s.litT, s.litBits)
+        if sym < 256 {
+            if sym < 0 {
+                return 0 - sym
+            }
+            win[s.wpos] = uint8(sym)
+            s.wpos = s.wpos + 1
+            s.total = s.total + 1
+            if s.wpos == 65536 {
+                s.wrap()
+                if s.status != 0 {
+                    return s.status
+                }
+            }
+            continue
+        }
+        if sym == 256 {
+            return INF_OK
+        }
+        sym = sym - 257
+        if sym >= 29 {
+            return INF_DATA
+        }
+        var len: int64 = 0
+        if d64 && sym == 28 {
+            if !s.need(16) {
+                return INF_EOF
+            }
+            len = 3 + s.bits(16)
+        } else {
+            var eb = le[sym]
+            if !s.need(eb) {
+                return INF_EOF
+            }
+            len = lb[sym] + s.bits(eb)
+        }
+        var ds = s.decode(s.distT, s.distBits)
+        if ds < 0 {
+            return 0 - ds
+        }
+        if ds >= maxDs {
+            return INF_DATA
+        }
+        var deb = de[ds]
+        if !s.need(deb) {
+            return INF_EOF
+        }
+        var dist = db[ds] + s.bits(deb)
+        if dist > s.total {
+            return INF_DATA     // далі початку виходу
+        }
+        // копія: шматками до межі вікна (за межею - віддати вікно й далі з початку)
+        s.total = s.total + len
+        var wp = s.wpos
+        while len > 0 {
+            var k = 65536 - wp
+            if k > len {
+                k = len
+            }
+            var from = (wp - dist) & 65535
+            var i: int64 = 0
+            if from + k <= 65536 && (from + k <= wp || from >= wp + k) {
+                memcpy(win + wp, win + from, k)
+            } else {
+                while i < k {
+                    win[wp + i] = win[(wp + i - dist) & 65535]
+                    i = i + 1
+                }
+            }
+            wp = wp + k
+            len = len - k
+            if wp == 65536 {
+                s.wpos = wp
+                s.wrap()
+                wp = 0
+                if s.status != 0 {
+                    s.total = s.total - len   // як у C: зупинились на цьому байті
+                    return s.status
+                }
+            }
+        }
+        s.wpos = wp
+    }
+    return INF_OK
+}
+
+func _infStored(s: ptr<Inf>) -> int64 {
+    s.bits(s.bitcnt & 7)    // до межі байта
+    if !s.need(32) {
+        return INF_EOF
+    }
+    var len = s.bits(16)
+    var nlen = s.bits(16)
+    if len != (~nlen & 65535) {
+        return INF_DATA
+    }
+    while len > 0 {
+        len = len - 1
+        if !s.need(8) {
+            return INF_EOF
+        }
+        s.win[s.wpos] = uint8(s.bits(8))
+        s.wpos = s.wpos + 1
+        s.total = s.total + 1
+        if s.wpos == 65536 {
+            s.wrap()
+        }
+        if s.status != 0 {
+            return s.status
+        }
+    }
+    return INF_OK
+}
+
+func _infDynamic(s: ptr<Inf>, d64: bool) -> int64 {
+    var lens: [uint8; 320]
+    var cl: [uint8; 19]
+    if !s.need(14) {
+        return INF_EOF
+    }
+    var hlit = s.bits(5) + 257
+    var hdist = s.bits(5) + 1
+    var hclen = s.bits(4) + 4
+    if d64 {
+        if hlit > 288 || hdist > 32 {
+            return INF_DATA
+        }
+    } else if hlit > 286 || hdist > 30 {
+        return INF_DATA
+    }
+    for i in 0..hclen {
+        if !s.need(3) {
+            return INF_EOF
+        }
+        cl[__dfl_cl_order[i]] = uint8(s.bits(3))
+    }
+    s.clBits = _infBuild(s.clT, cl, 19, 0)
+    if s.clBits < 0 {
+        return INF_DATA
+    }
+    var total = hlit + hdist
+    var i: int64 = 0
+    while i < total {
+        var sym = s.decode(s.clT, s.clBits)
+        if sym < 0 {
+            return 0 - sym
+        }
+        if sym < 16 {
+            lens[i] = uint8(sym)
+            i = i + 1
+            continue
+        }
+        var rep: int64 = 0
+        var v: uint8 = 0
+        if sym == 16 {
+            if i == 0 {
+                return INF_DATA
+            }
+            if !s.need(2) {
+                return INF_EOF
+            }
+            rep = 3 + s.bits(2)
+            v = lens[i - 1]
+        } else if sym == 17 {
+            if !s.need(3) {
+                return INF_EOF
+            }
+            rep = 3 + s.bits(3)
+        } else {
+            if !s.need(7) {
+                return INF_EOF
+            }
+            rep = 11 + s.bits(7)
+        }
+        if i + rep > total {
+            return INF_DATA
+        }
+        while rep > 0 {
+            lens[i] = v
+            i = i + 1
+            rep = rep - 1
+        }
+    }
+    if lens[256] == 0 {
+        return INF_DATA     // нема коду кінця блоку
+    }
+    s.litBits = _infBuild(s.litT, lens, hlit, 1)
+    if s.litBits < 0 {
+        return INF_DATA
+    }
+    s.distBits = _infBuild(s.distT, lens + hlit, hdist, 1)
+    if s.distBits < 0 {
+        return INF_DATA
+    }
+    return _infBlock(s, d64)
+}
+
+func _infFixed(s: ptr<Inf>, d64: bool) -> int64 {
+    var lens: [uint8; 320]
+    for i in 0..144 {
+        lens[i] = 8
+    }
+    for i in 144..256 {
+        lens[i] = 9
+    }
+    for i in 256..280 {
+        lens[i] = 7
+    }
+    for i in 280..288 {
+        lens[i] = 8
+    }
+    for i in 288..320 {
+        lens[i] = 5
+    }
+    s.litBits = _infBuild(s.litT, lens, 288, 1)
+    s.distBits = _infBuild(s.distT, lens + 288, 32, 1)
+    return _infBlock(s, d64)
+}
+
+// розпакувати сирий потік deflate (deflate64 - метод 9 ZIP: вікно 64 КБ, довжини до 65538);
+// used (якщо не null) - скільки байтів входу з'їв потік
+func _inflateRun(deflate64: bool, rd: ptr<void>, wr: ptr<void>, ctx: ptr<void>, used: ptr<int64>) -> int64 {
+    _dflTables()
+    var s = new(Inf)
+    s.rd = rd
+    s.wr = wr
+    s.ctx = ctx
+    s.inb = asptr(alloc(16384))
+    s.win = asptr(alloc(65536))
+    s.litT = asptr(alloc(65536))
+    s.distT = asptr(alloc(65536))
+    s.clT = asptr(alloc(256))
+    var rc: int64 = 0
+    var final: int64 = 0
+    while true {
+        if !s.need(3) {
+            rc = INF_EOF
+            break
+        }
+        final = s.bits(1)
+        var typ = s.bits(2)
+        if typ == 0 {
+            rc = _infStored(s)
+        } else if typ == 1 {
+            rc = _infFixed(s, deflate64)
+        } else if typ == 2 {
+            rc = _infDynamic(s, deflate64)
+        } else {
+            rc = INF_DATA
+        }
+        if rc == INF_OK && s.status != 0 {
+            rc = s.status
+        }
+        if rc != INF_OK || final != 0 {
+            break
+        }
+    }
+    if rc != INF_STOP && rc != INF_IO {
+        s.flush()
+    }
+    if (rc == INF_OK || rc == INF_EOF) && s.status != 0 {
+        rc = s.status
+    }
+    if used != null {
+        used[0] = s.inRead - (s.inLen - s.inPos) - s.bitcnt / 8
+    }
+    free(s.inb)
+    free(s.win)
+    free(s.litT)
+    free(s.distT)
+    free(s.clT)
+    free(s)
+    return rc
+}
+
+func inflateStream(deflate64: bool, rd: ptr<void>, wr: ptr<void>, ctx: ptr<void>) -> int64 {
+    return _inflateRun(deflate64, rd, wr, ctx, null)
+}
+
+// ==================== Стиснення ====================
+// вікно 32 КБ, сегмент 256 КБ, хеш 15 бітів; рівень 6 zlib: ланцюжок 128, good 8, nice 128,
+// lazy 16, too_far 4096; блок - 16384 символи
+struct Enc {
+    rd: ptr<void>
+    wr: ptr<void>
+    ctx: ptr<void>
+    err: int64
+    buf: ptr<uint8>
+    head: ptr<int32>
+    prev: ptr<int32>
+    sLit: ptr<uint16>    // літера або довжина збігу
+    sDist: ptr<uint16>   // 0 - літера
+    nsym: int64
+    blkStart: int64      // сирі байти блоку: [blkStart, covered)
+    covered: int64
+    out: ptr<uint8>      // 65536 + 64
+    olen: int64
+    bitbuf: uint64
+    bitcnt: int64
+    lenCode: ptr<uint8>  // довжина -> код 0..28 (259)
+    distCode: ptr<uint8> // відстань -> код 0..29 (512)
+
+    func Enc.outFlush() {
+        if self.olen > 0 && self.err == 0 {
+            if callptr(self.wr, self.ctx, self.out, self.olen) != 0 {
+                self.err = 0 - 1
+            }
+        }
+        self.olen = 0
+    }
+
+    func Enc.put(v: int64, n: int64) {
+        self.bitbuf = self.bitbuf | (uint64(v) << uint64(self.bitcnt))
+        self.bitcnt = self.bitcnt + n
+        while self.bitcnt >= 8 {
+            self.out[self.olen] = uint8(self.bitbuf & 255)
+            self.olen = self.olen + 1
+            self.bitbuf = self.bitbuf >> 8
+            self.bitcnt = self.bitcnt - 8
+        }
+        if self.olen >= 65536 {
+            self.outFlush()
+        }
+    }
+
+    func Enc.align() {
+        if (self.bitcnt & 7) != 0 {
+            self.put(0, 8 - (self.bitcnt & 7))
+        }
+    }
+
+    func Enc.dcode(dist: int64) -> int64 {
+        if dist <= 256 {
+            return int64(self.distCode[dist - 1])
+        }
+        return int64(self.distCode[256 + ((dist - 1) >> 7)])
+    }
+}
+
+// Довжини кодів Хаффмана для частот freq (n <= 286), не довші за limit.
+func _dflLengths(freq: ptr<int64>, n: int64, limit: int64, lens: ptr<uint8>) {
+    var lf: [int64; 288]     // частота листка
+    var ls: [int64; 288]     // символ листка
+    var m: int64 = 0
+    memset(lens, 0, n)
+    for i in 0..n {
+        if freq[i] != 0 {
+            // вставка за (частота, символ) - той самий порядок, що qsort з fs_cmp у C
+            var j = m
+            while j > 0 && (lf[j - 1] > freq[i] || (lf[j - 1] == freq[i] && ls[j - 1] > i)) {
+                lf[j] = lf[j - 1]
+                ls[j] = ls[j - 1]
+                j = j - 1
+            }
+            lf[j] = freq[i]
+            ls[j] = i
+            m = m + 1
+        }
+    }
+    if m == 0 {
+        return
+    }
+    if m == 1 {
+        lens[ls[0]] = 1
+        return
+    }
+    // дві черги: листки (уже впорядковані) і внутрішні вузли (зростають самі)
+    var nf: [int64; 576]
+    var parent: [int64; 576]
+    var depth: [int64; 576]
+    for i in 0..m {
+        nf[i] = lf[i]
+    }
+    var li: int64 = 0
+    var ni = m
+    var nn = m
+    while nn < 2 * m - 1 {
+        var p0: int64 = 0
+        var p1: int64 = 0
+        for k in 0..2 {
+            var pk: int64 = 0
+            if li < m && (ni >= nn || nf[li] <= nf[ni]) {
+                pk = li
+                li = li + 1
+            } else {
+                pk = ni
+                ni = ni + 1
+            }
+            if k == 0 {
+                p0 = pk
+            } else {
+                p1 = pk
+            }
+        }
+        nf[nn] = nf[p0] + nf[p1]
+        parent[p0] = nn
+        parent[p1] = nn
+        nn = nn + 1
+    }
+    depth[nn - 1] = 0
+    var i = nn - 2
+    while i >= 0 {
+        depth[i] = depth[parent[i]] + 1
+        i = i - 1
+    }
+    var num: [int64; 64]
+    for k in 0..m {
+        var d = depth[k]
+        if d > 63 {
+            d = 63
+        }
+        num[d] = num[d] + 1
+    }
+    for k in (limit + 1)..64 {
+        num[limit] = num[limit] + num[k]
+        num[k] = 0
+    }
+    var total: int64 = 0
+    var l = limit
+    while l > 0 {
+        total = total + (num[l] << (limit - l))
+        l = l - 1
+    }
+    while total != (1 << limit) {
+        num[limit] = num[limit] - 1
+        var q = limit - 1
+        while q > 0 {
+            if num[q] != 0 {
+                num[q] = num[q] - 1
+                num[q + 1] = num[q + 1] + 2
+                break
+            }
+            q = q - 1
+        }
+        total = total - 1
+    }
+    // найрідші листки - найдовші коди
+    var idx: int64 = 0
+    l = limit
+    while l > 0 {
+        for k in 0..num[l] {
+            lens[ls[idx]] = uint8(l)
+            idx = idx + 1
+        }
+        l = l - 1
+    }
+}
+
+func _dflCodes(lens: ptr<uint8>, n: int64, codes: ptr<int64>) {
+    var count: [int64; 16]
+    var next: [int64; 16]
+    for i in 0..n {
+        var l = int64(lens[i])
+        count[l] = count[l] + 1
+    }
+    count[0] = 0
+    var code: int64 = 0
+    next[0] = 0
+    for l in 1..16 {
+        code = (code + count[l - 1]) << 1
+        next[l] = code
+    }
+    for i in 0..n {
+        var l = int64(lens[i])
+        if l != 0 {
+            codes[i] = _dflRev(next[l], l)
+            next[l] = next[l] + 1
+        } else {
+            codes[i] = 0
+        }
+    }
+}
+
+func _dflStored(e: ptr<Enc>, p: ptr<uint8>, n: int64, final: bool) {
+    var q = p
+    var left = n
+    while true {
+        var k = left
+        if k > 65535 {
+            k = 65535
+        }
+        left = left - k
+        if final && left == 0 {
+            e.put(1, 1)
+        } else {
+            e.put(0, 1)
+        }
+        e.put(0, 2)
+        e.align()
+        e.put(k, 16)
+        e.put(~k & 65535, 16)
+        // байти: бітовий буфер вирівняний - просто в out
+        for i in 0..k {
+            e.out[e.olen] = q[i]
+            e.olen = e.olen + 1
+            if e.olen >= 65536 {
+                e.outFlush()
+            }
+        }
+        q = q + k
+        if left <= 0 {
+            break
+        }
+    }
+}
+
+func _dflFixedLen(i: int64) -> int64 {
+    if i < 144 {
+        return 8
+    }
+    if i < 256 {
+        return 9
+    }
+    if i < 280 {
+        return 7
+    }
+    return 8
+}
+
+func _dflFlush(e: ptr<Enc>, final: bool) {
+    var lb = __dfl_len_base
+    var le = __dfl_len_extra
+    var db = __dfl_dist_base
+    var de = __dfl_dist_extra
+    var co = __dfl_cl_order
+    var fl: [int64; 286]
+    var fd: [int64; 30]
+    for i in 0..e.nsym {
+        var d = int64(e.sDist[i])
+        if d == 0 {
+            var c = int64(e.sLit[i])
+            fl[c] = fl[c] + 1
+        } else {
+            var c = 257 + int64(e.lenCode[int64(e.sLit[i])])
+            fl[c] = fl[c] + 1
+            var dc = e.dcode(d)
+            fd[dc] = fd[dc] + 1
+        }
+    }
+    fl[256] = 1
+
+    // ціна фіксованих кодів
+    var fixedBits: int64 = 3
+    for i in 0..286 {
+        if fl[i] == 0 {
+            continue
+        }
+        var x: int64 = 0
+        if i > 256 {
+            x = le[i - 257]
+        }
+        fixedBits = fixedBits + fl[i] * (_dflFixedLen(i) + x)
+    }
+    for i in 0..30 {
+        fixedBits = fixedBits + fd[i] * (5 + de[i])
+    }
+
+    // динамічні: не менше двох кодів у кожному дереві - повний набір
+    var bl: [int64; 286]
+    var bd: [int64; 30]
+    memcpy(bl, fl, 286 * 8)
+    memcpy(bd, fd, 30 * 8)
+    var nl: int64 = 0
+    var nd: int64 = 0
+    for i in 0..286 {
+        if bl[i] != 0 {
+            nl = nl + 1
+        }
+    }
+    for i in 0..30 {
+        if bd[i] != 0 {
+            nd = nd + 1
+        }
+    }
+    if nl < 2 {
+        bl[0] = 1           // лише кінець блоку
+    }
+    if nd == 0 {
+        bd[0] = 1
+        bd[1] = 1
+    } else if nd == 1 {
+        if bd[0] != 0 {
+            bd[1] = 1
+        } else {
+            bd[0] = 1
+        }
+    }
+    var ll: [uint8; 288]
+    var dl: [uint8; 32]
+    _dflLengths(bl, 286, 15, ll)
+    _dflLengths(bd, 30, 15, dl)
+    var hlit: int64 = 286
+    var hdist: int64 = 30
+    while hlit > 257 && ll[hlit - 1] == 0 {
+        hlit = hlit - 1
+    }
+    while hdist > 1 && dl[hdist - 1] == 0 {
+        hdist = hdist - 1
+    }
+    // RLE довжин кодами 16/17/18
+    var sq: [uint8; 316]
+    var rlSym: [uint8; 316]
+    var rlExt: [uint8; 316]
+    var nseq: int64 = 0
+    var nrl: int64 = 0
+    for i in 0..hlit {
+        sq[nseq] = ll[i]
+        nseq = nseq + 1
+    }
+    for i in 0..hdist {
+        sq[nseq] = dl[i]
+        nseq = nseq + 1
+    }
+    var fc: [int64; 19]
+    var i: int64 = 0
+    while i < nseq {
+        var v = sq[i]
+        var run: int64 = 1
+        while i + run < nseq && sq[i + run] == v {
+            run = run + 1
+        }
+        if v == 0 && run >= 3 {
+            var r = run
+            if r > 138 {
+                r = 138
+            }
+            if r >= 11 {
+                rlSym[nrl] = 18
+                rlExt[nrl] = uint8(r - 11)
+            } else {
+                rlSym[nrl] = 17
+                rlExt[nrl] = uint8(r - 3)
+            }
+            nrl = nrl + 1
+            i = i + r
+        } else if v != 0 && run >= 4 {
+            rlSym[nrl] = v
+            rlExt[nrl] = 0
+            nrl = nrl + 1
+            var r = run - 1
+            if r > 6 {
+                r = 6
+            }
+            rlSym[nrl] = 16
+            rlExt[nrl] = uint8(r - 3)
+            nrl = nrl + 1
+            i = i + 1 + r
+        } else {
+            rlSym[nrl] = v
+            rlExt[nrl] = 0
+            nrl = nrl + 1
+            i = i + 1
+        }
+    }
+    for k in 0..nrl {
+        var c = int64(rlSym[k])
+        fc[c] = fc[c] + 1
+    }
+    var cl: [uint8; 19]
+    _dflLengths(fc, 19, 7, cl)
+    var hclen: int64 = 19
+    while hclen > 4 && cl[co[hclen - 1]] == 0 {
+        hclen = hclen - 1
+    }
+    var dynBits = 3 + 14 + 3 * hclen
+    for k in 0..nrl {
+        var c = int64(rlSym[k])
+        dynBits = dynBits + int64(cl[c])
+        if c == 16 {
+            dynBits = dynBits + 2
+        } else if c == 17 {
+            dynBits = dynBits + 3
+        } else if c == 18 {
+            dynBits = dynBits + 7
+        }
+    }
+    for k in 0..286 {
+        if fl[k] != 0 {
+            var x: int64 = 0
+            if k > 256 {
+                x = le[k - 257]
+            }
+            dynBits = dynBits + fl[k] * (int64(ll[k]) + x)
+        }
+    }
+    for k in 0..30 {
+        if fd[k] != 0 {
+            dynBits = dynBits + fd[k] * (int64(dl[k]) + de[k])
+        }
+    }
+
+    var raw = e.covered - e.blkStart
+    var storedBits = (raw / 65535 + 1) * 42 + 8 * raw
+
+    if storedBits <= fixedBits && storedBits <= dynBits {
+        _dflStored(e, e.buf + e.blkStart, raw, final)
+    } else {
+        var lc: [int64; 288]
+        var dc: [int64; 32]
+        var fll: [uint8; 288]
+        var fdl: [uint8; 32]
+        var L: ptr<uint8> = fll
+        var D: ptr<uint8> = fdl
+        var fin: int64 = 0
+        if final {
+            fin = 1
+        }
+        if fixedBits <= dynBits {
+            for k in 0..288 {
+                fll[k] = uint8(_dflFixedLen(k))
+            }
+            for k in 0..32 {
+                fdl[k] = 5
+            }
+            _dflCodes(fll, 288, lc)
+            _dflCodes(fdl, 32, dc)
+            e.put(fin, 1)
+            e.put(1, 2)
+        } else {
+            var cc: [int64; 19]
+            _dflCodes(ll, 286, lc)
+            _dflCodes(dl, 30, dc)
+            _dflCodes(cl, 19, cc)
+            L = ll
+            D = dl
+            e.put(fin, 1)
+            e.put(2, 2)
+            e.put(hlit - 257, 5)
+            e.put(hdist - 1, 5)
+            e.put(hclen - 4, 4)
+            for k in 0..hclen {
+                e.put(int64(cl[co[k]]), 3)
+            }
+            for k in 0..nrl {
+                var s = int64(rlSym[k])
+                e.put(cc[s], int64(cl[s]))
+                if s == 16 {
+                    e.put(int64(rlExt[k]), 2)
+                } else if s == 17 {
+                    e.put(int64(rlExt[k]), 3)
+                } else if s == 18 {
+                    e.put(int64(rlExt[k]), 7)
+                }
+            }
+        }
+        for k in 0..e.nsym {
+            var dist = int64(e.sDist[k])
+            if dist == 0 {
+                var c = int64(e.sLit[k])
+                e.put(lc[c], int64(L[c]))
+            } else {
+                var len = int64(e.sLit[k])
+                var c = int64(e.lenCode[len])
+                e.put(lc[257 + c], int64(L[257 + c]))
+                if le[c] != 0 {
+                    e.put(len - lb[c], le[c])
+                }
+                var d = e.dcode(dist)
+                e.put(dc[d], int64(D[d]))
+                if de[d] != 0 {
+                    e.put(dist - db[d], de[d])
+                }
+            }
+        }
+        e.put(lc[256], int64(L[256]))
+    }
+    e.nsym = 0
+    e.blkStart = e.covered
+}
+
+// вставити позицію p у ланцюжки; повертає попередню голову
+func _dflInsert(e: ptr<Enc>, p: int64) -> int64 {
+    var b = e.buf + p
+    var v = uint32(b[0]) | (uint32(b[1]) << 8) | (uint32(b[2]) << 16)
+    var h = int64((v * 2654435761) >> 17)
+    var old = e.head[h]
+    e.prev[p] = old
+    e.head[h] = int32(p)
+    return int64(old)
+}
+
+// найдовший збіг, довший за prevLen (0 - нема); відстань - у dist[0]
+func _dflMatch(e: ptr<Enc>, p: int64, end: int64, cur0: int64, prevLen: int64, dist: ptr<int64>) -> int64 {
+    var chain: int64 = 128
+    if prevLen >= 8 {
+        chain = chain >> 2
+    }
+    var best = prevLen
+    var maxlen = end - p
+    if maxlen > 258 {
+        maxlen = 258
+    }
+    if best >= maxlen {
+        return 0
+    }
+    var buf = e.buf
+    var prev = e.prev
+    var s = buf + p
+    var cur = cur0
+    while cur >= 0 && chain > 0 {
+        chain = chain - 1
+        if p - cur > 32768 {
+            break
+        }
+        var t = buf + cur
+        if t[best] == s[best] && t[0] == s[0] && t[1] == s[1] {
+            // порівняння по 8 байтів (буфер має запас у кінці)
+            var l: int64 = 2
+            var a64: ptr<uint64> = asptr(t + 2)
+            var b64: ptr<uint64> = asptr(s + 2)
+            while l < maxlen {
+                var x = a64[0] ^ b64[0]
+                if x != 0 {
+                    while (x & 255) == 0 {
+                        x = x >> 8
+                        l = l + 1
+                    }
+                    break
+                }
+                l = l + 8
+                a64 = a64 + 1
+                b64 = b64 + 1
+            }
+            if l > maxlen {
+                l = maxlen
+            }
+            if l > best {
+                best = l
+                dist[0] = p - cur
+                if l >= 128 || l >= maxlen {
+                    break
+                }
+            }
+        }
+        cur = int64(prev[cur])
+    }
+    if best > prevLen {
+        return best
+    }
+    return 0
+}
+
+func _dflLit(e: ptr<Enc>, c: uint8) {
+    e.sLit[e.nsym] = uint16(c)
+    e.sDist[e.nsym] = 0
+    e.nsym = e.nsym + 1
+    e.covered = e.covered + 1
+}
+
+// сегмент buf[hist, end): усі символи й блоки; final - останній
+func _dflSegment(e: ptr<Enc>, hist: int64, end: int64, final: bool) {
+    for i in 0..32768 {
+        e.head[i] = -1
+    }
+    var p: int64 = 0
+    while p < hist && p + 2 < end {
+        _dflInsert(e, p)
+        p = p + 1
+    }
+    e.blkStart = hist
+    e.covered = hist
+    p = hist
+    var prevLen: int64 = 2
+    var havePrev = false
+    var prevDist: int64 = 0
+    var curDist: int64 = 0
+    while p < end {
+        var curLen: int64 = 2
+        curDist = 0
+        if p + 2 < end {
+            var h = _dflInsert(e, p)
+            if prevLen < 16 {
+                var pl = prevLen
+                if pl < 2 {
+                    pl = 2
+                }
+                var l = _dflMatch(e, p, end, h, pl, addr(curDist))
+                if l >= 3 {
+                    curLen = l
+                }
+                if curLen == 3 && curDist > 4096 {
+                    curLen = 2
+                }
+            }
+        }
+        if prevLen >= 3 && curLen <= prevLen {
+            // збіг з попередньої позиції p-1 кращий
+            e.sLit[e.nsym] = uint16(prevLen)
+            e.sDist[e.nsym] = uint16(prevDist)
+            e.nsym = e.nsym + 1
+            e.covered = e.covered + prevLen
+            var stop = p - 1 + prevLen
+            var q = p + 1
+            while q < stop {
+                if q + 2 < end {
+                    _dflInsert(e, q)
+                }
+                q = q + 1
+            }
+            p = stop
+            havePrev = false
+            prevLen = 2
+        } else if havePrev {
+            _dflLit(e, e.buf[p - 1])
+            prevLen = curLen
+            prevDist = curDist
+            p = p + 1
+        } else {
+            havePrev = true
+            prevLen = curLen
+            prevDist = curDist
+            p = p + 1
+        }
+        if e.nsym >= 16384 - 2 {
+            _dflFlush(e, false)
+        }
+        if e.err != 0 {
+            return
+        }
+    }
+    if havePrev {
+        _dflLit(e, e.buf[p - 1])
+    }
+    if e.nsym > 0 || final {
+        _dflFlush(e, final)
+    }
+}
+
+func _dflReadFull(e: ptr<Enc>, p: ptr<uint8>, cap: int64) -> int64 {
+    var got: int64 = 0
+    while got < cap {
+        var n = callptr(e.rd, e.ctx, p + got, cap - got)
+        if n < 0 {
+            return 0 - 1
+        }
+        if n == 0 {
+            break
+        }
+        got = got + n
+    }
+    return got
+}
+
+// стиснути весь вхід у сирий потік deflate; 0 - гаразд, -1 - помилка rd/wr
+func deflateStream(rd: ptr<void>, wr: ptr<void>, ctx: ptr<void>) -> int64 {
+    _dflTables()
+    var seg: int64 = 262144
+    var e = new(Enc)
+    e.rd = rd
+    e.wr = wr
+    e.ctx = ctx
+    e.buf = asptr(alloc(32768 + seg + 16))
+    e.head = asptr(alloc(4 * 32768))
+    e.prev = asptr(alloc(4 * (32768 + seg)))
+    e.sLit = asptr(alloc(2 * 16384))
+    e.sDist = asptr(alloc(2 * 16384))
+    e.out = asptr(alloc(65536 + 64))
+    e.lenCode = asptr(alloc(259))
+    e.distCode = asptr(alloc(512))
+    var lb = __dfl_len_base
+    var db = __dfl_dist_base
+    var de = __dfl_dist_extra
+    for c in 0..29 {
+        var top: int64 = 259
+        if c != 28 {
+            top = lb[c + 1]
+        }
+        var l = lb[c]
+        while l < top {
+            e.lenCode[l] = uint8(c)
+            l = l + 1
+        }
+    }
+    e.lenCode[258] = 28
+    for c in 0..30 {
+        var d = db[c]
+        while d < db[c] + (1 << de[c]) {
+            if d <= 256 {
+                e.distCode[d - 1] = uint8(c)
+            } else {
+                e.distCode[256 + ((d - 1) >> 7)] = uint8(c)
+            }
+            d = d + 1
+        }
+    }
+    var rc: int64 = 0
+    var hist: int64 = 0
+    while true {
+        var n = _dflReadFull(e, e.buf + hist, seg)
+        if n < 0 {
+            rc = 0 - 1
+            break
+        }
+        var final = n < seg
+        if n == 0 {
+            // порожній останній блок: фіксовані коди, лише кінець блоку
+            e.put(1, 1)
+            e.put(1, 2)
+            e.put(0, 7)
+        } else {
+            _dflSegment(e, hist, hist + n, final)
+        }
+        if e.err != 0 || final || n == 0 {
+            break
+        }
+        var end = hist + n
+        var keep = end
+        if keep > 32768 {
+            keep = 32768
+        }
+        memmove(e.buf, e.buf + end - keep, keep)
+        hist = keep
+    }
+    e.align()
+    e.outFlush()
+    if e.err != 0 {
+        rc = 0 - 1
+    }
+    free(e.buf)
+    free(e.head)
+    free(e.prev)
+    free(e.sLit)
+    free(e.sDist)
+    free(e.out)
+    free(e.lenCode)
+    free(e.distCode)
+    free(e)
+    return rc
+}
+
+// ==================== Над буферами ====================
+// спільний ctx для rd і wr: звідки читати й куди писати
+struct _DflIo {
+    p: ptr<uint8>
+    n: int64
+    pos: int64
+    data: ptr<uint8>
+    len: int64
+    cap: int64
+}
+
+func _dflIoRead(ctx: ptr<void>, buf: ptr<uint8>, cap: int64) -> int64 {
+    var s: ptr<_DflIo> = asptr(ctx)
+    var k = s.n - s.pos
+    if k > cap {
+        k = cap
+    }
+    memcpy(buf, s.p + s.pos, k)
+    s.pos = s.pos + k
+    return k
+}
+
+func _dflIoWrite(ctx: ptr<void>, p: ptr<uint8>, n: int64) -> int64 {
+    var d: ptr<_DflIo> = asptr(ctx)
+    if d.len + n + 1 > d.cap {
+        var c = d.cap * 2
+        if c < d.len + n + 1 {
+            c = d.len + n + 1
+        }
+        d.data = asptr(realloc(d.data, c))
+        d.cap = c
+    }
+    memcpy(d.data + d.len, p, n)
+    d.len = d.len + n
+    return 0
+}
+
+func _dflIoNew(data: ptr<uint8>, n: int64, cap: int64) -> ptr<_DflIo> {
+    var io = new(_DflIo)
+    io.p = data
+    io.n = n
+    io.cap = cap
+    io.data = asptr(alloc(cap))
+    return io
+}
+
+// стиснути n байтів; довжина - в outLen[0]; результат - alloc (free), з нулем у кінці
+func deflateBuf(data: ptr<uint8>, n: int64, outLen: ptr<int64>) -> ptr<uint8> {
+    var io = _dflIoNew(data, n, n / 2 + 64)
+    deflateStream(funcaddr(_dflIoRead), funcaddr(_dflIoWrite), io)
+    io.data[io.len] = 0
+    outLen[0] = io.len
+    var r = io.data
+    free(io)
+    return r
+}
+
+struct Inflated {
+    data: ptr<uint8>     // розпаковане (alloc, з нулем у кінці)
+    len: int64
+    status: int64        // INF_OK, INF_EOF (вхід обірвався), INF_DATA (зіпсовані дані)
+    used: int64          // скільки байтів входу з'їв потік
+}
+
+// розпакувати n байтів сирого deflate (deflate64 - метод 9 ZIP)
+func inflateBuf(data: ptr<uint8>, n: int64, deflate64: bool) -> ptr<Inflated> {
+    var io = _dflIoNew(data, n, n * 3 + 64)
+    var r = new(Inflated)
+    r.status = _inflateRun(deflate64, funcaddr(_dflIoRead), funcaddr(_dflIoWrite), io, addr(r.used))
+    io.data[io.len] = 0
+    r.data = io.data
+    r.len = io.len
+    free(io)
+    return r
+}
+
+func inflatedFree(r: ptr<Inflated>) {
+    free(r.data)
+    free(r)
+}
