@@ -8,6 +8,15 @@ public abstract class AstNode
 public class ProgramNode : AstNode
 {
     public List<StatementNode> Statements { get; } = new();
+
+    // Після ModuleResolver.ResolveImports (Фаза E9): з якого файлу кожен
+    // статемент (паралельно Statements). [0] - ім'я вхідного файлу, далі -
+    // null для статементів вхідного файлу або ім'я модуля для повідомлень
+    // ("vec.nx", "частини/рахунок.nx"). Поля, а не властивості - щоб не
+    // потрапляли в дамп AST (nx dump-ast-json - рефлексія властивостей).
+    public string? EntryName;
+    public List<string?>? StatementFiles;
+
     public override string ToString(int indent = 0)
     {
         var result = $"ProgramNode:\n";

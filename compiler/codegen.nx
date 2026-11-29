@@ -79,6 +79,9 @@ var cgConsts = []
 var cgFuncAddrs = newMap()     // FunctionAddresses (порядок вставки)
 var cgExternList = []          // [ім'я, арність]
 var cgLineMap = []             // [зсув, рядок]
+var cgFiles = []               // Фаза E9: імена файлів ([0] - вхідний), якщо є модулі
+var cgFileMap = []             // [зсув, номер файлу]
+var cgCurFile = 0
 var cgVarDecls = []            // [зсув, слот, ім'я]
 
 // ---------------- стан Compiler ----------------
@@ -176,6 +179,9 @@ func cgReset() {
     cgFuncAddrs = newMap()
     cgExternList = []
     cgLineMap = []
+    cgFiles = []
+    cgFileMap = []
+    cgCurFile = 0
     cgVarDecls = []
     cgVars = newMap()
     cgFunctions = newMap()
@@ -237,6 +243,14 @@ func cgConstInt(i) { return [4, i] }
 
 func cgDeclareVar(slot, name) {
     append(cgVarDecls, [len(cgCode), slot, name])
+}
+
+func cgMarkFile(file) {
+    if (file == cgCurFile) {
+        return
+    }
+    append(cgFileMap, [len(cgCode), file])
+    cgCurFile = file
 }
 
 func cgMarkLine(line) {
@@ -418,22 +432,75 @@ func cgCompile(program) {
         }
     }
 
+    // Фаза E9: номер файлу кожного статементу верхнього рівня (0 - вхідний)
+    var fileIdx = []
+    var fileNames = [mapGet(program, "EntryName")]
+    if (fileNames[0] == null) {
+        fileNames[0] = ""
+    }
+    var stFiles = null
+    if (mapHas(program, "StatementFiles")) {
+        stFiles = mapGet(program, "StatementFiles")
+    }
+    var si = 0
+    while (si < len(statements)) {
+        var idx = 0
+        if (stFiles != null && stFiles[si] != null) {
+            idx = indexOf(fileNames, stFiles[si])
+            if (idx < 0) {
+                append(fileNames, stFiles[si])
+                idx = len(fileNames) - 1
+            }
+        }
+        append(fileIdx, idx)
+        si = si + 1
+    }
+    if (len(fileNames) > 1) {
+        cgFiles = fileNames
+    }
+
     cgEmit1(cgOP_JUMP, 0)
     var skipJump = len(cgCode) - cgARG_SIZE
 
-    cgCompileFunctions(statements)
+    si = 0
+    while (si < len(statements)) {
+        cgMarkFile(fileIdx[si])
+        if (fileIdx[si] > 0) {
+            try {
+                cgCompileFunctions([statements[si]])
+            } catch (e) {
+                throw fileNames[fileIdx[si]] + ": " + e
+            }
+        } else {
+            cgCompileFunctions([statements[si]])
+        }
+        si = si + 1
+    }
 
     cgResolveInheritance()
 
     cgPatchJump(skipJump)
 
     cgAtTopLevel = true
-    for stmt in statements {
+    si = 0
+    while (si < len(statements)) {
+        var stmt = statements[si]
         if (mapGet(stmt, "kind") != "FunctionDeclaration") {
-            cgCompileStatement(stmt)
+            cgMarkFile(fileIdx[si])
+            if (fileIdx[si] > 0) {
+                try {
+                    cgCompileStatement(stmt)
+                } catch (e) {
+                    throw fileNames[fileIdx[si]] + ": " + e
+                }
+            } else {
+                cgCompileStatement(stmt)
+            }
         }
+        si = si + 1
     }
     cgAtTopLevel = false
+    cgMarkFile(0)
 
     for pc in cgPendingCalls {
         cgPatchArg(pc[0], mapGet(cgFunctions, pc[1]))
@@ -444,6 +511,7 @@ func cgCompile(program) {
     }
 
     if (mapHas(cgFunctions, "main") && !cgHasGlobalExecution(statements)) {
+        cgMarkLine(0)   // синтетичний виклик - без рядка джерела (traceback його пропускає)
         cgEmit1(cgOP_CALL, mapGet(cgFunctions, "main"))
     }
 
@@ -456,6 +524,8 @@ func cgCompile(program) {
     mapSet(bc, "lines", cgLineMap)
     mapSet(bc, "vars", cgVarDecls)
     mapSet(bc, "externs", cgExternList)
+    mapSet(bc, "files", cgFiles)
+    mapSet(bc, "filemap", cgFileMap)
     return bc
 }
 

@@ -839,6 +839,8 @@ public partial class VirtualMachine
     private static int TruncToInt(object val) => (int)Convert.ToDouble(val);
 
     private readonly List<(int Offset, int Line)> _lineMap;
+    private readonly List<string> _files;
+    private readonly List<(int Offset, int File)> _fileMap;
     private readonly HashSet<string> _externNames = new(StringComparer.Ordinal);
 
     // Вбудована функція за іменем для посилання-значення (var f = sqrt).
@@ -856,6 +858,8 @@ public partial class VirtualMachine
         _constants = bytecode.Constants;
         _functionAddresses = bytecode.FunctionAddresses;
         _lineMap = bytecode.LineMap;
+        _files = bytecode.Files;
+        _fileMap = bytecode.FileMap;
         _varDecls = bytecode.VarDecls;
         foreach (var (n, _) in bytecode.Externs) _externNames.Add(n);
         _debug = Environment.GetEnvironmentVariable("NX_DEBUG") == "1";
@@ -875,6 +879,8 @@ public partial class VirtualMachine
         _constants = template._constants;
         _functionAddresses = template._functionAddresses;
         _lineMap = template._lineMap;
+        _files = template._files;
+        _fileMap = template._fileMap;
         _externNames = template._externNames;
         InitGlobals(initialGlobals);
     }
@@ -903,6 +909,16 @@ public partial class VirtualMachine
     }
 
     private int CurrentLine() => LineAt(_ip);
+
+    // Фаза E9: "vec.nx: " для коду з імпортованого модуля, "" - для
+    // вхідного файлу (повідомлення однофайлових програм не змінились).
+    private string FilePrefix(int ip)
+    {
+        int file = 0;
+        for (int i = _fileMap.Count - 1; i >= 0; i--)
+            if (_fileMap[i].Offset <= ip) { file = _fileMap[i].File; break; }
+        return file > 0 && file < _files.Count ? _files[file] + ": " : "";
+    }
 
     // Функція, чиє тіло містить заданий ip — та з _functionAddresses з
     // НАЙБІЛЬШОЮ адресою, що все ще <= ip (компілятор кладе тіла функцій
@@ -1062,9 +1078,9 @@ public partial class VirtualMachine
     {
         if (_callStack.Count == 0) return "";
 
-        var frames = new List<(string Name, int Line)> { (FunctionNameAt(_ip), LineAt(_ip)) };
+        var frames = new List<(string Name, int Line, string File)> { (FunctionNameAt(_ip), LineAt(_ip), FilePrefix(_ip)) };
         foreach (var returnIp in _callStack)
-            frames.Add((FunctionNameAt(returnIp), LineAt(returnIp)));
+            frames.Add((FunctionNameAt(returnIp), LineAt(returnIp), FilePrefix(returnIp)));
 
         // Line == -1 — синтетичний маркер глибини (RunFunction/
         // InvokeFunctionValue штовхають поточний _ip у _callStack ПЕРЕД
@@ -1078,7 +1094,7 @@ public partial class VirtualMachine
         // не має власної адреси-межі "де закінчується main і починається
         // верхній рівень" — FunctionNameAt тоді приписує обидва тому самому
         // "main", і без дедублікації кадр показувався б двічі поспіль.
-        var deduped = new List<(string Name, int Line)>();
+        var deduped = new List<(string Name, int Line, string File)>();
         foreach (var f in frames)
             if (deduped.Count == 0 || deduped[^1] != f) deduped.Add(f);
         frames = deduped;
@@ -1087,7 +1103,7 @@ public partial class VirtualMachine
 
         var sb = new System.Text.StringBuilder("Traceback (найглибший виклик — останній):\n");
         for (int i = frames.Count - 1; i >= 0; i--)
-            sb.Append($"  рядок {frames[i].Line}, у {frames[i].Name}()\n");
+            sb.Append($"  {frames[i].File}рядок {frames[i].Line}, у {frames[i].Name}()\n");
         return sb.ToString();
     }
 
@@ -1116,7 +1132,7 @@ public partial class VirtualMachine
             {
                 if (ex is NxFormattedException) throw;
                 int line = CurrentLine();
-                string prefix = line > 0 ? $"рядок {line}: " : "";
+                string prefix = line > 0 ? $"{FilePrefix(_ip)}рядок {line}: " : "";
                 throw new NxFormattedException(BuildTraceback() + prefix + ex.Message, ex);
             }
         }
@@ -1204,7 +1220,7 @@ public partial class VirtualMachine
             {
                 if (ex is NxFormattedException) throw;
                 int line = CurrentLine();
-                string prefix = line > 0 ? $"рядок {line}: " : "";
+                string prefix = line > 0 ? $"{FilePrefix(_ip)}рядок {line}: " : "";
                 throw new NxFormattedException(BuildTraceback() + prefix + ex.Message, ex);
             }
         }
@@ -1345,7 +1361,7 @@ public partial class VirtualMachine
                 // так само корисний, як і в необробленому Runtime Error —
                 // catch(e) у самому NyxilumLang-скрипті теж хоче знати ДЕ.
                 int line = CurrentLine();
-                string prefix = line > 0 ? $"рядок {line}: " : "";
+                string prefix = line > 0 ? $"{FilePrefix(_ip)}рядок {line}: " : "";
                 UnwindToHandler(prefix + ex.Message);
             }
         return true;

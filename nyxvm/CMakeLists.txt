@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-add_library(nyxvm STATIC src/api.c src/gc.c src/value.c src/load.c src/vm.c src/builtins.c src/source.c src/compiler_blob.c)
+add_library(nyxvm STATIC src/api.c src/gc.c src/value.c src/load.c src/vm.c src/builtins.c src/source.c src/profile.c src/compiler_blob.c)
 target_include_directories(nyxvm PUBLIC include)
 
 if(MSVC)

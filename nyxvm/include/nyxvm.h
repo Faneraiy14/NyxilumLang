@@ -179,6 +179,15 @@ int nyx_reload_source_file(NyxVM *vm, const char *path);
 int nyx_compile_file(NyxVM *vm, const char *path, unsigned char **out, size_t *out_len);
 void nyx_bytes_free(unsigned char *bytes);
 
+/* ---------- Профайлер (Фаза E9) ----------
+ * nyx_profile(vm, 1) - почати заново, 0 - зупинити. Звіт - текстова
+ * таблиця функцій скрипта за власним часом (без викликаних функцій
+ * скрипта): власний, загальний (мс), кількість викликів. Буфер належить
+ * VM і живе до наступного nyx_profile_report чи nyx_profile(vm, 1).
+ * Вимкнений профайлер на швидкість не впливає. */
+void nyx_profile(NyxVM *vm, int on);
+const char *nyx_profile_report(NyxVM *vm);
+
 /* ---------- Корутини (Фаза E5) ----------
  * Сцена в скрипті - звичайний послідовний код з wait(сек)/yield(v);
  * програма щокадру прокручує її:

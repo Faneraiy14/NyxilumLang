@@ -143,6 +143,7 @@ public partial class VirtualMachine
             // Помилка, яку корутина не зловила: корутина мертва, стан VM -
             // як до resume, а помилка летить далі вже з місця виклику resume.
             int line = CurrentLine();
+            string file = FilePrefix(_ip);
             while (_stack.Count > baseStack) _stack.Pop();
             while (_callStack.Count > baseCalls) _callStack.Pop();
             while (_frameStack.Count > baseFrames) _currentFrame = _frameStack.Pop();
@@ -152,7 +153,7 @@ public partial class VirtualMachine
             _yieldPending = false;
             _coRunning.Pop();
             co.State = NxCoroutine.Dead;
-            string where = line > 0 ? $"у корутині, рядок {line}: " : "у корутині: ";
+            string where = line > 0 ? $"у корутині, {file}рядок {line}: " : "у корутині: ";
             throw new Exception(where + ex.Message);
         }
 

@@ -6,7 +6,8 @@
  * NX_GC_MAX_OBJECTS - ліміт виділень (як у nx).
  * Пісочниця (Фаза E6): CLI - інструмент розробника, тож дозволено все;
  * --sandbox забирає дозволи (як у вбудованій VM за замовчуванням),
- * --max-insn N і --max-mem БАЙТИ - ліміти на виклик. Ліміт - код 3. */
+ * --max-insn N і --max-mem БАЙТИ - ліміти на виклик. Ліміт - код 3.
+ * --profile - після виконання таблиця часу функцій у stderr (Фаза E9). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,10 +22,52 @@
 
 int nyx_exit_code(const NyxVM *vm);
 
-int main(int argc, char **argv)
+static int cli_main(int argc, char **argv);
+static FILE *out_fopen(int idx, const char *path);
+
+#ifdef _MSC_VER
+/* Windows: argv у main - кодова сторінка ANSI, а nyxvm чекає UTF-8 (шляхи
+ * з кирилицею). wmain дає UTF-16 - перекодовуємо (без Win32 API). */
+#include <wchar.h>
+static char *wide_to_utf8(const wchar_t *w)
+{
+    size_t n = wcslen(w);
+    char *o = malloc(n * 3 + 1), *p = o;
+    for (size_t i = 0; i < n; i++) {
+        unsigned c = (unsigned)w[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && (unsigned)w[i + 1] >= 0xDC00 && (unsigned)w[i + 1] < 0xE000)
+            c = 0x10000 + ((c - 0xD800) << 10) + ((unsigned)w[++i] - 0xDC00);
+        if (c < 0x80) *p++ = (char)c;
+        else if (c < 0x800) { *p++ = (char)(0xC0 | (c >> 6)); *p++ = (char)(0x80 | (c & 0x3F)); }
+        else if (c < 0x10000) { *p++ = (char)(0xE0 | (c >> 12)); *p++ = (char)(0x80 | ((c >> 6) & 0x3F)); *p++ = (char)(0x80 | (c & 0x3F)); }
+        else { *p++ = (char)(0xF0 | (c >> 18)); *p++ = (char)(0x80 | ((c >> 12) & 0x3F)); *p++ = (char)(0x80 | ((c >> 6) & 0x3F)); *p++ = (char)(0x80 | (c & 0x3F)); }
+    }
+    *p = 0;
+    return o;
+}
+
+static wchar_t **g_wargv;
+
+int wmain(int argc, wchar_t **wargv)
+{
+    g_wargv = wargv;
+    char **argv = malloc((size_t)(argc + 1) * sizeof(char *));
+    for (int i = 0; i < argc; i++) argv[i] = wide_to_utf8(wargv[i]);
+    argv[argc] = NULL;
+    return cli_main(argc, argv);
+}
+
+static FILE *out_fopen(int idx, const char *path) { (void)path; return _wfopen(g_wargv[idx], L"wb"); }
+#else
+int main(int argc, char **argv) { return cli_main(argc, argv); }
+static FILE *out_fopen(int idx, const char *path) { (void)idx; return fopen(path, "wb"); }
+#endif
+
+static int cli_main(int argc, char **argv)
 {
     unsigned allow = NYX_ALLOW_ALL;
     unsigned long long max_insn = 0, max_mem = 0;
+    int profile = 0;
     int a = 1;
     if (argc == 5 && !strcmp(argv[1], "--build") && !strcmp(argv[3], "-o")) {
         NyxVM *vm = nyx_new();
@@ -34,7 +77,7 @@ int main(int argc, char **argv)
             printf("Помилка збірки: %s" NL, nyx_error(vm));
             return 1;
         }
-        FILE *f = fopen(argv[4], "wb");
+        FILE *f = out_fopen(4, argv[4]);
         int ok = f && fwrite(b, 1, n, f) == n;
         if (f) fclose(f);
         nyx_bytes_free(b);
@@ -44,12 +87,13 @@ int main(int argc, char **argv)
     }
     for (; a < argc && argv[a][0] == '-' && argv[a][1] == '-'; a++) {
         if (!strcmp(argv[a], "--sandbox")) allow = 0;
+        else if (!strcmp(argv[a], "--profile")) profile = 1;
         else if (!strcmp(argv[a], "--max-insn") && a + 1 < argc) max_insn = strtoull(argv[++a], NULL, 10);
         else if (!strcmp(argv[a], "--max-mem") && a + 1 < argc) max_mem = strtoull(argv[++a], NULL, 10);
         else { fprintf(stderr, "Невідомий параметр: %s\n", argv[a]); return 2; }
     }
     if (a >= argc) {
-        fputs("Використання: nyxvm [--sandbox] [--max-insn N] [--max-mem БАЙТИ] програма.nxb|програма.nx\n"
+        fputs("Використання: nyxvm [--sandbox] [--profile] [--max-insn N] [--max-mem БАЙТИ] програма.nxb|програма.nx\n"
               "             nyxvm --build програма.nx -o програма.nxb\n", stderr);
         return 2;
     }
@@ -73,7 +117,13 @@ int main(int argc, char **argv)
         printf("Runtime Error: %s" NL, nyx_error(vm));
         return 1;
     }
+    if (profile) nyx_profile(vm, 1);
     int rc = nyx_run(vm);
+    if (profile) {
+        nyx_profile(vm, 0);
+        fflush(stdout);
+        fputs(nyx_profile_report(vm), stderr);
+    }
     const char *gs = getenv("NX_GC_STATS");
     if (gs && *gs == '1') {
         NyxGcInfo g;

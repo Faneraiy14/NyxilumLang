@@ -32,6 +32,19 @@ public static class ModuleResolver
     {
         public readonly Dictionary<string, List<StatementNode>> Cache = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> InProgress = new(StringComparer.OrdinalIgnoreCase);
+        // з якого файлу кожен статемент модуля (за посиланням на вузол)
+        public readonly Dictionary<StatementNode, string> FileOf = new(ReferenceEqualityComparer.Instance);
+        public string EntryDir = "";
+    }
+
+    // Ім'я файлу для повідомлень: шлях відносно теки вхідного файлу, якщо
+    // модуль у ній, інакше лише ім'я файлу (стандартна бібліотека,
+    // nx_modules вище, NX_PATH). Роздільник - завжди '/'.
+    private static string DisplayName(string fullPath, string entryDir)
+    {
+        string dir = entryDir.EndsWith(Path.DirectorySeparatorChar) ? entryDir : entryDir + Path.DirectorySeparatorChar;
+        string name = fullPath.StartsWith(dir, StringComparison.Ordinal) ? fullPath[dir.Length..] : Path.GetFileName(fullPath);
+        return name.Replace('\\', '/');
     }
 
     // Файли, прочитані останнім ResolveImports (для BytecodeCache: кеш
@@ -44,15 +57,19 @@ public static class ModuleResolver
         var entry = Path.GetFullPath(entryFilePath);
         ctx.InProgress.Add(entry);
         var baseDir = Path.GetDirectoryName(entry) ?? ".";
+        ctx.EntryDir = baseDir;
         var flat = Expand(program, baseDir, ctx);
         LastFiles = ctx.Cache.Keys.ToList();
 
-        var merged = new ProgramNode();
+        var merged = new ProgramNode { EntryName = Path.GetFileName(entry), StatementFiles = new() };
         var seen = new HashSet<StatementNode>(ReferenceEqualityComparer.Instance);
         foreach (var stmt in flat)
         {
             if (seen.Add(stmt))
+            {
                 merged.Statements.Add(stmt);
+                merged.StatementFiles.Add(ctx.FileOf.TryGetValue(stmt, out var f) ? f : null);
+            }
         }
         return merged;
     }
@@ -109,6 +126,8 @@ public static class ModuleResolver
             // без назви файлу «рядок 16» вказував би на файл, що імпортує
             throw new Exception($"{Path.GetFileName(fullPath)}: {ex.Message}", ex);
         }
+        string display = DisplayName(fullPath, ctx.EntryDir);
+        foreach (var st in parsed.Statements) ctx.FileOf[st] = display;
         var expanded = Expand(parsed, Path.GetDirectoryName(fullPath) ?? ".", ctx);
         ctx.InProgress.Remove(fullPath);
         ctx.Cache[fullPath] = expanded;

@@ -100,6 +100,19 @@ public class Bytecode
 
     public void DeclareVar(int slot, string name) => VarDecls.Add((Code.Count, slot, name));
 
+    // Фаза E9: файли програми ([0] - вхідний) і з якого байта коду
+    // починається код якого файлу. Порожні, якщо все з одного файлу.
+    public List<string> Files { get; } = new();
+    public List<(int Offset, int File)> FileMap { get; } = new();
+    private int _curFile;
+
+    public void MarkFile(int file)
+    {
+        if (file == _curFile) return;
+        FileMap.Add((Code.Count, file));
+        _curFile = file;
+    }
+
     public void MarkLine(int line)
     {
         // Кілька виразів в одному рядку джерела не повинні плодити

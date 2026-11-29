@@ -215,6 +215,7 @@ static bool push_call(NyxVM *vm, int32_t addr)
     vm->ncalls++;
     vm->cur = frame_new();
     vm->ip = addr;
+    if (vm->prof) nx_prof_enter(vm, addr);
     return true;
 }
 
@@ -231,6 +232,32 @@ static int line_at(NyxVM *vm, int32_t ip)
     return -1;
 }
 
+/* Фаза E9: "vec.nx: " для коду з імпортованого модуля, нічого - для
+ * вхідного файлу (як FilePrefix у C#-VM) */
+static int32_t file_at(NyxVM *vm, int32_t ip)
+{
+    for (int32_t i = vm->nfilemap - 1; i >= 0; i--)
+        if (vm->filemap[i].off <= ip) return vm->filemap[i].line;
+    return 0;
+}
+
+static void put_file(NyxVM *vm, SB *b, int32_t ip)
+{
+    int32_t f = file_at(vm, ip);
+    if (f > 0 && f < vm->nfiles) { sb_putstr(b, vm->files[f]); sb_putc8(b, ": "); }
+}
+
+/* "[файл: ]рядок N: " - префікс тексту помилки */
+static void put_where(NyxVM *vm, SB *b, int32_t ip)
+{
+    int line = line_at(vm, ip);
+    if (line <= 0) return;
+    char t[48];
+    put_file(vm, b, ip);
+    snprintf(t, sizeof t, "рядок %d: ", line);
+    sb_putc8(b, t);
+}
+
 static Str *function_name_at(NyxVM *vm, int32_t ip)
 {
     Str *best = NULL;
@@ -243,11 +270,14 @@ static Str *function_name_at(NyxVM *vm, int32_t ip)
     return best;
 }
 
-typedef struct TbFrame { Str *name; int line; } TbFrame;
+Str *nx_function_name_at(NyxVM *vm, int32_t ip) { return function_name_at(vm, ip); }
+int nx_line_at(NyxVM *vm, int32_t ip) { return line_at(vm, ip); }
+
+typedef struct TbFrame { Str *name; int line; int32_t ip, file; } TbFrame;
 
 static bool tb_eq(TbFrame a, TbFrame b)
 {
-    if (a.line != b.line) return false;
+    if (a.line != b.line || a.file != b.file) return false;
     if (!a.name || !b.name) return a.name == b.name;
     return str_eq(a.name, b.name);
 }
@@ -257,11 +287,11 @@ static void build_traceback(NyxVM *vm, SB *b)
     if (vm->ncalls == 0) return;
     TbFrame *fr = nx_alloc((size_t)(vm->ncalls + 1) * sizeof(TbFrame));
     int n = 0;
-    TbFrame t = { function_name_at(vm, vm->ip), line_at(vm, vm->ip) };
+    TbFrame t = { function_name_at(vm, vm->ip), line_at(vm, vm->ip), vm->ip, file_at(vm, vm->ip) };
     if (t.line > 0) fr[n++] = t;
     for (int32_t i = vm->ncalls - 1; i >= 0; i--) {   /* Stack: від верхнього */
         int32_t ret = vm->calls[i].ret_ip;
-        TbFrame u = { function_name_at(vm, ret), line_at(vm, ret) };
+        TbFrame u = { function_name_at(vm, ret), line_at(vm, ret), ret, file_at(vm, ret) };
         if (u.line <= 0) continue;
         if (n > 0 && tb_eq(fr[n - 1], u)) continue;
         fr[n++] = u;
@@ -271,7 +301,9 @@ static void build_traceback(NyxVM *vm, SB *b)
         sb_putc8(b, "Traceback (найглибший виклик — останній):\n");
         for (int i = n - 1; i >= 0; i--) {
             char tmp[64];
-            snprintf(tmp, sizeof tmp, "  рядок %d, у ", fr[i].line);
+            sb_putc8(b, "  ");
+            put_file(vm, b, fr[i].ip);
+            snprintf(tmp, sizeof tmp, "рядок %d, у ", fr[i].line);
             sb_putc8(b, tmp);
             if (fr[i].name) sb_putstr(b, fr[i].name);
             else sb_putc8(b, "<основний код>");
@@ -301,8 +333,7 @@ static Val error_value(NyxVM *vm)
     if (vm->err_is_throw) return vm->err_val;
     SB b;
     sb_init(&b);
-    int line = line_at(vm, vm->ip);
-    if (line > 0) { char t[48]; snprintf(t, sizeof t, "рядок %d: ", line); sb_putc8(&b, t); }
+    put_where(vm, &b, vm->ip);
     sb_putc8(&b, vm->err_msg ? vm->err_msg : "");
     return strv(sb_done(&b));
 }
@@ -608,6 +639,7 @@ static bool exec(NyxVM *vm, bool *halt)
             Val r = V_NULL;
             if (vm->sp > 0) r = vm->stack[--vm->sp];
             while (vm->nhandlers > 0 && vm->handlers[vm->nhandlers - 1].call_depth >= vm->ncalls) vm->nhandlers--;
+            if (vm->prof) nx_prof_leave(vm);
             vm->ncalls--;
             vm->ip = vm->calls[vm->ncalls].ret_ip;
             frame_free(&vm->cur);
@@ -975,7 +1007,12 @@ void coro_free_parts(Coro *co)
 static bool coro_enter(NyxVM *vm, Coro *co, Val x, int mode, int native_base)
 {
     CoRun r = { co, vm->ncalls, vm->sp, vm->nhandlers, native_base, mode };
-    if (!push_call(vm, co->state == CO_NEW ? co->fn->addr : co->ip)) return false;
+    /* профайлер: виклик - лише перший запуск корутини, resume - ні */
+    struct NxProf *prof = vm->prof;
+    if (co->state != CO_NEW) vm->prof = NULL;
+    bool pushed = push_call(vm, co->state == CO_NEW ? co->fn->addr : co->ip);
+    vm->prof = prof;
+    if (!pushed) return false;
     if (co->state == CO_NEW) {
         apply_captured(vm, co->fn);
         for (int32_t i = 0; i < co->nargs; i++) push(vm, co->args[i]);
@@ -1036,6 +1073,7 @@ static void coro_suspend(NyxVM *vm)
         memcpy(co->calls, vm->calls + r.base_calls + 1, (size_t)co->ncalls * sizeof(CallRec));
     }
     co->cur = vm->cur;
+    if (vm->prof) nx_prof_sync(vm, r.base_calls);   /* кадри корутини зійшли зі стеку */
     co->has_cur = true;
     vm->cur = vm->calls[r.base_calls].frame;
     vm->ip = vm->calls[r.base_calls].ret_ip;
@@ -1074,6 +1112,10 @@ static bool coro_fail(NyxVM *vm)
 {
     CoRun r = vm->coruns[--vm->ncorun];
     int line = line_at(vm, vm->ip);
+    SB fb;
+    sb_init(&fb);
+    put_file(vm, &fb, vm->ip);
+    char *file = str_to_utf8(sb_done(&fb), NULL);
     char *inner;
     if (vm->err_is_throw) {
         Str *s = net_to_string(vm->err_val);
@@ -1082,9 +1124,10 @@ static bool coro_fail(NyxVM *vm)
         inner = nx_alloc(strlen(vm->err_msg) + 1);
         strcpy(inner, vm->err_msg);
     } else inner = NULL;
-    if (line > 0) vm_fail(vm, "у корутині, рядок %d: %s", line, inner ? inner : "");
+    if (line > 0) vm_fail(vm, "у корутині, %sрядок %d: %s", file, line, inner ? inner : "");
     else vm_fail(vm, "у корутині: %s", inner ? inner : "");
     free(inner);
+    free(file);
     int32_t ret_ip = vm->calls[r.base_calls].ret_ip;
     while (vm->ncalls > r.base_calls) {
         frame_free(&vm->cur);
@@ -1436,8 +1479,7 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
         sb_init(&b);
         if (!vm->exiting) {
             build_traceback(vm, &b);
-            int line = line_at(vm, vm->ip);
-            if (line > 0) { char t[48]; snprintf(t, sizeof t, "рядок %d: ", line); sb_putc8(&b, t); }
+            put_where(vm, &b, vm->ip);
             sb_putc8(&b, vm->err_msg ? vm->err_msg : "");
         } else sb_putc8(&b, "скрипт викликав exit()");
         Str *m = sb_done(&b);
@@ -1532,6 +1574,8 @@ void nyx_free(NyxVM *vm)
     free(vm->consts);
     free(vm->funcs);
     free(vm->lines);
+    free(vm->files);
+    free(vm->filemap);
     free(vm->native_cache);
     free(vm->global_cache);
     free(vm->stack);
@@ -1598,8 +1642,7 @@ int nyx_run(NyxVM *vm)
             SB b;
             sb_init(&b);
             build_traceback(vm, &b);
-            int line = line_at(vm, vm->ip);
-            if (line > 0) { char t[48]; snprintf(t, sizeof t, "рядок %d: ", line); sb_putc8(&b, t); }
+            put_where(vm, &b, vm->ip);
             sb_putc8(&b, vm->err_msg ? vm->err_msg : "");
             Str *m = sb_done(&b);
             free(vm->final_error);

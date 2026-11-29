@@ -168,6 +168,21 @@ static int load_bytes(NyxVM *vm, const unsigned char *data, size_t size)
             vm->externs[i].arity = (int32_t)rd_u32(&r);
         }
     }
+    if (minor >= 2) {   /* 1.2: файли програми і мапа «зсув -> файл» (Фаза E9) */
+        n = rd_u32(&r);
+        if (n > size) goto bad;
+        vm->files = nx_alloc((size_t)(n ? n : 1) * sizeof(Str *));
+        vm->nfiles = (int32_t)n;
+        for (uint32_t i = 0; i < n && !r.bad; i++) vm->files[i] = rd_str(&r);
+        n = rd_u32(&r);
+        if (n > size) goto bad;
+        vm->filemap = nx_alloc((size_t)(n ? n : 1) * sizeof(LineEnt));
+        vm->nfilemap = (int32_t)n;
+        for (uint32_t i = 0; i < n && !r.bad; i++) {
+            vm->filemap[i].off = (int32_t)rd_u32(&r);
+            vm->filemap[i].line = (int32_t)rd_u32(&r);
+        }
+    }
     if (r.bad) goto bad;
 
     vm->native_cache = nx_alloc((size_t)(vm->nconsts + 1) * sizeof(NativeFn));
@@ -236,11 +251,14 @@ int nyx_reload_bytes(NyxVM *vm, const unsigned char *data, size_t size)
     FuncAddr *funcs = vm->funcs; int32_t nfuncs = vm->nfuncs;
     Dict *func_index = vm->func_index;
     LineEnt *lines = vm->lines; int32_t nlines = vm->nlines;
+    Str **files = vm->files; int32_t nfiles = vm->nfiles;
+    LineEnt *filemap = vm->filemap; int32_t nfilemap = vm->nfilemap;
     struct ExternEnt *externs = vm->externs; int32_t nexterns = vm->nexterns;
     NativeFn *native_cache = vm->native_cache;
     int32_t *global_cache = vm->global_cache, *host_cache = vm->host_cache;
     vm->code = NULL; vm->consts = NULL; vm->funcs = NULL; vm->lines = NULL;
     vm->externs = NULL; vm->nexterns = 0;
+    vm->files = NULL; vm->nfiles = 0; vm->filemap = NULL; vm->nfilemap = 0;
     vm->native_cache = NULL; vm->global_cache = NULL; vm->host_cache = NULL;
     vm->loaded = false;
     vm->gen++;
@@ -249,6 +267,8 @@ int nyx_reload_bytes(NyxVM *vm, const unsigned char *data, size_t size)
         /* частково прочитане - геть, стара версія назад */
         free(vm->code); free(vm->consts); free(vm->funcs); free(vm->lines);
         free(vm->externs); free(vm->native_cache); free(vm->global_cache); free(vm->host_cache);
+        free(vm->files); free(vm->filemap);
+        vm->files = files; vm->nfiles = nfiles; vm->filemap = filemap; vm->nfilemap = nfilemap;
         vm->code = code; vm->code_len = code_len; vm->consts = consts; vm->nconsts = nconsts;
         vm->funcs = funcs; vm->nfuncs = nfuncs; vm->func_index = func_index;
         vm->lines = lines; vm->nlines = nlines; vm->externs = externs; vm->nexterns = nexterns;
@@ -258,6 +278,7 @@ int nyx_reload_bytes(NyxVM *vm, const unsigned char *data, size_t size)
         return rc;
     }
     free(code); free(consts); free(funcs); free(lines); free(externs);
+    free(files); free(filemap);
     free(native_cache); free(global_cache); free(host_cache);
     vm->ran = false;
     return nyx_run(vm);

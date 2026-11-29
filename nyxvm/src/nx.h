@@ -313,6 +313,8 @@ struct NyxVM {
     FuncAddr *funcs; int32_t nfuncs;
     Dict *func_index;          /* ім'я -> адреса (intv) */
     LineEnt *lines; int32_t nlines;
+    Str **files; int32_t nfiles;           /* 1.2: [0] - вхідний файл (Фаза E9) */
+    LineEnt *filemap; int32_t nfilemap;    /* off -> номер файлу (поле line) */
     NativeFn *native_cache;    /* за номером константи-імені */
     int32_t *global_cache;     /* за номером константи-імені: індекс+1 у globals */
     bool loaded;
@@ -348,6 +350,8 @@ struct NyxVM {
     struct NyxClass **classes; int32_t nclasses, classes_cap;
     Val *pins; int32_t npins, pins_cap, pin_free;
     char *tostr_buf;
+    struct NxProf *prof;       /* профайлер (Фаза E9), NULL - вимкнено */
+    struct NxProf *prof_data;  /* останні дані (лишаються після вимкнення) */
     char *raise_msg;
     GcHdr *perm;               /* постійні об'єкти цієї VM */
     bool ran;                  /* nyx_run уже виконався */
@@ -431,5 +435,13 @@ NativeFn find_native(const Str *name);
 void write_out(const char *s, size_t n);
 void write_out_str(const Str *s);
 void flush_out(void);
+
+/* Профайлер (profile.c, Фаза E9) */
+void nx_prof_enter(NyxVM *vm, int32_t addr);
+void nx_prof_leave(NyxVM *vm);
+void nx_prof_sync(NyxVM *vm, int32_t depth);   /* закрити кадри, глибші за depth */
+void nx_prof_free(NyxVM *vm);
+Str *nx_function_name_at(NyxVM *vm, int32_t ip);
+int nx_line_at(NyxVM *vm, int32_t ip);
 
 #endif

@@ -284,12 +284,34 @@ public class Compiler
         foreach (var stmt in program.Statements)
             if (stmt is VariableDeclaration v) _globalNames.Add(v.Name);
 
+        // Фаза E9: номер файлу кожного статементу верхнього рівня (0 -
+        // вхідний файл); таблиця файлів пишеться, лише якщо є модулі.
+        var fileIdx = new int[program.Statements.Count];
+        var fileNames = new List<string> { program.EntryName ?? "" };
+        if (program.StatementFiles != null)
+        {
+            for (int i = 0; i < fileIdx.Length; i++)
+            {
+                var f = program.StatementFiles[i];
+                if (f == null) continue;
+                int idx = fileNames.IndexOf(f);
+                if (idx < 0) { fileNames.Add(f); idx = fileNames.Count - 1; }
+                fileIdx[i] = idx;
+            }
+        }
+        if (fileNames.Count > 1) _bytecode.Files.AddRange(fileNames);
+
         // Emit JUMP to skip function definitions
         _bytecode.Emit(OpCode.JUMP, 0);
         int skipJump = _bytecode.Code.Count - Bytecode.ArgSize;
 
         // Компілюємо тіла функцій
-        CompileFunctions(program.Statements);
+        for (int i = 0; i < fileIdx.Length; i++)
+        {
+            _bytecode.MarkFile(fileIdx[i]);
+            try { CompileFunctions(new[] { program.Statements[i] }); }
+            catch (Exception ex) when (fileIdx[i] > 0) { throw new Exception($"{fileNames[fileIdx[i]]}: {ex.Message}", ex); }
+        }
 
         // Успадкування: структура з extends отримує доступ до методів
         // предка, яких сама не перевизначає, - проставляємо для них
@@ -303,12 +325,16 @@ public class Compiler
 
         // Глобальні інструкції
         _atTopLevel = true;
-        foreach (var stmt in program.Statements)
+        for (int i = 0; i < fileIdx.Length; i++)
         {
-            if (!(stmt is FunctionDeclaration))
-                CompileStatement(stmt);
+            var stmt = program.Statements[i];
+            if (stmt is FunctionDeclaration) continue;
+            _bytecode.MarkFile(fileIdx[i]);
+            try { CompileStatement(stmt); }
+            catch (Exception ex) when (fileIdx[i] > 0) { throw new Exception($"{fileNames[fileIdx[i]]}: {ex.Message}", ex); }
         }
         _atTopLevel = false;
+        _bytecode.MarkFile(0);
 
         // Патчимо відкладені виклики ПІСЛЯ компіляції геть усього, а не
         // лише тіл функцій. Раніше виклик іменованої функції ПРЯМО З КОДУ
@@ -329,6 +355,10 @@ public class Compiler
         // Автоматичний виклик main(), якщо він є і немає глобального коду, або просто для зручності
         if (_functions.ContainsKey("main") && !HasGlobalExecution(program))
         {
+            // Рядок 0: синтетичний виклик не має рядка джерела, traceback
+            // його пропускає (раніше він брав рядок останнього статементу -
+            // з модулем це був рядок чужого файлу).
+            _bytecode.MarkLine(0);
             _bytecode.Emit(OpCode.CALL, _functions["main"]);
         }
 

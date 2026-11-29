@@ -1,6 +1,7 @@
 /* Запуск з тексту .nx (Фаза E8): вшитий компілятор, import з теки мода й
  * зі вшитої стандартної бібліотеки, extern, помилка компіляції, спроба
- * вийти з теки мода, гаряче перезавантаження з тексту.
+ * вийти з теки мода, гаряче перезавантаження з тексту; файл у тексті
+ * помилки й профайлер (Фаза E9).
  * Запуск: source_test <тека tests/nyxvm/source> <тимчасова тека>  (крок у ci.yml) */
 #include "nyxvm.h"
 #include <stdio.h>
@@ -119,6 +120,23 @@ int main(int argc, char **argv)
     CHECK(nyx_compile_file(vm, p, &b, &n) == NYX_OK && n > 16 && !memcmp(b, "NXB", 3), "compile_file: %s", nyx_error(vm));
     nyx_bytes_free(b);
     CHECK(nyx_compile_file(vm, "/нема/такого.nx", &b, &n) == NYX_ERR_LOAD, "нема файлу");
+    nyx_free(vm);
+
+    /* 7. Фаза E9: файл у тексті помилки з модуля stdlib, профайлер */
+    vm = nyx_new();
+    src = "import \"vec\"\nfunc f() { return vec2(1, 2).normalize(5) }\n"
+          "func fib(n) {\n  if n < 2 { return n }\n  return fib(n - 1) + fib(n - 2)\n}\n";
+    rc = nyx_load_source(vm, "e9.nx", src, strlen(src));
+    CHECK(rc == NYX_OK && nyx_run(vm) == NYX_OK, "e9: %s", nyx_error(vm));
+    NyxVal r;
+    rc = nyx_call(vm, "f", 0, NULL, &r);
+    CHECK(rc == NYX_ERR_RUNTIME && strstr(nyx_error(vm), "vec.nx: рядок "), "файл у помилці: %s", nyx_error(vm));
+    nyx_profile(vm, 1);
+    NyxVal a = nyx_number(10);
+    CHECK(nyx_call(vm, "fib", 1, &a, &r) == NYX_OK && nyx_to_number(r) == 55, "fib: %s", nyx_error(vm));
+    nyx_profile(vm, 0);
+    const char *rep = nyx_profile_report(vm);
+    CHECK(strstr(rep, " 177  fib\n") != NULL, "профіль:\n%s", rep);
     nyx_free(vm);
 
     printf("source_test: перевірок %d, провалено %d\n", checks, fails);

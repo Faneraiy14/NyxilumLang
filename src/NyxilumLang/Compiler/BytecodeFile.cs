@@ -19,7 +19,7 @@ public static class BytecodeFile
 {
     public static readonly byte[] Magic = { (byte)'N', (byte)'X', (byte)'B', 0 };
     public const ushort VersionMajor = 1;   // несумісна зміна формату
-    public const ushort VersionMinor = 1;   // сумісне доповнення (1.1 - розділ extern)
+    public const ushort VersionMinor = 2;   // сумісне доповнення (1.1 - extern, 1.2 - файли)
 
     // Строгий UTF-8: рядок з «поодиноким» сурогатом не можна записати без
     // втрати - краще помилка на build, ніж тихо інший вивід у nyxvm.
@@ -62,6 +62,11 @@ public static class BytecodeFile
         // читач 1.0 його просто не читає.
         w.Write((uint)bc.Externs.Count);
         foreach (var (name, arity) in bc.Externs) { WriteStr(w, name); w.Write(arity); }
+
+        w.Write((uint)bc.Files.Count);
+        foreach (var f in bc.Files) WriteStr(w, f);
+        w.Write((uint)bc.FileMap.Count);
+        foreach (var (off, file) in bc.FileMap) { w.Write(off); w.Write(file); }
         w.Flush();
     }
 
@@ -113,6 +118,13 @@ public static class BytecodeFile
         {
             uint ext = r.ReadUInt32();
             for (uint i = 0; i < ext; i++) { var name = ReadStr(r); bc.Externs.Add((name, r.ReadInt32())); }
+        }
+        if (minor >= 2)
+        {
+            uint files = r.ReadUInt32();
+            for (uint i = 0; i < files; i++) bc.Files.Add(ReadStr(r));
+            uint fm = r.ReadUInt32();
+            for (uint i = 0; i < fm; i++) bc.FileMap.Add((r.ReadInt32(), r.ReadInt32()));
         }
         return bc;
     }

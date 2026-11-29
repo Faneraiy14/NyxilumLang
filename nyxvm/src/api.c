@@ -414,6 +414,7 @@ void api_free(NyxVM *vm)
     free(vm->pins);
     free(vm->tostr_buf);
     free(vm->raise_msg);
+    nx_prof_free(vm);
 }
 
 /* ---------- Корутини (Фаза E5) ---------- */
