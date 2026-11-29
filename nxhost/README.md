@@ -65,6 +65,8 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
 | Процеси | `procRun`, `procStart` (опції `cwd`, `env`, `interactive`, `rawArgs`), `procWait`, `procIsRunning`, `procKill` (з усім деревом), `procPid`, `procExitCode`, `procOutput`, `procErrorOutput`, `procWrite`, `procCloseInput` | `proc.c` |
 | Криптографія | `secureRandomBytes` (генератор ОС), `pbkdf2Native` (PBKDF2-HMAC-SHA256) | `crypto.c` |
 | Regex | `regexTest`, `regexMatch`, `regexFindAll`, `regexReplace` (сумісно з .NET) | `regex.c` |
+| БД NyxilumDb | `dbOpen`, `dbClose`, `dbSet`, `dbGet`, `dbHas`, `dbDelete`, `dbKeys`, `dbCount`, `dbCheckpoint` — формат файлів той самий, що в C# (журнал і знімок, відновлення після збою); хендл можна передати в `spawn` | `db.c` |
+| Архіви zip | `zipCreate`, `zipEntries`, `zipExtract`, `zipExtractEntry` — власні deflate/inflate (+ Deflate64), ZIP64, захист від zip-slip; архіви сумісні з C# в обидва боки, стиснені байти інші (свій компресор) | `zip.c`, `deflate.c` |
 | Паралельність | `spawn`, `workerJoin`, `newChannel`, `channelSend`, `channelReceive` (воркер — нова VM у своєму потоці; функція, аргументи й глобальні копіюються, як у C#) | `concurrency.c` |
 
 Відмінності паралельності від C#: корутину чи
@@ -82,9 +84,6 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
   `urlStatus`, `httpServer`), WebSocket (`wsConnect`, `wsSend`, `wsReceive`,
   `wsClose`) — отже й `lib/postgres.nx`, `lib/mysql.nx`, `lib/telegram.nx`,
   `lib/discord.nx`, `lib/http_client.nx` (план — H3.2).
-- **БД** NyxilumDb: `dbOpen`, `dbClose`, `dbSet`, `dbGet`, `dbHas`,
-  `dbDelete`, `dbKeys`, `dbCount`, `dbCheckpoint` (H3.2).
-- **Архіви**: `zipExtract`, `zipEntries`, `zipExtractEntry`, `zipCreate` (H3.2).
 - **Псевдотермінал**: `ptyStart`, `ptyRead`, `ptyWrite`, `ptyResize`,
   `ptyIsRunning`, `ptyExitCode`, `ptyKill`.
 - **GUI і графіка**: `gui*`, полотно `surface*`, `rgb`, `rgba`, `textWidth`,

@@ -15,6 +15,8 @@
  * Дозволено все (nyx_allow ALL): це інструмент, а не пісочниця для модів. */
 #include "host.h"
 #include "concurrency.h"
+#include "db.h"
+#include "zip.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -117,6 +119,8 @@ static void register_all(NyxVM *vm)
     nxh_register_time(vm);
     nxh_register_proc(vm);
     nxh_register_crypto(vm);
+    nxh_register_db(vm);
+    nxh_register_zip(vm);
     nxh_register_concurrency(vm);
 #ifndef NXH_NO_REGEX
     nxh_register_regex(vm);
