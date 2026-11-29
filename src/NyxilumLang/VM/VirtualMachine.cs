@@ -1194,6 +1194,14 @@ public partial class VirtualMachine
     // на новому потоці, тому сама виставляє Current (thread-local — див.
     // коментар біля поля) і сама обгортає необроблені помилки номером
     // рядка, як це інакше робив би Run().
+    //
+    // AggressiveOptimization: інакше метод (цикл Step на воркері) JIT-иться
+    // спершу без оптимізацій і посеред циклу переходить в оптимізований код
+    // через OSR. Десятки воркерів роблять цей перехід одночасно, і .NET з
+    // пакетів Ubuntu (системна libunwind) падав "Internal CLR error
+    // (0x80131506)" або зависав - ~25% запусків stress_concurrency.nx.
+    // Викликається лише spawn(), тож на старт звичайних програм не впливає.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     public object? RunFunction(NxFunctionRef funcRef, object[] args)
     {
         Current = this;
