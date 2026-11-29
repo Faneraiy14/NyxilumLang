@@ -436,4 +436,4 @@ nx myprogram.nx
 
 ## Ліцензія
 
-MIT — див. [LICENSE](LICENSE). Автор — Faneraiy14.
+MIT + [Commons Clause](https://commonsclause.com/) — див. [LICENSE](LICENSE). Можна вільно користуватись, змінювати й робити на мові що завгодно (зокрема комерційні ігри й програми); не можна продавати саму NyxilumLang або продукт/послугу, цінність яких переважно в ній. Автор — Faneraiy14.

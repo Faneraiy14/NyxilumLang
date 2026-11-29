@@ -493,4 +493,4 @@ nx myprogram.nx
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Author: Faneraiy14.
+MIT + [Commons Clause](https://commonsclause.com/) — see [LICENSE](LICENSE). Free to use, modify and build anything with it (including commercial games and apps); you may not sell NyxilumLang itself, or a product/service whose value comes mainly from it. Author: Faneraiy14.
