@@ -163,6 +163,22 @@ void nyx_set_limits(NyxVM *vm, unsigned long long max_instructions, size_t max_m
 int nyx_reload_bytes(NyxVM *vm, const unsigned char *data, size_t size);
 int nyx_reload_file(NyxVM *vm, const char *path);
 
+/* ---------- Запуск з тексту .nx (Фаза E8) ----------
+ * Компілятор мови вшитий у nyxvm (написаний самою мовою) - .NET не
+ * потрібен. Байткод той самий, що дає `nx build --bytecode`.
+ * import: файли з теки вхідного файлу (вийти з неї не можна, "../" і
+ * абсолютні шляхи не працюють) і вшита стандартна бібліотека
+ * (bytes, collections, crypto, datetime, strings, testing, url, vec). nyx_load_source
+ * (текст з пам'яті, name - лише ім'я для повідомлень) бачить тільки
+ * стандартну бібліотеку. Помилка розбору чи компіляції - NYX_ERR_LOAD,
+ * текст у nyx_error. Reload - як nyx_reload_file (стара версія лишається). */
+int nyx_load_source(NyxVM *vm, const char *name, const char *src, size_t len);
+int nyx_load_source_file(NyxVM *vm, const char *path);
+int nyx_reload_source_file(NyxVM *vm, const char *path);
+/* Лише компіляція: *out - байти .nxb, звільняти nyx_bytes_free. */
+int nyx_compile_file(NyxVM *vm, const char *path, unsigned char **out, size_t *out_len);
+void nyx_bytes_free(unsigned char *bytes);
+
 /* ---------- Корутини (Фаза E5) ----------
  * Сцена в скрипті - звичайний послідовний код з wait(сек)/yield(v);
  * програма щокадру прокручує її:

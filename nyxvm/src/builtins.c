@@ -1119,9 +1119,9 @@ NATIVE(n_unique)
 /* ---------- Файли (лише stdio) ---------- */
 static char *path_arg(Val v) { return str_to_utf8(str_arg(v), NULL); }
 
-static bool is_regular_file(const char *p)
+bool nx_is_regular_file(const char *p)
 {
-    FILE *f = fopen(p, "rb");
+    FILE *f = nx_fopen(p, "rb");
     if (!f) return false;
     fgetc(f);
     bool ok = !ferror(f);   /* тека відкривається, але читання дає помилку */
@@ -1129,9 +1129,9 @@ static bool is_regular_file(const char *p)
     return ok;
 }
 
-static bool read_all(const char *p, char **data, size_t *len)
+bool nx_read_all(const char *p, char **data, size_t *len)
 {
-    FILE *f = fopen(p, "rb");
+    FILE *f = nx_fopen(p, "rb");
     if (!f) return false;
     size_t cap = 4096, n = 0, k;
     char *buf = nx_alloc(cap);
@@ -1148,7 +1148,7 @@ static bool read_all(const char *p, char **data, size_t *len)
 }
 
 /* File.ReadAllText: BOM UTF-8 / UTF-16 LE/BE, інакше UTF-8. */
-static Str *decode_text(const char *d, size_t n)
+Str *nx_decode_text(const char *d, size_t n)
 {
     const unsigned char *u = (const unsigned char *)d;
     if (n >= 3 && u[0] == 0xEF && u[1] == 0xBB && u[2] == 0xBF) return str_from_utf8(d + 3, n - 3);
@@ -1175,8 +1175,8 @@ NATIVE(n_readFile)
     NEED(1);
     char *p = path_arg(args[0]), *d;
     size_t n;
-    if (!is_regular_file(p) || !read_all(p, &d, &n)) { bool r = file_not_found(vm, p); free(p); return r; }
-    *out = strv(decode_text(d, n));
+    if (!nx_is_regular_file(p) || !nx_read_all(p, &d, &n)) { bool r = file_not_found(vm, p); free(p); return r; }
+    *out = strv(nx_decode_text(d, n));
     free(d);
     free(p);
     return true;
@@ -1188,8 +1188,8 @@ NATIVE(n_readLines)
     NEED(1);
     char *p = path_arg(args[0]), *d;
     size_t n;
-    if (!is_regular_file(p) || !read_all(p, &d, &n)) { bool r = file_not_found(vm, p); free(p); return r; }
-    Str *s = decode_text(d, n);
+    if (!nx_is_regular_file(p) || !nx_read_all(p, &d, &n)) { bool r = file_not_found(vm, p); free(p); return r; }
+    Str *s = nx_decode_text(d, n);
     free(d);
     free(p);
     Arr *a = arr_new(8);
@@ -1214,7 +1214,7 @@ static bool write_text(NyxVM *vm, Val *args, int argc, Val *out, const char *mod
     char *p = path_arg(args[0]);
     size_t n;
     char *u = str_to_utf8(str_arg(args[1]), &n);
-    FILE *f = fopen(p, mode);
+    FILE *f = nx_fopen(p, mode);
     if (!f) { vm_fail(vm, "Could not find a part of the path '%s'.", p); free(p); free(u); return false; }
     fwrite(u, 1, n, f);
     fclose(f);
@@ -1231,7 +1231,7 @@ NATIVE(n_fileExists)
     if (!vm_allowed(vm, NYX_ALLOW_FILES, "fileExists")) return false;
     NEED(1);
     char *p = path_arg(args[0]);
-    *out = BOOLV(is_regular_file(p));
+    *out = BOOLV(nx_is_regular_file(p));
     free(p);
     return true;
 }
@@ -1241,8 +1241,8 @@ NATIVE(n_deleteFile)
     if (!vm_allowed(vm, NYX_ALLOW_FILES, "deleteFile")) return false;
     NEED(1);
     char *p = path_arg(args[0]);
-    if (!is_regular_file(p)) { free(p); *out = V_FALSE; return true; }
-    remove(p);
+    if (!nx_is_regular_file(p)) { free(p); *out = V_FALSE; return true; }
+    nx_remove(p);
     free(p);
     *out = V_TRUE;
     return true;

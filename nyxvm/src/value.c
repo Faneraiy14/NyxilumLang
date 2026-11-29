@@ -7,6 +7,56 @@
 #include <math.h>
 #include <locale.h>
 
+/* ---------- Файли ----------
+ * Шляхи - UTF-8 (так їх дає мова й вшитий компілятор). fopen на Windows
+ * розуміє лише кодову сторінку ANSI, тож там - _wfopen/_wremove з UTF-16
+ * (функції CRT, не Win32 API). */
+#ifdef _WIN32
+#include <wchar.h>
+static wchar_t *utf8_to_wide(const char *s)
+{
+    size_t n = strlen(s);
+    wchar_t *w = nx_alloc((n + 1) * sizeof(wchar_t)), *o = w;
+    const unsigned char *u = (const unsigned char *)s;
+    while (*u) {
+        unsigned c = *u, need = 0;
+        if (c < 0x80) need = 0;
+        else if ((c & 0xE0) == 0xC0) { c &= 0x1F; need = 1; }
+        else if ((c & 0xF0) == 0xE0) { c &= 0x0F; need = 2; }
+        else if ((c & 0xF8) == 0xF0) { c &= 0x07; need = 3; }
+        else { *o++ = 0xFFFD; u++; continue; }
+        u++;
+        unsigned k = 0;
+        for (; k < need && (*u & 0xC0) == 0x80; k++, u++) c = (c << 6) | (*u & 0x3F);
+        if (k < need) { *o++ = 0xFFFD; continue; }
+        if (c >= 0x10000) { c -= 0x10000; *o++ = (wchar_t)(0xD800 + (c >> 10)); *o++ = (wchar_t)(0xDC00 + (c & 0x3FF)); }
+        else *o++ = (wchar_t)c;
+    }
+    *o = 0;
+    return w;
+}
+
+FILE *nx_fopen(const char *path, const char *mode)
+{
+    wchar_t *wp = utf8_to_wide(path), *wm = utf8_to_wide(mode);
+    FILE *f = _wfopen(wp, wm);
+    free(wp);
+    free(wm);
+    return f;
+}
+
+int nx_remove(const char *path)
+{
+    wchar_t *wp = utf8_to_wide(path);
+    int r = _wremove(wp);
+    free(wp);
+    return r;
+}
+#else
+FILE *nx_fopen(const char *path, const char *mode) { return fopen(path, mode); }
+int nx_remove(const char *path) { return remove(path); }
+#endif
+
 /* ---------- Пам'ять ---------- */
 void *nx_alloc(size_t n)
 {

@@ -104,6 +104,17 @@ C#-VM: 67 опкодів, з яких компілятор видає 47; фор
 - Після H8 компілятор у VM — основний компілятор байткоду замість C#.
 - Готово, коли: `.nxb` від компілятора у VM = `.nxb` від C# на всіх
   тестах (і компілятор збирає сам себе в той самий `.nxb`).
+- Зроблено: тека `compiler/` — порт `Lexer.cs`, `Parser.cs`,
+  `ModuleResolver.cs`, `Compiler.cs`, `BytecodeFile.cs` (~3,8 тис. рядків
+  мови), вшитий у nyxvm (`src/compiler_blob.c`). C API: `nyx_load_source`,
+  `nyx_load_source_file`, `nyx_reload_source_file`, `nyx_compile_file`;
+  CLI `nyxvm мод.nx`, `nyxvm --build`. import — лише тека мода і вшита
+  стандартна бібліотека. `.nxb` = C# на всіх 295 `.nx` репозиторію
+  (`compiler/test_e2e.sh`), компілятор збирає сам себе в той самий
+  `.nxb` (`gen_compiler_blob.py --nyxvm ... --check`), тести паритету
+  проходять із сирих `.nx` (`SOURCE=1`, і під ASan зі стресом збирача).
+  Заодно: `nx dump-ast-json` (AST з рефлексії — еталон для порту), шляхи
+  UTF-8 у файлових функціях nyxvm на Windows (`_wfopen`).
 
 ## Фаза E9 — Налагодження
 - Стек-трейси з файлом і рядком; простий профайлер (час на функцію);

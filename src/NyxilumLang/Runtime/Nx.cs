@@ -92,6 +92,12 @@ public class Nx
             return;
         }
 
+        if (command == "dump-ast-json" && args.Length > 1)
+        {
+            RunDumpAst(args[1], json: true);
+            return;
+        }
+
         if (command == "dump-tokens" && args.Length > 1)
         {
             RunDumpTokens(args[1]);
@@ -344,7 +350,7 @@ public class Nx
 
     // "nx dump-ast файл.nx" - повне дерево S-виразами (Tools/AstSexprDumper.cs), еталон для
     // selfhost/parser.nx. Помилка розбору - "Parse Error: ..." у stderr, код 1.
-    private static void RunDumpAst(string path)
+    private static void RunDumpAst(string path, bool json = false)
     {
         if (!File.Exists(path))
         {
@@ -356,7 +362,7 @@ public class Nx
         try
         {
             var program = new Parser(new Lexer(File.ReadAllText(path, Encoding.UTF8)).Tokenize()).ParseProgram();
-            text = NyxilumLang.Tools.AstSexprDumper.Dump(program);
+            text = json ? NyxilumLang.Tools.AstReflectJsonDumper.Dump(program) : NyxilumLang.Tools.AstSexprDumper.Dump(program);
         }
         catch (Exception ex)
         {

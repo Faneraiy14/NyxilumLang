@@ -9,6 +9,8 @@
 #   NX_EXE  — шлях до nx (типово Release-збірка net10.0)
 #   NYXVM   — шлях до готової nyxvm; без нього скрипт сам збирає її
 #             компілятором ${CC:-cc} (чистий C11)
+#   SOURCE=1 — nyxvm запускає сам .nx (вшитий компілятор, Фаза E8),
+#             а не .nxb від C#
 # ============================================================
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,7 +24,7 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 if [ -z "$NYXVM" ]; then
     NYXVM="$TMP/nyxvm"
-    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Wpedantic -o "$NYXVM" \
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Wpedantic -I"$ROOT/nyxvm/include" -o "$NYXVM" \
         "$ROOT"/nyxvm/src/*.c "$ROOT"/nyxvm/tools/nyxvm_main.c -lm || { echo "nyxvm не зібралась"; exit 1; }
 fi
 
@@ -38,7 +40,8 @@ for f in $(grep -v '^#' "$HERE/tests.txt" | tr -d '\r'); do
         fail=$((fail+1)); failed+=("$f"); continue
     fi
     out1=$(timeout $T "$EXE" "$b" 2>&1 </dev/null; echo "[код $?]")
-    out2=$(timeout $T "$NYXVM" "$b" 2>&1 </dev/null; echo "[код $?]")
+    if [ "${SOURCE:-}" = 1 ]; then src="$f"; else src="$b"; fi
+    out2=$(timeout $T "$NYXVM" "$src" 2>&1 </dev/null; echo "[код $?]")
     rm -f "$b"
     if [ "$out1" == "$out2" ]; then
         echo "✅ $f"; pass=$((pass+1))

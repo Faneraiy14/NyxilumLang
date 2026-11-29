@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include "../include/nyxvm.h"
 
 /* ---------- Значення: 64 біти, NaN-boxing ----------
@@ -198,6 +199,11 @@ Str *str_perm(const char *s);                 /* постійний рядок *
 Str *str_new(int32_t len);
 Str *str_from_utf16(const uint16_t *s, int32_t len);
 Str *str_from_utf8(const char *s, size_t n);
+Str *nx_decode_text(const char *d, size_t n);   /* як File.ReadAllText: BOM UTF-8/UTF-16 */
+bool nx_is_regular_file(const char *p);
+FILE *nx_fopen(const char *path, const char *mode);   /* шлях UTF-8 і на Windows */
+int nx_remove(const char *path);
+bool nx_read_all(const char *p, char **data, size_t *len);   /* data - nx_alloc, звільняти free */
 Str *str_c(const char *s);                 /* з UTF-8 C-рядка */
 Str *str_concat(Str *a, Str *b);
 bool str_eq(const Str *a, const Str *b);

@@ -188,7 +188,7 @@ bad:
 
 static bool read_whole_file(NyxVM *vm, const char *path, unsigned char **out, size_t *out_len)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = nx_fopen(path, "rb");
     if (!f) {
         char m[600];
         snprintf(m, sizeof m, "не вдалося відкрити файл '%s'", path);
