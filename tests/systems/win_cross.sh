@@ -1,0 +1,41 @@
+#!/bin/bash
+# win_cross.sh - H5: Windows-ціль nxc (PE32+, kernel32) під wine.
+#  1. nxc.exe (зібраний nxc на Linux) під Windows збирає сам себе: стадії 1, 2, 3 однакові,
+#     а його .s = C# (compile-native --target windows-x64);
+#  2. системні тести (без мережі й процесів - їх на Windows ще нема): .s від nxc = C#, .exe під
+#     wine дає той самий вивід, що .expected.
+# wine - лише засіб перевірки (як GNU as для звіряння асемблера). Без wine - ⚠️ і вихід 0.
+# Вікон не відкриває: без DISPLAY/WAYLAND_DISPLAY, свій тимчасовий WINEPREFIX.
+# Запуск: bash tests/systems/win_cross.sh   (NX=...)
+cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
+ROOT="$(pwd)"
+NX="${NX:-nx}"
+export NX_LIB="$ROOT/lib" NX_PATH="${NX_PATH:-$ROOT/lib}" NX_NO_CACHE=1
+command -v wine >/dev/null || { echo "⚠️  wine немає - Windows-ціль nxc не перевірено"; exit 0; }
+W="$(mktemp -d)"; trap 'WINEPREFIX="$W/pfx" wineserver -k 2>/dev/null; rm -rf "$W"' EXIT
+wrun() { env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="$W/pfx" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=" timeout 300 wine "$@"; }
+fail=0
+"$NX" compile-native selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >"$W/b.log" 2>&1 || { cat "$W/b.log"; echo "❌ nxc не зібрано"; exit 1; }
+"$W/nxc" selfhost/nxc.nx -o "$W/nxc1.exe" --pe --target windows-x64 || { echo "❌ nxc1.exe"; exit 1; }
+wrun "$W/nxc1.exe" selfhost/nxc.nx -o "$W/nxc2.exe" --pe --target windows-x64 >/dev/null 2>&1
+wrun "$W/nxc2.exe" selfhost/nxc.nx -o "$W/nxc3.exe" --pe --target windows-x64 >/dev/null 2>&1
+wrun "$W/nxc3.exe" selfhost/nxc.nx -o "$W/nxc3.s" --target windows-x64 >/dev/null 2>&1
+"$NX" compile-native selfhost/nxc.nx -o "$W/nxc_cs.s" --target windows-x64 >/dev/null 2>&1
+if cmp -s "$W/nxc1.exe" "$W/nxc2.exe" && cmp -s "$W/nxc2.exe" "$W/nxc3.exe" && cmp -s "$W/nxc3.s" "$W/nxc_cs.s"; then
+    echo "✅ nxc на Windows збирає сам себе: стадії 1 = 2 = 3 ($(stat -c %s "$W/nxc1.exe") байт), .s = C#"
+else
+    echo "❌ розкрутка nxc на Windows: стадії різні або .s != C#"; fail=1
+fi
+ok=0; n=0
+for f in tests/systems/[0-9][0-9]_*.nx; do
+    b=$(basename "$f" .nx)
+    case $b in 03_*|06_*|11_*|16_*|18_*|19_*) continue ;; esac   # C-бібліотеки; мережа й процеси - ще не на Windows
+    n=$((n + 1))
+    "$NX" compile-native "$f" -o "$W/$b.cs.s" --target windows-x64 >/dev/null 2>&1
+    "$W/nxc" "$f" -o "$W/$b.s" --target windows-x64 >/dev/null 2>&1
+    if ! cmp -s "$W/$b.s" "$W/$b.cs.s"; then echo "  ❌ $b: .s від nxc != C#"; fail=1; continue; fi
+    "$W/nxc" --asm "$W/$b.s" -o "$W/$b.exe" --pe || { echo "  ❌ $b: PE"; fail=1; continue; }
+    out=$(cd "$W" && wrun "$b.exe" 2>&1 | tr -d '\r')
+    if [ "$out" == "$(cat tests/systems/$b.expected)" ]; then ok=$((ok + 1)); else echo "  ❌ $b: вивід на Windows інший"; fail=1; fi
+done
+[ $fail -eq 0 ] && echo "✅ системні тести на Windows (wine): $ok з $n - .s = C#, вивід = .expected" || { echo "❌ Windows-ціль: є розбіжності"; exit 1; }

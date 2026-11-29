@@ -43,6 +43,7 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
     cg_strings = mapNew()
     cg_strCount = 0
     cg_label = 0
+    cg_winImports = asptr(0)
     cg_usedRegs = asptr(alloc(5 * 8))
 
     var all = vecNew()
@@ -126,18 +127,47 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         T(".globl _start")
         T("_start:")
         T("    xor %ebp, %ebp")
-        T(cat3("    mov %rsp, ", globalGet("__nx_args").label, "(%rip)"))
-        T("    and $-16, %rsp")
-        T(cat("    call ", funcGet("__nx_tls_init").label))
-        T(cat("    call ", main.label))
-        if inReg(main.ret) {
-            T("    mov %rax, %rdi")
+        if cg_win {
+            // Windows: аргументи бере прелюдія (GetCommandLineW); вихід - ExitProcess
+            T("    and $-16, %rsp")
+            T(cat("    call ", funcGet("__nx_tls_init").label))
+            T(cat("    call ", main.label))
+            if inReg(main.ret) {
+                T("    mov %rax, %rcx")
+            } else {
+                T("    xor %ecx, %ecx")
+            }
+            T("    and $-16, %rsp")
+            T("    sub $32, %rsp")
+            T(cat3("    call *", winImport("ExitProcess"), "(%rip)"))
         } else {
-            T("    xor %edi, %edi")
+            T(cat3("    mov %rsp, ", globalGet("__nx_args").label, "(%rip)"))
+            T("    and $-16, %rsp")
+            T(cat("    call ", funcGet("__nx_tls_init").label))
+            T(cat("    call ", main.label))
+            if inReg(main.ret) {
+                T("    mov %rax, %rdi")
+            } else {
+                T("    xor %edi, %edi")
+            }
+            T("    mov $231, %eax")
+            T("    syscall")
         }
-        T("    mov $231, %eax")
-        T("    syscall")
     }
+    if cg_win {
+        // точка входу потоку для CreateThread (Win64: rcx = ptr<Thread>); зберігаємо rdi, rsi
+        T("__nx_winthread_asm:")
+        T("    push %rdi")
+        T("    push %rsi")
+        T("    push %rbx")
+        T("    mov %rcx, %rdi")
+        T(cat("    call ", funcGet("__nx_thread_entry").label))
+        T("    pop %rbx")
+        T("    pop %rsi")
+        T("    pop %rdi")
+        T("    xor %eax, %eax")
+        T("    ret")
+    } else {
     T("__nx_clone_asm:")
     T("    mov %rcx, %r10")
     T("    mov $56, %eax")
@@ -152,6 +182,7 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
     T("    mov $60, %eax")
     T("    syscall")
     T("1:  ret")
+    }
     i = 0
     while i < cg_funcOrder.len {
         compileFunc(asptr(cg_funcOrder.get(i)))
@@ -168,19 +199,29 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         o.add(".section .data\n")
         o.addBuf(cg_data)
     }
-    o.add(".section .note.GNU-stack,\"\",@progbits\n")
+    if cg_win {
+        if cg_winImports != null {
+            var wk: int64 = 0
+            while wk < cg_winImports.len {
+                o.add(".nxwinimport kernel32.dll ")
+                o.add(asptr(cg_winImports.get(wk)))
+                o.add("\n")
+                wk = wk + 1
+            }
+        }
+    } else {
+        o.add(".section .note.GNU-stack,\"\",@progbits\n")
+    }
     return o
 }
 
-// тека з виконуваним файлом (readlink /proc/self/exe) або null
+// тека з виконуваним файлом або null
 func exeDir() -> ptr<uint8> {
-    var buf: ptr<uint8> = asptr(alloc(4096))
-    var n = syscall(89, "/proc/self/exe", buf, 4095)
-    if n <= 0 {
+    var p = exePath()
+    if p == null {
         return asptr(0)
     }
-    buf[n] = 0
-    return bmDirName(buf)
+    return bmDirName(p)
 }
 
 // тека стандартної бібліотеки для import "ім'я" без .nx (і --bytecode, і системний режим):
@@ -246,6 +287,7 @@ func main() -> int32 {
     var prel: ptr<uint8> = envGet("NX_PRELUDE")
     var objOnly = false
     var elf = false
+    var pe = false
     var asmIn = false
     var listing: ptr<uint8> = asptr(0)
     var bytecode = false
@@ -260,6 +302,16 @@ func main() -> int32 {
             asmIn = true
         } else if strEq(a, "--elf") {
             elf = true
+        } else if strEq(a, "--pe") {
+            pe = true
+        } else if strEq(a, "--target") && i + 1 < argCount() {
+            i = i + 1
+            if strEq(arg(i), "windows-x64") {
+                cg_win = true
+            } else if !strEq(arg(i), "linux-x64") {
+                fdWriteStr(2, "nxc: невідома ціль (є linux-x64, windows-x64)\n")
+                return 2
+            }
         } else if strEq(a, "--listing") && i + 1 < argCount() {
             i = i + 1
             listing = arg(i)
@@ -279,7 +331,7 @@ func main() -> int32 {
         i = i + 1
     }
     if input == null || output == null {
-        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--obj] [--prelude X64Prelude.nx] [--lib тека] | -o програма --elf [--listing файл] | --asm файл.s -o програма --elf | --bytecode файл.nx -o файл.nxb [--lib тека]\n")
+        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--target linux-x64|windows-x64] [--obj] [--prelude X64Prelude.nx] [--lib тека] | -o програма --elf | -o програма.exe --pe --target windows-x64 [--listing файл] | --asm файл.s -o програма (--elf|--pe) | --bytecode файл.nx -o файл.nxb [--lib тека]\n")
         return 2
     }
     if bytecode {
@@ -293,12 +345,17 @@ func main() -> int32 {
         if listing != null {
             lb = strBufNew()
         }
-        var ab = assembleElf(at, an, lb)
+        var ab: ptr<StrBuf> = asptr(0)
+        if pe {
+            ab = assemblePe(at, an, lb)
+        } else {
+            ab = assembleElf(at, an, lb)
+        }
         if fileWriteAll(output, ab.data, ab.len) < 0 {
             fdWriteStr(2, "nxc: не вдалося записати вихідний файл\n")
             return 1
         }
-        syscall(90, output, 493)
+        fileSetExec(output)
         if lb != null {
             fileWriteAll(listing, lb.data, lb.len)
         }
@@ -306,6 +363,9 @@ func main() -> int32 {
     }
     if prel == null {
         prel = "src/NyxilumLang/Native/X64Prelude.nx"
+        if cg_win {
+            prel = "src/NyxilumLang/Native/X64WinPrelude.nx"
+        }
     }
     __diag_head = "Native compile error: "
     __diag_fd = 1
@@ -322,6 +382,15 @@ func main() -> int32 {
     program = resolveImports(program, input)
     var prelude = parseBytes(psrc, pn)
     var out = compileProgram(prelude, program, objOnly)
+    if pe {
+        // власний асемблер + PE (Windows x64, H5)
+        var pbin = assemblePe(out.data, out.len, asptr(0))
+        if fileWriteAll(output, pbin.data, pbin.len) < 0 {
+            fdWriteStr(2, "nxc: не вдалося записати вихідний файл\n")
+            return 1
+        }
+        return 0
+    }
     if elf {
         // власний асемблер + ELF: без GNU as і ld (S8 крок 6)
         var lst: ptr<StrBuf> = asptr(0)
@@ -333,7 +402,7 @@ func main() -> int32 {
             fdWriteStr(2, "nxc: не вдалося записати вихідний файл\n")
             return 1
         }
-        syscall(90, output, 493)
+        fileSetExec(output)
         if lst != null {
             fileWriteAll(listing, lst.data, lst.len)
         }

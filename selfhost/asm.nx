@@ -25,7 +25,7 @@ struct Opnd {
     scale: int64
     disp: int64
     label: ptr<uint8>   // мітка: disp(%rip) або ціль переходу
-    seg: int64       // 0 або 0x64 (%fs)
+    seg: int64       // 0, 0x64 (%fs) або 0x65 (%gs - Windows: TEB)
     star: bool       // *%reg - непрямий перехід
     hi8: bool        // spl/bpl/sil/dil - потрібен REX
 }
@@ -48,6 +48,8 @@ var as_regs: ptr<Map> = null      // ім'я -> 1 + номер | розмір <<
 var as_line: int64 = 0
 var as_localDefs: ptr<Map> = null // "1" -> скільки разів визначено
 var as_listing: ptr<StrBuf> = null
+var as_winDll: ptr<Vec> = null    // .nxwinimport: бібліотека й функція (для PE)
+var as_winFn: ptr<Vec> = null
 
 // поточна інструкція (збирається тут, потім у секцію)
 var as_ib: ptr<uint8> = null
@@ -267,9 +269,12 @@ func parseOperand(s0: ptr<uint8>, n0: int64) -> ptr<Opnd> {
     }
     if s[0] == 37 {
         // %fs:0 - пам'ять з сегментом
-        if n > 4 && s[1] == 102 && s[2] == 115 && s[3] == 58 {
+        if n > 4 && (s[1] == 102 || s[1] == 103) && s[2] == 115 && s[3] == 58 {
             var m = opNew(OP_MEM)
             m.seg = 100
+            if s[1] == 103 {
+                m.seg = 101
+            }
             m.disp = parseNum(s + 4, n - 4, addr(ok))
             return m
         }
@@ -1268,6 +1273,28 @@ func directive(s: ptr<uint8>, n: int64) {
         as_sec = AS_DATA
         return
     }
+    if strEq(name, ".nxwinimport") {
+        // .nxwinimport kernel32.dll Функція - імпорт для PE; мітка __imp_Функція - її слот IAT
+        var t2 = args
+        while t2[0] == 32 {
+            t2 = t2 + 1
+        }
+        var e2: int64 = 0
+        while t2[e2] != 32 && e2 < an {
+            e2 = e2 + 1
+        }
+        as_winDll.pushPtr(strNDup(t2, e2))
+        var f2 = t2 + e2
+        while f2[0] == 32 {
+            f2 = f2 + 1
+        }
+        var fl: int64 = 0
+        while fl < an && f2[fl] != 0 && f2[fl] != 32 && f2[fl] != 10 && f2[fl] != 13 {
+            fl = fl + 1
+        }
+        as_winFn.pushPtr(strNDup(f2, fl))
+        return
+    }
     if strEq(name, ".globl") || strEq(name, ".global") || strEq(name, ".type") || strEq(name, ".size") || strEq(name, ".file") {
         return
     }
@@ -1486,8 +1513,8 @@ func labelAddr(name: ptr<uint8>, line: int64) -> int64 {
     return as_base[sec] + v % 1099511627776
 }
 
-// асемблер-текст -> байти ELF; listing != null - ще й «рядок<TAB>hex» кожної інструкції
-func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf> {
+// розібрати й закодувати весь текст у секції (as_secs), мітки й виправлення - ще не застосовані
+func asmPass(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) {
     asInitRegs()
     as_secs = vecNew()
     var k: int64 = 0
@@ -1506,6 +1533,8 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
     as_ripPos = 0 - 1
     as_ripLabel = asptr(0)
     as_line = 0
+    as_winDll = vecNew()
+    as_winFn = vecNew()
     var st: int64 = 0
     var i: int64 = 0
     while i <= n {
@@ -1516,20 +1545,10 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
         }
         i = i + 1
     }
-    var tx: ptr<StrBuf> = asptr(as_secs.get(AS_TEXT))
-    var ro: ptr<StrBuf> = asptr(as_secs.get(AS_RODATA))
-    var da: ptr<StrBuf> = asptr(as_secs.get(AS_DATA))
-    var hdr: int64 = 64 + 56 * 3
-    var textOff = hdr
-    var roOff = (textOff + tx.len + 15) / 16 * 16
-    var end1 = roOff + ro.len
-    var dataOff = (end1 + 15) / 16 * 16
-    var base: int64 = 4194304
-    var dataVaddr = 6291456 + dataOff % 4096
-    as_base[AS_TEXT] = base + textOff
-    as_base[AS_RODATA] = base + roOff
-    as_base[AS_DATA] = dataVaddr
-    // виправлення
+}
+
+// застосувати виправлення (адреси секцій - уже в as_base)
+func asmFixups() {
     var f: int64 = 0
     while f < as_fix.len {
         var fx: ptr<Fixup> = asptr(as_fix.get(f))
@@ -1546,6 +1565,25 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
         }
         f = f + 1
     }
+}
+
+// асемблер-текст -> байти ELF; listing != null - ще й «рядок<TAB>hex» кожної інструкції
+func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf> {
+    asmPass(text, n, listing)
+    var tx: ptr<StrBuf> = asptr(as_secs.get(AS_TEXT))
+    var ro: ptr<StrBuf> = asptr(as_secs.get(AS_RODATA))
+    var da: ptr<StrBuf> = asptr(as_secs.get(AS_DATA))
+    var hdr: int64 = 64 + 56 * 3
+    var textOff = hdr
+    var roOff = (textOff + tx.len + 15) / 16 * 16
+    var end1 = roOff + ro.len
+    var dataOff = (end1 + 15) / 16 * 16
+    var base: int64 = 4194304
+    var dataVaddr = 6291456 + dataOff % 4096
+    as_base[AS_TEXT] = base + textOff
+    as_base[AS_RODATA] = base + roOff
+    as_base[AS_DATA] = dataVaddr
+    asmFixups()
     var entry = labelAddr("_start", 0)
     var out = strBufNew()
     // ELF-заголовок
@@ -1584,5 +1622,228 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
         out.byte(0)
     }
     out.addBuf(da)
+    return out
+}
+
+// ---------- PE32+ (Windows x64, H5) ----------
+// Образ без переміщень за сталою адресою 0x400000 (як ELF: код покладається на адреси < 2^31):
+// .text (код), .rdata (сталі), .data (дані + таблиці імпорту). Стек 32 МБ одразу закомічений -
+// код не перевіряє сторінки-сторожі (як __chkstk), тож великі кадри не падають.
+
+func peAlign(v: int64, a: int64) -> int64 {
+    return (v + a - 1) / a * a
+}
+
+func peSection(out: ptr<StrBuf>, name: ptr<uint8>, vsize: int64, rva: int64, rawOff: int64, flags: int64) {
+    var rawSize = peAlign(vsize, 512)
+    var k: int64 = 0
+    while k < 8 {
+        if k < strLen(name) {
+            out.byte(int64(name[k]))
+        } else {
+            out.byte(0)
+        }
+        k = k + 1
+    }
+    put32(out, vsize)
+    put32(out, rva)
+    put32(out, rawSize)
+    put32(out, rawOff)
+    put32(out, 0)
+    put32(out, 0)
+    put32(out, 0)
+    put32(out, flags)
+}
+
+func assemblePe(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf> {
+    asmPass(text, n, listing)
+    var tx: ptr<StrBuf> = asptr(as_secs.get(AS_TEXT))
+    var ro: ptr<StrBuf> = asptr(as_secs.get(AS_RODATA))
+    var da: ptr<StrBuf> = asptr(as_secs.get(AS_DATA))
+    while ro.len < 16 {
+        ro.byte(0)
+    }
+    // таблиці імпорту - у кінці .data: дескриптори (по бібліотеці), ILT, IAT, імена
+    while da.len % 16 != 0 {
+        da.byte(0)
+    }
+    var dlls = vecNew()
+    var k: int64 = 0
+    while k < as_winDll.len {
+        var d: ptr<uint8> = asptr(as_winDll.get(k))
+        var seen = false
+        var j: int64 = 0
+        while j < dlls.len {
+            if strEq(asptr(dlls.get(j)), d) {
+                seen = true
+            }
+            j = j + 1
+        }
+        if !seen {
+            dlls.pushPtr(d)
+        }
+        k = k + 1
+    }
+    var nd = dlls.len
+    var nf = as_winFn.len
+    var idtOff = da.len
+    var iltOff = idtOff + (nd + 1) * 20
+    var iatOff = iltOff + (nf + nd) * 8
+    var namesOff = iatOff + (nf + nd) * 8
+    // імена (hint + ім'я з нулем, вирівняно на 2), потім назви бібліотек
+    var names = strBufNew()
+    var fnName: ptr<int64> = asptr(alloc(nf * 8 + 8))
+    k = 0
+    while k < nf {
+        fnName[k] = namesOff + names.len
+        put16(names, 0)
+        names.add(asptr(as_winFn.get(k)))
+        names.byte(0)
+        if names.len % 2 != 0 {
+            names.byte(0)
+        }
+        k = k + 1
+    }
+    var dllName: ptr<int64> = asptr(alloc(nd * 8 + 8))
+    k = 0
+    while k < nd {
+        dllName[k] = namesOff + names.len
+        names.add(asptr(dlls.get(k)))
+        names.byte(0)
+        k = k + 1
+    }
+    var hdrSize: int64 = 512
+    var textRva: int64 = 4096
+    var roRva = peAlign(textRva + tx.len, 4096)
+    var dataRva = peAlign(roRva + ro.len, 4096)
+    var dataLen = namesOff + names.len
+    var imageSize = peAlign(dataRva + dataLen, 4096)
+    var base: int64 = 4194304
+    as_base[AS_TEXT] = base + textRva
+    as_base[AS_RODATA] = base + roRva
+    as_base[AS_DATA] = base + dataRva
+    // мітки __imp_Ф -> слот IAT; таблиці - за бібліотеками підряд
+    var slot = iatOff
+    var desc = strBufNew()
+    var ilt = strBufNew()
+    var iat = strBufNew()
+    k = 0
+    while k < nd {
+        var d2: ptr<uint8> = asptr(dlls.get(k))
+        var iltStart = iltOff + ilt.len
+        var iatStart = iatOff + iat.len
+        var j2: int64 = 0
+        while j2 < nf {
+            if strEq(asptr(as_winDll.get(j2)), d2) {
+                var lbl = strBufNew()
+                lbl.add("__imp_")
+                lbl.add(asptr(as_winFn.get(j2)))
+                as_labels.put(lbl.dup(), AS_DATA * 1099511627776 + iatOff + iat.len + 1)
+                put64(ilt, dataRva + fnName[j2])
+                put64(iat, dataRva + fnName[j2])
+            }
+            j2 = j2 + 1
+        }
+        put64(ilt, 0)
+        put64(iat, 0)
+        put32(desc, dataRva + iltStart)   // OriginalFirstThunk
+        put32(desc, 0)
+        put32(desc, 0)
+        put32(desc, dataRva + dllName[k])
+        put32(desc, dataRva + iatStart)   // FirstThunk
+        k = k + 1
+    }
+    k = 0
+    while k < 20 {
+        desc.byte(0)
+        k = k + 1
+    }
+    da.addBuf(desc)
+    da.addBuf(ilt)
+    da.addBuf(iat)
+    da.addBuf(names)
+    asmFixups()
+    var entry = labelAddr("_start", 0) - base
+    var textRaw = peAlign(tx.len, 512)
+    var roRaw = peAlign(ro.len, 512)
+    var dataRaw = peAlign(da.len, 512)
+    var out = strBufNew()
+    // DOS-заголовок: MZ і зсув PE-заголовка
+    out.add("MZ")
+    while out.len < 60 {
+        out.byte(0)
+    }
+    put32(out, 64)
+    out.add("PE")
+    out.byte(0)
+    out.byte(0)
+    put16(out, 34404)    // AMD64
+    put16(out, 3)        // секцій
+    put32(out, 0)
+    put32(out, 0)
+    put32(out, 0)
+    put16(out, 240)      // розмір необов'язкового заголовка
+    put16(out, 35)       // RELOCS_STRIPPED | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    put16(out, 523)      // PE32+
+    out.byte(14)
+    out.byte(0)
+    put32(out, textRaw)
+    put32(out, roRaw + dataRaw)
+    put32(out, 0)
+    put32(out, entry)
+    put32(out, textRva)
+    put64(out, base)
+    put32(out, 4096)     // вирівнювання секцій у пам'яті
+    put32(out, 512)      // у файлі
+    put16(out, 6)
+    put16(out, 0)
+    put16(out, 0)
+    put16(out, 0)
+    put16(out, 6)
+    put16(out, 0)
+    put32(out, 0)
+    put32(out, imageSize)
+    put32(out, hdrSize)
+    put32(out, 0)        // контрольна сума
+    put16(out, 3)        // консольна програма
+    put16(out, 256)      // NX_COMPAT (без DYNAMIC_BASE - адреса стала)
+    put64(out, 33554432) // стек: резерв 32 МБ
+    put64(out, 33554432) // і стільки ж закомічено
+    put64(out, 1048576)
+    put64(out, 4096)
+    put32(out, 0)
+    put32(out, 16)
+    k = 0
+    while k < 16 {
+        if k == 1 {
+            put32(out, dataRva + idtOff)
+            put32(out, (nd + 1) * 20)
+        } else if k == 12 {
+            put32(out, dataRva + iatOff)
+            put32(out, (nf + nd) * 8)
+        } else {
+            put32(out, 0)
+            put32(out, 0)
+        }
+        k = k + 1
+    }
+    peSection(out, ".text", tx.len, textRva, hdrSize, 1610612768)
+    peSection(out, ".rdata", ro.len, roRva, hdrSize + textRaw, 1073741888)
+    peSection(out, ".data", da.len, dataRva, hdrSize + textRaw + roRaw, 3221225536)
+    while out.len < hdrSize {
+        out.byte(0)
+    }
+    out.addBuf(tx)
+    while out.len < hdrSize + textRaw {
+        out.byte(0)
+    }
+    out.addBuf(ro)
+    while out.len < hdrSize + textRaw + roRaw {
+        out.byte(0)
+    }
+    out.addBuf(da)
+    while out.len < hdrSize + textRaw + roRaw + dataRaw {
+        out.byte(0)
+    }
     return out
 }

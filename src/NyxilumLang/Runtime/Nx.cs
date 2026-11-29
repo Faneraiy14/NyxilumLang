@@ -122,6 +122,7 @@ public class Nx
                         "linux" => NyxilumLang.Native.NativeTarget.Linux,
                         "linux-arm64" or "android-arm64" => NyxilumLang.Native.NativeTarget.LinuxArm64,
                         "linux-x64" => NyxilumLang.Native.NativeTarget.LinuxX64,
+                        "windows-x64" => NyxilumLang.Native.NativeTarget.WindowsX64,
                         var unknown => UnknownNativeTarget(unknown),
                     };
                 }
@@ -457,6 +458,17 @@ public class Nx
             var parser = new Parser(tokens);
             var program = parser.ParseProgram();
 
+            if (target == NyxilumLang.Native.NativeTarget.WindowsX64)
+            {
+                // Windows x64 (H5): лише асемблер-текст; .exe з нього пише власний асемблер nxc:
+                // nxc --asm файл.s -o програма.exe --pe (GNU ld для PE не потрібен)
+                program = ModuleResolver.ResolveImports(program, path);
+                string winAsm = new NyxilumLang.Native.NativeCodegenX64(windows: true).Compile(program, objOnly);
+                string sPath = outPath.EndsWith(".s") ? outPath : asmPath;
+                File.WriteAllText(sPath, winAsm);
+                Console.WriteLine($"✅ Асемблер для Windows x64: {sPath} (.exe: nxc --asm {sPath} -o програма.exe --pe)");
+                return;
+            }
             if (target == NyxilumLang.Native.NativeTarget.LinuxX64)
             {
                 // Системний режим x86-64 (SYSTEMS_ROADMAP.md, S1): статичні типи «як C»,

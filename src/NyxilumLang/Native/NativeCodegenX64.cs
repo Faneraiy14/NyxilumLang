@@ -86,9 +86,20 @@ public sealed class NativeCodegenX64
 
     Exception Err(string msg) => new($"рядок {_line}: {msg}");
 
+    // Windows x64 (H5): прелюдія X64WinPrelude.nx, ОС - через kernel32 (wincall), PE пише nxc
+    readonly bool _win;
+    readonly List<string> _winImports = new();
+    public NativeCodegenX64(bool windows = false) { _win = windows; }
+
+    string WinImport(string name)
+    {
+        if (!_winImports.Contains(name)) _winImports.Add(name);
+        return $"__imp_{name}";
+    }
+
     public string Compile(ProgramNode program, bool objectOnly = false)
     {
-        var prelude = LoadPrelude();
+        var prelude = LoadPrelude(_win);
         var all = new List<StatementNode>(prelude.Statements);
         all.AddRange(program.Statements);
 
@@ -123,14 +134,46 @@ public sealed class NativeCodegenX64
             _text.AppendLine(".globl _start");
             _text.AppendLine("_start:");
             _text.AppendLine("    xor %ebp, %ebp");
-            _text.AppendLine($"    mov %rsp, {_globals["__nx_args"].Label}(%rip)"); // [rsp] = argc, далі argv[], 0, envp[], 0
-            _text.AppendLine("    and $-16, %rsp");
-            _text.AppendLine($"    call {_funcs["__nx_tls_init"].Label}");
-            _text.AppendLine($"    call {main.Label}");
-            _text.AppendLine(main.Ret.InReg ? "    mov %rax, %rdi" : "    xor %edi, %edi");
-            _text.AppendLine("    mov $231, %eax"); // exit_group: завершити всі потоки, не лише головний
-            _text.AppendLine("    syscall");
+            if (_win)
+            {
+                // Windows: аргументи бере прелюдія (GetCommandLineW); вихід - ExitProcess
+                _text.AppendLine("    and $-16, %rsp");
+                _text.AppendLine($"    call {_funcs["__nx_tls_init"].Label}");
+                _text.AppendLine($"    call {main.Label}");
+                _text.AppendLine(main.Ret.InReg ? "    mov %rax, %rcx" : "    xor %ecx, %ecx");
+                _text.AppendLine("    and $-16, %rsp");
+                _text.AppendLine("    sub $32, %rsp");
+                _text.AppendLine($"    call *{WinImport("ExitProcess")}(%rip)");
+            }
+            else
+            {
+                _text.AppendLine($"    mov %rsp, {_globals["__nx_args"].Label}(%rip)"); // [rsp] = argc, далі argv[], 0, envp[], 0
+                _text.AppendLine("    and $-16, %rsp");
+                _text.AppendLine($"    call {_funcs["__nx_tls_init"].Label}");
+                _text.AppendLine($"    call {main.Label}");
+                _text.AppendLine(main.Ret.InReg ? "    mov %rax, %rdi" : "    xor %edi, %edi");
+                _text.AppendLine("    mov $231, %eax"); // exit_group: завершити всі потоки, не лише головний
+                _text.AppendLine("    syscall");
+            }
         }
+        if (_win)
+        {
+            // точка входу потоку для CreateThread (Win64: rcx = ptr<Thread>); зберігаємо регістри,
+            // які Win64 вимагає зберегти, а наш код (SysV) - ні: rdi, rsi
+            _text.AppendLine("__nx_winthread_asm:");
+            _text.AppendLine("    push %rdi");
+            _text.AppendLine("    push %rsi");
+            _text.AppendLine("    push %rbx");
+            _text.AppendLine("    mov %rcx, %rdi");
+            _text.AppendLine($"    call {_funcs["__nx_thread_entry"].Label}");
+            _text.AppendLine("    pop %rbx");
+            _text.AppendLine("    pop %rsi");
+            _text.AppendLine("    pop %rdi");
+            _text.AppendLine("    xor %eax, %eax");
+            _text.AppendLine("    ret");
+        }
+        else
+        {
         // запуск потоку: clone(флаги rdi, стек rsi, &tid батька rdx, &tid дитини rcx, tls r8).
         // На верхівці нового стеку лежить ptr<Thread>; дитина бере його й викликає __nx_thread_entry,
         // потім exit (лише цей потік). Ядро обнуляє tid і будить futex - на цьому стоїть join.
@@ -148,19 +191,22 @@ public sealed class NativeCodegenX64
         _text.AppendLine("    mov $60, %eax");
         _text.AppendLine("    syscall");
         _text.AppendLine("1:  ret");
+        }
         foreach (var f in _funcs.Values) CompileFunc(f);
 
         var o = new StringBuilder(_text.ToString());
         if (_rodata.Length > 0) { o.AppendLine(".section .rodata"); o.Append(_rodata); }
         if (_data.Length > 0) { o.AppendLine(".section .data"); o.Append(_data); }
-        o.AppendLine(".section .note.GNU-stack,\"\",@progbits");
+        if (_win) foreach (var imp in _winImports) o.AppendLine($".nxwinimport kernel32.dll {imp}");
+        else o.AppendLine(".section .note.GNU-stack,\"\",@progbits");
         return o.ToString();
     }
 
-    static ProgramNode LoadPrelude()
+    static ProgramNode LoadPrelude(bool win)
     {
-        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("NyxilumLang.Native.X64Prelude.nx")
-            ?? throw new Exception("системний бекенд: не знайдено вбудовану прелюдію X64Prelude.nx");
+        string res = win ? "X64WinPrelude.nx" : "X64Prelude.nx";
+        using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("NyxilumLang.Native." + res)
+            ?? throw new Exception($"системний бекенд: не знайдено вбудовану прелюдію {res}");
         using var r = new StreamReader(stream, Encoding.UTF8);
         return new Parser(new Lexer(r.ReadToEnd()).Tokenize()).ParseProgram();
     }
@@ -1313,6 +1359,8 @@ public sealed class NativeCodegenX64
                 E("movq %rax, %xmm0");
                 return T.F64;
             }
+            case "syscall" when _win:
+                throw Err("syscall на Windows немає - системні виклики через wincall(\"Функція kernel32\", ...)");
             case "syscall":
             {
                 if (a.Count is < 1 or > 7) throw Err("syscall(номер, до 6 аргументів)");
@@ -1463,9 +1511,50 @@ public sealed class NativeCodegenX64
             {
                 // пам'ять цього потоку: fs вказує на блок, де [0] - сам блок; користувачу - байти з 64-го
                 if (a.Count != 0) throw Err("tls() без аргументів");
-                E("mov %fs:0, %rax");
+                E(_win ? "mov %gs:40, %rax" : "mov %fs:0, %rax");
                 E("add $64, %rax");
                 return T.Ptr(T.U8);
+            }
+            case "__nx_settls" when _win:
+            {
+                // Windows: блок TLS потоку - у TEB.ArbitraryUserPointer (gs:0x28)
+                if (a.Count != 1) throw Err("__nx_settls(блок)");
+                Gen(a[0], null);
+                E("mov %rax, %gs:40");
+                return T.Void;
+            }
+            case "__nx_threadproc" when _win:
+                if (a.Count != 0) throw Err("__nx_threadproc()");
+                E("lea __nx_winthread_asm(%rip), %rax");
+                return T.VoidPtr;
+            case "wincall" when _win:
+            {
+                // виклик функції kernel32.dll за правилами Win64: rcx, rdx, r8, r9, далі стек;
+                // 32 байти «тіньового» місця; стек вирівняний на 16. Результат - rax як є.
+                if (a.Count < 1 || a[0] is not LiteralExpression { Value: string fname }) throw Err("wincall(\"Функція\", аргументи...) - назва рядковим літералом");
+                int k = a.Count - 1;
+                if (k > 12) throw Err("wincall: до 12 аргументів");
+                for (int i = 1; i < a.Count; i++)
+                {
+                    var t = Gen(a[i], IsIntLit(a[i]) ? T.I64 : null);
+                    if (!t.InReg) throw Err($"wincall: аргумент {t} - лише цілі, bool і вказівники");
+                    Push(t);
+                }
+                int space = 32 + 8 * Math.Max(0, k - 4);
+                if ((_depth + space) % 16 != 0) space += 8;
+                E("mov %rsp, %rax");
+                E($"sub ${space}, %rsp");
+                for (int i = 4; i < k; i++)
+                {
+                    E($"mov {8 * (k - 1 - i)}(%rax), %r10");
+                    E($"mov %r10, {32 + 8 * (i - 4)}(%rsp)");
+                }
+                string[] wr = { "%rcx", "%rdx", "%r8", "%r9" };
+                for (int i = 0; i < Math.Min(k, 4); i++) E($"mov {8 * (k - 1 - i)}(%rax), {wr[i]}");
+                E($"call *{WinImport(fname)}(%rip)");
+                E($"add ${space + 8 * k}, %rsp");
+                _depth -= 8 * k;
+                return T.I64;
             }
             case "__nx_clone":
                 if (a.Count != 5) throw Err("__nx_clone(флаги, стек, ptid, ctid, tls)");

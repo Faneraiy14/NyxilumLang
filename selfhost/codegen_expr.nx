@@ -854,6 +854,77 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
         E("movq %rax, %xmm0")
         return T_F64
     }
+    if strEq(n, "syscall") && cg_win {
+        cgErr("syscall на Windows немає - системні виклики через wincall(\"Функція kernel32\", ...)")
+    }
+    if strEq(n, "wincall") && cg_win {
+        // виклик функції kernel32.dll за правилами Win64: rcx, rdx, r8, r9, далі стек;
+        // 32 байти «тіньового» місця; стек вирівняний на 16. Результат - rax як є.
+        if cnt < 1 || argAt(c, 0).kind != N_STR {
+            cgErr("wincall(\"Функція\", аргументи...) - назва рядковим літералом")
+        }
+        var wn = strNDup(argAt(c, 0).s1, argAt(c, 0).len)
+        var k = cnt - 1
+        if k > 12 {
+            cgErr("wincall: до 12 аргументів")
+        }
+        var wi: int64 = 1
+        while wi < cnt {
+            var tw = gen(argAt(c, wi), litHint(argAt(c, wi)))
+            if !inReg(tw) {
+                cgErr(cat3("wincall: аргумент ", tyStr(tw), " - лише цілі, bool і вказівники"))
+            }
+            pushT(tw)
+            wi = wi + 1
+        }
+        var space: int64 = 32
+        if k > 4 {
+            space = 32 + 8 * (k - 4)
+        }
+        if (cg_depth + space) % 16 != 0 {
+            space = space + 8
+        }
+        E("mov %rsp, %rax")
+        E(cat3("sub $", its(space), ", %rsp"))
+        var si: int64 = 4
+        while si < k {
+            E(cat3("mov ", its(8 * (k - 1 - si)), "(%rax), %r10"))
+            E(cat3("mov %r10, ", its(32 + 8 * (si - 4)), "(%rsp)"))
+            si = si + 1
+        }
+        var ri: int64 = 0
+        while ri < k && ri < 4 {
+            var wr = "%rcx"
+            if ri == 1 {
+                wr = "%rdx"
+            } else if ri == 2 {
+                wr = "%r8"
+            } else if ri == 3 {
+                wr = "%r9"
+            }
+            E(cat("mov ", cat3(its(8 * (k - 1 - ri)), "(%rax), ", wr)))
+            ri = ri + 1
+        }
+        E(cat3("call *", winImport(wn), "(%rip)"))
+        E(cat3("add $", its(space + 8 * k), ", %rsp"))
+        cg_depth = cg_depth - 8 * k
+        return T_I64
+    }
+    if strEq(n, "__nx_settls") && cg_win {
+        if cnt != 1 {
+            cgErr("__nx_settls(блок)")
+        }
+        gen(argAt(c, 0), asptr(0))
+        E("mov %rax, %gs:40")
+        return T_VOID
+    }
+    if strEq(n, "__nx_threadproc") && cg_win {
+        if cnt != 0 {
+            cgErr("__nx_threadproc()")
+        }
+        E("lea __nx_winthread_asm(%rip), %rax")
+        return T_VOIDPTR
+    }
     if strEq(n, "syscall") {
         if cnt < 1 || cnt > 7 {
             cgErr("syscall(номер, до 6 аргументів)")
@@ -1072,7 +1143,11 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
         if cnt != 0 {
             cgErr("tls() без аргументів")
         }
-        E("mov %fs:0, %rax")
+        if cg_win {
+            E("mov %gs:40, %rax")
+        } else {
+            E("mov %fs:0, %rax")
+        }
         E("add $64, %rax")
         return tyPtr(T_U8)
     }
