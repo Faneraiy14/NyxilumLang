@@ -1,0 +1,305 @@
+// nyxvm на Nyx: завантаження .nxb (формат - BYTECODE.md; порт nyxvm/src/load.c).
+// Суворо: кожне читання перевіряє межі (зіпсований чи обрізаний файл - чесна помилка,
+// без виходу за межі буфера).
+import "state.nx"
+
+struct Rd {
+    p: ptr<uint8>
+    n: int64
+    pos: int64
+    bad: bool
+}
+
+func rdNeed(r: ptr<Rd>, k: int64) -> bool {
+    if r.bad || k < 0 || r.n - r.pos < k {
+        r.bad = true
+        return false
+    }
+    return true
+}
+
+func rdU8(r: ptr<Rd>) -> int64 {
+    if !rdNeed(r, 1) {
+        return 0
+    }
+    var v = int64(r.p[r.pos])
+    r.pos = r.pos + 1
+    return v
+}
+
+func rdU16(r: ptr<Rd>) -> int64 {
+    if !rdNeed(r, 2) {
+        return 0
+    }
+    var v = int64(r.p[r.pos]) | (int64(r.p[r.pos + 1]) << 8)
+    r.pos = r.pos + 2
+    return v
+}
+
+// u32 (без знака)
+func rdU32(r: ptr<Rd>) -> int64 {
+    if !rdNeed(r, 4) {
+        return 0
+    }
+    var q = r.p + r.pos
+    r.pos = r.pos + 4
+    return int64(q[0]) | (int64(q[1]) << 8) | (int64(q[2]) << 16) | (int64(q[3]) << 24)
+}
+
+// i32 (зі знаком)
+func rdI32(r: ptr<Rd>) -> int64 {
+    var v = rdU32(r)
+    if v >= 2147483648 {
+        v = v - 4294967296
+    }
+    return v
+}
+
+func rdF64(r: ptr<Rd>) -> int64 {
+    var lo = rdU32(r)
+    var hi = rdU32(r)
+    return lo | (hi << 32)
+}
+
+func rdStr(r: ptr<Rd>) -> ptr<Str> {
+    var n = rdU32(r)
+    if !rdNeed(r, n) {
+        return strNew(0)
+    }
+    var s = strFrom8(r.p + r.pos, n)
+    r.pos = r.pos + n
+    return s
+}
+
+func rdConst(r: ptr<Rd>, depth: int64) -> int64 {
+    if depth > 64 {
+        r.bad = true
+        return V_NULL
+    }
+    var t = rdU8(r)
+    if t == 0 {
+        return V_NULL
+    }
+    if t == 1 {
+        return strv(rdStr(r))
+    }
+    if t == 2 {
+        return num(bitsToFloat64(rdF64(r)))
+    }
+    if t == 3 {
+        return boolv(rdU8(r) != 0)
+    }
+    if t == 4 {
+        return intv(rdI32(r))
+    }
+    if t == 5 {
+        var fl = rdU8(r)
+        var f: ptr<Func> = asptr(gcNew(4, 48))
+        if (fl & 1) != 0 {
+            f.name = rdStr(r)
+        }
+        if (fl & 2) != 0 {
+            f.native = rdStr(r)
+        }
+        f.addr = rdI32(r)
+        return mkptr(65533, f)
+    }
+    if t == 6 {
+        var n = rdU32(r)
+        if n > r.n {
+            r.bad = true
+            return V_NULL
+        }
+        var a = arrNew(n)
+        var i: int64 = 0
+        while i < n && !r.bad {
+            arrPush(a, rdConst(r, depth + 1))
+            i = i + 1
+        }
+        return arrv(a)
+    }
+    r.bad = true
+    return V_NULL
+}
+
+func loadFail(msg: ptr<uint8>) -> bool {
+    LOAD_ERR = strC(msg)
+    return false
+}
+
+func loadBytes(data: ptr<uint8>, size: int64) -> bool {
+    PERM_MODE = true
+    var ok = loadBytes2(data, size)
+    PERM_MODE = false
+    return ok
+}
+
+func loadBytes2(data: ptr<uint8>, size: int64) -> bool {
+    var rd = new(Rd)
+    rd.p = data
+    rd.n = size
+    rd.pos = 0
+    if size < 12 || data[0] != 78 || data[1] != 88 || data[2] != 66 || data[3] != 0 {
+        return loadFail("це не файл байткоду NyxilumLang (.nxb)")
+    }
+    rd.pos = 4
+    var major = rdU16(rd)
+    var minor = rdU16(rd)
+    if major != 1 {
+        var b = sbNew()
+        sbPutc8(b, "версія формату .nxb ")
+        sbPutInt(b, major)
+        sbPutc8(b, " не підтримується (ця nyxvm читає 1)")
+        LOAD_ERR = sbDone(b)
+        return false
+    }
+    if rdU32(rd) > 68 {
+        return loadFail("файл .nxb зібрано новішою nx (невідомі опкоди)")
+    }
+    var n = rdU32(rd)
+    if !rdNeed(rd, n) {
+        return loadFail("файл .nxb зіпсований або обрізаний")
+    }
+    CODE = asptr(alloc(n + 16))
+    memcpy(CODE, data + rd.pos, n)
+    memset(CODE + n, 255, 16)
+    CODE_LEN = n
+    rd.pos = rd.pos + n
+
+    n = rdU32(rd)
+    if n > size {
+        return loadFail("файл .nxb зіпсований або обрізаний")
+    }
+    CONSTS = asptr(alloc(n * 8 + 8))
+    NCONSTS = n
+    var i: int64 = 0
+    while i < n && !rd.bad {
+        CONSTS[i] = rdConst(rd, 0)
+        i = i + 1
+    }
+
+    n = rdU32(rd)
+    if n > size {
+        return loadFail("файл .nxb зіпсований або обрізаний")
+    }
+    FUNC_NAMES = asptr(alloc(n * 8 + 8))
+    FUNC_ADDRS = asptr(alloc(n * 8 + 8))
+    NFUNCS = n
+    FUNC_INDEX = dictNew()
+    i = 0
+    while i < n && !rd.bad {
+        var nm = rdStr(rd)
+        FUNC_NAMES[i] = int64(nm)
+        FUNC_ADDRS[i] = rdI32(rd)
+        dictSet(FUNC_INDEX, strv(nm), intv(FUNC_ADDRS[i]))
+        i = i + 1
+    }
+
+    n = rdU32(rd)
+    if n > size {
+        return loadFail("файл .nxb зіпсований або обрізаний")
+    }
+    LINES = asptr(alloc(n * 16 + 8))
+    NLINES = n
+    i = 0
+    while i < n && !rd.bad {
+        LINES[i * 2] = rdI32(rd)
+        LINES[i * 2 + 1] = rdI32(rd)
+        i = i + 1
+    }
+
+    // змінні - лише для налагоджувача, пропускаємо
+    n = rdU32(rd)
+    i = 0
+    while i < n && !rd.bad {
+        rdU32(rd)
+        rdU32(rd)
+        var vn = rdU32(rd)
+        rdNeed(rd, vn)
+        if !rd.bad {
+            rd.pos = rd.pos + vn
+        }
+        i = i + 1
+    }
+
+    if minor >= 1 {
+        // 1.1: extern-функції - у цієї nyxvm господаря немає, тож будь-яка - відмова
+        n = rdU32(rd)
+        if n > size {
+            return loadFail("файл .nxb зіпсований або обрізаний")
+        }
+        NEXTERNS = n
+        EXTERN_NAMES = asptr(alloc(n * 8 + 8))
+        EXTERN_ARITY = asptr(alloc(n * 8 + 8))
+        i = 0
+        while i < n && !rd.bad {
+            EXTERN_NAMES[i] = int64(rdStr(rd))
+            EXTERN_ARITY[i] = rdI32(rd)
+            i = i + 1
+        }
+    }
+    if minor >= 2 {
+        n = rdU32(rd)
+        if n > size {
+            return loadFail("файл .nxb зіпсований або обрізаний")
+        }
+        FILES = asptr(alloc(n * 8 + 8))
+        NFILES = n
+        i = 0
+        while i < n && !rd.bad {
+            FILES[i] = int64(rdStr(rd))
+            i = i + 1
+        }
+        n = rdU32(rd)
+        if n > size {
+            return loadFail("файл .nxb зіпсований або обрізаний")
+        }
+        FILEMAP = asptr(alloc(n * 16 + 8))
+        NFILEMAP = n
+        i = 0
+        while i < n && !rd.bad {
+            FILEMAP[i * 2] = rdI32(rd)
+            FILEMAP[i * 2 + 1] = rdI32(rd)
+            i = i + 1
+        }
+    }
+    if rd.bad {
+        return loadFail("файл .nxb зіпсований або обрізаний")
+    }
+    NATIVE_CACHE = asptr(alloc(NCONSTS * 8 + 8))
+    GLOBAL_CACHE = asptr(alloc(NCONSTS * 8 + 8))
+    // extern-функції: у C nyxvm кожна має бути зареєстрована господарем (check_externs);
+    // CLI господаря не має
+    if NEXTERNS > 0 {
+        var b2 = sbNew()
+        sbPutc8(b2, "extern-функція '")
+        sbPutStr(b2, asptr(EXTERN_NAMES[0]))
+        sbPutc8(b2, "' (")
+        sbPutInt(b2, EXTERN_ARITY[0])
+        sbPutc8(b2, " арг.) не зареєстрована програмою: nyx_register(vm, \"")
+        sbPutStr(b2, asptr(EXTERN_NAMES[0]))
+        sbPutc8(b2, "\", ")
+        sbPutInt(b2, EXTERN_ARITY[0])
+        sbPutc8(b2, ", ...) до nyx_load_*")
+        LOAD_ERR = sbDone(b2)
+        return false
+    }
+    free(rd)
+    return true
+}
+
+func loadFile(path: ptr<uint8>) -> bool {
+    var len: int64 = 0
+    var data = fileReadAll(path, addr(len))
+    if data == null {
+        var b = sbNew()
+        sbPutc8(b, "не вдалося відкрити файл '")
+        sbPutc8(b, path)
+        sbPutc8(b, "'")
+        LOAD_ERR = sbDone(b)
+        return false
+    }
+    var ok = loadBytes(data, len)
+    free(data)
+    return ok
+}

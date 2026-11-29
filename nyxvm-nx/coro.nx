@@ -1,0 +1,430 @@
+// nyxvm на Nyx: корутини (порт частини Фази E5 з nyxvm/src/vm.c; поведінка й тексти помилок -
+// як Coroutines.cs у C#-VM). resume з байткоду переносить корутину на стеки VM і повертається в
+// головний цикл; yield знімає її шматок стану назад в об'єкт Coro.
+import "state.nx"
+
+// стани: 0 нова, 1 призупинена, 2 виконується, 3 мертва
+struct Coro {
+    state: int64
+    fn: ptr<Func>
+    args: ptr<int64>
+    nargs: int64
+    ip: int64
+    stack: ptr<int64>
+    nstack: int64
+    calls: ptr<CallRec>
+    ncalls: int64
+    curSlots: ptr<int64>
+    curCap: int64
+    curUsed: int64
+    hasCur: bool
+    handlers: ptr<Handler>
+    nhandlers: int64
+    waitLeft: float64
+}
+
+// корутина, що зараз виконується (вкладені resume - стек). mode 0 INLINE (з байткоду),
+// 1 SYNC (з колбека - свій цикл, результат у CO_OUT)
+struct CoRun {
+    co: ptr<Coro>
+    baseCalls: int64
+    baseSp: int64
+    hfloor: int64
+    nativeBase: int64
+    mode: int64
+}
+
+var CORUNS: ptr<CoRun> = null
+var NCORUN: int64 = 0
+var CORUN_CAP: int64 = 0
+var YIELD_PENDING: bool = false
+var YIELD_VAL: int64 = 0
+var CO_OUT: int64 = 0
+var DIRECT_CALL: bool = false
+var SKIP_PUSH: bool = false
+
+func vcoro(v: int64) -> ptr<Coro> {
+    if isCoro(v) {
+        return asptr(v & 281474976710655)
+    }
+    return asptr(0)
+}
+
+// обробники try нижче межі - зовнішні (для корутини чи колбека вбудованої функції)
+func hfloor() -> int64 {
+    var f: int64 = 0
+    if NCORUN > 0 {
+        f = CORUNS[NCORUN - 1].hfloor
+    }
+    if INVOKE_HFLOOR > f {
+        return INVOKE_HFLOOR
+    }
+    return f
+}
+
+func coroNew(fn: ptr<Func>, args: ptr<int64>, nargs: int64) -> ptr<Coro> {
+    var co: ptr<Coro> = asptr(gcNew(5, 136))
+    co.state = 0
+    co.fn = fn
+    if nargs > 0 {
+        co.args = asptr(alloc(nargs * 8))
+        memcpy(co.args, args, nargs * 8)
+        co.nargs = nargs
+    }
+    return co
+}
+
+func coroFreeParts(co: ptr<Coro>) {
+    free(co.args)
+    free(co.stack)
+    for i in 0..co.ncalls {
+        frameFree(co.calls[i].slots, co.calls[i].cap, co.calls[i].used)
+    }
+    free(co.calls)
+    if co.hasCur {
+        frameFree(co.curSlots, co.curCap, co.curUsed)
+    }
+    free(co.handlers)
+    co.args = asptr(0)
+    co.stack = asptr(0)
+    co.calls = asptr(0)
+    co.handlers = asptr(0)
+    co.nargs = 0
+    co.nstack = 0
+    co.ncalls = 0
+    co.nhandlers = 0
+    co.hasCur = false
+}
+
+func pushHandler(h: ptr<Handler>) {
+    if NHANDLERS == HANDLERS_CAP {
+        if HANDLERS_CAP == 0 {
+            HANDLERS_CAP = 16
+        } else {
+            HANDLERS_CAP = HANDLERS_CAP * 2
+        }
+        HANDLERS = asptr(realloc(HANDLERS, HANDLERS_CAP * 32))
+    }
+    memcpy(HANDLERS + NHANDLERS, h, 32)
+    NHANDLERS = NHANDLERS + 1
+}
+
+// перенести корутину на стеки VM і почати/продовжити (x - результат yield)
+func coroEnter(co: ptr<Coro>, x: int64, mode: int64, nativeBase: int64) -> bool {
+    var baseCalls = NCALLS
+    var baseSp = SP
+    var hf = NHANDLERS
+    var target = co.ip
+    if co.state == 0 {
+        target = co.fn.addr
+    }
+    if !pushCall(target) {
+        return false
+    }
+    if co.state == 0 {
+        applyCaptured(co.fn)
+        for i in 0..co.nargs {
+            push(co.args[i])
+        }
+    } else {
+        curFree()
+        if NCALLS + co.ncalls > CALLS_CAP {
+            while NCALLS + co.ncalls > CALLS_CAP {
+                CALLS_CAP = CALLS_CAP * 2
+            }
+            CALLS = asptr(realloc(CALLS, CALLS_CAP * 32))
+        }
+        if co.ncalls > 0 {
+            memcpy(CALLS + NCALLS, co.calls, co.ncalls * 32)
+        }
+        NCALLS = NCALLS + co.ncalls
+        CUR_SLOTS = co.curSlots
+        CUR_CAP = co.curCap
+        CUR_USED = co.curUsed
+        for j in 0..co.nstack {
+            push(co.stack[j])
+        }
+        push(x)
+        for k in 0..co.nhandlers {
+            var h = co.handlers + k
+            h.stackDepth = h.stackDepth + baseSp
+            h.callDepth = h.callDepth + baseCalls
+            pushHandler(h)
+        }
+        free(co.stack)
+        co.stack = asptr(0)
+        co.nstack = 0
+        free(co.calls)
+        co.calls = asptr(0)
+        co.ncalls = 0
+        free(co.handlers)
+        co.handlers = asptr(0)
+        co.nhandlers = 0
+        co.hasCur = false
+    }
+    co.state = 2
+    if NCORUN == CORUN_CAP {
+        if CORUN_CAP == 0 {
+            CORUN_CAP = 8
+        } else {
+            CORUN_CAP = CORUN_CAP * 2
+        }
+        CORUNS = asptr(realloc(CORUNS, CORUN_CAP * 48))
+    }
+    var r = CORUNS + NCORUN
+    r.co = co
+    r.baseCalls = baseCalls
+    r.baseSp = baseSp
+    r.hfloor = hf
+    r.nativeBase = nativeBase
+    r.mode = mode
+    NCORUN = NCORUN + 1
+    return true
+}
+
+// yield/wait: зняти шматок стану корутини в Coro і повернутися до resume
+func coroSuspend() {
+    YIELD_PENDING = false
+    NCORUN = NCORUN - 1
+    var r = CORUNS + NCORUN
+    var co = r.co
+    var yv = YIELD_VAL
+    YIELD_VAL = V_NULL
+    if SP > r.baseSp {
+        SP = SP - 1
+    }
+    co.ip = IP
+    co.nstack = SP - r.baseSp
+    if co.nstack > 0 {
+        co.stack = asptr(alloc(co.nstack * 8))
+        memcpy(co.stack, STACK + r.baseSp, co.nstack * 8)
+    }
+    SP = r.baseSp
+    co.ncalls = NCALLS - r.baseCalls - 1
+    if co.ncalls > 0 {
+        co.calls = asptr(alloc(co.ncalls * 32))
+        memcpy(co.calls, CALLS + (r.baseCalls + 1), co.ncalls * 32)
+    }
+    co.curSlots = CUR_SLOTS
+    co.curCap = CUR_CAP
+    co.curUsed = CUR_USED
+    co.hasCur = true
+    var base = CALLS + r.baseCalls
+    CUR_SLOTS = base.slots
+    CUR_CAP = base.cap
+    CUR_USED = base.used
+    IP = base.retIp
+    NCALLS = r.baseCalls
+    co.nhandlers = NHANDLERS - r.hfloor
+    if co.nhandlers > 0 {
+        co.handlers = asptr(alloc(co.nhandlers * 32))
+        for i in 0..co.nhandlers {
+            var h = co.handlers + i
+            memcpy(h, HANDLERS + (r.hfloor + i), 32)
+            h.stackDepth = h.stackDepth - r.baseSp
+            h.callDepth = h.callDepth - r.baseCalls
+        }
+    }
+    NHANDLERS = r.hfloor
+    co.state = 1
+    if r.mode == 0 {
+        push(yv)
+    } else {
+        CO_OUT = yv
+    }
+}
+
+// функція корутини повернулась (RETURN уже відновив ip і кадр викликача)
+func coroFinish() {
+    NCORUN = NCORUN - 1
+    var r = CORUNS + NCORUN
+    var co = r.co
+    NHANDLERS = r.hfloor
+    co.state = 3
+    coroFreeParts(co)
+    if r.mode == 1 {
+        if SP > r.baseSp {
+            SP = SP - 1
+            CO_OUT = STACK[SP]
+        } else {
+            CO_OUT = V_NULL
+        }
+    }
+}
+
+// помилка, яку корутина не зловила: вона мертва, стан VM - як до resume, текст -
+// "у корутині, рядок N: ...". true - корутина була SYNC
+func coroFail() -> bool {
+    NCORUN = NCORUN - 1
+    var r = CORUNS + NCORUN
+    var line = lineAt(IP)
+    var b = sbNew()
+    if line > 0 {
+        sbPutc8(b, "у корутині, ")
+        putFile(b, IP)
+        sbPutc8(b, "рядок ")
+        sbPutInt(b, line)
+        sbPutc8(b, ": ")
+    } else {
+        sbPutc8(b, "у корутині: ")
+    }
+    if ERR_IS_THROW {
+        var s = netToString(ERR_VAL)
+        if s != null {
+            sbPutStr(b, s)
+        }
+    } else if ERR_MSG != null {
+        sbPutStr(b, ERR_MSG)
+    }
+    failS(sbDone(b))
+    var retIp = CALLS[r.baseCalls].retIp
+    while NCALLS > r.baseCalls {
+        popFrame()
+    }
+    IP = retIp
+    SP = r.baseSp
+    NHANDLERS = r.hfloor
+    YIELD_PENDING = false
+    YIELD_VAL = V_NULL
+    r.co.state = 3
+    coroFreeParts(r.co)
+    return r.mode == 1
+}
+
+// 1 - запускати, 0 - ще чекає (результат null), -1 - помилка
+func resumeCheck(co: ptr<Coro>, x: ptr<int64>) -> int64 {
+    if co.state == 3 {
+        failC("resume: корутина вже завершилась")
+        return -1
+    }
+    if co.state == 2 {
+        failC("resume: корутина вже виконується")
+        return -1
+    }
+    if co.waitLeft > 0.0 {
+        if isDouble(x[0]) {
+            co.waitLeft = co.waitLeft - dbl(x[0])
+        }
+        if co.waitLeft > 0.0 {
+            return 0
+        }
+        co.waitLeft = 0.0
+        x[0] = V_NULL
+    }
+    return 1
+}
+
+func runSync(co: ptr<Coro>) -> bool {
+    while co.state == 2 {
+        var st = step()
+        if st == 2 {
+            return false
+        }
+        if st == 1 {
+            break
+        }
+    }
+    return true
+}
+
+func nCoroutine(args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    if argc < 1 || !isFunc(args[0]) || vfunc(args[0]).native != null {
+        return failC("coroutine(f, ...): потрібна функція скрипта")
+    }
+    var co = coroNew(vfunc(args[0]), args + 1, argc - 1)
+    out[0] = mkptr(65535, co)
+    return true
+}
+
+func nResume(args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    var direct = DIRECT_CALL
+    DIRECT_CALL = false
+    var co: ptr<Coro> = asptr(0)
+    if argc > 0 {
+        co = vcoro(args[0])
+    }
+    if co == null {
+        return failC("resume(co, x): перший аргумент - корутина (coroutine(f))")
+    }
+    var x = V_NULL
+    if argc > 1 {
+        x = args[1]
+    }
+    var c = resumeCheck(co, addr(x))
+    if c < 0 {
+        return false
+    }
+    out[0] = V_NULL
+    if c == 0 {
+        return true
+    }
+    if direct {
+        if !coroEnter(co, x, 0, NATIVE_DEPTH - 1) {
+            return false
+        }
+        SKIP_PUSH = true
+        return true
+    }
+    if !coroEnter(co, x, 1, NATIVE_DEPTH) {
+        return false
+    }
+    if !runSync(co) {
+        return false
+    }
+    out[0] = CO_OUT
+    CO_OUT = V_NULL
+    return true
+}
+
+func doYield(v: int64, what: ptr<uint8>, w: float64) -> bool {
+    if NCORUN == 0 {
+        var b = sbNew()
+        sbPutc8(b, what)
+        sbPutc8(b, "() можна лише всередині корутини (coroutine(f) + resume)")
+        return failS(sbDone(b))
+    }
+    var r = CORUNS + (NCORUN - 1)
+    if NATIVE_DEPTH != r.nativeBase + 1 {
+        var b2 = sbNew()
+        sbPutc8(b2, what)
+        sbPutc8(b2, "() не можна з колбека вбудованої функції (sort, mapArr, filter...) - лише з коду самої корутини")
+        return failS(sbDone(b2))
+    }
+    r.co.waitLeft = w
+    YIELD_PENDING = true
+    YIELD_VAL = v
+    return true
+}
+
+func nYield(args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    out[0] = V_NULL
+    var v = V_NULL
+    if argc > 0 {
+        v = args[0]
+    }
+    return doYield(v, "yield", 0.0)
+}
+
+func nWait(args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    var sec: float64 = 0.0
+    if argc > 0 {
+        if !toDouble(args[0]) {
+            return false
+        }
+        sec = CVT_D
+    }
+    out[0] = V_NULL
+    return doYield(V_NULL, "wait", sec)
+}
+
+func nCoDone(args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    var co: ptr<Coro> = asptr(0)
+    if argc > 0 {
+        co = vcoro(args[0])
+    }
+    if co == null {
+        return failC("coDone(co): потрібна корутина")
+    }
+    out[0] = boolv(co.state == 3)
+    return true
+}
