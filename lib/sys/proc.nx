@@ -1,0 +1,767 @@
+// sys/proc - процеси для системного режиму x86-64 (H4.1): import "sys/proc"
+// Лише системні виклики Linux (fork, execve, pipe2, dup2, chdir, wait4, kill, poll), без libc.
+//
+//   var c = procNew("sh")              // ім'я без '/' шукається в PATH; argv[0] = це ім'я
+//   c.arg("-c")
+//   c.arg("echo $A; echo err >&2")
+//   c.env("A", "1")                    // успадковане оточення + змінна (procClearEnv - без успадкування)
+//   c.dir("/tmp")                      // тека, в якій запуститься процес
+//   var p = procRun(c, null)           // запустити, зібрати stdout і stderr, дочекатися
+//   if p == null { print(c.err) }      // -errno: -2 - програму не знайдено, -13 - нема доступу
+//   print(p.code)                      // код виходу (128 + сигнал, якщо вбито сигналом; p.sig - сигнал)
+//   print(p.out)                       // stdout (p.outLen байтів), p.err / p.errLen - stderr
+//
+// Ручне керування: c.stdin(PROC_PIPE) / c.stdout(...) / c.stderr(...) з режимами PROC_INHERIT
+// (за замовчуванням), PROC_PIPE (канал до нас), PROC_NULL (/dev/null), PROC_TO_STDOUT (лише stderr:
+// туди ж, куди stdout); далі p = c.start(), p.write / p.closeIn, p.read / p.readErr, p.running(),
+// p.kill(9), p.wait(), p.release().
+//
+// Нюанси:
+// - Перший запуск вимикає SIGPIPE у нашому процесі (запис у закритий канал дає -32, а не смерть);
+//   дочірньому процесу SIGPIPE повертається до типового.
+// - Пошук у PATH - PATH дочірнього процесу, якщо його задано c.env("PATH", ...), інакше наш;
+//   без PATH - /usr/local/bin:/usr/bin:/bin. Шлях із '/' - як є (відносний - від теки c.dir).
+// - Між fork і execve дочірній процес лише робить системні виклики (жодного alloc), тож запуск
+//   безпечний і з багатопотокової програми. Помилку execve/chdir дитина передає через канал з
+//   O_CLOEXEC - start() повертає null і c.err, а не процес, що одразу виходить з кодом 127.
+// - Пам'ять: рядки й масиви ProcCmd живуть, поки не викликано c.release(); p.release() закриває
+//   канали й звільняє буфери (процес, якого не дочекались, лишається зомбі - викличте p.wait()).
+
+var PROC_INHERIT: int64 = 0
+var PROC_PIPE: int64 = 1
+var PROC_NULL: int64 = 2
+var PROC_TO_STDOUT: int64 = 3
+
+var __proc_sigpipe_off: bool = false
+
+struct ProcCmd {
+    prog: ptr<uint8>
+    args: ptr<int64>     // рядки аргументів (argv[0] = prog)
+    argc: int64
+    argcap: int64
+    envs: ptr<int64>     // "ІМ'Я=значення" (додати/замінити) або "ІМ'Я" (прибрати)
+    envc: int64
+    envcap: int64
+    noInherit: bool      // не успадковувати наше оточення
+    cwd: ptr<uint8>      // null - наша тека
+    inMode: int64
+    outMode: int64
+    errMode: int64
+    err: int64           // -errno останнього невдалого start()
+
+    func ProcCmd.arg(s: ptr<uint8>) {
+        if self.argc == self.argcap {
+            var c = self.argcap * 2
+            if c < 8 {
+                c = 8
+            }
+            self.args = asptr(realloc(self.args, c * 8))
+            self.argcap = c
+        }
+        self.args[self.argc] = int64(__proc_dup(s, strLen(s)))
+        self.argc = self.argc + 1
+    }
+
+    func ProcCmd.__envPut(entry: ptr<uint8>, nameLen: int64) {
+        var i: int64 = 0
+        while i < self.envc {
+            var e: ptr<uint8> = asptr(self.envs[i])
+            if __proc_name_is(e, entry, nameLen) {
+                free(e)
+                self.envs[i] = int64(entry)
+                return
+            }
+            i = i + 1
+        }
+        if self.envc == self.envcap {
+            var c = self.envcap * 2
+            if c < 8 {
+                c = 8
+            }
+            self.envs = asptr(realloc(self.envs, c * 8))
+            self.envcap = c
+        }
+        self.envs[self.envc] = int64(entry)
+        self.envc = self.envc + 1
+    }
+
+    // додати або замінити змінну оточення
+    func ProcCmd.env(name: ptr<uint8>, value: ptr<uint8>) {
+        var nn = strLen(name)
+        var vn = strLen(value)
+        var e: ptr<uint8> = asptr(alloc(nn + vn + 2))
+        memcpy(e, name, nn)
+        e[nn] = 61
+        memcpy(e + nn + 1, value, vn + 1)
+        self.__envPut(e, nn)
+    }
+
+    // прибрати змінну з успадкованого оточення
+    func ProcCmd.unsetEnv(name: ptr<uint8>) {
+        var nn = strLen(name)
+        self.__envPut(__proc_dup(name, nn), nn)
+    }
+
+    // не успадковувати наше оточення (лишаються тільки задані c.env)
+    func ProcCmd.clearEnv() {
+        self.noInherit = true
+    }
+
+    func ProcCmd.dir(path: ptr<uint8>) {
+        if self.cwd != null {
+            free(self.cwd)
+        }
+        self.cwd = __proc_dup(path, strLen(path))
+    }
+
+    func ProcCmd.stdin(mode: int64) {
+        self.inMode = mode
+    }
+
+    func ProcCmd.stdout(mode: int64) {
+        self.outMode = mode
+    }
+
+    func ProcCmd.stderr(mode: int64) {
+        self.errMode = mode
+    }
+
+    // значення змінної для дочірнього процесу (задане c.env, інакше наше, якщо успадковується)
+    func ProcCmd.envValue(name: ptr<uint8>) -> ptr<uint8> {
+        var nn = strLen(name)
+        var i: int64 = 0
+        while i < self.envc {
+            var e: ptr<uint8> = asptr(self.envs[i])
+            if __proc_name_is(e, name, nn) {
+                if e[nn] == 61 {
+                    return e + nn + 1
+                }
+                return asptr(0)
+            }
+            i = i + 1
+        }
+        if self.noInherit {
+            return asptr(0)
+        }
+        return envGet(name)
+    }
+
+    // запустити; null - не вдалося (self.err = -errno)
+    func ProcCmd.start() -> ptr<Proc> {
+        return __proc_start(self)
+    }
+
+    func ProcCmd.release() {
+        var i: int64 = 0
+        while i < self.argc {
+            free(asptr(self.args[i]))
+            i = i + 1
+        }
+        i = 0
+        while i < self.envc {
+            free(asptr(self.envs[i]))
+            i = i + 1
+        }
+        free(self.args)
+        free(self.envs)
+        free(self.prog)
+        if self.cwd != null {
+            free(self.cwd)
+        }
+        free(self)
+    }
+}
+
+struct Proc {
+    pid: int64
+    inFd: int64          // наш кінець каналу stdin (-1 - нема)
+    outFd: int64
+    errFd: int64
+    done: bool           // дочекались (код відомий)
+    code: int64          // код виходу; 128 + сигнал, якщо вбито сигналом
+    sig: int64           // сигнал, яким вбито (0 - вийшов сам)
+    out: ptr<uint8>      // зібраний stdout (collect / procRun), нуль у кінці
+    outLen: int64
+    outCap: int64
+    err: ptr<uint8>      // зібраний stderr
+    errLen: int64
+    errCap: int64
+
+    // записати все в stdin процесу; n або -errno (-32 - процес закрив свій кінець)
+    func Proc.write(buf: ptr<void>, n: int64) -> int64 {
+        if self.inFd < 0 {
+            return -9
+        }
+        return fdWrite(self.inFd, buf, n)
+    }
+
+    func Proc.writeStr(s: ptr<uint8>) -> int64 {
+        return self.write(s, strLen(s))
+    }
+
+    // закрити stdin процесу (він побачить кінець вводу)
+    func Proc.closeIn() {
+        if self.inFd >= 0 {
+            fdClose(self.inFd)
+            self.inFd = -1
+        }
+    }
+
+    // прочитати з stdout процесу до n байтів; 0 - кінець, <0 - -errno
+    func Proc.read(buf: ptr<void>, n: int64) -> int64 {
+        return __proc_read(self.outFd, buf, n)
+    }
+
+    // прочитати з stderr процесу
+    func Proc.readErr(buf: ptr<void>, n: int64) -> int64 {
+        return __proc_read(self.errFd, buf, n)
+    }
+
+    // Записати input (n байтів; null - нічого) у stdin і закрити його, водночас читаючи stdout і
+    // stderr до кінця в self.out / self.err (через poll - без взаємного блокування на великих
+    // обсягах). Канали, яких нема, пропускаються. 0 або -errno.
+    func Proc.collect(input: ptr<uint8>, n: int64) -> int64 {
+        var pfd = stackbuf(24)
+        var fds: ptr<int32> = asptr(pfd)
+        var ev: ptr<int16> = asptr(pfd)
+        var chunk: ptr<uint8> = asptr(alloc(65536))
+        var sent: int64 = 0
+        if input == null || n <= 0 {
+            self.closeIn()
+        }
+        var res: int64 = 0
+        while self.inFd >= 0 || self.outFd >= 0 || self.errFd >= 0 {
+            // [0] - stdin (POLLOUT), [1] - stdout, [2] - stderr (POLLIN); -1 - пропустити
+            fds[0] = int32(self.inFd)
+            ev[2] = 4
+            ev[3] = 0
+            fds[2] = int32(self.outFd)
+            ev[6] = 1
+            ev[7] = 0
+            fds[4] = int32(self.errFd)
+            ev[10] = 1
+            ev[11] = 0
+            var r = syscall(7, pfd, 3, -1)
+            if r == -4 {
+                continue
+            }
+            if r < 0 {
+                res = r
+                break
+            }
+            if self.inFd >= 0 && ev[3] != 0 {
+                // POLLOUT гарантує місце принаймні під одну сторінку - пишемо не більше 4096
+                var m = n - sent
+                if m > 4096 {
+                    m = 4096
+                }
+                var w = syscall(1, self.inFd, input + sent, m)
+                if w == -4 || w == -11 {
+                    w = 0
+                }
+                if w < 0 {
+                    self.closeIn()
+                } else {
+                    sent = sent + w
+                    if sent >= n {
+                        self.closeIn()
+                    }
+                }
+            }
+            if self.outFd >= 0 && ev[7] != 0 {
+                var g = __proc_read(self.outFd, chunk, 65536)
+                if g <= 0 {
+                    fdClose(self.outFd)
+                    self.outFd = -1
+                } else {
+                    __proc_buf_add(addr(self.out), addr(self.outLen), addr(self.outCap), chunk, g)
+                }
+            }
+            if self.errFd >= 0 && ev[11] != 0 {
+                var g2 = __proc_read(self.errFd, chunk, 65536)
+                if g2 <= 0 {
+                    fdClose(self.errFd)
+                    self.errFd = -1
+                } else {
+                    __proc_buf_add(addr(self.err), addr(self.errLen), addr(self.errCap), chunk, g2)
+                }
+            }
+        }
+        free(chunk)
+        // порожній вивід - теж рядок
+        __proc_buf_add(addr(self.out), addr(self.outLen), addr(self.outCap), chunk, 0)
+        __proc_buf_add(addr(self.err), addr(self.errLen), addr(self.errCap), chunk, 0)
+        return res
+    }
+
+    func Proc.__status(st: int64) {
+        var s = st & 65535
+        self.done = true
+        if (s & 127) == 0 {
+            self.code = (s >> 8) & 255
+            self.sig = 0
+        } else {
+            self.sig = s & 127
+            self.code = 128 + self.sig
+        }
+    }
+
+    // дочекатися кінця; код виходу (128 + сигнал, якщо вбито)
+    func Proc.wait() -> int64 {
+        if self.done {
+            return self.code
+        }
+        var st: int32 = 0
+        while true {
+            var r = syscall(61, self.pid, addr(st), 0, 0)
+            if r == -4 {
+                continue
+            }
+            if r < 0 {
+                // хтось уже забрав статус (чи процесу нема) - невідомо
+                self.done = true
+                self.code = -1
+                return -1
+            }
+            break
+        }
+        self.__status(int64(st))
+        return self.code
+    }
+
+    // ще працює? (якщо вже вийшов - запам'ятовує код, як wait)
+    func Proc.running() -> bool {
+        if self.done {
+            return false
+        }
+        var st: int32 = 0
+        var r = syscall(61, self.pid, addr(st), 1, 0)
+        if r == 0 {
+            return true
+        }
+        if r < 0 {
+            return false
+        }
+        self.__status(int64(st))
+        return false
+    }
+
+    // надіслати сигнал (9 - SIGKILL, 15 - SIGTERM); 0 або -errno
+    func Proc.kill(sig: int64) -> int64 {
+        if self.done {
+            return -3
+        }
+        return syscall(62, self.pid, sig)
+    }
+
+    // закрити канали, звільнити буфери й сам Proc (не чекає процес)
+    func Proc.release() {
+        self.closeIn()
+        if self.outFd >= 0 {
+            fdClose(self.outFd)
+        }
+        if self.errFd >= 0 {
+            fdClose(self.errFd)
+        }
+        if self.out != null {
+            free(self.out)
+        }
+        if self.err != null {
+            free(self.err)
+        }
+        free(self)
+    }
+}
+
+// новий опис запуску програми prog (ім'я в PATH або шлях); аргументи - c.arg(...)
+func procNew(prog: ptr<uint8>) -> ptr<ProcCmd> {
+    var c = new(ProcCmd)
+    c.prog = __proc_dup(prog, strLen(prog))
+    c.arg(prog)
+    return c
+}
+
+// запустити з каналами на stdout і stderr (stdin - input, або /dev/null, якщо input == null),
+// зібрати вивід і дочекатися; null - не вдалося запустити (c.err)
+func procRun(c: ptr<ProcCmd>, input: ptr<uint8>) -> ptr<Proc> {
+    c.stdout(PROC_PIPE)
+    if c.errMode != PROC_TO_STDOUT {
+        c.stderr(PROC_PIPE)
+    }
+    if input == null {
+        c.stdin(PROC_NULL)
+    } else {
+        c.stdin(PROC_PIPE)
+    }
+    var p = c.start()
+    if p == null {
+        return p
+    }
+    var n: int64 = 0
+    if input != null {
+        n = strLen(input)
+    }
+    p.collect(input, n)
+    p.wait()
+    return p
+}
+
+// виконати рядок через /bin/sh -c і зібрати вивід (як procRun)
+func procShell(cmdline: ptr<uint8>) -> ptr<Proc> {
+    var c = procNew("/bin/sh")
+    c.arg("-c")
+    c.arg(cmdline)
+    var p = procRun(c, asptr(0))
+    c.release()
+    return p
+}
+
+// повний шлях до програми name у PATH (alloc) або null; name з '/' - перевіряється як є
+func procFindInPath(name: ptr<uint8>) -> ptr<uint8> {
+    return __proc_find(name, envGet("PATH"))
+}
+
+// ---------- внутрішнє ----------
+func __proc_dup(s: ptr<uint8>, n: int64) -> ptr<uint8> {
+    var r: ptr<uint8> = asptr(alloc(n + 1))
+    memcpy(r, s, n)
+    r[n] = 0
+    return r
+}
+
+// e починається з "name" (n байтів), а далі '=' або кінець?
+func __proc_name_is(e: ptr<uint8>, name: ptr<uint8>, n: int64) -> bool {
+    var i: int64 = 0
+    while i < n {
+        if e[i] != name[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return e[n] == 61 || e[n] == 0
+}
+
+func __proc_read(fd: int64, buf: ptr<void>, n: int64) -> int64 {
+    if fd < 0 {
+        return -9
+    }
+    while true {
+        var r = syscall(0, fd, buf, n)
+        if r != -4 {
+            return r
+        }
+    }
+    return -4
+}
+
+func __proc_buf_add(data: ptr<ptr<uint8>>, len: ptr<int64>, cap: ptr<int64>, p: ptr<uint8>, n: int64) {
+    var need = len[0] + n + 1
+    if need > cap[0] {
+        var c = cap[0] * 2
+        if c < need {
+            c = need
+        }
+        if c < 64 {
+            c = 64
+        }
+        data[0] = asptr(realloc(data[0], c))
+        cap[0] = c
+    }
+    var d = data[0]
+    memcpy(d + len[0], p, n)
+    len[0] = len[0] + n
+    d[len[0]] = 0
+}
+
+// звичайний файл з правом на виконання?
+func __proc_executable(path: ptr<uint8>) -> bool {
+    var fi = new(FileInfo)
+    var r = fileInfo(path, fi)
+    var ok = r >= 0 && (fi.mode & uint32(61440)) == uint32(32768) && syscall(21, path, 1) == 0
+    free(fi)
+    return ok
+}
+
+func __proc_has_slash(s: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while s[i] != 0 {
+        if s[i] == 47 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func __proc_find(name: ptr<uint8>, pathVar: ptr<uint8>) -> ptr<uint8> {
+    if name[0] == 0 {
+        return asptr(0)
+    }
+    if __proc_has_slash(name) {
+        if __proc_executable(name) {
+            return __proc_dup(name, strLen(name))
+        }
+        return asptr(0)
+    }
+    var pv = pathVar
+    if pv == null {
+        pv = "/usr/local/bin:/usr/bin:/bin"
+    }
+    var nn = strLen(name)
+    var i: int64 = 0
+    while true {
+        var st = i
+        while pv[i] != 0 && pv[i] != 58 {
+            i = i + 1
+        }
+        var dl = i - st
+        // порожній елемент PATH - поточна тека
+        var full: ptr<uint8> = asptr(alloc(dl + nn + 3))
+        if dl == 0 {
+            full[0] = 46
+            dl = 1
+        } else {
+            memcpy(full, pv + st, dl)
+        }
+        full[dl] = 47
+        memcpy(full + dl + 1, name, nn + 1)
+        if __proc_executable(full) {
+            return full
+        }
+        free(full)
+        if pv[i] == 0 {
+            break
+        }
+        i = i + 1
+    }
+    return asptr(0)
+}
+
+// fd не менший за 3 (щоб dup2 у дитини не наступив на 0..2); з O_CLOEXEC
+func __proc_high(fd: int64) -> int64 {
+    if fd < 0 || fd >= 3 {
+        return fd
+    }
+    var n = syscall(72, fd, 1030, 3)
+    syscall(3, fd)
+    return n
+}
+
+func __proc_close(fd: int64) {
+    if fd >= 0 {
+        syscall(3, fd)
+    }
+}
+
+// масив вказівників з нулем у кінці: оточення дочірнього процесу
+func __proc_envp(c: ptr<ProcCmd>) -> ptr<int64> {
+    var n: int64 = 0
+    if !c.noInherit {
+        var e = __nx_args + 2 + __nx_args[0]
+        while e[n] != 0 {
+            n = n + 1
+        }
+    }
+    var out: ptr<int64> = asptr(alloc((n + c.envc + 1) * 8))
+    var k: int64 = 0
+    if !c.noInherit {
+        var pe = __nx_args + 2 + __nx_args[0]
+        var i: int64 = 0
+        while i < n {
+            var s: ptr<uint8> = asptr(pe[i])
+            // змінна, яку задано чи прибрано в c - пропустити
+            var hidden = false
+            var j: int64 = 0
+            while j < c.envc {
+                var ce: ptr<uint8> = asptr(c.envs[j])
+                var nl: int64 = 0
+                while ce[nl] != 0 && ce[nl] != 61 {
+                    nl = nl + 1
+                }
+                if __proc_name_is(s, ce, nl) {
+                    hidden = true
+                }
+                j = j + 1
+            }
+            if !hidden {
+                out[k] = int64(s)
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+    var j2: int64 = 0
+    while j2 < c.envc {
+        var ce2: ptr<uint8> = asptr(c.envs[j2])
+        var nl2: int64 = 0
+        while ce2[nl2] != 0 && ce2[nl2] != 61 {
+            nl2 = nl2 + 1
+        }
+        if ce2[nl2] == 61 {
+            out[k] = int64(ce2)
+            k = k + 1
+        }
+        j2 = j2 + 1
+    }
+    out[k] = 0
+    return out
+}
+
+// rt_sigaction(sig, {handler}) - лише SIG_DFL (0) / SIG_IGN (1), без обробника
+func __proc_signal(sig: int64, handler: int64) {
+    var act: ptr<int64> = asptr(stackbuf(32))
+    act[0] = handler
+    act[1] = 0
+    act[2] = 0
+    act[3] = 0
+    syscall(13, sig, act, 0, 8)
+}
+
+// дитина: передати -errno батькові й вийти (лише системні виклики)
+func __proc_child_fail(errW: int64, code: int64) {
+    var b: ptr<int64> = asptr(stackbuf(8))
+    b[0] = code
+    syscall(1, errW, b, 8)
+    syscall(231, 127)
+}
+
+func __proc_start(c: ptr<ProcCmd>) -> ptr<Proc> {
+    c.err = 0
+    var path = __proc_find(c.prog, c.envValue("PATH"))
+    if path == null {
+        c.err = -2
+        if __proc_has_slash(c.prog) && pathExists(c.prog) {
+            c.err = -13
+        }
+        return asptr(0)
+    }
+    if !__proc_sigpipe_off {
+        __proc_signal(13, 1)
+        __proc_sigpipe_off = true
+    }
+    var argv: ptr<int64> = asptr(alloc((c.argc + 1) * 8))
+    memcpy(argv, c.args, c.argc * 8)
+    argv[c.argc] = 0
+    var envp = __proc_envp(c)
+
+    // канали: [0] - читати, [1] - писати (int32)
+    var pin: ptr<int32> = asptr(stackbuf(8))
+    var pout: ptr<int32> = asptr(stackbuf(8))
+    var perr: ptr<int32> = asptr(stackbuf(8))
+    var pex: ptr<int32> = asptr(stackbuf(8))
+    var inR: int64 = -1
+    var inW: int64 = -1
+    var outR: int64 = -1
+    var outW: int64 = -1
+    var errR: int64 = -1
+    var errW: int64 = -1
+    var nullFd: int64 = -1
+    var fail: int64 = 0
+    if c.inMode == PROC_NULL || c.outMode == PROC_NULL || c.errMode == PROC_NULL {
+        nullFd = __proc_high(syscall(2, "/dev/null", 2 | 524288, 0))
+        if nullFd < 0 {
+            fail = nullFd
+        }
+    }
+    if fail == 0 && c.inMode == PROC_PIPE {
+        fail = syscall(293, pin, 524288)
+        if fail == 0 {
+            inR = __proc_high(int64(pin[0]))
+            inW = __proc_high(int64(pin[1]))
+        }
+    }
+    if fail == 0 && c.outMode == PROC_PIPE {
+        fail = syscall(293, pout, 524288)
+        if fail == 0 {
+            outR = __proc_high(int64(pout[0]))
+            outW = __proc_high(int64(pout[1]))
+        }
+    }
+    if fail == 0 && c.errMode == PROC_PIPE {
+        fail = syscall(293, perr, 524288)
+        if fail == 0 {
+            errR = __proc_high(int64(perr[0]))
+            errW = __proc_high(int64(perr[1]))
+        }
+    }
+    var exR: int64 = -1
+    var exW: int64 = -1
+    if fail == 0 {
+        fail = syscall(293, pex, 524288)
+        if fail == 0 {
+            exR = __proc_high(int64(pex[0]))
+            exW = __proc_high(int64(pex[1]))
+        }
+    }
+    var pid: int64 = -1
+    if fail == 0 {
+        pid = syscall(57)
+        if pid < 0 {
+            fail = pid
+        }
+    }
+    if pid == 0 {
+        // ---- дочірній процес: лише системні виклики ----
+        __proc_signal(13, 0)
+        if c.inMode == PROC_PIPE {
+            syscall(33, inR, 0)
+        } else if c.inMode == PROC_NULL {
+            syscall(33, nullFd, 0)
+        }
+        if c.outMode == PROC_PIPE {
+            syscall(33, outW, 1)
+        } else if c.outMode == PROC_NULL {
+            syscall(33, nullFd, 1)
+        }
+        if c.errMode == PROC_PIPE {
+            syscall(33, errW, 2)
+        } else if c.errMode == PROC_NULL {
+            syscall(33, nullFd, 2)
+        } else if c.errMode == PROC_TO_STDOUT {
+            syscall(33, 1, 2)
+        }
+        if c.cwd != null {
+            var cr = syscall(80, c.cwd)
+            if cr < 0 {
+                __proc_child_fail(exW, cr)
+            }
+        }
+        var er = syscall(59, path, argv, envp)
+        __proc_child_fail(exW, er)
+    }
+    // ---- батько ----
+    __proc_close(inR)
+    __proc_close(outW)
+    __proc_close(errW)
+    __proc_close(nullFd)
+    __proc_close(exW)
+    if fail == 0 {
+        // execve вдався - канал закрився (O_CLOEXEC) і read дає 0; інакше - -errno від дитини
+        var b: ptr<int64> = asptr(stackbuf(8))
+        b[0] = 0
+        var r = __proc_read(exR, b, 8)
+        if r == 8 {
+            fail = b[0]
+            var st: int32 = 0
+            while syscall(61, pid, addr(st), 0, 0) == -4 {
+            }
+        }
+    }
+    __proc_close(exR)
+    free(path)
+    free(argv)
+    free(envp)
+    if fail != 0 {
+        __proc_close(inW)
+        __proc_close(outR)
+        __proc_close(errR)
+        c.err = fail
+        return asptr(0)
+    }
+    var p = new(Proc)
+    p.pid = pid
+    p.inFd = inW
+    p.outFd = outR
+    p.errFd = errR
+    return p
+}

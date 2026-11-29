@@ -1,0 +1,210 @@
+// H4.1: sys/proc - запуск процесів (аргументи, оточення, тека), канали stdin/stdout/stderr,
+// код виходу й сигнал, kill, пошук у PATH. Тест запускається з NX_TEST_VAR=значення (run_systems.sh).
+import "sys/proc"
+
+func show(title: ptr<uint8>, p: ptr<Proc>) {
+    put(title)
+    put(": код ")
+    put(p.code)
+    put(", сигнал ")
+    print(p.sig)
+    put("  out[")
+    put(p.outLen)
+    put("] «")
+    put(p.out)
+    print("»")
+    put("  err[")
+    put(p.errLen)
+    put("] «")
+    put(p.err)
+    print("»")
+}
+
+func endsWith(s: ptr<uint8>, suf: ptr<uint8>) -> bool {
+    var n = strLen(s)
+    var m = strLen(suf)
+    return n >= m && strEq(s + n - m, suf)
+}
+
+// прочитати з stdout процесу до кінця рядка
+func readLn(p: ptr<Proc>, buf: ptr<uint8>) -> int64 {
+    var n: int64 = 0
+    while n < 255 {
+        var r = p.read(buf + n, 1)
+        if r <= 0 {
+            break
+        }
+        n = n + 1
+        if buf[n - 1] == 10 {
+            break
+        }
+    }
+    buf[n] = 0
+    return n
+}
+
+func main() -> int32 {
+    // пошук у PATH
+    var sh = procFindInPath("sh")
+    print(sh != null && endsWith(sh, "/sh"))
+    print(procFindInPath("нема-такої-програми-nx") == null)
+    print(procFindInPath("/bin/sh") != null)
+
+    // аргументи з пробілами й кирилицею - як є, без оболонки
+    var c = procNew("echo")
+    c.arg("привіт  світ")
+    c.arg("два")
+    var p = procRun(c, asptr(0))
+    show("echo", p)
+    p.release()
+    c.release()
+
+    // stdout і stderr окремо, код виходу
+    p = procShell("echo вивід; echo помилка >&2; exit 3")
+    show("sh", p)
+    p.release()
+
+    // stderr туди ж, куди stdout
+    c = procNew("sh")
+    c.arg("-c")
+    c.arg("echo a; echo b >&2; echo c")
+    c.stderr(PROC_TO_STDOUT)
+    p = procRun(c, asptr(0))
+    show("2>&1", p)
+    p.release()
+    c.release()
+
+    // оточення: успадковане + додане + замінене + прибране
+    c = procNew("sh")
+    c.arg("-c")
+    c.arg("echo \"$NX_A|$NX_TEST_VAR|\${HOME+є}\"")
+    c.env("NX_A", "1")
+    c.env("NX_A", "нове")
+    c.unsetEnv("HOME")
+    p = procRun(c, asptr(0))
+    show("env", p)
+    p.release()
+    c.release()
+
+    // лише задане оточення
+    c = procNew("/usr/bin/env")
+    c.clearEnv()
+    c.env("X", "1")
+    c.env("Y", "два")
+    p = procRun(c, asptr(0))
+    show("clearEnv", p)
+    p.release()
+    c.release()
+
+    // тека
+    c = procNew("pwd")
+    c.dir("/")
+    p = procRun(c, asptr(0))
+    show("dir", p)
+    p.release()
+    c.release()
+
+    // великий ввід через stdin (більше буфера каналу) - без взаємного блокування
+    var big: ptr<uint8> = asptr(alloc(300001))
+    for i in 0..300000 {
+        big[i] = uint8(97 + i % 26)
+    }
+    c = procNew("cat")
+    p = procRun(c, big)
+    put("cat: ")
+    put(p.outLen)
+    put(" ")
+    print(p.outLen == 300000 && p.out[299999] == big[299999] && p.out[12345] == big[12345])
+    p.release()
+    c.release()
+    free(big)
+
+    // діалог: пишемо рядок - читаємо відповідь, закриваємо stdin - процес виходить
+    c = procNew("cat")
+    c.stdin(PROC_PIPE)
+    c.stdout(PROC_PIPE)
+    p = c.start()
+    var line = stackbuf(256)
+    p.writeStr("перший\n")
+    readLn(p, line)
+    put(line)
+    p.writeStr("другий\n")
+    readLn(p, line)
+    put(line)
+    print(p.running())
+    p.closeIn()
+    print(p.read(line, 10))
+    print(p.wait())
+    print(p.running())
+    p.release()
+    c.release()
+
+    // kill: процес, що спить, вбиваємо сигналом
+    c = procNew("sleep")
+    c.arg("30")
+    p = c.start()
+    print(p.running())
+    print(p.kill(15))
+    print(p.wait())
+    print(p.sig)
+    print(p.kill(9))
+    p.release()
+    c.release()
+
+    // коди виходу
+    c = procNew("false")
+    p = procRun(c, asptr(0))
+    print(p.code)
+    p.release()
+    c.release()
+    c = procNew("sh")
+    c.arg("-c")
+    c.arg("exit 255")
+    c.stdout(PROC_NULL)
+    p = c.start()
+    print(p.wait())
+    p.release()
+    c.release()
+
+    // помилки запуску: нема програми, нема теки, не виконуваний файл
+    c = procNew("нема-такої-програми-nx")
+    print(c.start() == null)
+    print(c.err)
+    c.release()
+    c = procNew("sh")
+    c.dir("/нема/такої/теки")
+    print(c.start() == null)
+    print(c.err)
+    c.release()
+    fileWriteAll("not_exec.txt", "x", 1)
+    c = procNew("./not_exec.txt")
+    print(c.start() == null)
+    print(c.err)
+    c.release()
+
+    // SIGPIPE вимкнено: запис у процес, що вже вийшов, дає -32
+    c = procNew("true")
+    c.stdin(PROC_PIPE)
+    p = c.start()
+    p.wait()
+    print(p.writeStr("x"))
+    p.release()
+    c.release()
+
+    // багато запусків поспіль - дескриптори не течуть
+    var okAll = true
+    for i in 0..200 {
+        var q = procShell("echo $$ >/dev/null")
+        if q == null || q.code != 0 || q.outLen != 0 {
+            okAll = false
+        }
+        if q != null {
+            q.release()
+        }
+    }
+    print(okAll)
+    var fd = fileOpen("not_exec.txt")
+    print(fd < 10)
+    fdClose(fd)
+    return 0
+}

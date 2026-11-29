@@ -9,6 +9,8 @@
 # Запуск: bash tests/systems/run_systems.sh   (NX=... - інший nx)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 NX="${NX:-nx}"
+# import "sys/<модуль>" (H4): nxc шукає бібліотеку в $NX_LIB (C# - у lib/ поруч із nx)
+export NX_LIB="$(cd ../.. && pwd)/lib"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 pass=0; fail=0
 ok() { echo "✅ $1"; pass=$((pass + 1)); }

@@ -35,7 +35,7 @@ for f in [0-9]*.nx; do
     [ -f "c/$n.c" ] && continue            # лінкується з C - потрібен gcc
     [ -f "$n.expected" ] || continue
     mkdir -p "$OUT/run_$n"
-    if ! "$OUT/nxc3" "$f" -o "$OUT/t_$n" --elf --prelude "$PRE" >/dev/null 2>&1; then
+    if ! "$OUT/nxc3" "$f" -o "$OUT/t_$n" --elf --prelude "$PRE" --lib "$ROOT/lib" >/dev/null 2>&1; then
         echo "❌ $n: не скомпілювався"; fail=$((fail + 1)); continue
     fi
     (cd "$OUT/run_$n" && NX_TEST_VAR=значення "$OUT/t_$n" "перший аргумент" two) > "$OUT/t_$n.out" 2>&1; code=$?
