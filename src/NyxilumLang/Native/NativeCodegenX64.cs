@@ -91,11 +91,24 @@ public sealed class NativeCodegenX64
     readonly List<string> _winImports = new();
     public NativeCodegenX64(bool windows = false) { _win = windows; }
 
+    // "ws2_32.dll!connect" - функція іншої бібліотеки; без "!" - kernel32.dll
     string WinImport(string name)
     {
-        if (!_winImports.Contains(name)) _winImports.Add(name);
-        return $"__imp_{name}";
+        int bang = name.IndexOf('!');
+        string dll = bang < 0 ? "kernel32.dll" : name[..bang], fn = bang < 0 ? name : name[(bang + 1)..];
+        string key = $"{dll} {fn}";
+        if (!_winImports.Contains(key)) _winImports.Add(key);
+        return $"__imp_{fn}";
     }
+
+    // умовна компіляція: if isWindows() / if !isWindows() - гілка, що не для цієї цілі, не
+    // генерується зовсім (у ній можуть бути syscall чи wincall). 1/0 - відомо, -1 - звичайна умова
+    int TargetFold(ExpressionNode e) => e switch
+    {
+        CallExpression { FunctionName: "isWindows" } c when c.Arguments.Count == 0 => _win ? 1 : 0,
+        UnaryExpression { Operator: "!" } u when TargetFold(u.Operand) >= 0 => 1 - TargetFold(u.Operand),
+        _ => -1,
+    };
 
     public string Compile(ProgramNode program, bool objectOnly = false)
     {
@@ -197,7 +210,7 @@ public sealed class NativeCodegenX64
         var o = new StringBuilder(_text.ToString());
         if (_rodata.Length > 0) { o.AppendLine(".section .rodata"); o.Append(_rodata); }
         if (_data.Length > 0) { o.AppendLine(".section .data"); o.Append(_data); }
-        if (_win) foreach (var imp in _winImports) o.AppendLine($".nxwinimport kernel32.dll {imp}");
+        if (_win) foreach (var imp in _winImports) o.AppendLine($".nxwinimport {imp}");
         else o.AppendLine(".section .note.GNU-stack,\"\",@progbits");
         return o.ToString();
     }
@@ -566,6 +579,9 @@ public sealed class NativeCodegenX64
             }
             case IfStatement ifs:
             {
+                int tf = TargetFold(ifs.Condition);
+                if (tf == 1) { Block(ifs.ThenBlock); break; }
+                if (tf == 0) { if (ifs.ElseBlock != null) Block(ifs.ElseBlock); break; }
                 if (TryJumpTable(ifs)) break;
                 string elseL = NewLabel("else"), endL = NewLabel("endif");
                 Cond(ifs.Condition, elseL);
@@ -1359,6 +1375,9 @@ public sealed class NativeCodegenX64
                 E("movq %rax, %xmm0");
                 return T.F64;
             }
+            case "isWindows" when a.Count == 0:
+                E(_win ? "mov $1, %eax" : "mov $0, %eax");
+                return T.Bool;
             case "syscall" when _win:
                 throw Err("syscall на Windows немає - системні виклики через wincall(\"Функція kernel32\", ...)");
             case "syscall":

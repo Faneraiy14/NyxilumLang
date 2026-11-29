@@ -36,6 +36,7 @@ for f in tests/systems/[0-9][0-9]_*.nx; do
     if ! cmp -s "$W/$b.s" "$W/$b.cs.s"; then echo "  ❌ $b: .s від nxc != C#"; fail=1; continue; fi
     "$W/nxc" --asm "$W/$b.s" -o "$W/$b.exe" --pe || { echo "  ❌ $b: PE"; fail=1; continue; }
     out=$(cd "$W" && wrun "$b.exe" 2>&1 | tr -d '\r')
-    if [ "$out" == "$(cat tests/systems/$b.expected)" ]; then ok=$((ok + 1)); else echo "  ❌ $b: вивід на Windows інший"; fail=1; fi
+    exp=tests/systems/$b.expected; [ -f tests/systems/$b.win.expected ] && exp=tests/systems/$b.win.expected
+    if [ "$out" == "$(cat $exp)" ]; then ok=$((ok + 1)); else echo "  ❌ $b: вивід на Windows інший"; fail=1; fi
 done
 [ $fail -eq 0 ] && echo "✅ системні тести на Windows (wine): $ok з $n - .s = C#, вивід = .expected" || { echo "❌ Windows-ціль: є розбіжності"; exit 1; }
