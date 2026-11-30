@@ -10,6 +10,8 @@
 # заморожених tests/golden/nxpkg/; NX_GOLDEN_WRITE=1 з C# - перезаписати. Тимчасова тека і порт
 # у результатах нормалізуються (@T@, @PORT@).
 set -u
+export TZ=UTC   # час у zip - місцевий, без поясу: mtime розпакованих файлів залежить від TZ
+umask 022   # права тек/файлів у результатах (дерево) не мають залежати від машини
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 . "$ROOT/tests/common.sh"
@@ -151,7 +153,7 @@ run_side() {   # $1 = a (C#) | b (nxpkg)
       [ -n "$envs" ] && export "$envs"
       if [ $side = a ]; then timeout 60 "$NX" "${argv[@]}"; else timeout 60 "$T/nxpkg" "${argv[@]}"; fi
       echo "[код $?]" ) > "$T/res/$side.$n.out" 2>/dev/null
-    grep -v '^!' "$T/hub.log" | sort > "$T/res/$side.$n.req"   # "!" - помилки на боці сервера (як саме клієнт рве TLS)
+    grep -v '^!' "$T/hub.log" | LC_ALL=C sort > "$T/res/$side.$n.req"   # "!" - помилки на боці сервера (як саме клієнт рве TLS)
     ( cd "$P" && find . -mindepth 1 -printf '%y %m %p\n' | LC_ALL=C sort
       find . -type f | LC_ALL=C sort | while read -r f; do
         printf '%s %s' "$f" "$(sha256sum < "$f" | cut -c1-16)"
