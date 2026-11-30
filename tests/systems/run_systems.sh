@@ -6,11 +6,14 @@
 #   gen_float.py - друк float64/float32 проти Python (найкоротший запис);
 #   gen_java.py - ділення, d2i/f2l, %, float32, зсуви - побітово проти справжньої Java;
 #   errors/*.nx - компіляція має впасти з "// expect-error: текст".
-# Запуск: bash tests/systems/run_systems.sh   (NX=... - інший nx)
+# Запуск: bash tests/systems/run_systems.sh   (NXC=... - інший nxc; NX=... - C#-nx для порівнянь «= C#»,
+#   без нього вони пропускаються; H8: компілює лише nxc, .NET не потрібен)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
-NX="${NX:-nx}"
-# import "sys/<модуль>" (H4): nxc шукає бібліотеку в $NX_LIB (C# - у lib/ поруч із nx)
-export NX_LIB="$(cd ../.. && pwd)/lib"
+ROOT="$(cd ../.. && pwd)"
+. "$ROOT/tests/common.sh"
+nx_need_nxc || exit 1
+PRE="$PRELUDE"
+export NX_LIB="$LIB"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 pass=0; fail=0
 ok() { echo "✅ $1"; pass=$((pass + 1)); }
@@ -19,10 +22,10 @@ bad() { echo "❌ $1"; [ -n "$2" ] && printf '%s\n' "$2" | head -8 | sed 's/^/  
 for f in [0-9]*.nx; do
     n="${f%.nx}"
     if [ -f "c/$n.c" ]; then
-        if out=$("$NX" compile-native "$f" -o "$W/$n" --target linux-x64 --obj 2>&1) && gcc -O2 -w "c/$n.c" "$W/$n.o" -o "$W/$n.bin" 2>"$W/err" && res=$("$W/$n.bin" 2>&1); then ok "$n (з C)"; else bad "$n (з C)" "$out$(cat "$W/err" 2>/dev/null)$res"; fi
+        if out=$("$NXC" "$f" -o "$W/$n.s" --obj --prelude "$PRE" --lib "$LIB" 2>&1) && as --64 "$W/$n.s" -o "$W/$n.o" && gcc -O2 -w "c/$n.c" "$W/$n.o" -o "$W/$n.bin" 2>"$W/err" && res=$("$W/$n.bin" 2>&1); then ok "$n (з C)"; else bad "$n (з C)" "$out$(cat "$W/err" 2>/dev/null)$res"; fi
         continue
     fi
-    if ! out=$("$NX" compile-native "$f" -o "$W/$n" --target linux-x64 2>&1); then bad "$n" "$out"; continue; fi
+    if ! out=$(nxc_elf "$f" "$W/$n" 2>&1); then bad "$n" "$out"; continue; fi
     # кожен тест - у своїй порожній теці, з аргументами й змінною оточення (для 11_files)
     mkdir -p "$W/run_$n"
     (cd "$W/run_$n" && NX_TEST_VAR=значення "$W/$n" "перший аргумент" two) > "$W/$n.out" 2>&1; code=$?
@@ -33,7 +36,7 @@ for f in [0-9]*.nx; do
 done
 
 # HTTP: нативний сервер віддає файли, curl їх забирає (S7)
-if "$NX" compile-native http_server.nx -o "$W/hs" --target linux-x64 >/dev/null 2>&1; then
+if nxc_elf http_server.nx "$W/hs" >/dev/null 2>&1; then
     H="$W/www"; mkdir -p "$H/sub"; head -c 300000 /dev/urandom > "$H/big.bin"; echo "привіт" > "$H/sub/a.txt"
     "$W/hs" "$H" "$W/port" & hp=$!
     for _ in $(seq 50); do [ -s "$W/port" ] && break; sleep 0.1; done
@@ -50,8 +53,9 @@ else bad "HTTP-сервер" "не скомпілювався"; fi
 
 # S8: лексер і парсер на Nx (selfhost/) дають те саме, що C# (nx dump-tokens / nx dump-ast), на всіх .nx
 # репозиторію, включно з selfhost_cases/ (крайні випадки й помилки - текст помилки теж має збігтися)
-if "$NX" compile-native ../../selfhost/dump_tokens.nx -o "$W/dt" --target linux-x64 >/dev/null 2>&1 &&
-   "$NX" compile-native ../../selfhost/dump_ast.nx -o "$W/da" --target linux-x64 >/dev/null 2>&1; then
+if ! nx_have_cs; then echo "⚠️  C#-nx нема - лексер/парсер на Nx = C# пропущено (золото - H8 крок 7)"
+elif nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
+   nxc_elf ../../selfhost/dump_ast.nx "$W/da" >/dev/null 2>&1; then
     lt=0; lbad=""; pbad=""
     while IFS= read -r f; do
         lt=$((lt + 1))
@@ -67,9 +71,11 @@ if "$NX" compile-native ../../selfhost/dump_tokens.nx -o "$W/dt" --target linux-
 else bad "лексер/парсер на Nx" "selfhost/dump_*.nx не скомпілювались"; fi
 
 # S8 крок 5: компілятор на Nx (selfhost/nxc.nx) дає побайтово той самий .s, що C#, на всіх тестах;
-# розкрутка: nxc (зібраний C#) збирає себе -> стадія 2, вона знову себе -> стадія 3; .s стадій 2 і 3 і C# однакові
-PRE="$(cd ../.. && pwd)/selfhost/prelude/X64Prelude.nx"
-if "$NX" compile-native ../../selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/dev/null 2>&1; then
+# розкрутка: nxc (з насіння, tests/common.sh) збирає себе -> стадія 2, вона знову себе -> стадія 3; .s однакові
+# (.s = C# і тексти помилок = C# - лише коли C#-nx є)
+if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude "$PRE" >/dev/null 2>&1; then
+  if ! nx_have_cs; then echo "⚠️  C#-nx нема - .s nxc = C# пропущено (золото - H8 крок 7)"
+  else
     cbad=""; cn=0
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*; + nyxvm на Nyx (H6)
     # і multi_test (кілька VM nyxvm-nx у потоках, H6 крок 3a), і api.nx - C API бібліотекою (--obj, крок 3b)
@@ -92,11 +98,12 @@ if "$NX" compile-native ../../selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/d
         cn=$((cn + 1)); cmp -s "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
     if [ -z "$cbad" ]; then ok "компілятор на Nx = C# ($cn файлів: .s і тексти помилок)"; else bad "компілятор на Nx" "$cbad"; fi
+  fi
     mkdir -p "$W/b2" "$W/b3"
     if "$W/nxc" ../../selfhost/nxc.nx -o "$W/b2/nxc.s" --prelude "$PRE" && (cd "$W/b2" && as --64 nxc.s -o nxc.o && ld -m elf_x86_64 nxc.o -o nxc) &&
        "$W/b2/nxc" ../../selfhost/nxc.nx -o "$W/b3/nxc.s" --prelude "$PRE" && (cd "$W/b3" && as --64 nxc.s -o nxc.o && ld -m elf_x86_64 nxc.o -o nxc) &&
        cmp -s "$W/nxc.s" "$W/b2/nxc.s" && cmp -s "$W/b2/nxc.s" "$W/b3/nxc.s" && cmp -s "$W/b2/nxc" "$W/b3/nxc"; then
-        ok "розкрутка: стадія 2 == стадія 3 == C# ($(wc -l < "$W/b2/nxc.s") рядків .s, бінарники однакові)"
+        ok "розкрутка: стадія 2 == стадія 3 == nxc ($(nx_have_cs && echo '= C#, ')$(wc -l < "$W/b2/nxc.s") рядків .s, бінарники однакові)"
     else bad "розкрутка" "стадії різняться"; fi
 else bad "компілятор на Nx" "selfhost/nxc.nx не скомпілювався"; fi
 
@@ -121,19 +128,19 @@ if [ -x "$W/nxc" ]; then
     if "$W/nxc" ../../selfhost/nxc.nx -o "$W/e2/nxc" --elf --prelude "$PRE" && "$W/e2/nxc" ../../selfhost/nxc.nx -o "$W/e3/nxc" --elf --prelude "$PRE" &&
        "$W/e3/nxc" ../../selfhost/nxc.nx -o "$W/e3/nxc2" --elf --prelude "$PRE" && cmp -s "$W/e2/nxc" "$W/e3/nxc" && cmp -s "$W/e3/nxc" "$W/e3/nxc2" &&
        "$W/e3/nxc" ../../selfhost/nxc.nx -o "$W/e3/nxc.s" --prelude "$PRE" && cmp -s "$W/e3/nxc.s" "$W/nxc.s"; then
-        ok "розкрутка без as/ld: стадії 2, 3, 4 однакові ($(wc -c < "$W/e2/nxc") байт), .s = C#"
+        ok "розкрутка без as/ld: стадії 2, 3, 4 однакові ($(wc -c < "$W/e2/nxc") байт), .s = стадії 1"
     else bad "розкрутка без as/ld" "стадії різняться"; fi
 fi
 
 python3 gen_arith.py "$W/a.nx" "$W/a.c"
-if gcc -O0 -w "$W/a.c" -o "$W/a_c" && "$W/a_c" > "$W/a_c.out" && "$NX" compile-native "$W/a.nx" -o "$W/a_nx" --target linux-x64 >/dev/null 2>&1 && "$W/a_nx" > "$W/a_nx.out" && cmp -s "$W/a_c.out" "$W/a_nx.out"; then
+if gcc -O0 -w "$W/a.c" -o "$W/a_c" && "$W/a_c" > "$W/a_c.out" && nxc_elf "$W/a.nx" "$W/a_nx" >/dev/null 2>&1 && "$W/a_nx" > "$W/a_nx.out" && cmp -s "$W/a_c.out" "$W/a_nx.out"; then
     ok "арифметика проти C ($(wc -l < "$W/a_c.out") результатів)"
-    if [ -x "$W/nxc" ]; then "$W/nxc" "$W/a.nx" -o "$W/a_n.s" --prelude "$PRE" >/dev/null 2>&1; cmp -s "$W/a_nx.s" "$W/a_n.s" && ok "арифметика: nxc = C# (.s)" || bad "арифметика: nxc != C# (.s)"; fi
+    if nx_have_cs; then "$NX" compile-native "$W/a.nx" -o "$W/a_cs" --target linux-x64 >/dev/null 2>&1; "$NXC" "$W/a.nx" -o "$W/a_n.s" --prelude "$PRE" >/dev/null 2>&1; cmp -s "$W/a_cs.s" "$W/a_n.s" && ok "арифметика: nxc = C# (.s)" || bad "арифметика: nxc != C# (.s)"; fi
 else bad "арифметика проти C" "$(diff "$W/a_c.out" "$W/a_nx.out" 2>&1 | head -5)"; fi
 
 for seed in 1 2; do
     python3 gen_float.py "$W/f.nx" "$W/f.exp" $seed
-    if "$NX" compile-native "$W/f.nx" -o "$W/f" --target linux-x64 >/dev/null 2>&1 && "$W/f" > "$W/f.out" && cmp -s "$W/f.exp" "$W/f.out"; then
+    if nxc_elf "$W/f.nx" "$W/f" >/dev/null 2>&1 && "$W/f" > "$W/f.out" && cmp -s "$W/f.exp" "$W/f.out"; then
         ok "друк дробових проти Python, seed $seed ($(wc -l < "$W/f.exp") чисел)"
     else bad "друк дробових, seed $seed" "$(diff "$W/f.exp" "$W/f.out" 2>&1 | head -5)"; fi
 done
@@ -142,7 +149,7 @@ if command -v java >/dev/null; then
     mkdir -p "$W/jv"
     for seed in 1 2; do
         python3 gen_java.py "$W/j.nx" "$W/jv/Out.java" $seed
-        if (cd "$W/jv" && java Out.java > "$W/j.exp") && "$NX" compile-native "$W/j.nx" -o "$W/j" --target linux-x64 >/dev/null 2>&1 && "$W/j" > "$W/j.out" && cmp -s "$W/j.exp" "$W/j.out"; then
+        if (cd "$W/jv" && java Out.java > "$W/j.exp") && nxc_elf "$W/j.nx" "$W/j" >/dev/null 2>&1 && "$W/j" > "$W/j.out" && cmp -s "$W/j.exp" "$W/j.out"; then
             ok "числа як у Java, seed $seed ($(wc -l < "$W/j.exp") результатів)"
         else bad "числа як у Java, seed $seed" "$(diff "$W/j.exp" "$W/j.out" 2>&1 | head -5)"; fi
     done
@@ -150,7 +157,7 @@ else echo "⚠️  Java не знайдено - порівняння з Java п�
 
 for f in errors/*.nx; do
     want=$(grep -oP '^// expect-error: \K.+' "$f")
-    out=$("$NX" compile-native "$f" -o "$W/e" --target linux-x64 2>&1)
+    out=$(nxc_elf "$f" "$W/e" 2>&1)
     if [ $? -ne 0 ] && printf '%s' "$out" | grep -qF "$want"; then ok "помилка: $(basename "$f" .nx)"; else bad "помилка: $(basename "$f" .nx)" "чекав «$want», отримав: $out"; fi
 done
 echo "======================================"
