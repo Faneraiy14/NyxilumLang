@@ -2,7 +2,12 @@
 # ============================================================
 # run_compare.sh - nx-next (nyxvm) проти nx (C#) на тестах мови
 #
-#   NX_EXE=.../Nx NX_NEXT=.../nx-next bash nxhost/run_compare.sh
+#   NX_NEXT=.../nx-next bash nxhost/run_compare.sh
+#
+# H8: еталон - C# наживо, якщо C#-nx є (NX_EXE=...), інакше заморожене золото
+# tests/golden/compare/ (tests/common.sh: golden; NX_GOLDEN_WRITE=1 - перезаписати з C#,
+# NX_USE_GOLDEN=1 - золото навіть з C#). Шлях тимчасової теки й репо у виводі
+# нормалізуються (@WORK@, @ROOT@), щоб золото не залежало від машини.
 #
 # Набір - той, що проганяє tests/run_all.sh: кожен tests/*.nx, крім SKIP
 # (там самі графіка, сервери, інтерактив), modules/main.nx, test_try_loop_exit.nx
@@ -20,11 +25,9 @@
 # ============================================================
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS="$ROOT/tests"
-NX="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
+. "$ROOT/tests/common.sh"
 NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
-for b in "$NX" "$NEXT"; do
-    [ -x "$b" ] || { echo "Не знайдено: $b"; exit 1; }
-done
+[ -x "$NEXT" ] || { echo "Не знайдено: $NEXT"; exit 1; }
 
 # як у run_all.sh (+ test_try_loop_exit.nx звідти ж, але його порівнюємо)
 SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx"
@@ -37,6 +40,8 @@ TIMEOUT_SEC=25
 SLOW_TIMEOUT_SEC=180
 
 export NX_NO_CACHE=1 NX_HEADLESS=1
+# золото не має залежати від поясу машини (test_date: local -> epoch)
+export TZ=UTC
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # чиста копія: файли верхнього рівня tests/ і modules/ (решта підтек - свої набори)
@@ -51,14 +56,20 @@ same=0; diff_n=0; unsup=0; crash=0
 diffs=(); unsups=(); crashes=(); unexpected=()
 
 in_list() { case " $2 " in *" $1 "*) return 0;; *) return 1;; esac; }
+# шляхи машини -> мітки (вивід + рядок "[код N]" в кінці, як дає golden)
+norm() { sed -e "s#$WORK#@WORK@#g" -e "s#$ROOT#@ROOT@#g"; }
+GOLDEN_FILTER=norm
 
 # compare <назва> <тека> <ліміт> <файл>
 compare() {
     local name="$1" dir="$2" limit="$3" file="$4"
+    local key="compare/$(printf '%s' "$name" | tr ' /' '__')"
     fresh
-    (cd "$dir" && timeout "$limit" "$NX" "$file" </dev/null >"$WORK/cs" 2>&1); local c1=$?
+    golden "$key" bash -c 'cd "$1" && exec timeout "$2" "$3" "$4"' _ "$dir" "$limit" "$NX" "$file" | norm >"$WORK/cs"
+    local c1; c1=$(tail -1 "$WORK/cs" | sed -n 's/^\[код \([0-9]*\)\]$/\1/p'); c1=${c1:-999}
     fresh
-    (cd "$dir" && timeout "$limit" "$NEXT" "$file" </dev/null >"$WORK/nn" 2>&1); local c2=$?
+    { (cd "$dir" && timeout "$limit" "$NEXT" "$file" </dev/null 2>&1); echo "[код $?]"; } | norm >"$WORK/nn"
+    local c2; c2=$(tail -1 "$WORK/nn" | sed -n 's/^\[код \([0-9]*\)\]$/\1/p')
     if [ $c2 -eq 124 ] || [ $c2 -ge 128 ]; then
         echo "💥 $name — nx-next: код $c2 (C#: $c1)"
         tail -5 "$WORK/nn" | sed 's/^/       /'

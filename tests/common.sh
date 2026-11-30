@@ -94,13 +94,14 @@ NX_GOLDEN="$ROOT/tests/golden"
 #   C#-nx є і не NX_USE_GOLDEN=1 — виконати наживо;
 #   інакше — вміст tests/golden/КЛЮЧ.out (нема файла — "[нема золота: ...]", код 3).
 # Команду з "$NX" передавай як є: без C# вона не виконується.
+# GOLDEN_FILTER=функція — пропускати вивід через неї перед записом/порівнянням (напр. шляхи машини -> мітки).
 golden() {
     _g="$NX_GOLDEN/$1.out"; shift
     if [ -n "${NX_GOLDEN_WRITE:-}" ]; then
         mkdir -p "$(dirname "$_g")"
-        { "$@" 2>&1 </dev/null; echo "[код $?]"; } > "$_g"; cat "$_g"
+        { "$@" 2>&1 </dev/null; echo "[код $?]"; } | "${GOLDEN_FILTER:-cat}" > "$_g"; cat "$_g"
     elif nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; then
-        "$@" 2>&1 </dev/null; echo "[код $?]"
+        { "$@" 2>&1 </dev/null; echo "[код $?]"; } | "${GOLDEN_FILTER:-cat}"
     elif [ -f "$_g" ]; then
         cat "$_g"
     else
