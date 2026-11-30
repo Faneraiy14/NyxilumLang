@@ -6,9 +6,14 @@
 #   3. наш клієнт (net/sys_client.nx) -> сервер C#-nx (httpServer з обробником WebSocket);
 #   4. DNS: localhost; справжній запит до DNS-сервера - лише з NX_TEST_DNS=1 (інтернет у CI
 #      не гарантований), порівняння з getent.
-# Лише 127.0.0.1. Запуск: bash tests/systems/sys_net_cross.sh   (NX=... - інший nx)
+# Лише 127.0.0.1. Запуск: bash tests/systems/sys_net_cross.sh
+# H8: наше збирає nxc (tests/common.sh); динамічна сторона (п.2-3) - C#-nx, якщо є (NX=...),
+# інакше nx-next (NX_NEXT, типово nxhost/build/nx-next: там той самий httpGet/wsConnect/httpServer).
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
-NX="${NX:-nx}"
+ROOT="$(cd ../.. && pwd)"; . "$ROOT/tests/common.sh"
+if nx_have_cs; then DYN="$NX"; DYNN="C#-nx"; else DYN="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"; DYNN="nx-next"
+    [ -x "$DYN" ] || { echo "⚠️  нема ні C#-nx, ні nx-next ($DYN) - збери: cmake -S nxhost -B nxhost/build && cmake --build nxhost/build"; exit 1; }
+fi
 W="$(mktemp -d)"
 PIDS=""
 cleanup() { for p in $PIDS; do kill "$p" 2>/dev/null; done; rm -rf "$W"; }
@@ -20,7 +25,7 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "чекав: $3"$'\n'"
 
 command -v curl >/dev/null || { echo "⚠️  curl не знайдено"; exit 1; }
 for f in sys_server sys_client dns_lookup; do
-    if ! out=$("$NX" compile-native "net/$f.nx" -o "$W/$f" --target linux-x64 2>&1); then bad "компіляція net/$f.nx" "$out"; fi
+    if ! out=$(nxc_elf "net/$f.nx" "$W/$f" 2>&1); then bad "компіляція net/$f.nx" "$out"; fi
 done
 [ $fail = 0 ] || { echo "Успішно: $pass | Провалено: $fail"; exit 1; }
 
@@ -45,9 +50,9 @@ if [ -z "$P" ]; then bad "наш сервер не запустився"; else
     check "curl keep-alive (3 запити, 1 з'єднання)" "$(curl -s -o /dev/null -o /dev/null -o /dev/null -w '%{num_connects}' "$B/hello" "$B/hello" "$B/hello")" "100"
     check "curl HTTP/1.0" "$(curl -s -0 "$B/echo?v=10")" "GET q=v=10 len=0 body="
     # клієнт C#-nx (.NET HttpClient/ClientWebSocket) проти нашого сервера
-    if out=$(timeout 60 "$NX" net/dyn_client.nx "$P" 2>&1) && [ "$out" = "$(cat net/dyn_client.expected)" ]; then
-        ok "клієнт C#-nx -> наш сервер (HTTP і WebSocket)"
-    else bad "клієнт C#-nx -> наш сервер" "$(diff <(printf '%s\n' "$out") net/dyn_client.expected)"; fi
+    if out=$(timeout 60 "$DYN" net/dyn_client.nx "$P" 2>&1) && [ "$out" = "$(cat net/dyn_client.expected)" ]; then
+        ok "клієнт $DYNN -> наш сервер (HTTP і WebSocket)"
+    else bad "клієнт $DYNN -> наш сервер" "$(diff <(printf '%s\n' "$out") net/dyn_client.expected)"; fi
     curl -s "$B/quit" >/dev/null
     for _ in $(seq 50); do kill -0 $SP 2>/dev/null || break; sleep 0.1; done
     if kill -0 $SP 2>/dev/null; then bad "наш сервер не зупинився за /quit"; else ok "наш сервер зупинився (/quit)"; fi
@@ -55,11 +60,11 @@ fi
 
 # ---------- 3. наш клієнт -> сервер C#-nx ----------
 DPORT=$(free_port)
-"$NX" net/dyn_server.nx "$DPORT" > "$W/dyn.log" 2>&1 & DP=$!; PIDS="$PIDS $DP"
+"$DYN" net/dyn_server.nx "$DPORT" > "$W/dyn.log" 2>&1 & DP=$!; PIDS="$PIDS $DP"
 for _ in $(seq 100); do grep -q "запущено" "$W/dyn.log" 2>/dev/null && break; sleep 0.1; done
 if out=$(timeout 60 "$W/sys_client" "http://localhost:$DPORT" "ws://localhost:$DPORT/ws" 2>&1) && [ "$out" = "$(cat net/sys_client.expected)" ]; then
-    ok "наш клієнт -> сервер C#-nx (HTTP і WebSocket, ім'я localhost)"
-else bad "наш клієнт -> сервер C#-nx" "$(diff <(printf '%s\n' "$out") net/sys_client.expected; cat "$W/dyn.log")"; fi
+    ok "наш клієнт -> сервер $DYNN (HTTP і WebSocket, ім'я localhost)"
+else bad "наш клієнт -> сервер $DYNN" "$(diff <(printf '%s\n' "$out") net/sys_client.expected; cat "$W/dyn.log")"; fi
 kill $DP 2>/dev/null; wait $DP 2>/dev/null
 
 # ---------- 4. DNS ----------

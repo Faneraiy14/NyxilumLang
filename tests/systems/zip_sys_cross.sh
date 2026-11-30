@@ -11,11 +11,11 @@
 #   3. є nx-next (NX_NEXT=... або nxhost/build/nx-next) - наш архів побайтово такий самий, як у nx-next
 #      (крім часу записів-тек: це «зараз»), а наш deflate - як deflate nx-next;
 #   ZIP_BIG=1 - ще файл понад 4 ГБ (ZIP64; ~5 ГБ вільного місця в $TMPDIR).
-# Запуск: bash tests/systems/zip_sys_cross.sh   (NX=... - інший nx)
+# Запуск: bash tests/systems/zip_sys_cross.sh   (NX=... - C#-nx; без нього сторона cs - теж nx-next, H8)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 HERE="$(pwd)"
 ROOT="$(cd ../.. && pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
 NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
 export NX_LIB="$ROOT/lib" NX_NO_CACHE=1
 # C#-nx бере sys/* з lib/ поруч із собою (копія при збірці); NX_PATH - щоб брати з репозиторію й без перезбирання
@@ -28,7 +28,7 @@ check() { if cmp -s "$2" "$3"; then ok "$1"; else bad "$1" "$(diff "$2" "$3")"; 
 for t in unzip zip python3; do command -v $t >/dev/null || { echo "⚠️  $t не знайдено"; exit 1; }; done
 
 for f in zip_make zip_read; do
-    if ! out=$("$NX" compile-native "zip/$f.nx" -o "$W/sy_$f" --target linux-x64 2>&1); then bad "компіляція zip/$f.nx" "$out"; fi
+    if ! out=$(nxc_elf "zip/$f.nx" "$W/sy_$f" 2>&1); then bad "компіляція zip/$f.nx" "$out"; fi
 done
 [ $fail = 0 ] || { echo "Успішно: $pass | Провалено: $fail"; exit 1; }
 
@@ -36,7 +36,7 @@ done
 run() {
     local who="$1" what="$2"; shift 2
     case $who in
-        cs) (cd "$W" && "$NX" "$ROOT/tests/nxhost/zip_$what.nx" "$@" 2>&1) ;;
+        cs) (cd "$W" && "$(nx_have_cs && echo "$NX" || echo "$NEXT")" "$ROOT/tests/nxhost/zip_$what.nx" "$@" 2>&1) ;;
         nn) (cd "$W" && "$NEXT" "$ROOT/tests/nxhost/zip_$what.nx" "$@" 2>&1) ;;
         sy) (cd "$W" && "$W/sy_zip_$what" "$@" 2>&1) ;;
     esac | sed "s#$W#W#g"
