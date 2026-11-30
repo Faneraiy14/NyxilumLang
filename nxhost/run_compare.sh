@@ -66,10 +66,10 @@ compare() {
     local key="compare/$(printf '%s' "$name" | tr ' /' '__')"
     fresh
     golden "$key" bash -c 'cd "$1" && exec timeout "$2" "$3" "$4"' _ "$dir" "$limit" "$NX" "$file" | norm >"$WORK/cs"
-    local c1; c1=$(tail -1 "$WORK/cs" | sed -n 's/^\[код \([0-9]*\)\]$/\1/p'); c1=${c1:-999}
+    local c1; c1=$(tail -1 "$WORK/cs" | sed -n 's/.*\[код \([0-9]*\)\]$/\1/p'); c1=${c1:-999}
     fresh
     { (cd "$dir" && timeout "$limit" "$NEXT" "$file" </dev/null 2>&1); echo "[код $?]"; } | norm >"$WORK/nn"
-    local c2; c2=$(tail -1 "$WORK/nn" | sed -n 's/^\[код \([0-9]*\)\]$/\1/p')
+    local c2; c2=$(tail -1 "$WORK/nn" | sed -n 's/.*\[код \([0-9]*\)\]$/\1/p')
     if [ $c2 -eq 124 ] || [ $c2 -ge 128 ]; then
         echo "💥 $name — nx-next: код $c2 (C#: $c1)"
         tail -5 "$WORK/nn" | sed 's/^/       /'

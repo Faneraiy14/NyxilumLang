@@ -3,16 +3,19 @@
 # stdout і код виходу. Входи: tools/cases/repl/*.txt (сценарії: стан між рядками, помилки,
 # відкат глобальних, exit, readLine) і кожен tests/*.nx, поданий рядок за рядком (багаторядкові
 # конструкції в REPL - помилки розбору, решта виконується). Кожен запуск - у порожній тимчасовій теці.
-#   NX=шлях/до/Nx NXC=шлях/до/nxc tools/nxrepl_cross.sh [файли...]
+#   tools/nxrepl_cross.sh [файли...]   (NXC=... - інший nxc; NX=... - C#-nx для живого еталону)
+# H8: еталон C# - наживо, якщо C#-nx є, інакше золото tests/golden/nxrepl/ (NX_GOLDEN_WRITE=1 - перезаписати)
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-: "${NX:?NX - шлях до C# Nx}"
-: "${NXC:?NXC - шлях до nxc}"
+. "$ROOT/tests/common.sh"
+nx_need_nxc || exit 1
 export NX_NO_CACHE=1 NX_LIB="$ROOT/lib" NX_PATH="${NX_PATH:-$ROOT/lib}"
 T=${TMPDIR:-/tmp}/nxrepl_cross.$$
 mkdir -p "$T"
 trap 'rm -rf "$T"' EXIT
+norm() { sed "s#$T#@T@#g"; }
+GOLDEN_FILTER=norm
 "$NXC" tools/nxrepl.nx -o "$T/nxrepl" --elf >/dev/null || { echo "nxc не зібрав nxrepl"; exit 1; }
 if [ $# -gt 0 ]; then FILES=("$@"); else FILES=(tools/cases/repl/*.txt tests/*.nx); fi
 # Відомі розбіжності - не REPL, а виконавець: nyxvm (ядро) не має модулів господаря (файли, теки,
@@ -23,7 +26,7 @@ KNOWN_HOST="bench_loop calculator test_archive test_bytecode_cache test_chacha20
   test_nyxilumdb test_os_process_disk test_postgres test_process test_pty test_regex test_runtime test_surface
   test_surface_scale test_surface_ttf test_timestamp_number ws_client_check ws_timeout_recovery_check"
 # Текст помилки файлу: C#-VM пише повний шлях ('/тека/x.txt'), nyxvm - як у програмі ('x.txt').
-KNOWN_PATH="complex_demo test_sandbox_symlink"
+KNOWN_PATH="complex_demo test_sandbox_symlink test_bad_utf8"   # test_bad_utf8: файл не знайдено (шлях) -> далі null і різний текст внутрішньої помилки
 # Корутина, створена в попередньому рядку REPL: її байткоду вже нема (кожен рядок - свій .nxb) - в
 # обох помилка, але текст внутрішній (C#: "Index was out of range...", nyxvm: "Stack empty").
 KNOWN_STALE="test_coroutines"
@@ -32,9 +35,10 @@ ok=0; bad=0; skip=0; known=0
 for f in "${FILES[@]}"; do
   in="$ROOT/$f"; [ -f "$f" ] && in=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")
   rm -rf "$T/w"; mkdir -p "$T/w"
-  (cd "$T/w" && timeout 30 "$NX" < "$in" > "$T/a" 2>/dev/null); ca=$?
+  golden "nxrepl/$f" bash -c 'cd "$1" && timeout 30 "$2" < "$3" 2>/dev/null' _ "$T/w" "$NX" "$in" > "$T/a"
+  ca=$(tail -1 "$T/a" | sed -n 's/.*\[код \([0-9]*\)\]$/\1/p'); ca=${ca:-999}
   rm -rf "$T/w"; mkdir -p "$T/w"
-  (cd "$T/w" && timeout 30 "$T/nxrepl" < "$in" > "$T/b" 2>/dev/null); cb=$?
+  { (cd "$T/w" && timeout 30 "$T/nxrepl" < "$in" 2>/dev/null); echo "[код $?]"; } | norm > "$T/b"; cb=$(tail -1 "$T/b" | sed -n 's/.*\[код \([0-9]*\)\]$/\1/p')
   if [ $ca = 124 ] && [ $cb = 124 ]; then skip=$((skip+1)); echo "обидва - тайм-аут: $f"; continue; fi
   if [ $ca = $cb ] && cmp -s "$T/a" "$T/b"; then ok=$((ok+1));
   elif [[ "$KNOWN" == *" $(basename "$f" .nx) "* ]] && [ -z "${STRICT:-}" ]; then known=$((known+1));

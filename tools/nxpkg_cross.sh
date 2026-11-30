@@ -5,12 +5,16 @@
 # і запити до «GitHub». Мережа назовні не потрібна: tools/pkgtest/fakehub.py (лише тест) - локальний
 # HTTP-проксі з CONNECT і TLS на тестовому сертифікаті (openssl), обидва клієнти ходять через
 # HTTPS_PROXY і довіряють тестовому CA через SSL_CERT_FILE.
-#   NX=шлях/до/Nx NXC=шлях/до/nxc tools/nxpkg_cross.sh
+#   tools/nxpkg_cross.sh   (NXC=... - інший nxc; NX=... - C#-nx для живого еталону)
+# H8: без C#-nx (або NX_USE_GOLDEN=1) результати кроків C# (вивід, дерево, запити) беруться із
+# заморожених tests/golden/nxpkg/; NX_GOLDEN_WRITE=1 з C# - перезаписати. Тимчасова тека і порт
+# у результатах нормалізуються (@T@, @PORT@).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-: "${NX:?NX - шлях до C# Nx}"
-: "${NXC:?NXC - шлях до nxc}"
+. "$ROOT/tests/common.sh"
+nx_need_nxc || exit 1
+G="$ROOT/tests/golden/nxpkg"
 export NX_NO_CACHE=1 NX_LIB="$ROOT/lib"
 T=${TMPDIR:-/tmp}/nxpkg_cross.$$
 mkdir -p "$T/zips" "$T/res"
@@ -155,8 +159,18 @@ run_side() {   # $1 = a (C#) | b (nxpkg)
       done ) > "$T/res/$side.$n.tree"
   done
 }
-run_side a
-run_side b
+normres() {   # шляхи й порт у результатах кроків сторони $1 -> мітки
+  local f
+  for f in "$T/res/$1".*; do sed -i -e "s#$T#@T@#g" -e "s#127.0.0.1:$PORT#127.0.0.1:@PORT@#g" -e "s#:$PORT\b#:@PORT@#g" "$f"; done
+}
+if [ -n "${NX_GOLDEN_WRITE:-}" ] || { nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; }; then
+  run_side a; normres a
+  [ -n "${NX_GOLDEN_WRITE:-}" ] && { rm -rf "$G"; mkdir -p "$G"; cp "$T/res"/a.* "$G/"; }
+else
+  [ -d "$G" ] || { echo "нема ні C#-nx, ні золота tests/golden/nxpkg/"; exit 1; }
+  cp "$G"/a.* "$T/res/"
+fi
+run_side b; normres b
 ok=0; bad=0; n=0
 for st in "${STEPS[@]}"; do
   n=$((n+1)); [[ "$st" == @json* ]] && continue
