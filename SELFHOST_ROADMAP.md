@@ -171,9 +171,33 @@ ELF; розкрутка пройдена (стадія 2 == стадія 3 == C#
   випадкових аргументах ~0.08% результатів відрізняються від glibc на 1 ULP, і в усіх 144
   перевірених (sin, cos, tan, atan, exp, pow; еталон - Python decimal) неправа glibc. Ще нема: компілятора `.nx` усередині (E8-блоб), C API
   господаря (E4), `--profile`, гарячого перезавантаження (E7).
+- **Крок 2 (30.11.2026)**: вшитий компілятор (`nyxvm-nx/compiler_blob.nx` - base64-літерали,
+  генерує `gen_compiler_blob.py`, `--check` у run_equiv; `nyxvm-nx a.nx`, `--build`), `--profile`,
+  інкрементальний збирач як у gc.c (бюджет `NX_GC_BUDGET_US`, бар'єр, шматки по 64 елементи,
+  нові об'єкти чорні, борг за виділення; `NX_GC_STRESS=1|2`, `NX_GC_STATS`/`NX_GC_TRACE`).
+  Усі скрипти, що ганяють C nyxvm як програму, проходять з `NYXVM=nyxvm-nx`: run_nyxvm.sh 64/64
+  (звичайний, SOURCE=1, NX_GC_STRESS=1/2), gc_stress.sh (понад бюджет ~0.05%, як у C),
+  run_diff.sh 150/150, compiler/test_e2e.sh 138/138, test_codegen.sh 114/114; run_equiv
+  SOURCE=1 ALL=1 BUILD=nxc 76/76, з GEN/MUTATE/BUILDS/PROFILE 468/468. **До «Готово» H6
+  лишився C API господаря** (E4, і з ним share.c, E7): стан VM з глобальних - у struct VM,
+  api.nx (~72 функції nyxvm.h), аргументи понад 6 на стеку в обох генераторах, `.a`/`.so`, і
+  тести tests/nyxvm/{api,sandbox,reload,source,threads}/*_test.c та nxhost.
 
 ## H7 — Інструменти
 - IDE (вже на Nyx), форматер, лінтер, REPL, пакетний менеджер — на Nyx, без C#.
+- **Зроблено (30.11.2026)**: тека `tools/`, усе - системний діалект (збирають і C# `compile-native`,
+  і `nxc`; `.s` однаковий - окремий цикл у `run_systems.sh`). `nxfmt` (= `nx format`) і `nxlint`
+  (= `nx lint`) - на лексері й парсері `nxc` (selfhost/), разом з особливостями оригіналу (дамп
+  AST там, де Formatter.cs не друкує вузол текстом, `object.ToString()` = ім'я класу C#, числа як
+  .NET `double.ToString()`); помилка розбору - через fork. `nxpkg` (= `nx install/uninstall/update`):
+  свій TLS, sys/zip, nx.json як System.Text.Json; проксі (CONNECT) і SSL_CERT_FILE - як HttpClient.
+  `nxrepl` (= `nx` без аргументів): компілятор байткоду `nxc` (+ `bcKnownGlobals` у bytecode.nx -
+  knownGlobals з C#) і VM nyxvm-nx у тому самому процесі. Перехресні тести `tools/*_cross.sh`:
+  формат 235/235 файлів, лінт 240/240, пакети 36/36 кроків (локальний «GitHub» за проксі -
+  tools/pkgtest/fakehub.py, лише тест), REPL 78/78 на tests/*.nx + сценарії; ще 29 файлів
+  відрізняються лише виконавцем (у ядрі nyxvm нема модулів господаря - файли, ОС, regex, мережа...).
+  Відомо: лексер `nxc` вважає будь-який не-ASCII символ літерою (C# - `char.IsLetter`); тексти
+  помилок зіпсованого nx.json (System.Text.Json) не відтворено.
 
 ## H8 — Прощання з C#
 - C#-реалізацію заморожено як історичний еталон; репо збирається й тестується без .NET.

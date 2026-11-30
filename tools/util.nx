@@ -1,0 +1,202 @@
+// Спільне для інструментів tools/ (H7) без залежностей, крім lib/sys/std.nx: читання файлу як
+// File.ReadAllText (без BOM), «спроба» в дочірньому процесі (fork: лексер/парсер nxc на помилці
+// роблять exit(1) - як виняток у C#), UTF-16 довжина рядка, TrimEnd з char.IsWhiteSpace.
+import "../lib/sys/std.nx"
+
+// ---------- файли ----------
+
+// чи байт c - продовження UTF-8 у межах [lo, hi]
+func u8in(c: int64, lo: int64, hi: int64) -> bool {
+    return c >= lo && c <= hi
+}
+
+// UTF-8 як після декодування в .NET (Encoding.UTF8, заміна): кожна найдовша неправильна
+// підпослідовність («maximal subpart», Unicode 3.9) -> U+FFFD. Правильний текст - без змін.
+func utf8Fix(p: ptr<uint8>, n: int64, outLen: ptr<int64>) -> ptr<uint8> {
+    var o = strBufNew()
+    var i: int64 = 0
+    while i < n {
+        var b = int64(p[i])
+        var need: int64 = 0
+        var lo: int64 = 128
+        var hi: int64 = 191
+        if b < 128 {
+            o.byte(b)
+            i = i + 1
+            continue
+        }
+        if b >= 194 && b <= 223 {
+            need = 1
+        } else if b >= 224 && b <= 239 {
+            need = 2
+            if b == 224 {
+                lo = 160
+            } else if b == 237 {
+                hi = 159
+            }
+        } else if b >= 240 && b <= 244 {
+            need = 3
+            if b == 240 {
+                lo = 144
+            } else if b == 244 {
+                hi = 143
+            }
+        }
+        if need == 0 {
+            o.byte(239)
+            o.byte(191)
+            o.byte(189)
+            i = i + 1
+            continue
+        }
+        var k: int64 = 1
+        var good = true
+        while k <= need {
+            if i + k >= n {
+                good = false
+                break
+            }
+            var c = int64(p[i + k])
+            var l2: int64 = 128
+            var h2: int64 = 191
+            if k == 1 {
+                l2 = lo
+                h2 = hi
+            }
+            if !u8in(c, l2, h2) {
+                good = false
+                break
+            }
+            k = k + 1
+        }
+        if good {
+            o.addN(p + i, need + 1)
+            i = i + need + 1
+        } else {
+            o.byte(239)
+            o.byte(191)
+            o.byte(189)
+            i = i + k
+        }
+    }
+    outLen[0] = o.len
+    return o.cstr()
+}
+
+// вміст файлу без BOM UTF-8 (як File.ReadAllText); null - файла немає
+func toolReadFile(path: ptr<uint8>, outLen: ptr<int64>) -> ptr<uint8> {
+    var n: int64 = 0
+    if !pathExists(path) || isDir(path) {
+        return null
+    }
+    var src = fileReadAll(path, addr(n))
+    if src == null {
+        return null
+    }
+    var st: int64 = 0
+    if n >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+        st = 3
+    }
+    return utf8Fix(src + st, n - st, outLen)
+}
+
+func toolNoFile(path: ptr<uint8>) {
+    var e = strBufNew()
+    e.add("Error: Cannot find file '")
+    e.add(path)
+    e.add("'\n")
+    fdWrite(1, e.data, e.len)
+    exit(1)
+}
+
+// ---------- «try/catch» через fork ----------
+// toolFork() -> 0 у дочірньому процесі, pid у батьківському.
+// toolWait(pid) -> код виходу дочірнього (128+сигнал, якщо вбито).
+func toolFork() -> int64 {
+    return syscall(57)
+}
+
+func toolWait(p: int64) -> int64 {
+    var st: int32 = 0
+    while true {
+        var r = syscall(61, p, addr(st), 0, 0)
+        if r == -4 {
+            continue
+        }
+        if r < 0 {
+            return -1
+        }
+        break
+    }
+    var s = int64(st)
+    if (s & 127) != 0 {
+        return 128 + (s & 127)
+    }
+    return (s >> 8) & 255
+}
+
+// ---------- UTF-8 / UTF-16 ----------
+
+// скільки UTF-16 одиниць дають n байтів UTF-8 (4-байтові - пара сурогатів)
+func utf16Len(p: ptr<uint8>, n: int64) -> int64 {
+    var c: int64 = 0
+    var i: int64 = 0
+    while i < n {
+        var b = int64(p[i])
+        if b < 128 {
+            i = i + 1
+        } else if b >= 240 {
+            c = c + 1
+            i = i + 4
+        } else if b >= 224 {
+            i = i + 3
+        } else if b >= 192 {
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+        c = c + 1
+    }
+    return c
+}
+
+// довжина (у байтах) пробільного символу (char.IsWhiteSpace), що закінчується на позиції end, або 0
+func wsBefore(p: ptr<uint8>, start: int64, end: int64) -> int64 {
+    if end - start >= 1 {
+        var b = int64(p[end - 1])
+        if b == 32 || (b >= 9 && b <= 13) {
+            return 1
+        }
+    }
+    if end - start >= 2 {
+        var b0 = int64(p[end - 2])
+        var b1 = int64(p[end - 1])
+        if b0 == 194 && (b1 == 133 || b1 == 160) {
+            return 2
+        }
+    }
+    if end - start >= 3 {
+        var c0 = int64(p[end - 3])
+        var c1 = int64(p[end - 2])
+        var c2 = int64(p[end - 1])
+        var cp = ((c0 & 15) << 12) | ((c1 & 63) << 6) | (c2 & 63)
+        if c0 >= 224 && c0 < 240 && (c1 & 192) == 128 && (c2 & 192) == 128 {
+            if cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 {
+                return 3
+            }
+        }
+    }
+    return 0
+}
+
+// string.TrimEnd() для частини буфера від start
+func trimEndFrom(sb: ptr<StrBuf>, start: int64) {
+    while true {
+        var w = wsBefore(sb.data, start, sb.len)
+        if w == 0 {
+            break
+        }
+        sb.len = sb.len - w
+    }
+}
+

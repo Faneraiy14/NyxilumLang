@@ -1,0 +1,229 @@
+// nyxvm на Nyx: запуск з тексту .nx (Фаза E8; порт nyxvm/src/source.c).
+//
+// Компілятор мови, написаний самою мовою (тека compiler/), вшито як байткод
+// (compiler_blob.nx, генерує gen_compiler_blob.py). У C-версії його виконує окрема внутрішня
+// VM; тут VM одна на процес (стан - глобальні змінні), тож компілятор працює в ній же, а потім
+// vmReset повертає VM у стан «щойно створена»: купа звільнена, кадри, глобальні, помилки,
+// корутини - з нуля. Файли компілятор бачить лише через nyxHostRead/nyxHostExists і лише за
+// віртуальними шляхами (blob.nx): /mod/... - тека вхідного файлу, /lib/... - вшита бібліотека.
+// Байти .nxb - ті самі, що дає `nx build --bytecode` (C#).
+import "vm.nx"
+import "builtins.nx"
+import "gc.nx"
+import "compiler_blob.nx"
+
+var COMP_OUT: ptr<uint8> = null   // байти .nxb (alloc)
+var COMP_LEN: int64 = 0
+var COMP_ERR: ptr<Str> = null      // текст помилки, як після "Помилка збірки: " у nx
+
+func compFail(pre: ptr<uint8>, s: ptr<Str>) -> bool {
+    var b = sbNew()
+    sbPutc8(b, pre)
+    if s != null {
+        sbPutStr(b, s)
+    }
+    COMP_ERR = sbDone(b)
+    return false
+}
+
+// функція скрипта за іменем з господаря (nyx_call / vm_api_call у C): результат - у CALL_OUT.
+// Збирач працює на безпечних точках, як у головному циклі: аргументи вже на стеку VM.
+var CALL_OUT: int64 = 0
+
+func scriptCall(name: ptr<uint8>, args: ptr<int64>, argc: int64) -> bool {
+    CALL_OUT = V_NULL
+    var a: int64 = 0
+    if !dictGetC(FUNC_INDEX, name, addr(a)) {
+        var b = sbNew()
+        sbPutc8(b, "функції '")
+        sbPutc8(b, name)
+        sbPutc8(b, "' у скрипті нема")
+        RUN_ERR = sbDone(b)
+        return false
+    }
+    var savedIp = IP
+    var savedSp = SP
+    var savedNh = NHANDLERS
+    var target = NCALLS
+    IP = -1   // кадр, викликаний з господаря, - без рядка у traceback
+    var ok = pushCall(asInt(a))
+    if ok {
+        for i in 0..argc {
+            push(args[i])
+        }
+        while NCALLS > target {
+            if HEAP_BYTES >= GC_TRIGGER || GC_REQUESTED || GC_FORCE {
+                gcSafePoint()
+            }
+            var r = step()
+            if r == 1 {
+                break
+            }
+            if r == 2 {
+                ok = false
+                break
+            }
+        }
+        if ok && SP > savedSp {
+            SP = SP - 1
+            CALL_OUT = STACK[SP]
+        }
+    }
+    if !ok {
+        var eb = sbNew()
+        if EXITING {
+            sbPutc8(eb, "скрипт викликав exit()")
+        } else {
+            buildTraceback(eb)
+            putWhere(eb, IP)
+            if ERR_MSG != null {
+                sbPutStr(eb, ERR_MSG)
+            }
+        }
+        RUN_ERR = sbDone(eb)
+    }
+    SP = savedSp
+    NHANDLERS = savedNh
+    IP = savedIp
+    flushOut()
+    return ok
+}
+
+// VM - як щойно створена (після роботи компілятора). Постійні об'єкти (константи компілятора)
+// лишаються до кінця процесу - сотні кілобайтів.
+func vmReset() {
+    gcFreeAll()
+    HEAP_BYTES = 0
+    GC_FREED = 0
+    GC_CYCLES = 0
+    GC_STEPS = 0
+    GC_FALLBACKS = 0
+    GC_ASSISTS = 0
+    GC_PEAK = 0
+    GC_MAXPAUSE = 0
+    GC_TOTAL = 0
+    GC_OVER = 0
+    ALLOCATED = 0
+    SINCE_CHECK = 0
+    curFree()
+    CUR_CAP = 0
+    CUR_USED = 0
+    IP = 0
+    SP = 0
+    NCALLS = 0
+    NHANDLERS = 0
+    INVOKE_HFLOOR = 0
+    NGLOBALS = 0
+    PERM_MODE = true
+    GLOBAL_INDEX = dictNew()
+    PERM_MODE = false
+    ERR_IS_THROW = false
+    ERR_VAL = V_NULL
+    ERR_MSG = asptr(0)
+    EXIT_CODE = -1
+    EXITING = false
+    FATAL = false
+    INSN_COUNT = 0
+    NATIVE_DEPTH = 0
+    GC_REQUESTED = false
+    NCORUN = 0
+    YIELD_PENDING = false
+    YIELD_VAL = 0
+    CO_OUT = 0
+    DIRECT_CALL = false
+    SKIP_PUSH = false
+    FMT_DEPTH = 0
+    BOMB = 0
+    NEXTERNS = 0
+    NFILES = 0
+    NFILEMAP = 0
+    SORT_CMP = asptr(0)
+    SORT_FAILED = false
+    JP_STR = asptr(0)
+    RUN_ERR = asptr(0)
+    LOAD_ERR = asptr(0)
+}
+
+// текст файлу path -> COMP_OUT/COMP_LEN (nyx_compile_file). false - помилка в COMP_ERR;
+// після помилки VM не скинута (CLI тоді завершується).
+func compileFile(path: ptr<uint8>) -> bool {
+    var len: int64 = 0
+    var src = fileReadAll(path, addr(len))
+    if src == null {
+        var b = sbNew()
+        sbPutc8(b, "не вдалося відкрити файл '")
+        sbPutc8(b, path)
+        sbPutc8(b, "'")
+        COMP_ERR = sbDone(b)
+        return false
+    }
+    var pl = strLen(path)
+    var base: int64 = 0
+    for i in 0..pl {
+        if path[i] == 47 || path[i] == 92 {
+            base = i + 1
+        }
+    }
+    HOST_ROOT = strNDup(path, base)
+    blobLoad()
+    // компілятор - як окрема VM у C: без дозволів і лімітів мода
+    var sAllow = ALLOW
+    var sInsn = INSN_LIMIT
+    var sMem = MEM_LIMIT
+    var sGuard = GUARD
+    var sAlloc = ALLOC_LIMIT
+    ALLOW = 0
+    INSN_LIMIT = 0
+    MEM_LIMIT = 0
+    GUARD = false
+    ALLOC_LIMIT = 0
+    HOST_ON = true
+    if !loadBytes(EMB_NXB, EMB_NXB_LEN) {
+        return compFail("вшитий компілятор не запустився: ", LOAD_ERR)
+    }
+    if vmRun() != 0 {
+        return compFail("вшитий компілятор не запустився: ", RUN_ERR)
+    }
+    var args: ptr<int64> = asptr(alloc(16))
+    args[0] = strv(decodeText(src, len))
+    free(src)
+    var vb = sbNew()
+    sbPutc8(vb, "/mod/")
+    var name = strFrom8(path + base, pl - base)
+    sbPutStr(vb, name)
+    args[1] = strv(sbDone(vb))
+    var ok = scriptCall("nyxEmbedCompile", args, 2)
+    free(args)
+    if !ok {
+        return compFail("вшитий компілятор: ", RUN_ERR)
+    }
+    var r = CALL_OUT
+    if isStr(r) {
+        COMP_ERR = vstr(r)
+        return false
+    }
+    if !isArr(r) {
+        return compFail("вшитий компілятор повернув не масив байтів", asptr(0))
+    }
+    var a = varr(r)
+    COMP_LEN = a.len
+    COMP_OUT = asptr(alloc(a.len + 1))
+    for k in 0..a.len {
+        var v = a.items[k]
+        var x: int64 = 0
+        if isInt(v) {
+            x = asInt(v)
+        } else if isDouble(v) {
+            x = int64(dbl(v))
+        }
+        COMP_OUT[k] = uint8(x & 255)
+    }
+    HOST_ON = false
+    vmReset()
+    ALLOW = sAllow
+    INSN_LIMIT = sInsn
+    MEM_LIMIT = sMem
+    GUARD = sGuard
+    ALLOC_LIMIT = sAlloc
+    return true
+}

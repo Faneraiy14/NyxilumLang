@@ -82,6 +82,13 @@ if "$NX" compile-native ../../selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/d
         c=$("$NX" compile-native "$f" -o "$W/ce" --target linux-x64 2>&1); n=$("$W/nxc" "$f" -o "$W/ne.s" --prelude "$PRE" 2>&1)
         cn=$((cn + 1)); [ "$c" = "$n" ] || cbad="$cbad $f"
     done
+    # H7: інструменти на Nyx (tools/: форматер, лінтер, менеджер пакетів, REPL) - .s від nxc = C#
+    for f in ../../tools/nxfmt.nx ../../tools/nxlint.nx ../../tools/nxpkg.nx ../../tools/nxrepl.nx; do
+        n="tools_$(basename "${f%.nx}")"
+        "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 >/dev/null 2>&1
+        "$W/nxc" "$f" -o "$W/nx_$n.s" --prelude "$PRE" >/dev/null 2>&1
+        cn=$((cn + 1)); cmp -s "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
+    done
     if [ -z "$cbad" ]; then ok "компілятор на Nx = C# ($cn файлів: .s і тексти помилок)"; else bad "компілятор на Nx" "$cbad"; fi
     mkdir -p "$W/b2" "$W/b3"
     if "$W/nxc" ../../selfhost/nxc.nx -o "$W/b2/nxc.s" --prelude "$PRE" && (cd "$W/b2" && as --64 nxc.s -o nxc.o && ld -m elf_x86_64 nxc.o -o nxc) &&

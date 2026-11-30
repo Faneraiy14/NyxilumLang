@@ -1,12 +1,41 @@
-// nyxvm на Nyx: збирач сміття - простий mark-sweep (C-версія - інкрементальний, gc.c; вивід
-// програм від збирача не залежить). Працює лише на безпечних точках головного циклу - між
-// інструкціями, коли на стеку нема вбудованої функції: тоді всі живі значення - у коренях VM
-// (стек, кадри, глобальні, константи).
+// nyxvm на Nyx: збирач сміття - інкрементальний mark-sweep (як C-версія, gc.c; вивід програм
+// від збирача не залежить). Працює лише на безпечних точках головного циклу - між інструкціями,
+// коли на стеку нема вбудованої функції: тоді всі живі значення - у коренях VM (стек, кадри,
+// глобальні, корутини) або в купі.
+//
+// Цикл: купа дійшла до порогу -> позначити корені, далі кроками (кожен - не довше за бюджет
+// NX_GC_BUDGET_US, типово 1 мс; крок - після кожних GC_STEP_BYTES нових виділень) переглядати
+// сірі об'єкти (великі масиви й словники - шматками по 64 елементи); нові об'єкти під час
+// позначення одразу чорні. Записи в чорні контейнери ловить бар'єр (value.nx: gcBarrier). Сірих
+// не лишилось -> корені ще раз (знайшлися нові сірі - далі кроками), потім вимітання - теж
+// кроками: список купи відчіплюється, нові об'єкти йдуть у новий, живі переходять туди ж.
+// Поріг наступного циклу - 2 x живе (не менше 8 МБ).
+// Крок мусить сплатити борг - роботу, пропорційну виділеному з минулого кроку (як gc.c): коли
+// процесор зайнятий і бюджет часу не встигає, борг не дає збирачу відстати. Купа понад 4 x поріг
+// посеред циклу - крок без бюджету доробляє цикл («без бюджету» в NX_GC_STATS).
+// gc_collect(), ліміт пам'яті пісочниці і NX_GC_STRESS=1 - повне збирання; NX_GC_STRESS=2 -
+// крихітний крок (один об'єкт) на кожній безпечній точці: тест бар'єрів.
 import "coro.nx"
 
-var GRAY: ptr<int64> = null
-var NGRAY: int64 = 0
-var GRAY_CAP: int64 = 0
+// облік для NX_GC_STATS / NX_GC_TRACE (формат C-версії)
+var GC_CYCLES: int64 = 0
+var GC_STEPS: int64 = 0
+var GC_FALLBACKS: int64 = 0
+var GC_ASSISTS: int64 = 0     // кроків, подовжених боргом
+var GC_ALLOC_MARK: int64 = 0   // ALLOC_TOTAL на минулому кроці
+var GC_PEAK: int64 = 0
+var GC_MAXPAUSE: int64 = 0     // нс
+var GC_TOTAL: int64 = 0        // нс
+var GC_OVER: int64 = 0         // кроків, довших за бюджет
+var GC_BUDGET: int64 = 1000000 // нс (NX_GC_BUDGET_US)
+var GC_TRACE: bool = false
+var GC_STRESS2: bool = false   // NX_GC_STRESS=2
+
+var GC_STEP_BYTES: int64 = 131072
+var GC_STEP_AT: int64 = 0      // HEAP_BYTES, на якому наступний крок циклу
+var SWEEP_LIST: ptr<GcHdr> = null
+var SWEEP_LIVE: int64 = 0
+var SWEEP_START: int64 = 0     // HEAP_BYTES на початку вимітання
 
 func gcMarkVal(v: int64) {
     var t = (v >> 48) & 65535
@@ -21,20 +50,12 @@ func gcMarkVal(v: int64) {
     if h.mark != 0 {
         return
     }
-    h.mark = 1
     if t == 65530 {
+        h.mark = 1   // рядок - без дітей, одразу чорний
         return
     }
-    if NGRAY == GRAY_CAP {
-        if GRAY_CAP == 0 {
-            GRAY_CAP = 1024
-        } else {
-            GRAY_CAP = GRAY_CAP * 2
-        }
-        GRAY = asptr(realloc(GRAY, GRAY_CAP * 8))
-    }
-    GRAY[NGRAY] = int64(h)
-    NGRAY = NGRAY + 1
+    h.mark = 3
+    grayPush(h)
 }
 
 func gcMarkPtr(p: ptr<void>, tag: int64) {
@@ -49,19 +70,39 @@ func gcMarkRange(p: ptr<int64>, n: int64) {
     }
 }
 
-func gcBlacken(h: ptr<GcHdr>) {
+// переглянути сірий запис (з елемента pos); великий масив чи словник - шматок у 64 елементи,
+// решта - назад у сірий стек. Чорний одразу, ще до кінця перегляду: тоді бар'єр ловить і запис
+// у вже переглянуту частину.
+func gcBlacken(h: ptr<GcHdr>, pos: int64) -> int64 {
+    h.mark = 1
     var obj: ptr<void> = asptr(int64(h) + 32)
     if h.type == 2 {
         var a: ptr<Arr> = asptr(obj)
-        gcMarkRange(a.items, a.len)
+        var end = pos + 64
+        if end >= a.len {
+            end = a.len
+        } else {
+            grayPushAt(h, end)
+        }
+        for i in pos..end {
+            gcMarkVal(a.items[i])
+        }
+        return (end - pos) * 8 + 56
     } else if h.type == 3 {
         var d: ptr<Dict> = asptr(obj)
-        for i in 0..d.count {
+        var e = pos + 64
+        if e >= d.count {
+            e = d.count
+        } else {
+            grayPushAt(h, e)
+        }
+        for i in pos..e {
             if dictLive(d, i) {
                 gcMarkVal(d.ents[i].key)
                 gcMarkVal(d.ents[i].val)
             }
         }
+        return (e - pos) * 40 + 80
     } else if h.type == 4 {
         var f: ptr<Func> = asptr(obj)
         gcMarkPtr(f.name, 65530)
@@ -79,6 +120,12 @@ func gcBlacken(h: ptr<GcHdr>) {
             gcMarkRange(co.curSlots, co.curCap)
         }
     }
+    return gcObjBytes(h)
+}
+
+func gcPopGray() -> int64 {
+    NGRAY = NGRAY - 1
+    return gcBlacken(asptr(GRAY[NGRAY * 2]), GRAY[NGRAY * 2 + 1])
 }
 
 func gcFreeObj(h: ptr<GcHdr>) {
@@ -96,6 +143,10 @@ func gcFreeObj(h: ptr<GcHdr>) {
         free(f.capVals)
     } else if h.type == 5 {
         coroFreeParts(asptr(obj))
+    }
+    if GC_STRESS || GC_STRESS2 {
+        // тест збирача: звільнений об'єкт - сміття, тож забутий корінь чи бар'єр одразу падає
+        memset(h, 255, 32 + h.size)
     }
     free(h)
 }
@@ -117,10 +168,7 @@ func gcObjBytes(h: ptr<GcHdr>) -> int64 {
     return n
 }
 
-func gcCollect() {
-    GC_REQUESTED = false
-    NGRAY = 0
-    // корені
+func gcMarkRoots() {
     gcMarkRange(STACK, SP)
     gcMarkRange(CUR_SLOTS, CUR_CAP)
     for i in 0..NCALLS {
@@ -135,34 +183,232 @@ func gcCollect() {
     for c in 0..NCORUN {
         gcMarkPtr(CORUNS[c].co, 65535)
     }
-    while NGRAY > 0 {
-        NGRAY = NGRAY - 1
-        gcBlacken(asptr(GRAY[NGRAY]))
+}
+
+// ---------- робота циклу ----------
+// Одиниця роботи - сірий запис (до 64 елементів), атомарний перегляд коренів або 16 об'єктів
+// вимітання. budget >= 0 - стільки одиниць (NX_GC_STRESS=2), deadline > 0 - межа часу (нс):
+// як у gc.c, крок зупиняється, коли ще один такий самий відрізок роботи вийшов би за межу.
+// одна одиниця роботи; повертає роботу в байтах (переглянуте), GC_DONE - цикл завершено
+var GC_DONE: bool = false
+
+func gcUnit() -> int64 {
+    if GC_PHASE == 1 {
+        if NGRAY > 0 {
+            return gcPopGray()
+        }
+        // атомарно: корені ще раз (стек і кадри - без бар'єра); нові сірі - далі кроками
+        gcMarkRoots()
+        if NGRAY > 0 {
+            return SP * 8 + 64
+        }
+        GC_PHASE = 2
+        SWEEP_LIST = HEAP_ALL
+        HEAP_ALL = asptr(0)
+        SWEEP_LIVE = 0
+        SWEEP_START = HEAP_BYTES
+        return SP * 8 + 64
     }
-    // вимітання
-    var live: int64 = 0
-    var prev: ptr<GcHdr> = asptr(0)
-    var h = HEAP_ALL
-    while h != null {
-        var nx = h.next
+    var w: int64 = 0
+    var k: int64 = 0
+    while k < 16 && SWEEP_LIST != null {
+        var h = SWEEP_LIST
+        SWEEP_LIST = h.next
+        w = w + 32 + h.size
         if h.mark == 0 {
-            if prev == null {
-                HEAP_ALL = nx
-            } else {
-                prev.next = nx
-            }
             gcFreeObj(h)
             GC_FREED = GC_FREED + 1
         } else {
             h.mark = 0
-            live = live + gcObjBytes(h)
-            prev = h
+            SWEEP_LIVE = SWEEP_LIVE + gcObjBytes(h)
+            h.next = HEAP_ALL
+            HEAP_ALL = h
         }
-        h = nx
+        k = k + 1
     }
-    HEAP_BYTES = live
-    HEAP_NEXT = live * 2
+    if SWEEP_LIST == null {
+        gcFinish()
+        GC_DONE = true
+    }
+    return w
+}
+
+func gcFinish() {
+    // кінець циклу: купа = живе зі старого списку + виділене за вимітання
+    HEAP_BYTES = SWEEP_LIVE + (HEAP_BYTES - SWEEP_START)
+    HEAP_NEXT = HEAP_BYTES * 2
     if HEAP_NEXT < 8388608 {
         HEAP_NEXT = 8388608
     }
+    GC_PHASE = 0
+    GC_CYCLES = GC_CYCLES + 1
+    if GC_TRACE {
+        var b = strBufNew()
+        b.add("[gc-cycle] ")
+        b.addInt(GC_CYCLES)
+        b.byte(32)
+        b.addInt(HEAP_BYTES)
+        b.byte(10)
+        fdWrite(2, b.data, b.len)
+        b.release()
+    }
+}
+
+func gcBegin() {
+    if HEAP_BYTES > GC_PEAK {
+        GC_PEAK = HEAP_BYTES
+    }
+    NGRAY = 0
+    GC_PHASE = 1
+    gcMarkRoots()
+}
+
+// робота циклу (почати, якщо спокій): budget одиниць (-1 - без межі), deadline - нс (0 - без
+// межі часу), minWork - борг у байтах роботи: поки не сплачено, крок триває й за межею часу
+// (допомога збирачу, «через борг» у NX_GC_STATS). true - цикл завершено
+func gcWork(budget: int64, deadline: int64, minWork: int64) -> bool {
+    if GC_PHASE == 0 {
+        gcBegin()
+    }
+    GC_DONE = false
+    var n: int64 = 0
+    var work: int64 = 0
+    var assisted = false
+    var last: int64 = 0
+    if deadline > 0 {
+        last = monoNanos()
+    }
+    var slice: int64 = 0
+    while true {
+        work = work + gcUnit()
+        if GC_DONE {
+            break
+        }
+        n = n + 1
+        if budget >= 0 && n >= budget {
+            break
+        }
+        if deadline > 0 && (n & 7) == 0 {
+            var t = monoNanos()
+            if t - last > slice {
+                slice = t - last
+            }
+            last = t
+            if t + 2 * slice >= deadline {
+                if work >= minWork {
+                    break
+                }
+                assisted = true
+            }
+        }
+    }
+    if assisted {
+        GC_ASSISTS = GC_ASSISTS + 1
+    }
+    return GC_DONE
+}
+
+func gcPause(t0: int64, timed: bool) {
+    var dt = monoNanos() - t0
+    GC_STEPS = GC_STEPS + 1
+    GC_TOTAL = GC_TOTAL + dt
+    if dt > GC_MAXPAUSE {
+        GC_MAXPAUSE = dt
+    }
+    if timed && dt > GC_BUDGET {
+        GC_OVER = GC_OVER + 1
+    }
+    if HEAP_BYTES > GC_PEAK {
+        GC_PEAK = HEAP_BYTES
+    }
+}
+
+// повне збирання: доробити поточний цикл і пройти ще один цілком
+func gcCollect() {
+    var t0 = monoNanos()
+    GC_REQUESTED = false
+    if GC_PHASE != 0 {
+        gcWork(-1, 0, 0)
+    }
+    gcWork(-1, 0, 0)
+    gcPause(t0, false)
+    gcSetTrigger()
+}
+
+func gcSetTrigger() {
+    GC_STEP_AT = HEAP_BYTES + GC_STEP_BYTES
+    if GC_PHASE == 0 {
+        GC_TRIGGER = HEAP_NEXT
+    } else {
+        GC_TRIGGER = GC_STEP_AT
+    }
+}
+
+// безпечна точка головного циклу
+func gcSafePoint() {
+    if GC_REQUESTED || GC_STRESS {
+        gcCollect()
+        return
+    }
+    if GC_STRESS2 {
+        gcWork(1, 0, 0)
+        gcSetTrigger()
+        return
+    }
+    if GC_PHASE == 0 {
+        if HEAP_BYTES < HEAP_NEXT {
+            return
+        }
+    } else if HEAP_BYTES < GC_STEP_AT {
+        return
+    }
+    var t0 = monoNanos()
+    if GC_PHASE != 0 && HEAP_BYTES > HEAP_NEXT * 4 {
+        // останній запобіжник: купа вчетверо більша за поріг - доробити цикл без бюджету
+        gcWork(-1, 0, 0)
+        GC_FALLBACKS = GC_FALLBACKS + 1
+        gcPause(t0, false)
+    } else {
+        // борг: кожен виділений з минулого кроку байт - 2 байти роботи (як gc.c); купа понад
+        // 1.5 x порогу - коефіцієнт подвоюється кожні +25%, до 64
+        if GC_PHASE == 0 {
+            GC_ALLOC_MARK = ALLOC_TOTAL   // виділене між циклами - не борг
+        }
+        var ratio: int64 = 2
+        var over4 = HEAP_BYTES * 4 / HEAP_NEXT   // у чвертях порогу
+        if over4 > 6 {
+            var k = 1 + (over4 - 6)
+            if k >= 5 {
+                ratio = 64
+            } else {
+                ratio = 2 << k
+            }
+        }
+        gcWork(-1, t0 + GC_BUDGET, (ALLOC_TOTAL - GC_ALLOC_MARK) * ratio)
+        gcPause(t0, true)
+    }
+    GC_ALLOC_MARK = ALLOC_TOTAL
+    gcSetTrigger()
+}
+
+// усі об'єкти купи - звільнити (vmReset після вшитого компілятора)
+func gcFreeAll() {
+    var lists: ptr<int64> = asptr(alloc(16))
+    lists[0] = int64(HEAP_ALL)
+    lists[1] = int64(SWEEP_LIST)
+    for i in 0..2 {
+        var h: ptr<GcHdr> = asptr(lists[i])
+        while h != null {
+            var nxt = h.next
+            gcFreeObj(h)
+            h = nxt
+        }
+    }
+    free(lists)
+    HEAP_ALL = asptr(0)
+    SWEEP_LIST = asptr(0)
+    GC_PHASE = 0
+    NGRAY = 0
+    HEAP_NEXT = 8388608
+    GC_TRIGGER = HEAP_NEXT
 }

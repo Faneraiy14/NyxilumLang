@@ -1,7 +1,11 @@
-// nyxvm на самій мові Nyx (H6, SELFHOST_ROADMAP.md): запуск програми .nxb.
+// nyxvm на самій мові Nyx (H6, SELFHOST_ROADMAP.md): nyxvm програма.nxb або nyxvm програма.nx
+// (.nx компілює вшитий компілятор, Фаза E8; nyxvm --build a.nx -o a.nxb - лише компіляція,
+// байти як у `nx build --bytecode`).
 // Поведінка як у C-версії (nyxvm/tools/nyxvm_main.c) і `nx програма.nxb`: вивід програми в
 // stdout, необроблена помилка - "Runtime Error: ..." і код 1, exit(n) - код n.
-// NX_GC_MAX_OBJECTS - ліміт виділень (як у nx). Компілятора .nx усередині (Фаза E8) тут ще нема.
+// NX_GC_MAX_OBJECTS - ліміт виділень (як у nx); NX_GC_STRESS=1 - повне збирання на кожній
+// безпечній точці, 2 - крихітний крок інкрементального збирача (тести збирача, gc.nx);
+// NX_GC_BUDGET_US - бюджет кроку збирача; NX_GC_STATS=1 / NX_GC_TRACE=1 - облік у stderr.
 //
 // Збирання: nx compile-native nyxvm-nx/nyxvm.nx -o nyxvm-nx --target linux-x64
 //       або nxc nyxvm-nx/nyxvm.nx -o nyxvm-nx --elf
@@ -12,6 +16,7 @@ import "vm.nx"
 import "builtins.nx"
 import "gc.nx"
 import "ntrans.nx"
+import "source.nx"
 
 func runtimeError(s: ptr<Str>) {
     writeOutC("Runtime Error: ")
@@ -21,12 +26,154 @@ func runtimeError(s: ptr<Str>) {
 }
 
 func usage() -> int32 {
-    fdWriteStr(2, "Використання: nyxvm [--sandbox] [--max-insn N] [--max-mem БАЙТИ] програма.nxb\n")
+    fdWriteStr(2, "Використання: nyxvm [--sandbox] [--profile] [--max-insn N] [--max-mem БАЙТИ] програма.nxb|програма.nx\n             nyxvm --build програма.nx -o програма.nxb\n")
     return 2
 }
 
+// ---------- --profile: таблиця профайлера (prof.nx) у stderr, як nyx_profile_report ----------
+// число вправо в полі w
+func padNum(b: ptr<StrBuf>, txt: ptr<uint8>, n: int64, w: int64) {
+    for i in n..w {
+        b.byte(32)
+    }
+    b.addN(txt, n)
+}
+
+// нс -> "мс" з трьома знаками (%.3f)
+func putMs(b: ptr<StrBuf>, ns: int64, w: int64) {
+    var us = (ns + 500) / 1000
+    var t = strBufNew()
+    t.addInt(us / 1000)
+    t.byte(46)
+    var f = us % 1000
+    t.byte(48 + f / 100)
+    t.byte(48 + (f / 10) % 10)
+    t.byte(48 + f % 10)
+    padNum(b, t.data, t.len, w)
+    t.release()
+}
+
+func profReport() {
+    var n = PROF_NFNS
+    // за власним часом (спадання), за рівного - за адресою
+    var ord: ptr<int64> = asptr(alloc(n * 8 + 8))
+    for i in 0..n {
+        var j = i
+        while j > 0 {
+            var p = PROF_FNS + ord[j - 1]
+            var q = PROF_FNS + i
+            if p.selfNs > q.selfNs || (p.selfNs == q.selfNs && p.addr < q.addr) {
+                break
+            }
+            ord[j] = ord[j - 1]
+            j = j - 1
+        }
+        ord[j] = i
+    }
+    var b = strBufNew()
+    b.add("Профіль: ")
+    putMs(b, PROF_T1 - PROF_T0, 0)
+    b.add(" мс, функцій ")
+    b.addInt(n)
+    b.add(" (власний - без викликаних функцій скрипта)\n")
+    b.add("  власний, мс   усього, мс     викликів  функція\n")
+    for k in 0..n {
+        var f = PROF_FNS + ord[k]
+        b.add("  ")
+        putMs(b, f.selfNs, 12)
+        b.byte(32)
+        putMs(b, f.totalNs, 12)
+        b.byte(32)
+        var t = strBufNew()
+        t.addInt(f.calls)
+        padNum(b, t.data, t.len, 12)
+        t.release()
+        b.add("  ")
+        var named = false
+        for m in 0..NFUNCS {
+            if !named && FUNC_ADDRS[m] == f.addr {
+                var u = strTo8(asptr(FUNC_NAMES[m]), asptr(0))
+                b.add(u)
+                free(u)
+                named = true
+            }
+        }
+        if !named {
+            b.add("<лямбда, рядок ")
+            b.addInt(lineAt(f.addr))
+            b.add(">")
+        }
+        b.byte(10)
+    }
+    fdWrite(2, b.data, b.len)
+    b.release()
+    free(ord)
+}
+
+// число з одним знаком після крапки: v - у десятих
+func putTenths(b: ptr<StrBuf>, v: int64) {
+    b.addInt(v / 10)
+    b.byte(46)
+    b.byte(48 + v % 10)
+}
+
+// NX_GC_STATS=1: підсумок збирача в stderr (формат C-версії)
+func gcStatsReport() {
+    if HEAP_BYTES > GC_PEAK {
+        GC_PEAK = HEAP_BYTES
+    }
+    var b = strBufNew()
+    b.add("[gc] купа ")
+    b.addInt(HEAP_BYTES)
+    b.add(" Б, пік ")
+    b.addInt(GC_PEAK)
+    b.add(" Б, циклів ")
+    b.addInt(GC_CYCLES)
+    b.add(", кроків ")
+    b.addInt(GC_STEPS)
+    b.add(", звільнено ")
+    b.addInt(GC_FREED)
+    b.add(", без бюджету ")
+    b.addInt(GC_FALLBACKS)
+    b.add(", макс. пауза ")
+    putTenths(b, (GC_MAXPAUSE + 50) / 100)
+    b.add(" мкс (довших за бюджет: ")
+    b.addInt(GC_OVER)
+    b.add(", з них через борг: ")
+    b.addInt(GC_ASSISTS)
+    b.add("), усього ")
+    putTenths(b, (GC_TOTAL + 50000) / 100000)
+    b.add(" мс\n")
+    fdWrite(2, b.data, b.len)
+    b.release()
+}
+
+// nyxvm --build a.nx -o a.nxb
+func buildMain() -> int32 {
+    natInit()
+    vmInit()
+    if !compileFile(arg(2)) {
+        writeOutC("Помилка збірки: ")
+        writeOutStr(COMP_ERR)
+        writeNewline()
+        flushOut()
+        return 1
+    }
+    if fileWriteAll(arg(4), COMP_OUT, COMP_LEN) != COMP_LEN {
+        fdWriteStr(2, "не вдалося записати ")
+        fdWriteStr(2, arg(4))
+        fdWriteStr(2, "\n")
+        return 1
+    }
+    return 0
+}
+
 func main() -> int32 {
+    if argCount() == 5 && strEq(arg(1), "--build") && strEq(arg(3), "-o") {
+        return buildMain()
+    }
     var a: int64 = 1
+    var profile = false
     while a < argCount() {
         var o = arg(a)
         if !(o[0] == 45 && o[1] == 45) {
@@ -34,6 +181,8 @@ func main() -> int32 {
         }
         if strEq(o, "--sandbox") {
             ALLOW = 0
+        } else if strEq(o, "--profile") {
+            profile = true
         } else if strEq(o, "--max-insn") && a + 1 < argCount() {
             a = a + 1
             INSN_LIMIT = parseInt(arg(a))
@@ -68,16 +217,46 @@ func main() -> int32 {
             ALLOC_LIMIT = 0
         }
     }
+    var bud = envGet("NX_GC_BUDGET_US")
+    if bud != null && bud[0] != 0 {
+        GC_BUDGET = parseInt(bud) * 1000
+    }
+    var tr = envGet("NX_GC_TRACE")
+    GC_TRACE = tr != null && tr[0] == 49
+    var st = envGet("NX_GC_STRESS")
+    if st != null && (st[0] == 49 || st[0] == 50) {
+        GC_STRESS = st[0] == 49
+        GC_STRESS2 = st[0] == 50
+        GC_FORCE = true
+    }
     var pl = strLen(path)
     if pl > 3 && path[pl - 3] == 46 && path[pl - 2] == 110 && path[pl - 1] == 120 {
-        runtimeError(strC("цій nyxvm потрібен .nxb (вшитого компілятора .nx ще нема): nx build --bytecode програма.nx -o програма.nxb"))
-        return 1
-    }
-    if !loadFile(path) {
+        if !compileFile(path) {
+            runtimeError(COMP_ERR)
+            return 1
+        }
+        if !loadBytes(COMP_OUT, COMP_LEN) {
+            runtimeError(LOAD_ERR)
+            return 1
+        }
+    } else if !loadFile(path) {
         runtimeError(LOAD_ERR)
         return 1
     }
+    if profile {
+        profStart()
+    }
     var rc = vmRun()
+    if profile {
+        profStop()
+        flushOut()
+        profReport()
+    }
+    var gs = envGet("NX_GC_STATS")
+    if gs != null && gs[0] == 49 {
+        flushOut()
+        gcStatsReport()
+    }
     if rc != 0 {
         runtimeError(RUN_ERR)
         if FATAL {

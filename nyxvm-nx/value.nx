@@ -122,6 +122,10 @@ var HEAP_NEXT: int64 = 8388608
 var PERM_MODE: bool = false
 var GC_FREED: int64 = 0
 
+// фаза збирача (gc.nx): 0 спокій, 1 позначення, 2 вимітання
+var GC_PHASE: int64 = 0
+var ALLOC_TOTAL: int64 = 0   // усього виділено байтів (борг роботи збирача, gc.nx)
+
 func gcNew(t: int64, size: int64) -> ptr<void> {
     var h: ptr<GcHdr> = asptr(alloc(32 + size))
     h.type = t
@@ -129,9 +133,15 @@ func gcNew(t: int64, size: int64) -> ptr<void> {
     if PERM_MODE {
         h.mark = 2
     } else {
+        // під час позначення новий об'єкт одразу чорний: цей цикл його не збере, а атомарний
+        // крок не мусить шукати нових (як gc.c)
+        if GC_PHASE == 1 {
+            h.mark = 1
+        }
         h.next = HEAP_ALL
         HEAP_ALL = h
         HEAP_BYTES = HEAP_BYTES + 32 + size
+        ALLOC_TOTAL = ALLOC_TOTAL + 32 + size
     }
     return asptr(int64(h) + 32)
 }
@@ -140,9 +150,52 @@ func gcHdr(p: ptr<void>) -> ptr<GcHdr> {
     return asptr(int64(p) - 32)
 }
 
+// ---------- інкрементальний збирач: стан, сірий стек, бар'єр (решта - gc.nx) ----------
+// Позначка: 0 білий, 3 сірий (у GRAY - діти ще не переглянуті), 1 чорний, 2 постійний.
+// Фази: 0 спокій, 1 позначення (кроками між інструкціями), 2 вимітання (кроками).
+var GRAY: ptr<int64> = null
+var NGRAY: int64 = 0
+var GRAY_CAP: int64 = 0
+
+// запис сірого стеку - пара (заголовок, з якого елемента продовжити: великий масив чи
+// словник переглядається шматками по 64, щоб крок збирача не виходив за бюджет)
+func grayPushAt(h: ptr<GcHdr>, pos: int64) {
+    if NGRAY == GRAY_CAP {
+        if GRAY_CAP == 0 {
+            GRAY_CAP = 1024
+        } else {
+            GRAY_CAP = GRAY_CAP * 2
+        }
+        GRAY = asptr(realloc(GRAY, GRAY_CAP * 16))
+    }
+    GRAY[NGRAY * 2] = int64(h)
+    GRAY[NGRAY * 2 + 1] = pos
+    NGRAY = NGRAY + 1
+}
+
+func grayPush(h: ptr<GcHdr>) {
+    grayPushAt(h, 0)
+}
+
+// Бар'єр (зворотний, як у Lua): у чорний контейнер (масив, словник, функцію, корутину) щось
+// записали під час позначення - він знову сірий і буде переглянутий. Корені (стек, кадри,
+// глобальні) переглядаються ще раз наприкінці позначення, тож для них бар'єр не потрібен.
+func gcBarrier(p: ptr<void>) {
+    if GC_PHASE == 1 {
+        var h = gcHdr(p)
+        if h.mark == 1 {
+            h.mark = 3
+            grayPush(h)
+        }
+    }
+}
+
 func gcAccount(n: int64) {
     if !PERM_MODE {
         HEAP_BYTES = HEAP_BYTES + n
+        if n > 0 {
+            ALLOC_TOTAL = ALLOC_TOTAL + n
+        }
     }
 }
 
@@ -526,6 +579,7 @@ func arrPush(a: ptr<Arr>, v: int64) {
         a.cap = a.cap * 2
         a.items = asptr(realloc(a.items, a.cap * 8))
     }
+    gcBarrier(a)
     a.items[a.len] = v
     a.len = a.len + 1
 }
@@ -664,6 +718,7 @@ func dictGetC(d: ptr<Dict>, c: ptr<uint8>, out: ptr<int64>) -> bool {
 }
 
 func dictSet(d: ptr<Dict>, key: int64, val: int64) {
+    gcBarrier(d)
     var h = keyHash(key)
     var i = dictFind(d, key, h)
     if i >= 0 {

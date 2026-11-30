@@ -18,6 +18,13 @@
 #              compiler/test_e2e.sh на tests/ compiler/ selfhost/ lib/ - байти
 #              .nxb мають збігтися з `nx build --bytecode`
 #   VMOPTS   — параметри обом VM (напр. "--sandbox" чи "--max-insn 100000")
+#   SOURCE=1 — обидві VM запускають сам .nx (вшитий компілятор, Фаза E8), а не .nxb
+#              від nx; з ALL=1 - і ті, що не компілюються (текст помилки збірки)
+#   PROFILE=1 — ще `--profile` на тестах tests.txt: у таблиці (stderr) ті самі функції з тими
+#              самими кількостями викликів (час і порядок рядків - не порівнюються)
+#   BUILDS=1 — ще `nyxvm --build f.nx -o f.nxb` на всіх .nx tests/ compiler/ selfhost/
+#              lib/: вивід, код і байти .nxb однакові в обох VM
+#   Завжди: вшитий компілятор nyxvm-nx свіжий (gen_compiler_blob.py --check)
 #   GEN=N    — ще N випадкових програм tests/fuzz/gen_program.py (зерна 1..N)
 #   MUTATE=N — ще N зіпсованих .nxb (mutate_nxb.py): обидві VM мають дати той
 #              самий вивід і код; nyxvm-nx не сміє впасти (сигнал); тайм-аут в
@@ -45,12 +52,31 @@ if [ -z "$NYXVM_NX" ]; then
     fi
 fi
 
+pass=0; fail=0; total=0; failed=()
+# вшитий компілятор (compiler_blob.nx) збігається з compiler/ і lib/
+total=$((total+1))
+if NX_EXE="$NX" python3 "$HERE/gen_compiler_blob.py" --check; then pass=$((pass+1))
+else fail=$((fail+1)); failed+=("compiler_blob.nx застарів"); fi
+
 cd "$ROOT/tests" || exit 1
 if [ "${ALL:-}" = 1 ]; then LIST=$(ls *.nx); else LIST=$(grep -v '^#' "$ROOT/tests/nyxvm/tests.txt" | tr -d '\r'); fi
-pass=0; fail=0; total=0; failed=()
 for f in $LIST; do
     [ -n "$f" ] || continue
     b="${f%.nx}.h6.nxb"    # поруч із .nx: відносні шляхи ті самі
+    if [ "${SOURCE:-}" = 1 ]; then
+        out1=$(timeout $T "$NYXVM_C" $VMOPTS "$f" 2>&1 </dev/null; echo "[код $?]")
+        if [ "${ALL:-}" = 1 ] && printf '%s' "$out1" | grep -q "недоступна в nyxvm\|\[код 124\]"; then continue; fi
+        out2=$(timeout $T "$NYXVM_NX" $VMOPTS "$f" 2>&1 </dev/null; echo "[код $?]")
+        total=$((total+1))
+        if [ "$out1" == "$out2" ]; then
+            echo "✅ $f"; pass=$((pass+1))
+        else
+            echo "❌ $f — вивід різний (< C nyxvm, > nyxvm-nx):"
+            diff <(echo "$out1") <(echo "$out2") | head -${DIFF_LINES:-8}
+            fail=$((fail+1)); failed+=("$f")
+        fi
+        continue
+    fi
     if ! "$NX" build --bytecode "$f" -o "$b" >"$W/build.log" 2>&1; then
         [ "${ALL:-}" = 1 ] && continue
         total=$((total+1)); fail=$((fail+1)); failed+=("$f (не скомпілювався)")
@@ -99,6 +125,37 @@ if [ "${MUTATE:-0}" -gt 0 ]; then
         else echo "❌ mutate $s: коди $c1/$c2"; diff <(echo "$out1") <(echo "$out2") | head -4; fail=$((fail+1)); failed+=("mutate $s"); fi
     done
     echo "mutate_nxb.py: $MUTATE файлів"
+fi
+
+# --profile: функції й кількості викликів
+if [ "${PROFILE:-}" = 1 ]; then
+    np=0; npok=0
+    pnorm() { sed -E 's/[0-9]+\.[0-9]{3}/T/g; s/ +/ /g' | sort; }
+    for f in $(grep -v '^#' "$ROOT/tests/nyxvm/tests.txt" | tr -d '\r'); do
+        np=$((np+1))
+        p1=$(timeout $T "$NYXVM_C" --profile "$f" 2>&1 >/dev/null </dev/null | pnorm)
+        p2=$(timeout $T "$NYXVM_NX" --profile "$f" 2>&1 >/dev/null </dev/null | pnorm)
+        if [ "$p1" == "$p2" ]; then npok=$((npok+1)); else echo "❌ --profile $f"; diff <(echo "$p1") <(echo "$p2") | head -4; failed+=("--profile $f"); fi
+    done
+    echo "--profile: однаково $npok з $np"
+    total=$((total+1))
+    if [ $npok = $np ]; then pass=$((pass+1)); else fail=$((fail+1)); fi
+fi
+
+# --build: байти .nxb і тексти помилок збірки вшитого компілятора
+if [ "${BUILDS:-}" = 1 ]; then
+    nb=0; nbok=0
+    for f in $(cd "$ROOT" && ls tests/*.nx compiler/*.nx selfhost/*.nx lib/*.nx); do
+        nb=$((nb+1))
+        o1=$(cd "$ROOT" && timeout $T "$NYXVM_C" --build "$f" -o "$W/b1.nxb" 2>&1; echo "[код $?]")
+        o2=$(cd "$ROOT" && timeout $T "$NYXVM_NX" --build "$f" -o "$W/b2.nxb" 2>&1; echo "[код $?]")
+        if [ "$o1" == "$o2" ] && { { [ ! -f "$W/b1.nxb" ] && [ ! -f "$W/b2.nxb" ]; } || cmp -s "$W/b1.nxb" "$W/b2.nxb"; }; then nbok=$((nbok+1))
+        else echo "❌ --build $f"; diff <(echo "$o1") <(echo "$o2") | head -4; failed+=("--build $f"); fi
+        rm -f "$W/b1.nxb" "$W/b2.nxb"
+    done
+    echo "--build: однаково $nbok з $nb"
+    total=$((total+1))
+    if [ $nbok = $nb ]; then pass=$((pass+1)); else fail=$((fail+1)); fi
 fi
 
 # компілятор мови, що сам працює на nyxvm-nx (велика справжня програма)
