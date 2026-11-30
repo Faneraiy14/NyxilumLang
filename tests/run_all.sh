@@ -5,8 +5,8 @@
 # Запуск:  bash tests/run_all.sh                 - nx-next (H8: типово; NX_NEXT=..., інакше
 #                                                   nxhost/build/nx-next, збирається, якщо нема)
 #          NX_EXE=.../Nx bash tests/run_all.sh    - C#-nx, як до H8 (+ tests/csharp_only/checks.sh)
-# У режимі nx-next REPL і "nx install" перевіряються через tools/nxrepl.nx і tools/nxpkg.nx
-# (збирає nxc), а полотно/pty (NEXT_SKIP) - лише в C# (tests/csharp_only/).
+# У режимі nx-next REPL і "nx install" - через сам nx-next (підкоманди -> tools/nxrepl, nxpkg;
+# tools/build_tools.sh, NX_TOOLS), а полотно/pty (NEXT_SKIP) - лише в C# (tests/csharp_only/).
 #
 # Тест вважається успішним, якщо він вивів очікуваний результат і не
 # впав з непередбаченою помилкою. Тести, які НАВМИСНЕ перевіряють
@@ -63,9 +63,10 @@ if [ $MODE = next ]; then
     . "$ROOT/tests/common.sh"
     nx_need_nxc || exit 1
     TW=$(mktemp -d); trap 'rm -rf "$TW"' EXIT
-    (cd "$ROOT" && "$NXC" tools/nxrepl.nx -o "$TW/nxrepl" --elf >/dev/null) || { echo "nxc не зібрав nxrepl"; exit 1; }
-    (cd "$ROOT" && "$NXC" tools/nxpkg.nx -o "$TW/nxpkg" --elf >/dev/null) || { echo "nxc не зібрав nxpkg"; exit 1; }
-    REPL="$TW/nxrepl"; PKG="$TW/nxpkg"
+    # REPL і install - через сам nx (диспетчер підкоманд, H8 крок 11): інструменти в $NX_TOOLS
+    sh "$ROOT/tools/build_tools.sh" "$TW/tools" >/dev/null || { echo "tools/build_tools.sh не зібрав інструменти"; exit 1; }
+    export NX_TOOLS="$TW/tools"
+    REPL="$EXE"; PKG="$EXE"
 else
     REPL="$EXE"; PKG="$EXE"
 fi
@@ -240,7 +241,10 @@ else
     fail=$((fail+1)); failed+=("test_try_loop_exit.nx — обробник try не знято")
 fi
 
-# C#-специфічне (JIT, NX_SANDBOX, nx ast) - лише з C#-nx
+# пісочниця NX_SANDBOX - обидва виконавці
+. "$TESTS_DIR/sandbox_checks.sh"
+
+# C#-специфічне (JIT, nx ast) - лише з C#-nx
 if [ $MODE = cs ]; then
     . "$TESTS_DIR/csharp_only/checks.sh"
 fi

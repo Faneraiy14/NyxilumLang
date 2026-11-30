@@ -1,10 +1,14 @@
-/* nx-next - `nx` на nyxvm (SELFHOST_ROADMAP.md, H3.1; план - запис «H3 план»
- * у .arch/decisions.txt). Окремий бінарник поруч із C#-nx; типовою nx
- * лишається C#-версія, доки не вирішено інакше.
+/* nx-next - новий `nx` на nyxvm (SELFHOST_ROADMAP.md H3.1; H8 крок 11 - стає типовим nx,
+ * C#-nx заморожено, тег cs-final). У релізах бінарник зветься `nx`.
  *
+ *   nx-next                                 - REPL (tools/nxrepl)
  *   nx-next файл.nx|файл.nxb [аргументи]   - як `nx файл [аргументи]`
  *   nx-next run файл [аргументи]           - те саме
  *   nx-next build --bytecode файл.nx [-o файл.nxb]
+ *   nx-next format|lint|check|ast файл     - tools/nxfmt, nxlint, nxcheck
+ *   nx-next install|uninstall|update ...   - tools/nxpkg
+ *   nx-next compile-native ...             - tools/nxc
+ *   NX_SANDBOX=1                           - пісочниця (sandbox.c)
  *
  * Поведінка як у Nx.cs (RunFile): вивід програми в stdout, необроблена
  * помилка (і помилка розбору чи компіляції) - "Runtime Error: ..." і код 1,
@@ -36,7 +40,7 @@
 
 int nyx_exit_code(const NyxVM *vm);   /* nyxvm: код з exit(n), -1 - не викликали */
 
-#define NXH_VERSION "Nx-next (nyxvm) v0.1.0"
+#define NXH_VERSION "Nx v2.0.0-dev (nyxvm)"   /* H8: новий nx; C#-nx - v1.x (тег cs-final) */
 
 static int is_file(const char *p)
 {
@@ -130,6 +134,7 @@ static void register_all(NyxVM *vm)
 #ifndef NXH_NO_REGEX
     nxh_register_regex(vm);
 #endif
+    nxh_register_sandbox(vm);   /* NX_SANDBOX=1: readFile... ядра з перевіркою шляху */
 }
 
 static unsigned rd_u32(const unsigned char *p) { return p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16 | (unsigned)p[3] << 24; }
@@ -237,6 +242,144 @@ static int run_file(const char *path)
     return code >= 0 ? code : 0;
 }
 
+/* ---------- підкоманди-інструменти (H8 крок 11) ----------
+ * Новий `nx` = nx-next. Підкоманди, які в C#-nx були вшиті, тут - окремі програми на самій
+ * мові (зібрані nxc): format -> nxfmt, lint -> nxlint, check/ast -> nxcheck, install/uninstall/
+ * update -> nxpkg, без аргументів -> nxrepl, compile-native -> nxc. Шукаються в $NX_TOOLS,
+ * у теці tools/ поруч із nx, поруч із самим nx. nxc бере прелюдію з prelude/ поруч із собою. */
+#ifdef _WIN32
+#define EXE_SUFFIX ".exe"
+#define DSEP "\\"
+#else
+#define EXE_SUFFIX ""
+#define DSEP "/"
+#endif
+
+static char *join3(const char *a, const char *b, const char *c)
+{
+    size_t la = strlen(a), lb = strlen(b), lc = strlen(c);
+    char *r = malloc(la + lb + lc + 1);
+    memcpy(r, a, la);
+    memcpy(r + la, b, lb);
+    memcpy(r + la + lb, c, lc + 1);
+    return r;
+}
+
+static char *find_tool(const char *name)
+{
+    char *exe = nxh_exe_path(), *dir = nxh_dirname(exe);
+    free(exe);
+    const char *env = getenv("NX_TOOLS");
+    char *cands[3];
+    int k = 0;
+    if (env && *env) cands[k++] = join3(env, DSEP, name);
+    char *td = join3(dir, DSEP, "tools");
+    cands[k++] = join3(td, DSEP, name);
+    cands[k++] = join3(dir, DSEP, name);
+    free(td);
+    free(dir);
+    char *found = NULL;
+    for (int i = 0; i < k; i++) {
+        char *c = join3(cands[i], EXE_SUFFIX, "");
+        if (!found && is_file(c)) found = c;
+        else free(c);
+        free(cands[i]);
+    }
+    return found;
+}
+
+#ifdef _WIN32
+#include <process.h>
+/* аргумент для командного рядка Windows (правила CommandLineToArgvW) */
+static wchar_t *win_quote(const char *a)
+{
+    wchar_t *w = nxh_wide(a);
+    size_t n = wcslen(w);
+    int need = n == 0 || wcspbrk(w, L" \t\"") != NULL;
+    if (!need) return w;
+    wchar_t *r = malloc((n * 2 + 3) * sizeof(wchar_t));
+    size_t o = 0, bs = 0;
+    r[o++] = L'"';
+    for (size_t i = 0; i < n; i++) {
+        if (w[i] == L'\\') { bs++; continue; }
+        if (w[i] == L'"') { while (bs) { r[o++] = L'\\'; r[o++] = L'\\'; bs--; } r[o++] = L'\\'; r[o++] = L'"'; continue; }
+        while (bs) { r[o++] = L'\\'; bs--; }
+        r[o++] = w[i];
+    }
+    while (bs) { r[o++] = L'\\'; r[o++] = L'\\'; bs--; }
+    r[o++] = L'"';
+    r[o] = 0;
+    free(w);
+    return r;
+}
+#else
+#include <unistd.h>
+#endif
+
+/* запустити інструмент name з аргументами av[0..ac-1] (без імені програми); код його виходу */
+static int run_tool(const char *name, const char *what, int ac, char **av)
+{
+    char *t = find_tool(name);
+    if (!t) {
+        fprintf(stderr, "nx: «%s» - інструмент %s" EXE_SUFFIX " не знайдено (шукаю в $NX_TOOLS, tools/ поруч із nx і поруч із nx)\n", what, name);
+        return 1;
+    }
+    fflush(stdout);
+#ifdef _WIN32
+    wchar_t **wv = malloc((size_t)(ac + 2) * sizeof(wchar_t *));
+    wv[0] = win_quote(t);
+    for (int i = 0; i < ac; i++) wv[i + 1] = win_quote(av[i]);
+    wv[ac + 1] = NULL;
+    wchar_t *wt = nxh_wide(t);
+    intptr_t rc = _wspawnv(_P_WAIT, wt, (const wchar_t *const *)wv);
+    if (rc == -1) { fprintf(stderr, "nx: не вдалося запустити %s\n", t); return 1; }
+    return (int)rc;
+#else
+    char **v = malloc((size_t)(ac + 2) * sizeof(char *));
+    v[0] = t;
+    for (int i = 0; i < ac; i++) v[i + 1] = av[i];
+    v[ac + 1] = NULL;
+    execv(t, v);
+    fprintf(stderr, "nx: не вдалося запустити %s: %s\n", t, nxh_os_error());
+    return 1;
+#endif
+}
+
+/* nx compile-native файл.nx -o вихід [--target linux-x64|windows-x64] [--obj] -> nxc */
+static int cmd_compile_native(int argc, char **argv)
+{
+    if (argc < 3) {
+        fprintf(stderr, "використання: nx compile-native файл.nx -o вихід [--target linux-x64|windows-x64] [--obj]\n");
+        return 1;
+    }
+#ifdef _WIN32
+    const char *target = "windows-x64";
+#else
+    const char *target = "linux-x64";
+#endif
+    const char *out = NULL;
+    int obj = 0;
+    for (int i = 3; i < argc; i++) {
+        if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(argv[i], "--obj")) obj = 1;
+        else if (!strcmp(argv[i], "--target") && i + 1 < argc) target = argv[++i];
+    }
+    if (strcmp(target, "linux-x64") && strcmp(target, "windows-x64")) {
+        printf("Native compile error: ціль '%s' є лише в старому nx на C# (новий nx: linux-x64, windows-x64)" NL, target);
+        return 1;
+    }
+    char *av[8];
+    int k = 0;
+    av[k++] = argv[2];
+    av[k++] = "-o";
+    av[k++] = (char *)(out ? out : "a.out");
+    if (obj) av[k++] = "--obj";
+    else av[k++] = strcmp(target, "linux-x64") ? "--pe" : "--elf";
+    av[k++] = "--target";
+    av[k++] = (char *)target;
+    return run_tool("nxc", "compile-native", k, av);
+}
+
 static int cli_main(int argc, char **argv)
 {
     nxh_time_init();
@@ -247,14 +390,29 @@ static int cli_main(int argc, char **argv)
      * кінець рядка print nyxvm пише сама як \r\n */
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
-    if (argc < 2) {
-        fputs("Використання: nx-next файл.nx|файл.nxb [аргументи]\n"
-              "               nx-next run файл [аргументи]\n"
-              "               nx-next build --bytecode файл.nx [-o файл.nxb]\n"
-              "(REPL і решта підкоманд nx - поки лише в nx на C#)\n", stderr);
-        return 1;
-    }
+    if (argc < 2) return run_tool("nxrepl", "REPL", 0, NULL);
     const char *cmd = argv[1];
+    if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) {
+        fputs("Використання: nx                               - REPL\n"
+              "              nx файл.nx|файл.nxb [аргументи]  - виконати (або: nx run файл ...)\n"
+              "              nx build --bytecode файл.nx [-o файл.nxb]\n"
+              "              nx compile-native файл.nx -o програма [--target linux-x64|windows-x64] [--obj]\n"
+              "              nx format|lint|check|ast файл.nx\n"
+              "              nx install [owner/repo[@ref]] | uninstall ім'я | update [ім'я]\n"
+              "              nx --version\n"
+              "NX_SANDBOX=1 - пісочниця: файли лише в робочій теці, без мережі й процесів\n", stdout);
+        return 0;
+    }
+    if (argc > 2 && !strcmp(cmd, "format")) return run_tool("nxfmt", cmd, argc - 2, argv + 2);
+    if (argc > 2 && !strcmp(cmd, "lint")) return run_tool("nxlint", cmd, argc - 2, argv + 2);
+    if (argc > 2 && !strcmp(cmd, "check")) return run_tool("nxcheck", cmd, argc - 2, argv + 2);
+    if (argc > 2 && !strcmp(cmd, "ast")) {
+        char *av[2] = { "--ast", argv[2] };
+        return run_tool("nxcheck", cmd, 2, av);
+    }
+    if (!strcmp(cmd, "install") || (argc > 2 && !strcmp(cmd, "uninstall")) || !strcmp(cmd, "update"))
+        return run_tool("nxpkg", cmd, argc - 1, argv + 1);
+    if (!strcmp(cmd, "compile-native")) return cmd_compile_native(argc, argv);
     if (!strcmp(cmd, "--version") || !strcmp(cmd, "-v")) {
         printf("%s" NL, NXH_VERSION);
         return 0;

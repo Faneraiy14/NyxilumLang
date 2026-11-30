@@ -22,7 +22,7 @@ else()
   target_include_directories(nyxvm_core PUBLIC ${NYXVM_DIR}/include)
 endif()
 
-set(NXHOST_SOURCES main.c util.c fs.c os.c time.c proc.c crypto.c concurrency.c db.c zip.c deflate.c db_zip_io.c net.c net_tls.c net_http.c net_ws.c)
+set(NXHOST_SOURCES main.c util.c fs.c os.c time.c proc.c crypto.c concurrency.c db.c zip.c deflate.c db_zip_io.c net.c net_tls.c net_http.c net_ws.c sandbox.c)
 # regex.c - окремий модуль (сумісний з .NET у вжитому підмножині); поки
 # його нема, nx-next збирається без regex* (NXH_NO_REGEX)
 option(NXH_REGEX "regex* (nxhost/regex.c)" ON)

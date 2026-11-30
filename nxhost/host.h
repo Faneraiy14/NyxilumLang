@@ -20,6 +20,16 @@
 #include <stddef.h>
 #include "../nyxvm/include/nyxvm.h"
 
+/* Пісочниця NX_SANDBOX=1 (sandbox.c): модулі реєструють функції через nyx_register, а тут
+ * воно стає nxh_register - той обгортає функції з таблиці sandbox.c перевіркою шляху/мережі/процесу. */
+int nxh_register(NyxVM *vm, const char *name, int arity, NyxCFunction fn, void *ud);
+int nxh_sandbox_on(void);
+int nxh_sandbox_path(NyxVM *vm, const char *path);   /* 0 - можна, інакше помилку піднято */
+void nxh_register_sandbox(NyxVM *vm);                /* readFile... ядра - у пісочниці */
+#ifndef NXH_NO_REGISTER_MACRO
+#define nyx_register(vm, name, arity, fn, ud) nxh_register(vm, name, arity, fn, ud)
+#endif
+
 #ifdef _WIN32
 #include <wchar.h>
 #endif
