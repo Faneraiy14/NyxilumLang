@@ -7,6 +7,31 @@
 #include <math.h>
 #include <locale.h>
 
+/* ---------- UTF-8 ----------
+ * Один символ з u[i..n): кодпоінт у *cp, повертає кількість спожитих байтів.
+ * Зіпсоване - U+FFFD на кожну найдовшу неправильну підпослідовність («maximal subpart»,
+ * Unicode 3.9, як Encoding.UTF8 у .NET і WHATWG): початковий байт і ті продовження, що ще
+ * могли б дати правильний символ (E0 A0..BF, ED 80..9F, F0 90..BF, F4 80..8F; C0 C1 F5..FF
+ * і продовження без початку - завжди по одному). */
+static size_t utf8_next(const unsigned char *u, size_t n, size_t i, uint32_t *cp)
+{
+    unsigned c = u[i], lo = 0x80, hi = 0xBF;
+    size_t need, k;
+    uint32_t v;
+    if (c < 0x80) { *cp = c; return 1; }
+    if (c >= 0xC2 && c <= 0xDF) { need = 1; v = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { need = 2; v = c & 0x0F; if (c == 0xE0) lo = 0xA0; else if (c == 0xED) hi = 0x9F; }
+    else if (c >= 0xF0 && c <= 0xF4) { need = 3; v = c & 0x07; if (c == 0xF0) lo = 0x90; else if (c == 0xF4) hi = 0x8F; }
+    else { *cp = 0xFFFD; return 1; }
+    for (k = 1; k <= need; k++) {
+        if (i + k >= n || u[i + k] < lo || u[i + k] > hi) { *cp = 0xFFFD; return k; }
+        v = (v << 6) | (u[i + k] & 0x3F);
+        lo = 0x80; hi = 0xBF;
+    }
+    *cp = v;
+    return need + 1;
+}
+
 /* ---------- Файли ----------
  * Шляхи - UTF-8 (так їх дає мова й вшитий компілятор). fopen на Windows
  * розуміє лише кодову сторінку ANSI, тож там - _wfopen/_wremove з UTF-16
@@ -15,22 +40,14 @@
 #include <wchar.h>
 static wchar_t *utf8_to_wide(const char *s)
 {
-    size_t n = strlen(s);
+    size_t n = strlen(s), i = 0;
     wchar_t *w = nx_alloc((n + 1) * sizeof(wchar_t)), *o = w;
     const unsigned char *u = (const unsigned char *)s;
-    while (*u) {
-        unsigned c = *u, need = 0;
-        if (c < 0x80) need = 0;
-        else if ((c & 0xE0) == 0xC0) { c &= 0x1F; need = 1; }
-        else if ((c & 0xF0) == 0xE0) { c &= 0x0F; need = 2; }
-        else if ((c & 0xF8) == 0xF0) { c &= 0x07; need = 3; }
-        else { *o++ = 0xFFFD; u++; continue; }
-        u++;
-        unsigned k = 0;
-        for (; k < need && (*u & 0xC0) == 0x80; k++, u++) c = (c << 6) | (*u & 0x3F);
-        if (k < need) { *o++ = 0xFFFD; continue; }
-        if (c >= 0x10000) { c -= 0x10000; *o++ = (wchar_t)(0xD800 + (c >> 10)); *o++ = (wchar_t)(0xDC00 + (c & 0x3FF)); }
-        else *o++ = (wchar_t)c;
+    while (i < n) {
+        uint32_t cp;
+        i += utf8_next(u, n, i, &cp);
+        if (cp >= 0x10000) { cp -= 0x10000; *o++ = (wchar_t)(0xD800 + (cp >> 10)); *o++ = (wchar_t)(0xDC00 + (cp & 0x3FF)); }
+        else *o++ = (wchar_t)cp;
     }
     *o = 0;
     return w;
@@ -128,25 +145,8 @@ Str *str_from_utf8(const char *p, size_t n)
     sb_init(&b);
     size_t i = 0;
     while (i < n) {
-        unsigned c = u[i];
         uint32_t cp;
-        int extra;
-        if (c < 0x80) { sb_putc(&b, (uint16_t)c); i++; continue; }
-        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; }
-        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
-        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
-        else { sb_putc(&b, 0xFFFD); i++; continue; }
-        size_t j;
-        bool ok = true;
-        for (j = 1; ok && j <= (size_t)extra; j++) {
-            if (i + j >= n || (u[i + j] & 0xC0) != 0x80) ok = false;
-            else cp = (cp << 6) | (u[i + j] & 0x3F);
-        }
-        if (ok && ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) ||
-                   (extra == 3 && (cp < 0x10000 || cp > 0x10FFFF)) ||
-                   (cp >= 0xD800 && cp <= 0xDFFF)))
-            ok = false;
-        if (!ok) { sb_putc(&b, 0xFFFD); i++; continue; }
+        i += utf8_next(u, n, i, &cp);
         if (cp >= 0x10000) {
             cp -= 0x10000;
             sb_putc(&b, (uint16_t)(0xD800 + (cp >> 10)));
@@ -154,7 +154,6 @@ Str *str_from_utf8(const char *p, size_t n)
         } else {
             sb_putc(&b, (uint16_t)cp);
         }
-        i += (size_t)extra + 1;
     }
     return sb_done(&b);
 }

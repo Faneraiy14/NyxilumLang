@@ -11,10 +11,7 @@ LIB="$(dirname "$NX")/lib"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 export NX_NO_CACHE=1
 "$NX" build --bytecode compiler/cli.nx -o "$W/cli.nxb" >/dev/null || { echo "❌ compiler/cli.nx не зібрався"; exit 1; }
-if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' | grep -v '^tools/cases/' > "$W/files"; fi
-# tools/cases/ - зразки для інструментів H7 (навмисно зіпсовані файли), а не програми мови.
-# Відомо (30.11.2026): на зіпсованому UTF-8 (tools/cases/fmt/bad_utf8.nx) компілятор мови і
-# C# дають різну кількість U+FFFD - див. nyxilum-memory «UTF-8 декодери розходяться».
+if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' > "$W/files"; fi
 n=0; same=0; bad=()
 while IFS= read -r f; do
     n=$((n + 1))
