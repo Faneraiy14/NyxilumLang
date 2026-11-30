@@ -40,6 +40,19 @@ cmake --build nxhost/build --config Release
 # бінарник: nxhost/build/nx-next (MSVC: nxhost/build/Release/nx-next.exe)
 ```
 
+Господар бачить лише C API `../nyxvm/include/nyxvm.h` (рядки - `nyx_string_n`,
+`nyx_string_utf16`, `nyx_string_chars`; буфер print - `nyx_flush`), тож VM можна підмінити
+на nyxvm на Nyx (H6, `../nyxvm-nx/`):
+
+```
+bash nyxvm-nx/build_lib.sh /tmp/nxlib            # /tmp/nxlib/libnyxvm-nx.a
+cmake -S nxhost -B nxhost/build-nx -DCMAKE_BUILD_TYPE=Release -DNYXVM_NX_LIB=/tmp/nxlib/libnyxvm-nx.a
+cmake --build nxhost/build-nx
+```
+
+`bash nyxvm-nx/nxhost_test.sh` збирає обидва й звіряє їх на тестах нижче (і крос-тестах
+БД/zip/мережі з C#).
+
 Порівняння з C#-`nx` на тестах мови (набір `tests/run_all.sh`):
 
 ```

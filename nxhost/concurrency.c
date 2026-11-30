@@ -202,7 +202,7 @@ typedef struct Worker {
 
 static void worker_free(Worker *w)
 {
-    free(w->prog);
+    nyx_bytes_free(w->prog);
     nyx_pack_free(w->globals);
     nyx_pack_free(w->fn);
     for (int i = 0; i < w->nargs; i++) nyx_pack_free(w->args[i]);
@@ -243,7 +243,7 @@ static void worker_main(void *arg)
     int nargs = w->nargs;
     NyxVal *args = calloc((size_t)(nargs ? nargs : 1), sizeof(NyxVal));
     int rc = nyx_load_bytes(vm, w->prog, w->prog_len);
-    free(w->prog);
+    nyx_bytes_free(w->prog);
     w->prog = NULL;
     if (rc == NYX_OK) rc = nyx_ready(vm);
     /* DeepCopy у C# рахує скопійовані масиви/мапи/структури - тут їх рахує
@@ -268,7 +268,7 @@ static void worker_main(void *arg)
         result = nyx_pack(vm, r);
         if (!result) error = dup_str(nyx_error(vm));
     } else error = dup_str(nyx_error(vm));
-    flush_out();
+    nxh_flush(vm);
     int code = nyx_exit_code(vm);
     if (code >= 0) {   /* exit(n) у воркері завершує процес, як Environment.Exit */
         fflush(stdout);
@@ -313,7 +313,7 @@ NXH_FN(n_spawn)
     w->prog = nyx_program_bytes(vm, &w->prog_len);
     NyxVal h = nyx_object(vm, cls, w);
     worker_retain(w, NULL);   /* посилання хендла - звільнить finalize */
-    flush_out();
+    nxh_flush(vm);
     if (!thread_start_detached(worker_main, w)) {
         w->done = 1;
         w->error = dup_str("не вдалося запустити потік воркера");
@@ -332,7 +332,7 @@ NXH_FN(n_workerJoin)
     if (!w) return cast_error(vm, argv[0], "NyxilumLang.Runtime.Modules.NxWorker");
     int ms, rc = timeout_arg(vm, argc, argv, &ms);
     if (rc != NYX_OK) return rc;
-    flush_out();
+    nxh_flush(vm);
     Deadline dl = deadline_after(ms);
     sync_lock(&w->sync);
     while (!w->done && sync_wait(&w->sync, ms, dl)) {}
@@ -398,7 +398,7 @@ NXH_FN(n_channelSend)
     if (!c) return cast_error(vm, argv[0], "NyxilumLang.Runtime.Modules.NxChannel");
     NyxPack *p = nyx_pack(vm, argv[1]);
     if (!p) return nyx_raise(vm, nyx_error(vm));
-    flush_out();
+    nxh_flush(vm);
     sync_lock(&c->sync);
     if (c->n == c->cap) {
         size_t ncap = c->cap ? c->cap * 2 : 8;
@@ -424,7 +424,7 @@ NXH_FN(n_channelReceive)
     if (!c) return cast_error(vm, argv[0], "NyxilumLang.Runtime.Modules.NxChannel");
     int ms, rc = timeout_arg(vm, argc, argv, &ms);
     if (rc != NYX_OK) return rc;
-    flush_out();
+    nxh_flush(vm);
     Deadline dl = deadline_after(ms);
     sync_lock(&c->sync);
     while (c->n == 0 && sync_wait(&c->sync, ms, dl)) {}

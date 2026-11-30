@@ -65,8 +65,9 @@ wchar_t *nxh_wide(const char *utf8);      /* free */
 char *nxh_utf8(const wchar_t *w);         /* free */
 #endif
 
-/* stdout nyxvm буферизує сама; скинути перед паузою, виходом тощо. */
-void flush_out(void);
+/* print VM буферизує сама; скинути перед власним виводом, паузою, виходом,
+ * передачею керування іншому потоку: fflush(stdout), тоді nyx_flush(vm). */
+void nxh_flush(NyxVM *vm);
 
 /* Реєстрація груп функцій. */
 void nxh_register_fs(NyxVM *vm);

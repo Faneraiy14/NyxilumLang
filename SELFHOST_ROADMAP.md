@@ -212,9 +212,18 @@ ELF; розкрутка пройдена (стадія 2 == стадія 3 == C#
   кола nyx_new..nyx_free - та сама до байта), embed-examples/cube лише збирається - 13/13
   (BUILD=nxc 14/14). Відмінності: вивід скрипта йде прямо у fd 1 (C nyxvm - через stdio, тож при
   змішуванні з printf господаря у файл/канал порядок може різнитись - господар робить
-  fflush(stdout)); NX_GC_TRACE у бібліотеці не читається. Ще нема: `.so`; nxhost (nx-next) з
-  nyxvm-nx - він уживає внутрішні функції C nyxvm (`flush_out`, `str_from_utf8`, `str_to_utf8`,
-  regex.c - ще `net_to_string`, `str_from_utf16` з nx.h).
+  fflush(stdout)); NX_GC_TRACE у бібліотеці не читається. Ще нема: `.so`.
+- **Крок 3c (30.11.2026)**: nxhost (nx-next) з nyxvm-nx. Господар уживав нутрощі C nyxvm
+  (`flush_out`, `str_from_utf8`, `str_to_utf8`, `str_from_utf16`, `net_to_string`, поля `Str` з
+  nx.h - у nyxvm-nx інший розклад `Str`), тож межу API зроблено чесною: у nyxvm.h додано
+  `nyx_string_n` (UTF-8 з довжиною, U+0000 усередині), `nyx_string_utf16`, `nyx_string_chars`
+  (одиниці UTF-16 без копії) і `nyx_flush` (буфер print; господар спершу fflush(stdout)) - в обох
+  VM (api.c, api.nx), перевіряє tests/nyxvm/api/api_test.c (обидві VM, і через api_test.sh).
+  nxhost більше не включає nyxvm/src/nx.h; `cmake -DNYXVM_NX_LIB=libnyxvm-nx.a` - збірка з
+  nyxvm-nx. Знайдено й баг господаря: програму від `nyx_program_bytes` звільняв `free`, а не
+  `nyx_bytes_free` (з C nyxvm збігалось випадково). `nyxvm-nx/nxhost_test.sh`: набір
+  run_compare.sh, regex, spawn/канали (5 запусків), db/zip/net_cross з C# - nx-next(nyxvm-nx) =
+  nx-next(C nyxvm) побайтово, 98/98 (BUILD=nxc CROSS=0 95/95); api_test.sh 13/13 (nxc 14/14).
 
 ## H7 — Інструменти
 - IDE (вже на Nyx), форматер, лінтер, REPL, пакетний менеджер — на Nyx, без C#.

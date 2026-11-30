@@ -658,8 +658,7 @@ void nxh_dir_close(NxhDir *d)
 }
 #endif
 
-/* ---------- рядки мови ---------- */
-#include "../nyxvm/src/nx.h"
+/* ---------- рядки мови (C API: nyx_string_n, nyx_string_chars) ---------- */
 
 /* довжина коректної послідовності UTF-8 з p (до n байтів); 0 - хибна, а
  * *bad - скільки байтів замінити одним U+FFFD (найдовший коректний префікс) */
@@ -700,17 +699,42 @@ char *nxh_utf8_fix(const unsigned char *p, size_t n, size_t *out_len)
 
 NyxVal nxh_bytes_to_string(NyxVM *vm, const unsigned char *p, size_t n)
 {
-    (void)vm;
     size_t m;
     char *f = nxh_utf8_fix(p, n, &m);
-    Str *s = str_from_utf8(f, m);
+    NyxVal r = nyx_string_n(vm, f, m);
     free(f);
-    return (NyxVal)strv(s);
+    return r;
+}
+
+/* UTF-16 -> UTF-8 (malloc, з нулем у кінці); поодинокий сурогат - U+FFFD,
+ * як UTF8Encoding у .NET */
+static char *utf16_to_utf8(const uint16_t *s, size_t n, size_t *out_len)
+{
+    char *o = malloc(n * 3 + 1);
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t c = s[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (s[i + 1] - 0xDC00u);
+            i++;
+        } else if (c >= 0xD800 && c <= 0xDFFF) {
+            c = 0xFFFD;
+        }
+        if (c < 0x80) o[k++] = (char)c;
+        else if (c < 0x800) { o[k++] = (char)(0xC0 | (c >> 6)); o[k++] = (char)(0x80 | (c & 0x3F)); }
+        else if (c < 0x10000) { o[k++] = (char)(0xE0 | (c >> 12)); o[k++] = (char)(0x80 | ((c >> 6) & 0x3F)); o[k++] = (char)(0x80 | (c & 0x3F)); }
+        else { o[k++] = (char)(0xF0 | (c >> 18)); o[k++] = (char)(0x80 | ((c >> 12) & 0x3F)); o[k++] = (char)(0x80 | ((c >> 6) & 0x3F)); o[k++] = (char)(0x80 | (c & 0x3F)); }
+    }
+    o[k] = 0;
+    *out_len = k;
+    return o;
 }
 
 char *nxh_arg_bytes(NyxVM *vm, NyxVal v, size_t *len)
 {
-    if (IS_STR(v)) return str_to_utf8(AS_STR(v), len);
+    size_t n;
+    const uint16_t *c = nyx_string_chars(v, &n);
+    if (c) return utf16_to_utf8(c, n, len);
     char *s = nxh_str(vm, v);
     *len = strlen(s);
     return s;
@@ -718,15 +742,13 @@ char *nxh_arg_bytes(NyxVM *vm, NyxVal v, size_t *len)
 
 uint16_t *nxh_arg_utf16(NyxVM *vm, NyxVal v, size_t *len)
 {
-    Str *s;
-    if (IS_STR(v)) s = AS_STR(v);
-    else {   /* тимчасовий рядок забере збирач */
-        char *c = nxh_str(vm, v);
-        s = str_from_utf8(c, strlen(c));
-        free(c);
+    const uint16_t *c = nyx_string_chars(v, len);
+    if (!c) {   /* тимчасовий рядок забере збирач */
+        char *u = nxh_str(vm, v);
+        c = nyx_string_chars(nyx_string_n(vm, u, strlen(u)), len);
+        free(u);
     }
-    *len = (size_t)s->len;
     uint16_t *r = malloc((*len ? *len : 1) * sizeof(uint16_t));
-    memcpy(r, s->s, *len * sizeof(uint16_t));
+    memcpy(r, c, *len * sizeof(uint16_t));
     return r;
 }

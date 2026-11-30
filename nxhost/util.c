@@ -22,6 +22,12 @@ char *nxh_str(NyxVM *vm, NyxVal v)
     return r;
 }
 
+void nxh_flush(NyxVM *vm)
+{
+    fflush(stdout);
+    nyx_flush(vm);
+}
+
 int nxh_raisef(NyxVM *vm, const char *fmt, ...)
 {
     char buf[2048];

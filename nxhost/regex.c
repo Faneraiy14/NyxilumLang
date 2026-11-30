@@ -3,7 +3,6 @@
  * бектрекінгової машини, пошук, заміна і вбудовані функції для скриптів.
  * Опис - regex.h. */
 #include "regex.h"
-#include "../nyxvm/src/nx.h"
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -3046,16 +3045,31 @@ int nxre_replace(const NxRegex *re, const uint16_t *s, int32_t len, const uint16
 #define IDX_MSG "Index was outside the bounds of the array."
 #define NULL_MSG "Object reference not set to an instance of an object."
 
-static int arg_str(NyxVM *vm, int argc, const NyxVal *argv, int i, Str **out)
+/* рядок-аргумент: одиниці UTF-16 значення (без копії - живуть до повернення) */
+typedef struct RStr { const uint16_t *s; int32_t len; } RStr;
+
+static int arg_str(NyxVM *vm, int argc, const NyxVal *argv, int i, RStr *out)
 {
     if (argc <= i) return nyx_raise(vm, IDX_MSG);
-    Str *s = net_to_string((Val)argv[i]);
-    if (!s) return nyx_raise(vm, NULL_MSG);
-    *out = s;
+    NyxVal v = argv[i];
+    const char *t;
+    switch (nyx_type(v)) {
+    case NYX_T_NULL: return nyx_raise(vm, NULL_MSG);
+    case NYX_T_STRING: t = NULL; break;
+    case NYX_T_BOOL: t = nyx_to_bool(v) ? "True" : "False"; break;
+    case NYX_T_ARRAY: t = "System.Collections.Generic.List`1[System.Object]"; break;
+    case NYX_T_MAP: t = "NyxilumLang.Runtime.NxMap"; break;
+    case NYX_T_STRUCT: t = "System.Collections.Generic.Dictionary`2[System.String,System.Object]"; break;
+    default: t = nyx_to_string(vm, v); break;   /* число, функція, корутина - як ToString() */
+    }
+    if (t) v = nyx_string_n(vm, t, strlen(t));   /* тимчасовий рядок забере збирач */
+    size_t n;
+    out->s = nyx_string_chars(v, &n);
+    out->len = (int32_t)n;
     return NYX_OK;
 }
 
-static int get_regex(NyxVM *vm, Str *pat, NxRegex **re)
+static int get_regex(NyxVM *vm, const RStr *pat, NxRegex **re)
 {
     char *err = NULL;
     *re = nxre_compile(pat->s, pat->len, &err);
@@ -3065,7 +3079,7 @@ static int get_regex(NyxVM *vm, Str *pat, NxRegex **re)
     return rc;
 }
 
-static int limit_error(NyxVM *vm, Str *pat)
+static int limit_error(NyxVM *vm, const RStr *pat)
 {
     char *u = u16_to_utf8(pat->s, pat->len);
     size_t n = strlen(u) + 200;
@@ -3077,51 +3091,51 @@ static int limit_error(NyxVM *vm, Str *pat)
     return rc;
 }
 
-static NyxVal sub_str(const Str *s, int32_t a, int32_t b)
+static NyxVal sub_str(NyxVM *vm, const RStr *s, int32_t a, int32_t b)
 {
-    return (NyxVal)strv(str_from_utf16(s->s + a, b - a));
+    return nyx_string_utf16(vm, s->s + a, (size_t)(b - a));
 }
 
 static int fn_regex_test(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
 {
-    Str *in = NULL, *pat = NULL;
+    RStr in = { 0 }, pat = { 0 };
     NxRegex *re;
     (void)ud;
     if (arg_str(vm, argc, argv, 0, &in) || arg_str(vm, argc, argv, 1, &pat)) return NYX_ERR_RUNTIME;
-    if (get_regex(vm, pat, &re)) return NYX_ERR_RUNTIME;
+    if (get_regex(vm, &pat, &re)) return NYX_ERR_RUNTIME;
     int32_t *caps = malloc((size_t)re->ngroups * 2 * sizeof(int32_t));
-    int r = nxre_exec(re, in->s, in->len, 0, 0, caps);
+    int r = nxre_exec(re, in.s, in.len, 0, 0, caps);
     free(caps);
     nxre_free(re);
-    if (r < 0) return limit_error(vm, pat);
+    if (r < 0) return limit_error(vm, &pat);
     *ret = nyx_bool(r);
     return NYX_OK;
 }
 
 static int fn_regex_match(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
 {
-    Str *in = NULL, *pat = NULL;
+    RStr in = { 0 }, pat = { 0 };
     NxRegex *re;
     (void)ud;
     if (arg_str(vm, argc, argv, 0, &in) || arg_str(vm, argc, argv, 1, &pat)) return NYX_ERR_RUNTIME;
-    if (get_regex(vm, pat, &re)) return NYX_ERR_RUNTIME;
+    if (get_regex(vm, &pat, &re)) return NYX_ERR_RUNTIME;
     int32_t *caps = malloc((size_t)re->ngroups * 2 * sizeof(int32_t));
-    int r = nxre_exec(re, in->s, in->len, 0, 0, caps);
-    if (r == 1) *ret = sub_str(in, caps[0], caps[1]);
+    int r = nxre_exec(re, in.s, in.len, 0, 0, caps);
+    if (r == 1) *ret = sub_str(vm, &in, caps[0], caps[1]);
     else *ret = nyx_null();
     free(caps);
     nxre_free(re);
-    if (r < 0) return limit_error(vm, pat);
+    if (r < 0) return limit_error(vm, &pat);
     return NYX_OK;
 }
 
 static int fn_regex_find_all(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
 {
-    Str *in = NULL, *pat = NULL;
+    RStr in = { 0 }, pat = { 0 };
     NxRegex *re;
     (void)ud;
     if (arg_str(vm, argc, argv, 0, &in) || arg_str(vm, argc, argv, 1, &pat)) return NYX_ERR_RUNTIME;
-    if (get_regex(vm, pat, &re)) return NYX_ERR_RUNTIME;
+    if (get_regex(vm, &pat, &re)) return NYX_ERR_RUNTIME;
     int32_t *caps = malloc((size_t)re->ngroups * 2 * sizeof(int32_t));
     NyxVal arr = nyx_array_new(vm);
     int32_t pos = 0, prevlen = -1;
@@ -3129,42 +3143,42 @@ static int fn_regex_find_all(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *re
     for (;;) {
         int32_t from = pos;
         if (prevlen == 0) {
-            if (pos == in->len) break;
+            if (pos == in.len) break;
             from = pos + 1;
         }
-        r = nxre_exec(re, in->s, in->len, from, pos, caps);
+        r = nxre_exec(re, in.s, in.len, from, pos, caps);
         if (r <= 0) break;
-        nyx_array_push(vm, arr, sub_str(in, caps[0], caps[1]));
+        nyx_array_push(vm, arr, sub_str(vm, &in, caps[0], caps[1]));
         pos = caps[1];
         prevlen = caps[1] - caps[0];
     }
     free(caps);
     nxre_free(re);
-    if (r < 0) return limit_error(vm, pat);
+    if (r < 0) return limit_error(vm, &pat);
     *ret = arr;
     return NYX_OK;
 }
 
 static int fn_regex_replace(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
 {
-    Str *in = NULL, *pat = NULL, *rep = NULL;
+    RStr in = { 0 }, pat = { 0 }, rep = { 0 };
     NxRegex *re;
     (void)ud;
     if (arg_str(vm, argc, argv, 0, &in) || arg_str(vm, argc, argv, 1, &pat) || arg_str(vm, argc, argv, 2, &rep))
         return NYX_ERR_RUNTIME;
-    if (get_regex(vm, pat, &re)) return NYX_ERR_RUNTIME;
+    if (get_regex(vm, &pat, &re)) return NYX_ERR_RUNTIME;
     uint16_t *out;
     int32_t n;
     char *err = NULL;
-    int r = nxre_replace(re, in->s, in->len, rep->s, rep->len, &out, &n, &err);
+    int r = nxre_replace(re, in.s, in.len, rep.s, rep.len, &out, &n, &err);
     nxre_free(re);
-    if (r == -1) return limit_error(vm, pat);
+    if (r == -1) return limit_error(vm, &pat);
     if (r == -2) {
         int rc = nyx_raise(vm, err ? err : "regex: помилка шаблону заміни");
         free(err);
         return rc;
     }
-    *ret = (NyxVal)strv(str_from_utf16(out, n));
+    *ret = nyx_string_utf16(vm, out, (size_t)n);
     free(out);
     return NYX_OK;
 }

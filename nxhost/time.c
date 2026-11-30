@@ -381,7 +381,7 @@ NXH_FN(n_sleep)
     if (rc != NYX_OK) return rc;
     if (ms < -1)
         return nxh_raisef(vm, "millisecondsTimeout ('%d') must be greater than or equal to '-1'. (Parameter 'millisecondsTimeout')\nActual value was %d.", ms, ms);
-    flush_out();
+    nxh_flush(vm);
 #ifdef _WIN32
     Sleep(ms < 0 ? INFINITE : (DWORD)ms);
 #else

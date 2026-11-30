@@ -45,6 +45,20 @@ static int f_collect(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void 
     nyx_gc_collect(vm);
     return NYX_OK;
 }
+static int f_rev(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
+{
+    (void)argc; (void)ud;
+    size_t n;
+    const uint16_t *c = nyx_string_chars(argv[0], &n);
+    *ret = c ? nyx_string_utf16(vm, c, n) : nyx_string_n(vm, "x\0y", 3);
+    return NYX_OK;
+}
+static int f_flush(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
+{
+    (void)argc; (void)argv; (void)ud; (void)ret;
+    nyx_flush(vm);
+    return NYX_OK;
+}
 static int m_any(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
 {
     (void)vm; (void)argc; (void)argv; (void)ud;
@@ -60,6 +74,8 @@ static void round_trip(const char *nxb)
     nyx_register(vm, "впасти", 1, f_fail, NULL);
     nyx_register(vm, "новаТочка", 2, f_point, NULL);
     nyx_register(vm, "зібрати", 1, f_collect, NULL);
+    nyx_register(vm, "навпаки16", 1, f_rev, NULL);
+    nyx_register(vm, "скинутиВивід", 0, f_flush, NULL);
     cls = nyx_class_new(vm, "Точка", obj_free, NULL);
     nyx_class_method(cls, "зсунути", 2, m_any, NULL);
     nyx_class_method(cls, "довжина", 0, m_any, NULL);
@@ -72,6 +88,8 @@ static void round_trip(const char *nxb)
     nyx_call(vm, "привітати", 1, a, &r);
     nyx_to_string(vm, r);
     nyx_call(vm, "перехопити", 0, NULL, &r);
+    a[0] = nyx_string_n(vm, "рядок\0з нулем", 24);
+    nyx_call(vm, "навпакиЗC", 1, a, &r);
     nyx_call(vm, "помилка", 0, NULL, &r);
     nyx_call(vm, "немаТакої", 0, NULL, &r);
     a[0] = nyx_number(7);
@@ -104,6 +122,8 @@ static void round_trip(const char *nxb)
     nyx_register(w, "впасти", 1, f_fail, NULL);
     nyx_register(w, "новаТочка", 2, f_point, NULL);
     nyx_register(w, "зібрати", 1, f_collect, NULL);
+    nyx_register(w, "навпаки16", 1, f_rev, NULL);
+    nyx_register(w, "скинутиВивід", 0, f_flush, NULL);
     nyx_class_new(w, "Точка", obj_free, NULL);
     nyx_load_bytes(w, img, n);
     nyx_ready(w);

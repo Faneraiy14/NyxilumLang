@@ -1069,9 +1069,9 @@ static const char *sreq_header(const SReq *r, const char *name)
     return NULL;
 }
 
-static void host_println(const char *s)
+static void host_println(NyxVM *vm, const char *s)
 {
-    flush_out();
+    nxh_flush(vm);
     fputs(s, stdout);
     fputs(NL, stdout);
     fflush(stdout);
@@ -1313,7 +1313,7 @@ static void check_exit(NyxVM *vm)
 {
     int code = nyx_exit_code(vm);
     if (code >= 0) {
-        flush_out();
+        nxh_flush(vm);
         exit(code);
     }
 }
@@ -1331,7 +1331,7 @@ static void ws_error_line(NyxVM *vm)
     Buf b = { 0 };
     b_str(&b, "[Nx] wsHandler завершився з помилкою: ");
     b_str(&b, e);
-    host_println(b.p);
+    host_println(vm, b.p);
     free(b.p);
     free(e);
 }
@@ -1346,7 +1346,7 @@ static void run_ws_handler(Server *s, NxhConn *c, NyxVal req)
         ws_error_line(s->vm);
     }
     nxh_ws_server_finish(s->vm, ws);
-    flush_out();
+    nxh_flush(s->vm);
 }
 
 /* ---------- wsHandler у потоці (як AcceptWebSocket у C#) ---------- */
@@ -1393,14 +1393,14 @@ static void ws_job_run(WsJob *j)
         if (rc != NYX_OK) {
             int code = nyx_exit_code(vm);
             if (code >= 0) {   /* exit(n) - кінець процесу, як Environment.Exit */
-                flush_out();
+                nxh_flush(vm);
                 exit(code);
             }
         }
         if (rc != NYX_OK) ws_error_line(vm);
         nxh_ws_server_finish(vm, ws);
     } else ws_error_line(vm);
-    flush_out();
+    nxh_flush(vm);
     nyx_free(vm);   /* finalize закриває з'єднання */
     ws_job_free(j);
 }
@@ -1425,7 +1425,7 @@ static int ws_spawn_thread(Server *s, NxhConn *c, NyxVal req)
         return 0;
     }
     j->c = c;
-    flush_out();
+    nxh_flush(s->vm);
 #ifdef _WIN32
     HANDLE h = CreateThread(NULL, (SIZE_T)8 << 20, ws_thread, j, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (h) { CloseHandle(h); return 1; }
@@ -1492,7 +1492,7 @@ static int srv_websocket(Server *s, int ci, SReq *r)
         return 1;
     }
 #ifndef _WIN32
-    flush_out();
+    nxh_flush(s->vm);
     fflush(stderr);
     pid_t pid = fork();
     if (pid == 0) {
@@ -1578,7 +1578,7 @@ static int srv_request(Server *s, int ci, SReq *r)
             ctype = nxh_net_tostr(vm, v);
         }
     } else body = nxh_net_tostr(vm, res);
-    flush_out();
+    nxh_flush(vm);
     if (status < 100 || status > 999) {
         free(body);
         free(ctype);
@@ -1710,7 +1710,7 @@ NXH_FN(n_httpServer)
             b_str(&b, env);
             b_str(&b, ")");
         }
-        host_println(b.p);
+        host_println(vm, b.p);
         free(b.p);
     }
     free(env);

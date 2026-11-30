@@ -66,7 +66,7 @@ char *nxh_io_error(const char *path, int dir_error);
 /* Текст помилки зі скопійованим кодом errno (POSIX) / GetLastError (Windows). */
 char *nxh_io_error_code(const char *path, int code, int dir_error);
 
-/* ---------- рядки мови (через внутрішній nyxvm/src/nx.h, як regex.c) ---------- */
+/* ---------- рядки мови (через C API: nyx_string_n, nyx_string_chars) ---------- */
 /* Байти UTF-8 -> рядок мови, як Encoding.UTF8.GetString: кожна хибна
  * послідовність - U+FFFD; нульові байти зберігаються. */
 NyxVal nxh_bytes_to_string(NyxVM *vm, const unsigned char *p, size_t n);

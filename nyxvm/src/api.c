@@ -172,6 +172,38 @@ const char *nyx_to_string(NyxVM *vm, NyxVal v)
     return vm->tostr_buf;
 }
 
+NyxVal nyx_string_n(NyxVM *vm, const char *utf8, size_t len)
+{
+    Str *s;
+    IN_HEAP(vm, s = str_from_utf8(utf8 ? utf8 : "", utf8 ? len : 0));
+    return strv(s);
+}
+
+NyxVal nyx_string_utf16(NyxVM *vm, const uint16_t *chars, size_t len)
+{
+    Str *s;
+    IN_HEAP(vm, s = str_from_utf16(chars, chars ? (int32_t)len : 0));
+    return strv(s);
+}
+
+const uint16_t *nyx_string_chars(NyxVal v, size_t *len)
+{
+    if (!IS_STR(v)) {
+        if (len) *len = 0;
+        return NULL;
+    }
+    Str *s = AS_STR(v);
+    if (len) *len = (size_t)s->len;
+    return s->s;
+}
+
+/* буфер print - свій у кожного потоку (vm.c), VM працює в цьому */
+void nyx_flush(NyxVM *vm)
+{
+    (void)vm;
+    flush_out();
+}
+
 /* ---------- Закріплення ---------- */
 /* Вільні місця - ланцюжок: у вільному слоті intv(наступний вільний + 1). */
 int nyx_pin(NyxVM *vm, NyxVal v)

@@ -78,12 +78,38 @@ static int f_collect(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void 
     return NYX_OK;
 }
 
+/* рядки (nyx_string_n/utf16/chars) і nyx_flush */
+static int f_utf16_rev(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
+{
+    (void)argc; (void)ud;
+    size_t n;
+    const uint16_t *c = nyx_string_chars(argv[0], &n);
+    if (!c) return nyx_raise(vm, "не рядок");
+    uint16_t buf[64];
+    if (n > 64) n = 64;
+    for (size_t i = 0; i < n; i++) buf[i] = c[n - 1 - i];
+    *ret = nyx_string_utf16(vm, buf, n);
+    return NYX_OK;
+}
+
+static int f_flush(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
+{
+    (void)argc; (void)argv; (void)ud; (void)ret;
+    fflush(stdout);
+    nyx_flush(vm);
+    printf("[C після nyx_flush]\n");
+    fflush(stdout);
+    return NYX_OK;
+}
+
 static NyxVM *make_vm(const char *nxb, int register_all)
 {
     NyxVM *vm = nyx_new();
     nyx_register(vm, "додати", 2, f_add, NULL);
     nyx_register(vm, "лічильник", 0, f_counter, &counter);
     nyx_register(vm, "впасти", 1, f_fail, NULL);
+    nyx_register(vm, "навпаки16", 1, f_utf16_rev, NULL);
+    nyx_register(vm, "скинутиВивід", 0, f_flush, NULL);
     if (register_all) {
         nyx_register(vm, "новаТочка", 2, f_new_point, NULL);
         nyx_register(vm, "зібрати", 1, f_collect, NULL);
@@ -117,6 +143,8 @@ int main(int argc, char **argv)
         nyx_register(vm, "впасти", 1, f_fail, NULL);
         nyx_register(vm, "новаТочка", 2, f_new_point, NULL);
         nyx_register(vm, "зібрати", 1, f_collect, NULL);
+        nyx_register(vm, "навпаки16", 1, f_utf16_rev, NULL);
+        nyx_register(vm, "скинутиВивід", 0, f_flush, NULL);
         CHECK(nyx_load_file(vm, nxb) == NYX_ERR_LOAD, "кількість аргументів не перевірено");
         CHECK(strstr(nyx_error(vm), "скрипт чекає 2 арг., а програма зареєструвала 3") != NULL, "'%s'", nyx_error(vm));
         nyx_free(vm);
@@ -240,6 +268,34 @@ int main(int argc, char **argv)
         nyx_unpin(vm, cpin);
         CHECK(nyx_coroutine(vm, "немаТакої", 0, NULL, &co) == NYX_ERR_RUNTIME, "корутина з неіснуючої функції");
         CHECK(nyx_resume(vm, nyx_number(1), nyx_null(), NULL) == NYX_ERR_RUNTIME, "resume не корутини");
+    }
+
+    /* 7. Рядки: UTF-8 з довжиною (з U+0000), UTF-16 як є, читання без копії; nyx_flush */
+    {
+        size_t n = 99;
+        CHECK(nyx_string_chars(nyx_number(1), &n) == NULL && n == 0, "chars не рядка");
+        NyxVal s = nyx_string_n(vm, "a\0b\xD1\x97\xF0\x9F\x98\x80!", 10);
+        const uint16_t *c = nyx_string_chars(s, &n);
+        CHECK(c && n == 7 && c[0] == 'a' && c[1] == 0 && c[2] == 'b' && c[3] == 0x457
+              && c[4] == 0xD83D && c[5] == 0xDE00 && c[6] == '!', "nyx_string_n: n=%u", (unsigned)n);
+        args[0] = s;
+        CHECK(nyx_call(vm, "довжина", 1, args, &r) == NYX_OK && nyx_to_number(r) == 7, "len з U+0000: %s", nyx_error(vm));
+        s = nyx_string_n(vm, "abc", 0);
+        CHECK(nyx_string_chars(s, &n) && n == 0 && nyx_type(s) == NYX_T_STRING, "порожній nyx_string_n");
+        CHECK(nyx_string_chars(nyx_string_n(vm, NULL, 5), &n) && n == 0, "nyx_string_n(NULL)");
+        uint16_t u[3] = { 0x41, 0xD800, 0x42 };   /* поодинокий сурогат лишається */
+        s = nyx_string_utf16(vm, u, 3);
+        c = nyx_string_chars(s, &n);
+        CHECK(c && n == 3 && c[1] == 0xD800, "nyx_string_utf16");
+        CHECK(strcmp(nyx_to_string(vm, s), "A\xEF\xBF\xBD" "B") == 0, "друк сурогата: '%s'", nyx_to_string(vm, s));
+        CHECK(nyx_string_chars(nyx_string_utf16(vm, NULL, 4), &n) && n == 0, "nyx_string_utf16(NULL)");
+        args[0] = nyx_string(vm, "світ");
+        CHECK(nyx_call(vm, "навпакиЗC", 1, args, &r) == NYX_OK && strcmp(nyx_to_string(vm, r), "тівс|тівс") == 0,
+              "навпакиЗC: '%s' %s", nyx_to_string(vm, r), nyx_error(vm));
+        fflush(stdout);
+        CHECK(nyx_call(vm, "друкІСкинути", 0, NULL, &r) == NYX_OK, "друкІСкинути: %s", nyx_error(vm));
+        fflush(stdout);
+        nyx_flush(vm);
     }
 
     int before = finalized;

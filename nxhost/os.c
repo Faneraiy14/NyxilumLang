@@ -375,7 +375,7 @@ NXH_FN(n_osProcessList)
     ProcInfo *a = NULL;
     int n = list_procs(&a);
     const int sample_ms = 200;
-    flush_out();
+    nxh_flush(vm);
 #ifdef _WIN32
     Sleep(sample_ms);
 #else

@@ -110,6 +110,22 @@ int nyx_to_bool(NyxVal v);                            /* істинність я
 /* Текст значення, як його надрукував би print (UTF-8). Буфер належить VM
  * і живе до наступного виклику nyx_to_string. */
 const char *nyx_to_string(NyxVM *vm, NyxVal v);
+/* Рядки мови - UTF-16 (як string у .NET). nyx_string_n - з UTF-8 заданої
+ * довжини (нульові байти - звичайні символи U+0000; зіпсовані послідовності -
+ * U+FFFD), nyx_string_utf16 - з одиниць UTF-16 як є (поодинокі сурогати
+ * лишаються). nyx_string_chars - одиниці UTF-16 рядка без копіювання (лише
+ * читати), *len - їх кількість; живуть, доки живе значення (див. вище);
+ * NULL і *len = 0 - не рядок. */
+NyxVal nyx_string_n(NyxVM *vm, const char *utf8, size_t len);
+NyxVal nyx_string_utf16(NyxVM *vm, const uint16_t *chars, size_t len);
+const uint16_t *nyx_string_chars(NyxVal v, size_t *len);
+
+/* Вивід print буферизується у VM; nyx_flush дописує буфер у stdout. Для
+ * господаря, що сам пише в stdout (printf тощо), чекає, віддає керування
+ * іншому потоку чи завершує процес: спершу fflush(stdout) свого буфера, тоді
+ * nyx_flush(vm) - порядок рядків той, у якому їх надруковано. Кликати в
+ * потоці, де зараз працює VM. */
+void nyx_flush(NyxVM *vm);
 
 int nyx_pin(NyxVM *vm, NyxVal v);                     /* номер закріплення */
 NyxVal nyx_pinned(const NyxVM *vm, int pin);

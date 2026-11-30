@@ -846,7 +846,7 @@ NXH_FN(n_procWait)
     NXH_NEED(1);
     int rc = get_proc(vm, argv[0], &p);
     if (rc != NYX_OK) return rc;
-    flush_out();
+    nxh_flush(vm);
     check_exit(p, 1);
     if (!p->interactive) wait_streams(p);
     *ret = nyx_number(p->exit_code);
