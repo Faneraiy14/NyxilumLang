@@ -9,6 +9,7 @@
 import "../lib/sys/std.nx"
 import "../selfhost/numparse.nx"
 import "bign.nx"
+import "vmdef.nx"
 
 // ---------- Значення ----------
 // V_NULL = 0xFFF9 << 48 (як int64 - від'ємне)
@@ -116,32 +117,24 @@ struct GcHdr {
 
 // типи об'єктів
 // 1 рядок, 2 масив, 3 словник, 4 функція, 5 корутина
-var HEAP_ALL: ptr<GcHdr> = null
-var HEAP_BYTES: int64 = 0
-var HEAP_NEXT: int64 = 8388608
-var PERM_MODE: bool = false
-var GC_FREED: int64 = 0
 
-// фаза збирача (gc.nx): 0 спокій, 1 позначення, 2 вимітання
-var GC_PHASE: int64 = 0
-var ALLOC_TOTAL: int64 = 0   // усього виділено байтів (борг роботи збирача, gc.nx)
 
-func gcNew(t: int64, size: int64) -> ptr<void> {
+func gcNew(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
     var h: ptr<GcHdr> = asptr(alloc(32 + size))
     h.type = t
     h.size = size
-    if PERM_MODE {
+    if vm.PERM_MODE {
         h.mark = 2
     } else {
         // під час позначення новий об'єкт одразу чорний: цей цикл його не збере, а атомарний
         // крок не мусить шукати нових (як gc.c)
-        if GC_PHASE == 1 {
+        if vm.GC_PHASE == 1 {
             h.mark = 1
         }
-        h.next = HEAP_ALL
-        HEAP_ALL = h
-        HEAP_BYTES = HEAP_BYTES + 32 + size
-        ALLOC_TOTAL = ALLOC_TOTAL + 32 + size
+        h.next = vm.HEAP_ALL
+        vm.HEAP_ALL = h
+        vm.HEAP_BYTES = vm.HEAP_BYTES + 32 + size
+        vm.ALLOC_TOTAL = vm.ALLOC_TOTAL + 32 + size
     }
     return asptr(int64(h) + 32)
 }
@@ -151,50 +144,45 @@ func gcHdr(p: ptr<void>) -> ptr<GcHdr> {
 }
 
 // ---------- інкрементальний збирач: стан, сірий стек, бар'єр (решта - gc.nx) ----------
-// Позначка: 0 білий, 3 сірий (у GRAY - діти ще не переглянуті), 1 чорний, 2 постійний.
-// Фази: 0 спокій, 1 позначення (кроками між інструкціями), 2 вимітання (кроками).
-var GRAY: ptr<int64> = null
-var NGRAY: int64 = 0
-var GRAY_CAP: int64 = 0
 
 // запис сірого стеку - пара (заголовок, з якого елемента продовжити: великий масив чи
 // словник переглядається шматками по 64, щоб крок збирача не виходив за бюджет)
-func grayPushAt(h: ptr<GcHdr>, pos: int64) {
-    if NGRAY == GRAY_CAP {
-        if GRAY_CAP == 0 {
-            GRAY_CAP = 1024
+func grayPushAt(vm: ptr<VM>, h: ptr<GcHdr>, pos: int64) {
+    if vm.NGRAY == vm.GRAY_CAP {
+        if vm.GRAY_CAP == 0 {
+            vm.GRAY_CAP = 1024
         } else {
-            GRAY_CAP = GRAY_CAP * 2
+            vm.GRAY_CAP = vm.GRAY_CAP * 2
         }
-        GRAY = asptr(realloc(GRAY, GRAY_CAP * 16))
+        vm.GRAY = asptr(realloc(vm.GRAY, vm.GRAY_CAP * 16))
     }
-    GRAY[NGRAY * 2] = int64(h)
-    GRAY[NGRAY * 2 + 1] = pos
-    NGRAY = NGRAY + 1
+    vm.GRAY[vm.NGRAY * 2] = int64(h)
+    vm.GRAY[vm.NGRAY * 2 + 1] = pos
+    vm.NGRAY = vm.NGRAY + 1
 }
 
-func grayPush(h: ptr<GcHdr>) {
-    grayPushAt(h, 0)
+func grayPush(vm: ptr<VM>, h: ptr<GcHdr>) {
+    grayPushAt(vm, h, 0)
 }
 
 // Бар'єр (зворотний, як у Lua): у чорний контейнер (масив, словник, функцію, корутину) щось
 // записали під час позначення - він знову сірий і буде переглянутий. Корені (стек, кадри,
 // глобальні) переглядаються ще раз наприкінці позначення, тож для них бар'єр не потрібен.
-func gcBarrier(p: ptr<void>) {
-    if GC_PHASE == 1 {
+func gcBarrier(vm: ptr<VM>, p: ptr<void>) {
+    if vm.GC_PHASE == 1 {
         var h = gcHdr(p)
         if h.mark == 1 {
             h.mark = 3
-            grayPush(h)
+            grayPush(vm, h)
         }
     }
 }
 
-func gcAccount(n: int64) {
-    if !PERM_MODE {
-        HEAP_BYTES = HEAP_BYTES + n
+func gcAccount(vm: ptr<VM>, n: int64) {
+    if !vm.PERM_MODE {
+        vm.HEAP_BYTES = vm.HEAP_BYTES + n
         if n > 0 {
-            ALLOC_TOTAL = ALLOC_TOTAL + n
+            vm.ALLOC_TOTAL = vm.ALLOC_TOTAL + n
         }
     }
 }
@@ -209,15 +197,15 @@ func sdat(s: ptr<Str>) -> ptr<uint16> {
     return asptr(int64(s) + 16)
 }
 
-func strNew(len: int64) -> ptr<Str> {
-    var s: ptr<Str> = asptr(gcNew(1, 16 + len * 2))
+func strNew(vm: ptr<VM>, len: int64) -> ptr<Str> {
+    var s: ptr<Str> = asptr(gcNew(vm, 1, 16 + len * 2))
     s.len = len
     s.hash = 0
     return s
 }
 
-func strFrom16(p: ptr<uint16>, len: int64) -> ptr<Str> {
-    var s = strNew(len)
+func strFrom16(vm: ptr<VM>, p: ptr<uint16>, len: int64) -> ptr<Str> {
+    var s = strNew(vm, len)
     if len > 0 {
         memcpy(sdat(s), p, len * 2)
     }
@@ -233,7 +221,7 @@ func vstr(v: int64) -> ptr<Str> {
 }
 
 // UTF-8 -> UTF-16; зіпсовані послідовності - U+FFFD (як .NET)
-func strFrom8(p: ptr<uint8>, n: int64) -> ptr<Str> {
+func strFrom8(vm: ptr<VM>, p: ptr<uint8>, n: int64) -> ptr<Str> {
     var b = sbNew()
     var i: int64 = 0
     while i < n {
@@ -241,7 +229,7 @@ func strFrom8(p: ptr<uint8>, n: int64) -> ptr<Str> {
         var cp: int64 = 0
         var extra: int64 = 0
         if c < 128 {
-            sbPutc(b, c)
+            sbPutc(vm, b, c)
             i = i + 1
             continue
         } else if (c & 224) == 192 {
@@ -254,7 +242,7 @@ func strFrom8(p: ptr<uint8>, n: int64) -> ptr<Str> {
             cp = c & 7
             extra = 3
         } else {
-            sbPutc(b, 65533)
+            sbPutc(vm, b, 65533)
             i = i + 1
             continue
         }
@@ -272,28 +260,28 @@ func strFrom8(p: ptr<uint8>, n: int64) -> ptr<Str> {
             ok = false
         }
         if !ok {
-            sbPutc(b, 65533)
+            sbPutc(vm, b, 65533)
             i = i + 1
             continue
         }
         if cp >= 65536 {
             cp = cp - 65536
-            sbPutc(b, 55296 + (cp >> 10))
-            sbPutc(b, 56320 + (cp & 1023))
+            sbPutc(vm, b, 55296 + (cp >> 10))
+            sbPutc(vm, b, 56320 + (cp & 1023))
         } else {
-            sbPutc(b, cp)
+            sbPutc(vm, b, cp)
         }
         i = i + extra + 1
     }
-    return sbDone(b)
+    return sbDone(vm, b)
 }
 
-func strC(s: ptr<uint8>) -> ptr<Str> {
-    return strFrom8(s, strLen(s))
+func strC(vm: ptr<VM>, s: ptr<uint8>) -> ptr<Str> {
+    return strFrom8(vm, s, strLen(s))
 }
 
-func strConcat(a: ptr<Str>, b: ptr<Str>) -> ptr<Str> {
-    var r = strNew(a.len + b.len)
+func strConcat(vm: ptr<VM>, a: ptr<Str>, b: ptr<Str>) -> ptr<Str> {
+    var r = strNew(vm, a.len + b.len)
     if a.len > 0 {
         memcpy(sdat(r), sdat(a), a.len * 2)
     }
@@ -473,7 +461,7 @@ func sbNew() -> ptr<SB> {
 
 // Запобіжник (як SB_MAX_CHARS у C): понад 2^29 символів буфер не росте, дописування
 // ігнорується, а VM одразу після інструкції зупиняє скрипт помилкою (BOMB = 2).
-func sbGrow(b: ptr<SB>, need: int64) -> bool {
+func sbGrow(vm: ptr<VM>, b: ptr<SB>, need: int64) -> bool {
     if b.over {
         return false
     }
@@ -482,7 +470,7 @@ func sbGrow(b: ptr<SB>, need: int64) -> bool {
     }
     if need > 536870912 - b.len {
         b.over = true
-        BOMB = 2
+        vm.BOMB = 2
         return false
     }
     var nc = b.cap * 2
@@ -494,9 +482,9 @@ func sbGrow(b: ptr<SB>, need: int64) -> bool {
     return true
 }
 
-func sbPutc(b: ptr<SB>, c: int64) {
+func sbPutc(vm: ptr<VM>, b: ptr<SB>, c: int64) {
     if b.len == b.cap {
-        if !sbGrow(b, 1) {
+        if !sbGrow(vm, b, 1) {
             return
         }
     }
@@ -504,20 +492,20 @@ func sbPutc(b: ptr<SB>, c: int64) {
     b.len = b.len + 1
 }
 
-func sbPuts16(b: ptr<SB>, p: ptr<uint16>, n: int64) {
-    if n <= 0 || !sbGrow(b, n) {
+func sbPuts16(vm: ptr<VM>, b: ptr<SB>, p: ptr<uint16>, n: int64) {
+    if n <= 0 || !sbGrow(vm, b, n) {
         return
     }
     memcpy(asptr(int64(b.s) + b.len * 2), p, n * 2)
     b.len = b.len + n
 }
 
-func sbPutStr(b: ptr<SB>, s: ptr<Str>) {
-    sbPuts16(b, sdat(s), s.len)
+func sbPutStr(vm: ptr<VM>, b: ptr<SB>, s: ptr<Str>) {
+    sbPuts16(vm, b, sdat(s), s.len)
 }
 
 // UTF-8 C-рядок (ASCII - напряму)
-func sbPutc8(b: ptr<SB>, s: ptr<uint8>) {
+func sbPutc8(vm: ptr<VM>, b: ptr<SB>, s: ptr<uint8>) {
     var n = strLen(s)
     var ascii = true
     for i in 0..n {
@@ -527,7 +515,7 @@ func sbPutc8(b: ptr<SB>, s: ptr<uint8>) {
         }
     }
     if ascii {
-        if !sbGrow(b, n) {
+        if !sbGrow(vm, b, n) {
             return
         }
         for i in 0..n {
@@ -536,19 +524,19 @@ func sbPutc8(b: ptr<SB>, s: ptr<uint8>) {
         b.len = b.len + n
         return
     }
-    sbPutStr(b, strFrom8(s, n))
+    sbPutStr(vm, b, strFrom8(vm, s, n))
 }
 
-func sbPutInt(b: ptr<SB>, v: int64) {
+func sbPutInt(vm: ptr<VM>, b: ptr<SB>, v: int64) {
     var t = stackbuf(32)
     var n = fmtInt(t, v)
     for i in 0..n {
-        sbPutc(b, int64(t[i]))
+        sbPutc(vm, b, int64(t[i]))
     }
 }
 
-func sbDone(b: ptr<SB>) -> ptr<Str> {
-    var s = strFrom16(b.s, b.len)
+func sbDone(vm: ptr<VM>, b: ptr<SB>) -> ptr<Str> {
+    var s = strFrom16(vm, b.s, b.len)
     free(b.s)
     free(b)
     return s
@@ -561,25 +549,25 @@ struct Arr {
     items: ptr<int64>
 }
 
-func arrNew(cap: int64) -> ptr<Arr> {
-    var a: ptr<Arr> = asptr(gcNew(2, 24))
+func arrNew(vm: ptr<VM>, cap: int64) -> ptr<Arr> {
+    var a: ptr<Arr> = asptr(gcNew(vm, 2, 24))
     a.len = 0
     a.cap = cap
     if a.cap <= 0 {
         a.cap = 4
     }
     a.items = asptr(alloc(a.cap * 8))
-    gcAccount(a.cap * 8)
+    gcAccount(vm, a.cap * 8)
     return a
 }
 
-func arrPush(a: ptr<Arr>, v: int64) {
+func arrPush(vm: ptr<VM>, a: ptr<Arr>, v: int64) {
     if a.len == a.cap {
-        gcAccount(a.cap * 8)
+        gcAccount(vm, a.cap * 8)
         a.cap = a.cap * 2
         a.items = asptr(realloc(a.items, a.cap * 8))
     }
-    gcBarrier(a)
+    gcBarrier(vm, a)
     a.items[a.len] = v
     a.len = a.len + 1
 }
@@ -615,8 +603,8 @@ func vdict(v: int64) -> ptr<Dict> {
     return asptr(v & 281474976710655)
 }
 
-func dictNew() -> ptr<Dict> {
-    var d: ptr<Dict> = asptr(gcNew(3, 48))
+func dictNew(vm: ptr<VM>) -> ptr<Dict> {
+    var d: ptr<Dict> = asptr(gcNew(vm, 3, 48))
     d.freeList = -1
     return d
 }
@@ -668,8 +656,8 @@ func dictFind(d: ptr<Dict>, key: int64, h: int64) -> int64 {
     return -1
 }
 
-func dictResize(d: ptr<Dict>, ncap: int64) {
-    gcAccount((ncap - d.cap) * 40)
+func dictResize(vm: ptr<VM>, d: ptr<Dict>, ncap: int64) {
+    gcAccount(vm, (ncap - d.cap) * 40)
     d.ents = asptr(realloc(d.ents, ncap * 32))
     free(d.buckets)
     d.buckets = asptr(alloc(ncap * 8))
@@ -717,8 +705,8 @@ func dictGetC(d: ptr<Dict>, c: ptr<uint8>, out: ptr<int64>) -> bool {
     return false
 }
 
-func dictSet(d: ptr<Dict>, key: int64, val: int64) {
-    gcBarrier(d)
+func dictSet(vm: ptr<VM>, d: ptr<Dict>, key: int64, val: int64) {
+    gcBarrier(vm, d)
     var h = keyHash(key)
     var i = dictFind(d, key, h)
     if i >= 0 {
@@ -736,7 +724,7 @@ func dictSet(d: ptr<Dict>, key: int64, val: int64) {
             if nc == 0 {
                 nc = 4
             }
-            dictResize(d, nc)
+            dictResize(vm, d, nc)
         }
         idx = d.count
         d.count = d.count + 1
@@ -799,59 +787,59 @@ func vfunc(v: int64) -> ptr<Func> {
 // Найкоротший запис, що читається назад у те саме число (Burger & Dybvig - той самий алгоритм,
 // що друк дробових у X64Prelude.nx, лише в будівник рядка); експонента - якщо порядок >= 17
 // або < -4: "1E+17", "1.5E-05".
-func sbDigits(b: ptr<SB>, dg: ptr<uint8>, n: int64, k: int64) {
+func sbDigits(vm: ptr<VM>, b: ptr<SB>, dg: ptr<uint8>, n: int64, k: int64) {
     if k > 17 || k < -3 {
-        sbPutc(b, int64(dg[0]) + 48)
+        sbPutc(vm, b, int64(dg[0]) + 48)
         if n > 1 {
-            sbPutc(b, 46)
+            sbPutc(vm, b, 46)
             for i in 1..n {
-                sbPutc(b, int64(dg[i]) + 48)
+                sbPutc(vm, b, int64(dg[i]) + 48)
             }
         }
-        sbPutc(b, 69)
+        sbPutc(vm, b, 69)
         var ee = k - 1
         if ee < 0 {
-            sbPutc(b, 45)
+            sbPutc(vm, b, 45)
             ee = 0 - ee
         } else {
-            sbPutc(b, 43)
+            sbPutc(vm, b, 43)
         }
         if ee >= 100 {
-            sbPutc(b, ee / 100 + 48)
+            sbPutc(vm, b, ee / 100 + 48)
         }
-        sbPutc(b, ee / 10 % 10 + 48)
-        sbPutc(b, ee % 10 + 48)
+        sbPutc(vm, b, ee / 10 % 10 + 48)
+        sbPutc(vm, b, ee % 10 + 48)
     } else if k <= 0 {
-        sbPutc(b, 48)
-        sbPutc(b, 46)
+        sbPutc(vm, b, 48)
+        sbPutc(vm, b, 46)
         for i in 0..0 - k {
-            sbPutc(b, 48)
+            sbPutc(vm, b, 48)
         }
         for i in 0..n {
-            sbPutc(b, int64(dg[i]) + 48)
+            sbPutc(vm, b, int64(dg[i]) + 48)
         }
     } else if k < n {
         for i in 0..n {
             if i == k {
-                sbPutc(b, 46)
+                sbPutc(vm, b, 46)
             }
-            sbPutc(b, int64(dg[i]) + 48)
+            sbPutc(vm, b, int64(dg[i]) + 48)
         }
     } else {
         for i in 0..n {
-            sbPutc(b, int64(dg[i]) + 48)
+            sbPutc(vm, b, int64(dg[i]) + 48)
         }
         for i in n..k {
-            sbPutc(b, 48)
+            sbPutc(vm, b, 48)
         }
     }
 }
 
-func sbU64(b: ptr<SB>, v: int64) {
+func sbU64(vm: ptr<VM>, b: ptr<SB>, v: int64) {
     var t = stackbuf(24)
     var n: int64 = 0
     if v == 0 {
-        sbPutc(b, 48)
+        sbPutc(vm, b, 48)
         return
     }
     while v > 0 {
@@ -861,32 +849,32 @@ func sbU64(b: ptr<SB>, v: int64) {
     }
     while n > 0 {
         n = n - 1
-        sbPutc(b, int64(t[n]))
+        sbPutc(vm, b, int64(t[n]))
     }
 }
 
-func sbDouble(b: ptr<SB>, x: float64) {
+func sbDouble(vm: ptr<VM>, b: ptr<SB>, x: float64) {
     var bits = float64Bits(x)
     var ex = (bits >> 52) & 2047
     var f = bits & 4503599627370495
     var neg = bits < 0
     if ex == 2047 {
         if f != 0 {
-            sbPutc8(b, "NaN")
+            sbPutc8(vm, b, "NaN")
             return
         }
         if neg {
-            sbPutc8(b, "-Infinity")
+            sbPutc8(vm, b, "-Infinity")
         } else {
-            sbPutc8(b, "Infinity")
+            sbPutc8(vm, b, "Infinity")
         }
         return
     }
     if neg {
-        sbPutc(b, 45)
+        sbPutc(vm, b, 45)
     }
     if ex == 0 && f == 0 {
-        sbPutc(b, 48)
+        sbPutc(vm, b, 48)
         return
     }
     var hidden: int64 = 4503599627370496
@@ -898,13 +886,13 @@ func sbDouble(b: ptr<SB>, x: float64) {
     if e >= 0 && e <= 10 {
         var v = f << e
         if v < 1000000000000000 {
-            sbU64(b, v)
+            sbU64(vm, b, v)
             return
         }
     }
     if e < 0 && e > -60 {
         if (f & ((1 << (0 - e)) - 1)) == 0 {
-            sbU64(b, f >> (0 - e))
+            sbU64(vm, b, f >> (0 - e))
             return
         }
     }
@@ -1028,10 +1016,10 @@ func sbDouble(b: ptr<SB>, x: float64) {
     // назад у те саме число. Від найкоротшого запису Burger & Dybvig це відрізняється лише при
     // несиметричному інтервалі (мантиса - степінь двійки) або точній рівновіддаленості.
     if f == hidden || tie {
-        sbDoubleExact(b, f, e, ex)
+        sbDoubleExact(vm, b, f, e, ex)
         return
     }
-    sbDigits(b, dg, nd, k)
+    sbDigits(vm, b, dg, nd, k)
 }
 
 // межа інтервалу округлення (M * 2^p) порівняно з кандидатом C * 10^q
@@ -1077,7 +1065,7 @@ func roundTrips(cnd: int64, q: int64, f: int64, e: int64, ex: int64) -> bool {
 
 // алгоритм C-версії: n = 1..17 значущих цифр, правильне заокруглення (половина - до парної),
 // перше n, що читається назад
-func sbDoubleExact(b: ptr<SB>, f: int64, e: int64, ex: int64) {
+func sbDoubleExact(vm: ptr<VM>, b: ptr<SB>, f: int64, e: int64, ex: int64) {
     var nb = bnFromU64(f)
     var dexp: int64 = 0
     if e >= 0 {
@@ -1143,17 +1131,17 @@ func sbDoubleExact(b: ptr<SB>, f: int64, e: int64, ex: int64) {
                 nd = nd - 1
             }
             free(dd)
-            sbDigits(b, dg, nd, kc)
+            sbDigits(vm, b, dg, nd, kc)
             return
         }
     }
     free(dd)
 }
 
-func fmtDouble(d: float64) -> ptr<Str> {
+func fmtDouble(vm: ptr<VM>, d: float64) -> ptr<Str> {
     var b = sbNew()
-    sbDouble(b, d)
-    return sbDone(b)
+    sbDouble(vm, b, d)
+    return sbDone(vm, b)
 }
 
 // ---------- Текстові подання ----------
@@ -1199,43 +1187,43 @@ func netTypeName(v: int64) -> ptr<uint8> {
 var V_VMOBJ: int64 = -1970324836974588
 var V_NATOBJ: int64 = -1970324836974587
 
-func sbFuncName(b: ptr<SB>, f: ptr<Func>) {
-    sbPutc8(b, "<function ")
+func sbFuncName(vm: ptr<VM>, b: ptr<SB>, f: ptr<Func>) {
+    sbPutc8(vm, b, "<function ")
     if f.native != null {
-        sbPutStr(b, f.native)
+        sbPutStr(vm, b, f.native)
     } else if f.name != null {
-        sbPutStr(b, f.name)
+        sbPutStr(vm, b, f.name)
     } else {
-        sbPutc8(b, "lambda")
+        sbPutc8(vm, b, "lambda")
     }
-    sbPutc(b, 62)
+    sbPutc(vm, b, 62)
 }
 
 // object.ToString(): рядок - сам, число - як .NET, bool - True/False, колекції - ім'я типу .NET
-func sbNetToString(b: ptr<SB>, v: int64) {
+func sbNetToString(vm: ptr<VM>, b: ptr<SB>, v: int64) {
     if isStr(v) {
-        sbPutStr(b, vstr(v))
+        sbPutStr(vm, b, vstr(v))
     } else if isDouble(v) {
-        sbDouble(b, dbl(v))
+        sbDouble(vm, b, dbl(v))
     } else if isInt(v) {
-        sbPutInt(b, asInt(v))
+        sbPutInt(vm, b, asInt(v))
     } else if isBool(v) {
         if v == V_TRUE {
-            sbPutc8(b, "True")
+            sbPutc8(vm, b, "True")
         } else {
-            sbPutc8(b, "False")
+            sbPutc8(vm, b, "False")
         }
     } else if isFunc(v) {
-        sbFuncName(b, vfunc(v))
+        sbFuncName(vm, b, vfunc(v))
     } else if isCoro(v) {
-        sbPutc8(b, "<coroutine>")
+        sbPutc8(vm, b, "<coroutine>")
     } else {
-        sbPutc8(b, netTypeName(v))
+        sbPutc8(vm, b, netTypeName(v))
     }
 }
 
 // null (і незаданий слот) -> null-вказівник
-func netToString(v: int64) -> ptr<Str> {
+func netToString(vm: ptr<VM>, v: int64) -> ptr<Str> {
     if v == V_NULL || v == V_UNSET {
         return asptr(0)
     }
@@ -1243,87 +1231,84 @@ func netToString(v: int64) -> ptr<Str> {
         return vstr(v)
     }
     var b = sbNew()
-    sbNetToString(b, v)
-    return sbDone(b)
+    sbNetToString(vm, b, v)
+    return sbDone(vm, b)
 }
 
-var FMT_DEPTH: int64 = 0
-// запобіжник: друк масиву, що містить сам себе (як NX_BOMB_DEEP у C)
-var BOMB: int64 = 0
 
-func sbFormatValue(b: ptr<SB>, v: int64) {
+func sbFormatValue(vm: ptr<VM>, b: ptr<SB>, v: int64) {
     if v == V_NULL {
-        sbPutc8(b, "null")
+        sbPutc8(vm, b, "null")
         return
     }
-    if (isArr(v) || isMap(v)) && FMT_DEPTH >= 2000 {
-        if BOMB == 0 {
-            BOMB = 3
+    if (isArr(v) || isMap(v)) && vm.FMT_DEPTH >= 2000 {
+        if vm.BOMB == 0 {
+            vm.BOMB = 3
         }
         return
     }
     if isArr(v) {
         var a = varr(v)
-        FMT_DEPTH = FMT_DEPTH + 1
-        sbPutc(b, 91)
+        vm.FMT_DEPTH = vm.FMT_DEPTH + 1
+        sbPutc(vm, b, 91)
         var i: int64 = 0
         while i < a.len {
             if i > 0 {
-                sbPutc(b, 44)
-                sbPutc(b, 32)
+                sbPutc(vm, b, 44)
+                sbPutc(vm, b, 32)
             }
-            sbFormatValue(b, a.items[i])
+            sbFormatValue(vm, b, a.items[i])
             i = i + 1
         }
-        sbPutc(b, 93)
-        FMT_DEPTH = FMT_DEPTH - 1
+        sbPutc(vm, b, 93)
+        vm.FMT_DEPTH = vm.FMT_DEPTH - 1
         return
     }
     if isMap(v) {
         var d = vdict(v)
         var first = true
-        FMT_DEPTH = FMT_DEPTH + 1
-        sbPutc(b, 123)
+        vm.FMT_DEPTH = vm.FMT_DEPTH + 1
+        sbPutc(vm, b, 123)
         var j: int64 = 0
         while j < d.count {
             if dictLive(d, j) {
                 if !first {
-                    sbPutc(b, 44)
-                    sbPutc(b, 32)
+                    sbPutc(vm, b, 44)
+                    sbPutc(vm, b, 32)
                 }
                 first = false
-                sbFormatValue(b, d.ents[j].key)
-                sbPutc(b, 58)
-                sbPutc(b, 32)
-                sbFormatValue(b, d.ents[j].val)
+                sbFormatValue(vm, b, d.ents[j].key)
+                sbPutc(vm, b, 58)
+                sbPutc(vm, b, 32)
+                sbFormatValue(vm, b, d.ents[j].val)
             }
             j = j + 1
         }
-        sbPutc(b, 125)
-        FMT_DEPTH = FMT_DEPTH - 1
+        sbPutc(vm, b, 125)
+        vm.FMT_DEPTH = vm.FMT_DEPTH - 1
         return
     }
     if isDict(v) {
         var t: int64 = 0
         if dictGetC(vdict(v), "__type", addr(t)) {
-            sbPutc8(b, "<struct ")
+            sbPutc8(vm, b, "<struct ")
             if t != V_NULL {
-                sbNetToString(b, t)
+                sbNetToString(vm, b, t)
             }
-            sbPutc(b, 62)
+            sbPutc(vm, b, 62)
             return
         }
     }
-    sbNetToString(b, v)
+    sbNetToString(vm, b, v)
 }
 
-func formatValue(v: int64) -> ptr<Str> {
+func formatValue(vm: ptr<VM>, v: int64) -> ptr<Str> {
     if isStr(v) {
         return vstr(v)
     }
     var b = sbNew()
-    sbFormatValue(b, v)
-    return sbDone(b)
+    sbFormatValue(vm, b, v)
+    return sbDone(vm, b)
 }
 
 func numOf(v: int64) -> float64 {

@@ -1,6 +1,6 @@
 // nxrepl - REPL мови, те саме, що `nx` без аргументів (RunRepl у Runtime/Nx.cs), побайтово (H7).
 // Системний діалект: лексер, парсер і компілятор байткоду - з nxc (selfhost/, байти .nxb як у C#),
-// виконання - nyxvm на Nyx (nyxvm-nx/, лише імпорт: VM одна на процес, стан - її глобальні).
+// виконання - nyxvm на Nyx (nyxvm-nx/, лише імпорт; одна VM на весь сеанс - struct VM з vmNew).
 //
 // Як у C#: кожен рядок компілюється окремо разом з попередніми рядками, що складаються лише з
 // func/struct (priorDecls, через "\n"), з іменами вже встановлених глобальних як knownGlobals
@@ -23,10 +23,10 @@ var R_NSNAP: int64 = 0
 var R_HIDDEN: ptr<Str> = null       // ім'я прихованої глобальної (порожнє - ідентифікатор таким не буває)
 
 // імена встановлених глобальних (C#: globals.Keys - лише IsSet)
-func knownGlobals() -> ptr<Vec> {
+func knownGlobals(vm: ptr<VM>) -> ptr<Vec> {
     var v = vecNew()
-    for g in 0..NGLOBALS {
-        var gl = GLOBALS + g
+    for g in 0..vm.NGLOBALS {
+        var gl = vm.GLOBALS + g
         if gl.set != 0 && gl.name != null {
             v.pushPtr(strTo8(gl.name, asptr(0)))
         }
@@ -38,7 +38,7 @@ func knownGlobals() -> ptr<Vec> {
 // парсер і компілятор nxc на помилці роблять exit, а пам'ять не звільняють - батьківський процес
 // так і лишається малим). Повертає байти .nxb (out[0] - 1, якщо рядок лише з func/struct) або
 // null і текст винятку в errOut.
-func build(line: ptr<uint8>, n: int64, prior: ptr<StrBuf>, declOut: ptr<int64>, errOut: ptr<ptr<uint8>>) -> ptr<StrBuf> {
+func build(vm: ptr<VM>, line: ptr<uint8>, n: int64, prior: ptr<StrBuf>, declOut: ptr<int64>, errOut: ptr<ptr<uint8>>) -> ptr<StrBuf> {
     var fds = stackbuf(8)
     syscall(22, fds)
     var pfd: ptr<int32> = asptr(fds)
@@ -63,7 +63,7 @@ func build(line: ptr<uint8>, n: int64, prior: ptr<StrBuf>, declOut: ptr<int64>, 
         comb.byte(10)
         comb.addN(line, n)
         var prog = parseBytes(comb.data, comb.len)
-        bcKnownGlobals = knownGlobals()
+        bcKnownGlobals = knownGlobals(vm)
         bcCompile(prog, asptr(0), asptr(0))
         var nxb = bcSerialize()
         var hdr = stackbuf(2)
@@ -107,15 +107,15 @@ func build(line: ptr<uint8>, n: int64, prior: ptr<StrBuf>, declOut: ptr<int64>, 
     return asptr(0)
 }
 
-func say8(s: ptr<uint8>) {
-    writeOutC(s)
-    writeNewline()
+func say8(vm: ptr<VM>, s: ptr<uint8>) {
+    writeOutC(vm, s)
+    writeNewline(vm)
 }
 
-func sayError8(s: ptr<uint8>) {
-    writeOutC("Error: ")
-    writeOutC(s)
-    writeNewline()
+func sayError8(vm: ptr<VM>, s: ptr<uint8>) {
+    writeOutC(vm, "Error: ")
+    writeOutC(vm, s)
+    writeNewline(vm)
 }
 
 func isBlank(p: ptr<uint8>, n: int64) -> bool {
@@ -131,117 +131,118 @@ func isBlank(p: ptr<uint8>, n: int64) -> bool {
 }
 
 // таблицю індексу глобальних - заново з GLOBALS[0..NGLOBALS)
-func reindexGlobals() {
-    PERM_MODE = true
-    GLOBAL_INDEX = dictNew()
-    for g in 0..NGLOBALS {
-        var gl = GLOBALS + g
+func reindexGlobals(vm: ptr<VM>) {
+    vm.PERM_MODE = true
+    vm.GLOBAL_INDEX = dictNew(vm)
+    for g in 0..vm.NGLOBALS {
+        var gl = vm.GLOBALS + g
         if gl.name != null {
-            dictSet(GLOBAL_INDEX, strv(gl.name), intv(g))
+            dictSet(vm, vm.GLOBAL_INDEX, strv(gl.name), intv(g))
         }
     }
-    PERM_MODE = false
+    vm.PERM_MODE = false
 }
 
 // знімок глобальних + прихована глобальна з масивом їхніх значень (корінь для збирача)
-func snapshotGlobals() {
-    R_NSNAP = NGLOBALS
-    R_SNAP = asptr(alloc(NGLOBALS * 24 + 24))
-    memcpy(R_SNAP, GLOBALS, NGLOBALS * 24)
-    var keep = arrNew(NGLOBALS + 1)
-    for g in 0..NGLOBALS {
-        var gl = GLOBALS + g
-        arrPush(keep, gl.val)
+func snapshotGlobals(vm: ptr<VM>) {
+    R_NSNAP = vm.NGLOBALS
+    R_SNAP = asptr(alloc(vm.NGLOBALS * 24 + 24))
+    memcpy(R_SNAP, vm.GLOBALS, vm.NGLOBALS * 24)
+    var keep = arrNew(vm, vm.NGLOBALS + 1)
+    for g in 0..vm.NGLOBALS {
+        var gl = vm.GLOBALS + g
+        arrPush(vm, keep, gl.val)
     }
-    if NGLOBALS == GLOBALS_CAP {
-        GLOBALS_CAP = GLOBALS_CAP * 2 + 16
-        GLOBALS = asptr(realloc(GLOBALS, GLOBALS_CAP * 24))
+    if vm.NGLOBALS == vm.GLOBALS_CAP {
+        vm.GLOBALS_CAP = vm.GLOBALS_CAP * 2 + 16
+        vm.GLOBALS = asptr(realloc(vm.GLOBALS, vm.GLOBALS_CAP * 24))
     }
-    var h = GLOBALS + NGLOBALS
+    var h = vm.GLOBALS + vm.NGLOBALS
     h.name = R_HIDDEN
     h.val = arrv(keep)
     h.set = 0
-    NGLOBALS = NGLOBALS + 1
+    vm.NGLOBALS = vm.NGLOBALS + 1
 }
 
 // після рядка: прибрати приховану; ok - лишити лише встановлені (як vm.Globals у C#), інакше - знімок
-func finishGlobals(ok: bool) {
+func finishGlobals(vm: ptr<VM>, ok: bool) {
     if !ok {
-        memcpy(GLOBALS, R_SNAP, R_NSNAP * 24)
-        NGLOBALS = R_NSNAP
+        memcpy(vm.GLOBALS, R_SNAP, R_NSNAP * 24)
+        vm.NGLOBALS = R_NSNAP
     } else {
         var k: int64 = 0
-        for g in 0..NGLOBALS {
-            var gl = GLOBALS + g
+        for g in 0..vm.NGLOBALS {
+            var gl = vm.GLOBALS + g
             if gl.set != 0 && gl.name != R_HIDDEN {
                 if k != g {
-                    memcpy(GLOBALS + k, gl, 24)
+                    memcpy(vm.GLOBALS + k, gl, 24)
                 }
                 k = k + 1
             }
         }
-        NGLOBALS = k
+        vm.NGLOBALS = k
     }
     free(R_SNAP)
     R_SNAP = asptr(0)
-    reindexGlobals()
+    reindexGlobals(vm)
 }
 
 // стан виконання - як щойно створена VM (vmReset у nyxvm-nx/source.nx), але купа й глобальні лишаються
-func resetRun() {
-    curFree()
-    CUR_CAP = 0
-    CUR_USED = 0
-    IP = 0
-    SP = 0
-    NCALLS = 0
-    NHANDLERS = 0
-    INVOKE_HFLOOR = 0
-    ERR_IS_THROW = false
-    ERR_VAL = V_NULL
-    ERR_MSG = asptr(0)
-    EXIT_CODE = -1
-    EXITING = false
-    FATAL = false
-    INSN_COUNT = 0
-    NATIVE_DEPTH = 0
-    GC_REQUESTED = false
-    NCORUN = 0
-    YIELD_PENDING = false
-    YIELD_VAL = 0
-    CO_OUT = 0
-    DIRECT_CALL = false
-    SKIP_PUSH = false
-    FMT_DEPTH = 0
-    BOMB = 0
-    NEXTERNS = 0
-    NFILES = 0
-    NFILEMAP = 0
-    SORT_CMP = asptr(0)
-    SORT_FAILED = false
-    JP_STR = asptr(0)
-    RUN_ERR = asptr(0)
-    LOAD_ERR = asptr(0)
+func resetRun(vm: ptr<VM>) {
+    curFree(vm)
+    vm.CUR_CAP = 0
+    vm.CUR_USED = 0
+    vm.IP = 0
+    vm.SP = 0
+    vm.NCALLS = 0
+    vm.NHANDLERS = 0
+    vm.INVOKE_HFLOOR = 0
+    vm.ERR_IS_THROW = false
+    vm.ERR_VAL = V_NULL
+    vm.ERR_MSG = asptr(0)
+    vm.EXIT_CODE = -1
+    vm.EXITING = false
+    vm.FATAL = false
+    vm.INSN_COUNT = 0
+    vm.NATIVE_DEPTH = 0
+    vm.GC_REQUESTED = false
+    vm.NCORUN = 0
+    vm.YIELD_PENDING = false
+    vm.YIELD_VAL = 0
+    vm.CO_OUT = 0
+    vm.DIRECT_CALL = false
+    vm.SKIP_PUSH = false
+    vm.FMT_DEPTH = 0
+    vm.BOMB = 0
+    vm.NEXTERNS = 0
+    vm.NFILES = 0
+    vm.NFILEMAP = 0
+    vm.SORT_CMP = asptr(0)
+    vm.SORT_FAILED = false
+    vm.JP_STR = asptr(0)
+    vm.RUN_ERR = asptr(0)
+    vm.LOAD_ERR = asptr(0)
 }
 
 func main() -> int32 {
+    var vm = vmNew()
     natInit()
-    vmInit()
-    R_HIDDEN = strC("")
+    vmInit(vm)
+    R_HIDDEN = strC(vm, "")
     var lim = envGet("NX_GC_MAX_OBJECTS")
     if lim != null && lim[0] != 0 {
-        ALLOC_LIMIT = parseInt(lim)
-        if ALLOC_LIMIT < 0 {
-            ALLOC_LIMIT = 0
+        vm.ALLOC_LIMIT = parseInt(lim)
+        if vm.ALLOC_LIMIT < 0 {
+            vm.ALLOC_LIMIT = 0
         }
     }
-    say8("Nx REPL v1.0.0")
-    say8("Type 'exit()' to quit.")
+    say8(vm, "Nx REPL v1.0.0")
+    say8(vm, "Type 'exit()' to quit.")
     var prior = strBufNew()      // string.Join("\n", priorDecls)
     var nprior: int64 = 0
     while true {
-        writeOutC("> ")
-        var ls = readLineStr()
+        writeOutC(vm, "> ")
+        var ls = readLineStr(vm)
         if ls == null {
             break
         }
@@ -255,35 +256,35 @@ func main() -> int32 {
         }
         var declF: int64 = 0
         var err: ptr<uint8> = asptr(0)
-        var res = build(line, n, prior, addr(declF), addr(err))
+        var res = build(vm, line, n, prior, addr(declF), addr(err))
         if res == null {
-            sayError8(err)
+            sayError8(vm, err)
             continue
         }
         var declOnly = declF == 1
-        resetRun()
-        if !loadBytes(res.data + 2, res.len - 2) {
-            writeOutC("Error: ")
-            writeOutStr(LOAD_ERR)
-            writeNewline()
+        resetRun(vm)
+        if !loadBytes(vm, res.data + 2, res.len - 2) {
+            writeOutC(vm, "Error: ")
+            writeOutStr(vm, vm.LOAD_ERR)
+            writeNewline(vm)
             res.release()
             continue
         }
         res.release()
-        snapshotGlobals()
-        var rc = vmRun()
-        if EXITING {
-            flushOut()
-            exit(EXIT_CODE)
+        snapshotGlobals(vm)
+        var rc = vmRun(vm)
+        if vm.EXITING {
+            flushOut(vm)
+            exit(vm.EXIT_CODE)
         }
         if rc != 0 {
-            writeOutC("Error: ")
-            writeOutStr(RUN_ERR)
-            writeNewline()
-            finishGlobals(false)
+            writeOutC(vm, "Error: ")
+            writeOutStr(vm, vm.RUN_ERR)
+            writeNewline(vm)
+            finishGlobals(vm, false)
             continue
         }
-        finishGlobals(true)
+        finishGlobals(vm, true)
         if declOnly {
             if nprior > 0 {
                 prior.byte(10)
@@ -292,6 +293,6 @@ func main() -> int32 {
             nprior = nprior + 1
         }
     }
-    flushOut()
+    flushOut(vm)
     return 0
 }
