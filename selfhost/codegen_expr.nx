@@ -1355,7 +1355,7 @@ func emitCall(args: ptr<Vec>, types: ptr<Vec>, target: ptr<uint8>, ret: ptr<Ty>,
         i = i + 1
     }
     if ni > 6 || nf > 8 {
-        cgErr("більше 6 цілих / 8 дробових аргументів ще не підтримується")
+        return emitStackCall(got, target, ret, popCallee)
     }
     var ii = ni
     var fi = nf
@@ -1383,6 +1383,86 @@ func emitCall(args: ptr<Vec>, types: ptr<Vec>, target: ptr<uint8>, ret: ptr<Ty>,
     if pad {
         E("add $8, %rsp")
     }
+    if isInt(ret) {
+        canonReg(ret)
+    } else if ret.kind == K_BOOL {
+        E("movzbq %al, %rax")
+    }
+    return ret
+}
+
+// "N(%rsp)", для 0 - "(%rsp)"
+func rspAt(off: int64) -> ptr<uint8> {
+    if off == 0 {
+        return "(%rsp)"
+    }
+    return cat(its(off), "(%rsp)")
+}
+
+// понад 6 цілих / 8 дробових (System V): аргументи вже на стеку (arg 0 - найвище); зайві копіюються
+// нижче в порядку появи (перший - у (%rsp)) з вирівнюванням на 16 перед call, решта - у регістри;
+// після виклику викликач прибирає все разом
+func emitStackCall(got: ptr<Vec>, target: ptr<uint8>, ret: ptr<Ty>, popCallee: bool) -> ptr<Ty> {
+    var n = got.len
+    var ci: int64 = 0
+    var cf: int64 = 0
+    var stack = vecNew()
+    var i: int64 = 0
+    while i < n {
+        var gt: ptr<Ty> = asptr(got.get(i))
+        if isFloat(gt) {
+            if cf < 8 {
+                cf = cf + 1
+            } else {
+                stack.push(i)
+            }
+        } else {
+            if ci < 6 {
+                ci = ci + 1
+            } else {
+                stack.push(i)
+            }
+        }
+        i = i + 1
+    }
+    var space = 8 * stack.len
+    if (cg_depth + space) % 16 != 0 {
+        space = space + 8
+    }
+    E(cat3("sub $", its(space), ", %rsp"))
+    cg_depth = cg_depth + space
+    var j: int64 = 0
+    while j < stack.len {
+        E(cat3("mov ", rspAt(space + 8 * (n - 1 - stack.get(j))), ", %rax"))
+        E(cat("mov %rax, ", rspAt(8 * j)))
+        j = j + 1
+    }
+    ci = 0
+    cf = 0
+    i = 0
+    while i < n {
+        var src = rspAt(space + 8 * (n - 1 - i))
+        var gt2: ptr<Ty> = asptr(got.get(i))
+        if isFloat(gt2) {
+            if cf < 8 {
+                E(cat4("movsd ", src, ", %xmm", its(cf)))
+                cf = cf + 1
+            }
+        } else if ci < 6 {
+            E(cat4("mov ", src, ", ", intArgReg(ci)))
+            ci = ci + 1
+        }
+        i = i + 1
+    }
+    var drop = space + 8 * n
+    if popCallee {
+        E(cat3("mov ", rspAt(drop), ", %r11"))
+        drop = drop + 8
+    }
+    E(cat3("mov $", its(cf), ", %eax"))
+    E(cat("call ", target))
+    E(cat3("add $", its(drop), ", %rsp"))
+    cg_depth = cg_depth - drop
     if isInt(ret) {
         canonReg(ret)
     } else if ret.kind == K_BOOL {

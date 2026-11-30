@@ -474,21 +474,27 @@ public sealed class NativeCodegenX64
         _depth = 0;
         _loops.Clear();
         _line = f.Decl.Line;
-        int ni = 0, nf = 0;
+        // System V: перші 6 цілих - rdi..r9, перші 8 дробових - xmm0-7 (лічать окремо); решта - на стеку
+        // викликача в порядку появи, по 8 байтів: перший такий - 16(%rbp)
+        int ni = 0, nf = 0, ns = 0;
         foreach (var (name, type) in f.Params)
         {
             if (type.Kind == K.Struct) throw Err($"параметр {name}: структуру передавай як ptr<{type}>");
             int off = Slot(name, type);
             if (type.IsFloat)
             {
-                if (nf >= 8) throw Err("більше 8 дробових параметрів ще не підтримується");
-                E($"movsd %xmm{nf++}, {Loc(off)}");
+                if (nf < 8) E($"movsd %xmm{nf++}, {Loc(off)}");
+                else
+                {
+                    E($"movsd {16 + 8 * ns++}(%rbp), %xmm0");
+                    E($"movsd %xmm0, {Loc(off)}");
+                }
             }
             else
             {
-                if (ni >= 6) throw Err("більше 6 цілих параметрів ще не підтримується");
-                // за System V старші біти вузьких цілих (і bool) у регістрі не визначені - канонізуємо
-                E($"mov {IntArgRegs[ni++]}, %rax");
+                // за System V старші біти вузьких цілих (і bool) у регістрі (і в слоті стека) не визначені - канонізуємо
+                if (ni < 6) E($"mov {IntArgRegs[ni++]}, %rax");
+                else E($"mov {16 + 8 * ns++}(%rbp), %rax");
                 if (type.Kind == K.Bool) E("movzbq %al, %rax"); else CanonReg(type);
                 E($"mov %rax, {Loc(off)}");
             }
@@ -1640,7 +1646,7 @@ public sealed class NativeCodegenX64
             Push(t);
         }
         int ni = got.Count(t => !t.IsFloat), nf = got.Count(t => t.IsFloat);
-        if (ni > 6 || nf > 8) throw Err("більше 6 цілих / 8 дробових аргументів ще не підтримується");
+        if (ni > 6 || nf > 8) return EmitStackCall(got, target, ret, popCalleeToR11);
         int ii = ni, fi = nf;
         for (int i = got.Count - 1; i >= 0; i--)
         {
@@ -1653,6 +1659,46 @@ public sealed class NativeCodegenX64
         E($"mov ${nf}, %eax");
         E($"call {target}");
         if (pad) E("add $8, %rsp");
+        if (ret.IsInt) CanonReg(ret);
+        else if (ret.Kind == K.Bool) E("movzbq %al, %rax");
+        return ret;
+    }
+
+    // понад 6 цілих / 8 дробових (System V): аргументи вже на стеку (arg 0 - найвище); зайві копіюються
+    // нижче в порядку появи (перший - у (%rsp)) з вирівнюванням на 16 перед call, решта - у регістри;
+    // після виклику викликач прибирає все разом
+    static string Rsp(int off) => off == 0 ? "(%rsp)" : $"{off}(%rsp)";
+    T EmitStackCall(List<T> got, string target, T ret, bool popCalleeToR11)
+    {
+        int n = got.Count, ci = 0, cf = 0;
+        var stack = new List<int>();
+        for (int i = 0; i < n; i++)
+        {
+            if (got[i].IsFloat) { if (cf < 8) cf++; else stack.Add(i); }
+            else { if (ci < 6) ci++; else stack.Add(i); }
+        }
+        int space = 8 * stack.Count;
+        if ((_depth + space) % 16 != 0) space += 8;
+        E($"sub ${space}, %rsp");
+        _depth += space;
+        for (int j = 0; j < stack.Count; j++)
+        {
+            E($"mov {Rsp(space + 8 * (n - 1 - stack[j]))}, %rax");
+            E($"mov %rax, {Rsp(8 * j)}");
+        }
+        ci = 0; cf = 0;
+        for (int i = 0; i < n; i++)
+        {
+            string src = Rsp(space + 8 * (n - 1 - i));
+            if (got[i].IsFloat) { if (cf < 8) E($"movsd {src}, %xmm{cf++}"); }
+            else if (ci < 6) E($"mov {src}, {IntArgRegs[ci++]}");
+        }
+        int drop = space + 8 * n;
+        if (popCalleeToR11) { E($"mov {Rsp(drop)}, %r11"); drop += 8; }
+        E($"mov ${cf}, %eax");
+        E($"call {target}");
+        E($"add ${drop}, %rsp");
+        _depth -= drop;
         if (ret.IsInt) CanonReg(ret);
         else if (ret.Kind == K.Bool) E("movzbq %al, %rax");
         return ret;

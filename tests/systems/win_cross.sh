@@ -30,6 +30,7 @@ ok=0; n=0
 for f in tests/systems/[0-9][0-9]_*.nx; do
     b=$(basename "$f" .nx)
     case $b in 03_*|06_*) continue ;; esac   # лінкуються з C
+    [ -f "tests/systems/c/$b.c" ] && continue   # (і решта з c/NN_*.c)
     case " ${WIN_SKIP:-} " in *" $b "*) continue ;; esac   # WIN_SKIP="NN_x ..." - пропустити тести
     n=$((n + 1))
     "$NX" compile-native "$f" -o "$W/$b.cs.s" --target windows-x64 >/dev/null 2>&1
