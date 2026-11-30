@@ -8,7 +8,7 @@ T="${1:-60}"
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -I"$ROOT/nxhost" \
-    "$HERE/zip_fuzz.c" "$ROOT/nxhost/deflate.c" "$ROOT/nxhost/db_zip_io.c" "$ROOT/nxhost/util.c" "$ROOT"/nyxvm/src/*.c -lm -lpthread -o "$W/zip_fuzz" || exit 1
+    "$HERE/zip_fuzz.c" "$ROOT/nxhost/deflate.c" "$ROOT/nxhost/db_zip_io.c" "$ROOT/nxhost/util.c" "$ROOT/nxhost/sandbox.c" "$ROOT"/nyxvm/src/*.c -lm -lpthread -o "$W/zip_fuzz" || exit 1
 mkdir -p "$W/corpus"
 python3 -I - "$W/corpus" <<'PY'
 import sys, zipfile, zlib, io, os

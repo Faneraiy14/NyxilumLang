@@ -28,6 +28,8 @@ if [ -z "$NYXVM" ]; then
 fi
 
 export NX_HEADLESS=1
+CRLF=""
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) { ! nx_have_cs || [ -n "${NX_USE_GOLDEN:-}" ]; } && CRLF=1 ;; esac
 T=${NX_TIMEOUT:-30}
 cd "$TESTS_DIR" || exit 1
 pass=0; fail=0; failed=()
@@ -41,6 +43,8 @@ for f in $(grep -v '^#' "$HERE/tests.txt" | tr -d '\r'); do
     out1=$(golden "nyxvm/${f%.nx}" timeout $T "$NX" "$b")
     if [ "${SOURCE:-}" = 1 ]; then src="$f"; else src="$b"; fi
     out2=$(timeout $T "$NYXVM" "$src" 2>&1 </dev/null; echo "[код $?]")
+    # Windows проти золота (записаного на Linux): nyxvm пише кінець рядка \r\n
+    if [ -n "$CRLF" ]; then out2=$(printf '%s' "$out2" | tr -d '\r'); fi
     rm -f "$b"
     if [ "$out1" == "$out2" ]; then
         echo "✅ $f"; pass=$((pass+1))
