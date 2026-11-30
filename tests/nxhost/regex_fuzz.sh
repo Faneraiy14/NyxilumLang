@@ -10,7 +10,10 @@
 # конструкції, яких nx-next свідомо не має (умовні й балансувальні групи -
 # помилка з "nx-next").
 #
-# Запуск:  bash tests/nxhost/regex_fuzz.sh   (потрібні dotnet і python3)
+# Запуск:  bash tests/nxhost/regex_fuzz.sh   (потрібен python3; dotnet - лише щоб звірити наживо)
+# H8: без dotnet (або NX_USE_GOLDEN=1 / NX_NO_CS=1) вивід .NET береться із заморожених файлів
+# tests/golden/regex_fuzz/<режим>_<зерно>_<кількість>.out.gz (є для типових SEEDS);
+# NX_GOLDEN_WRITE=1 - перезаписати їх наживо з .NET.
 #   SEEDS="syntax:1:3000 ..." - свої набори режим:зерно:кількість
 # ============================================================
 
@@ -31,8 +34,16 @@ total=0; bad=0
 for s in $SEEDS; do
     IFS=: read -r mode seed n <<< "$s"
     python3 "$HERE/regex_fuzz_gen.py" "$mode" "$seed" "$n" > "$TMP/cases.txt" || exit 1
-    dotnet run "$HERE/regex_fuzz.cs" "$TMP/cases.txt" > "$TMP/cs.out" 2>"$TMP/cs.err" \
-        || { echo "❌ dotnet: $(tail -3 "$TMP/cs.err")"; exit 1; }
+    gz="$ROOT/tests/golden/regex_fuzz/${mode}_${seed}_${n}.out.gz"
+    if [ -n "${NX_GOLDEN_WRITE:-}" ] || { [ -z "${NX_USE_GOLDEN:-}${NX_NO_CS:-}" ] && command -v dotnet >/dev/null; }; then
+        dotnet run "$HERE/regex_fuzz.cs" "$TMP/cases.txt" > "$TMP/cs.out" 2>"$TMP/cs.err" \
+            || { echo "❌ dotnet: $(tail -3 "$TMP/cs.err")"; exit 1; }
+        [ -n "${NX_GOLDEN_WRITE:-}" ] && { mkdir -p "$(dirname "$gz")"; gzip -9n < "$TMP/cs.out" > "$gz"; }
+    elif [ -f "$gz" ]; then
+        gzip -dc "$gz" > "$TMP/cs.out"
+    else
+        echo "❌ нема ні dotnet, ні золота: ${gz#"$ROOT/"}"; exit 1
+    fi
     ASAN_OPTIONS=detect_leaks=1 "$TMP/regex_fuzz" "$TMP/cases.txt" > "$TMP/c.out" 2>"$TMP/c.err" \
         || { echo "❌ regex_fuzz впав ($mode $seed): $(head -c 600 "$TMP/c.err")"; exit 1; }
     r=$(python3 - "$TMP/cases.txt" "$TMP/cs.out" "$TMP/c.out" <<'PY'

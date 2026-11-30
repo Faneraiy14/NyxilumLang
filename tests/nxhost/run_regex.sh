@@ -6,21 +6,20 @@
 #  1. regex.c збирається з -Wall -Wextra -Wpedantic -Werror.
 #  2. tests/nxhost/regex_test.nx: вивід C#-VM (nx) і тестового драйвера
 #     (nyxvm + regex.c) має збігатися ПОБАЙТОВО (stdout+stderr і код
-#     виходу) - і з .nx (вшитий компілятор), і з .nxb від C#.
+#     виходу) - і з .nx (вшитий компілятор), і з .nxb від nxc. Еталон - C# наживо, якщо
+#     C#-nx є, інакше золото tests/golden/regex/ (H8; tests/common.sh: golden).
 #  3. regex_limit_test.nx (ліміт кроків від катастрофічного бектрекінгу -
 #     лише nx-next) порівнюється з regex_limit_test.expected.
 #
 # Запуск:  bash tests/nxhost/run_regex.sh
-#   NX_EXE     — шлях до nx (типово Release-збірка net10.0); без нього
-#                крок 2 пропускається з попередженням
+#   NX_EXE     — шлях до C#-nx (типово Release-збірка net10.0, якщо є)
 #   CC         — компілятор C (типово cc)
 #   SANITIZE=1 — драйвер з -fsanitize=address,undefined (GCC/Clang)
 # ============================================================
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-EXE="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
-if [ ! -f "$EXE" ] && [ -f "$EXE.exe" ]; then EXE="$EXE.exe"; fi
+. "$ROOT/tests/common.sh"
 CC="${CC:-cc}"
 
 TMP=$(mktemp -d)
@@ -48,11 +47,10 @@ fail=0
 
 run_drv() { (cd "$HERE" && timeout $T "$DRV" "$1" 2>&1 </dev/null; echo "[код $?]"); }
 
-if [ -f "$EXE" ]; then
-    out_cs=$(cd "$HERE" && timeout $T "$EXE" regex_test.nx 2>&1 </dev/null; echo "[код $?]")
+if out_cs=$(cd "$HERE" && golden regex/regex_test timeout $T "$NX" regex_test.nx); then
     for src in regex_test.nx regex_test.nxb; do
         if [ "$src" = regex_test.nxb ]; then
-            if ! (cd "$HERE" && "$EXE" build --bytecode regex_test.nx -o "$TMP/regex_test.nxb" >"$TMP/build.log" 2>&1); then
+            if ! (cd "$HERE" && nxb regex_test.nx "$TMP/regex_test.nxb" >"$TMP/build.log" 2>&1); then
                 echo "❌ regex_test.nx не скомпілювався в .nxb: $(head -c 300 "$TMP/build.log")"
                 fail=$((fail+1)); continue
             fi
@@ -69,7 +67,7 @@ if [ -f "$EXE" ]; then
         fi
     done
 else
-    echo "⚠️  nx не знайдено ($EXE) - порівняння з C# пропущено"
+    echo "❌ $out_cs"; fail=$((fail+1))
 fi
 
 out=$(run_drv regex_limit_test.nx)

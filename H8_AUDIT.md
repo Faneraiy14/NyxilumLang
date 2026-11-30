@@ -141,6 +141,8 @@ C# заморожено як еталон, основний компілятор
 
 **Зроблено (крок 5, 30.11.2026):** `selfhost/test_frontends.sh` — E8 через `nx-next build --bytecode` (з `NX_PATH=lib`, як `nxc --lib`) = `nxc --bytecode` на всіх .nx репо: **413/413** (байти й тексти помилок — нормалізація тексту виявилась непотрібною, вистачило NX_PATH); вшитий E8 (`nyxvm --build`) = nxc там, де nyxvm збирає: 212/212. Без .NET, 28 с. test_bytecode.sh і compiler/test_e2e.sh лишаються як C#-еталон (піде в csharp-reference, крок 9).
 
+**Зроблено (крок 6, 30.11.2026):** CI job `no-dotnet` (контейнер ubuntu:24.04, перший крок падає, якщо dotnet є): nxc з насіння → test_frontends (413/413, 212/212) → run_systems + 8 OpenSSL-тестів → gen_compiler_blob --check, run_nyxvm (золото, і SOURCE=1), run_diff 100 (з nx-next) → nyxvm-nx run_equiv/multi/api/nxhost → Windows-артефакт `win-pe-nxc` (без C#). `windows-nxc` тепер `needs: no-dotnet`, .s звіряє з Linux-nxc. Перевірено локально в Docker тим самим контейнером — усі кроки зелені. gc_stress у контейнері нестабільний (паузи збирача довші: 1.8% кроків понад бюджет при межі 1%), тому лишився в test-linux. Пакети: + bc (час в aead_cross), libx11-dev (cube в api_test).
+
 ## 5. План H8 (від дешевого й цінного)
 
 | # | Крок | Перевірка | Обсяг |
@@ -150,7 +152,7 @@ C# заморожено як еталон, основний компілятор
 | 3 ✅ | Перевести роль B: tests/systems/*_cross.sh з OpenSSL-оракулом (8 шт.), run_systems (основний цикл), nyxvm-nx/{run_equiv, multi_test, api_test, nxhost_test, build_lib} (`BUILD=nxc`/`nxc` типово), win_cross/zip_win_cross (без C#-`.s`) | ті самі лічильники «N з N», що в ROADMAP | 3–5 год |
 | 4 ✅ | Перевести роль A: run_nyxvm, gc_stress, run_fuzz, run_diff (шляхи без C#), CI-кроки C API/cube (Linux і MSVC), gen_compiler_blob `--nyxvm` типово | 68/68, 150/150, ASan-кроки зелені | 3–4 год |
 | 5 ✅ | **Головна H8-перевірка** `selfhost/test_frontends.sh`: на всіх `.nx` репо (tests, compiler, selfhost, lib, tools) байти `.nxb` і текст помилки від E8 (`nx-next build`/`nyxvm --build`) = `nxc --bytecode`; замінює test_bytecode.sh + test_e2e.sh (C#-частини) | 308/308 як зараз | 3–4 год (нормалізація тексту помилок) |
-| 6 | Новий CI job `no-dotnet` (контейнер як `selfhost-seed`, перевірка «нема dotnet»): насіння → nxc → кроки 3–5, nx-next з тестами, nyxvm-nx; `windows-nxc` бере артефакт звідси | job зелений без setup-dotnet | 0.5–1 день |
+| 6 ✅ | Новий CI job `no-dotnet` (контейнер як `selfhost-seed`, перевірка «нема dotnet»): насіння → nxc → кроки 3–5, nx-next з тестами, nyxvm-nx; `windows-nxc` бере артефакт звідси | job зелений без setup-dotnet | 0.5–1 день |
 | 7 | **Золото від C#** (одноразово, на тегу `cs-final`): виводи tests/*.nx (run_compare), tests/nyxvm, regex_test, json/regex/zip-кейси з фіксованими зернами, корпус regex_fuzz + вивід .NET, dump-tokens/ast, nxfmt/nxlint/nxrepl/nxpkg; скрипти порівнюють із файлами, живий C# — лише при `NX=…` | золото = C# сьогодні; повторна генерація дає ті самі файли | 1–2 дні |
 | 8 | run_all.sh на nx-next (типово), C#-специфічне (JIT, `NX_SANDBOX`, `ast`, pty) — у `tests/csharp_only/`; REPL/install — через nxrepl/nxpkg; Postgres/MySQL на nx-next | 0 «Runtime Error» на nx-next; лише відомі пропуски | 0.5–1 день |
 | 9 | Job `csharp-reference` (workflow_dispatch/щотижня): збирає C#, ганяє золото проти C# (дрейф еталону = 0) + native ARM64/i386, WinForms-збірку, ConPTY. З основного CI .NET прибрати | основний CI без dotnet; reference зелений | 2–3 год |

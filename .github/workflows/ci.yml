@@ -371,21 +371,89 @@ jobs:
           "$NX" compile-native selfhost/nxc.nx -o /tmp/nxc-h7 --target linux-x64
           NXC=/tmp/nxc-h7 bash tools/nxfmt_cross.sh | tail -2
 
+
+  # H8 крок 6: усе, що вже не потребує .NET, - у чистому контейнері, де dotnet НЕМАЄ.
+  # nxc - з насіння (tests/common.sh), еталони C# - заморожене золото tests/golden/.
+  no-dotnet:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    env:
+      NX_NO_CACHE: "1"
+      NX_HEADLESS: "1"
+    steps:
+      - name: Tools (no .NET)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git gcc clang make cmake binutils bc libx11-dev python3 python3-cryptography openssl
+          if command -v dotnet; then echo "dotnet у контейнері не має бути"; exit 1; fi
+      - uses: actions/checkout@v4
+      - name: nxc from seed
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc && echo "NXC=$NXC"
+      - name: Two frontends - E8 (nx-next) = nxc --bytecode (H8 step 5)
+        run: |
+          cmake -S nxhost -B nxhost/build -DCMAKE_BUILD_TYPE=Release && cmake --build nxhost/build -j4
+          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash selfhost/test_frontends.sh | tail -4
+      - name: System dialect (nxc) + OpenSSL cross-checks
+        run: |
+          set -o pipefail
+          bash tests/systems/run_systems.sh | tail -3
+          for s in aead_cross sha2_cross x25519_cross rsa_cross sig_cross x509_cross tls_cross tls_evil; do
+            bash tests/systems/$s.sh | tail -1
+          done
+      - name: nyxvm vs C# golden, GC, differential
+        run: |
+          set -o pipefail
+          cc -std=c11 -O2 -Inyxvm/include -o /tmp/nyxvm nyxvm/src/*.c nyxvm/tools/nyxvm_main.c -lm
+          python3 nyxvm/tools/gen_compiler_blob.py --check
+          python3 nyxvm-nx/gen_compiler_blob.py --check
+          NYXVM=/tmp/nyxvm bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NYXVM=/tmp/nyxvm SOURCE=1 bash tests/nyxvm/run_nyxvm.sh | tail -1
+          # gc_stress - у test-linux (у контейнері паузи збирача довші: критерій «<=1% понад бюджет» нестабільний)
+          NYXVM=/tmp/nyxvm NX_NEXT="$(pwd)/nxhost/build/nx-next" bash tests/fuzz/run_diff.sh 100
+      - name: nyxvm-nx (H6) without .NET
+        run: |
+          set -o pipefail
+          ALL=1 GEN=30 MUTATE=100 bash nyxvm-nx/run_equiv.sh > /tmp/h6.log || { tail -30 /tmp/h6.log; exit 1; }
+          tail -1 /tmp/h6.log
+          bash nyxvm-nx/multi_test.sh | tail -1
+          bash nyxvm-nx/api_test.sh | tail -1
+          CROSS=0 bash nyxvm-nx/nxhost_test.sh | tail -1
+      - name: Windows target - nxc1.exe and system tests as .exe (for windows-nxc)
+        run: |
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc
+          python3 selfhost/prelude/mkwinprelude.py selfhost/prelude/X64Prelude.nx /tmp/w.nx
+          cmp /tmp/w.nx selfhost/prelude/X64WinPrelude.nx || { echo "X64WinPrelude.nx застаріла - запусти mkwinprelude.py"; exit 1; }
+          mkdir -p /tmp/winart
+          "$NXC" selfhost/nxc.nx -o /tmp/winart/nxc1.exe --pe --target windows-x64
+          "$NXC" selfhost/nxc.nx -o /tmp/winart/nxc_ref.s --target windows-x64
+          for f in tests/systems/[0-9][0-9]_*.nx; do
+            b=$(basename "$f" .nx)
+            [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
+            "$NXC" "$f" -o /tmp/$b.s --target windows-x64
+            "$NXC" --asm /tmp/$b.s -o /tmp/winart/$b.exe --pe
+            cp tests/systems/$b.expected /tmp/winart/
+            [ -f tests/systems/$b.win.expected ] && cp tests/systems/$b.win.expected /tmp/winart/$b.expected
+          done
+          ls /tmp/winart | wc -l
       - uses: actions/upload-artifact@v4
         with:
-          name: win-pe
+          name: win-pe-nxc
           path: /tmp/winart
 
   # H5: справжня Windows запускає .exe, які записав власний асемблер nxc на Linux, і nxc.exe
-  # збирає сам себе (стадії 1 = 2 = 3, .s = C#). Без .NET, без MSVC - лише kernel32.
+  # збирає сам себе (стадії 1 = 2 = 3, .s = Linux-nxc). Без .NET, без MSVC - лише kernel32.
+  # Артефакт - з job no-dotnet (H8 крок 6).
   windows-nxc:
-    needs: test-linux
+    needs: no-dotnet
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: win-pe
+          name: win-pe-nxc
           path: winart
       - name: nxc.exe builds itself on Windows; system tests on Windows
         shell: bash
@@ -396,7 +464,7 @@ jobs:
           ./nxc3.exe selfhost/nxc.nx -o nxc3.s --target windows-x64
           cmp winart/nxc1.exe nxc2.exe && cmp nxc2.exe nxc3.exe && echo "стадії 1 = 2 = 3"
           tr -d '\r' < nxc3.s > nxc3n.s
-          cmp nxc3n.s winart/nxc_cs.s && echo ".s = C#"
+          cmp nxc3n.s winart/nxc_ref.s && echo ".s = .s від Linux-nxc"
           fail=0; n=0
           for e in winart/[0-9][0-9]_*.exe; do
             b=$(basename "$e" .exe); n=$((n + 1))
