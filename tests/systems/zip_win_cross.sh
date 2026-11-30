@@ -7,10 +7,12 @@
 #   3. сторонні архіви Python zipfile (deflate, без стиснення, ZIP64, zip-slip) - Windows і Linux
 #      дають однаковий вивід zipEntries/zipExtract/zipExtractEntry і однакові файли.
 # unzip і Python - лише еталон перевірки. Без wine - ⚠️ і вихід 0. Вікон не відкриває.
-# Запуск: bash tests/systems/zip_win_cross.sh   (NX=...)
+# H8: .NET не потрібен - nxc з tests/common.sh (NXC=...); «.s = C#» - лише якщо є C#-nx (NX=...).
+# Запуск: bash tests/systems/zip_win_cross.sh
 cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
 ROOT="$(pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
+nx_need_nxc || exit 1
 export NX_LIB="$ROOT/lib" NX_PATH="${NX_PATH:-$ROOT/lib}" NX_NO_CACHE=1
 command -v wine >/dev/null || { echo "⚠️  wine немає - sys/zip на Windows не перевірено"; exit 0; }
 for t in unzip python3; do command -v $t >/dev/null || { echo "⚠️  $t не знайдено"; exit 1; }; done
@@ -21,12 +23,14 @@ ok() { echo "✅ $1"; pass=$((pass + 1)); }
 bad() { echo "❌ $1"; [ -n "$2" ] && printf '%s\n' "$2" | head -12 | sed 's/^/    /'; fail=$((fail + 1)); }
 check() { if cmp -s "$2" "$3"; then ok "$1"; else bad "$1" "$(diff "$2" "$3")"; fi; }
 
-"$NX" compile-native selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >"$W/b.log" 2>&1 || { cat "$W/b.log"; echo "❌ nxc не зібрано"; exit 1; }
+cp "$NXC" "$W/nxc" || exit 1
 for f in zip_make zip_read; do
-    "$NX" compile-native "tests/systems/zip/$f.nx" -o "$W/sy_$f" --target linux-x64 >/dev/null 2>&1 || bad "компіляція $f (Linux)"
-    "$NX" compile-native "tests/systems/zip/$f.nx" -o "$W/$f.cs.s" --target windows-x64 >/dev/null 2>&1
+    nxc_elf "tests/systems/zip/$f.nx" "$W/sy_$f" >/dev/null 2>&1 || bad "компіляція $f (Linux)"
     "$W/nxc" "tests/systems/zip/$f.nx" -o "$W/$f.s" --target windows-x64 >/dev/null 2>&1
-    if cmp -s "$W/$f.s" "$W/$f.cs.s"; then ok "$f: .s для Windows від nxc = C#"; else bad "$f: .s від nxc != C#"; fi
+    if nx_have_cs; then
+        "$NX" compile-native "tests/systems/zip/$f.nx" -o "$W/$f.cs.s" --target windows-x64 >/dev/null 2>&1
+        if cmp -s "$W/$f.s" "$W/$f.cs.s"; then ok "$f: .s для Windows від nxc = C#"; else bad "$f: .s від nxc != C#"; fi
+    fi
     "$W/nxc" --asm "$W/$f.s" -o "$W/$f.exe" --pe || bad "$f: PE"
 done
 [ $fail = 0 ] || { echo "Успішно: $pass | Провалено: $fail"; exit 1; }
