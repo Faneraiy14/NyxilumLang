@@ -2,7 +2,11 @@
 # ============================================================
 # run_all.sh — прогін усіх тестів NyxilumLang
 #
-# Запуск:  bash tests/run_all.sh
+# Запуск:  bash tests/run_all.sh                 - nx-next (H8: типово; NX_NEXT=..., інакше
+#                                                   nxhost/build/nx-next, збирається, якщо нема)
+#          NX_EXE=.../Nx bash tests/run_all.sh    - C#-nx, як до H8 (+ tests/csharp_only/checks.sh)
+# У режимі nx-next REPL і "nx install" перевіряються через tools/nxrepl.nx і tools/nxpkg.nx
+# (збирає nxc), а полотно/pty (NEXT_SKIP) - лише в C# (tests/csharp_only/).
 #
 # Тест вважається успішним, якщо він вивів очікуваний результат і не
 # впав з непередбаченою помилкою. Тести, які НАВМИСНЕ перевіряють
@@ -11,7 +15,16 @@
 # ============================================================
 
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-EXE="${NX_EXE:-$TESTS_DIR/../src/NyxilumLang/bin/Debug/net10.0-windows/Nx.exe}"
+ROOT="$(cd "$TESTS_DIR/.." && pwd)"
+if [ -n "${NX_EXE:-}" ]; then
+    MODE=cs; EXE="$NX_EXE"
+else
+    MODE=next; EXE="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
+    if [ ! -x "$EXE" ] && [ -z "${NX_NEXT:-}" ]; then
+        echo "nx-next нема - збираю (cmake -S nxhost -B nxhost/build)..."
+        { cmake -S "$ROOT/nxhost" -B "$ROOT/nxhost/build" -DCMAKE_BUILD_TYPE=Release && cmake --build "$ROOT/nxhost/build" -j4; } >/dev/null 2>&1
+    fi
+fi
 
 # Відкривають вікна, слухають порт назавжди або чекають на ввід —
 # у автоматичному прогоні пропускаємо. bench_loop.nx — навмисно повільний
@@ -19,6 +32,8 @@ EXE="${NX_EXE:-$TESTS_DIR/../src/NyxilumLang/bin/Debug/net10.0-windows/Nx.exe}"
 # test_sandbox_symlink.nx / test_db_sandbox_escape.nx — окремі блоки нижче
 # (потребують NX_SANDBOX=1 і готують/прибирають теки/symlink навколо
 # запуску, тут пройшли б без сенсу чи забруднили б диск поза sandbox).
+# nx-next свідомо не має полотна surface* і pty ("Функція ... недоступна") - лише C#
+NEXT_SKIP="test_pty.nx test_surface.nx test_surface_scale.nx test_surface_ttf.nx"
 SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_try_loop_exit.nx"
 
 # Тести, де помилка — очікуваний результат.
@@ -26,6 +41,8 @@ EXPECT_ERROR="test_duplicate_function.nx test_selective_import_excludes.nx test_
 
 # Полотно surface* без вікна - тести малювання не потребують дисплея.
 export NX_HEADLESS=1
+# кеш .nxb C#-nx переживав зміну компілятора (застарілий байткод test_operators після E5) - без кешу
+export NX_NO_CACHE=1
 
 TIMEOUT_SEC=25
 # Повільні тести зі своїм тайм-аутом: test_postgres.nx - перше підключення
@@ -37,9 +54,20 @@ SLOW_TIMEOUT_SEC=180
 cd "$TESTS_DIR" || exit 1
 
 if [ ! -f "$EXE" ]; then
-    echo "Не знайдено Nx.exe: $EXE"
-    echo "Спочатку зберіть: dotnet build src/NyxilumLang"
+    echo "Не знайдено виконавця: $EXE"
+    [ $MODE = cs ] && echo "Спочатку зберіть: dotnet build src/NyxilumLang" || echo "Зберіть nx-next: cmake -S nxhost -B nxhost/build && cmake --build nxhost/build"
     exit 1
+fi
+echo "Виконавець: $EXE ($([ $MODE = cs ] && echo "C#-nx" || echo nx-next))"
+if [ $MODE = next ]; then
+    . "$ROOT/tests/common.sh"
+    nx_need_nxc || exit 1
+    TW=$(mktemp -d); trap 'rm -rf "$TW"' EXIT
+    (cd "$ROOT" && "$NXC" tools/nxrepl.nx -o "$TW/nxrepl" --elf >/dev/null) || { echo "nxc не зібрав nxrepl"; exit 1; }
+    (cd "$ROOT" && "$NXC" tools/nxpkg.nx -o "$TW/nxpkg" --elf >/dev/null) || { echo "nxc не зібрав nxpkg"; exit 1; }
+    REPL="$TW/nxrepl"; PKG="$TW/nxpkg"
+else
+    REPL="$EXE"; PKG="$EXE"
 fi
 
 pass=0
@@ -56,6 +84,11 @@ for f in *.nx; do
 
     if in_list "$f" "$SKIP"; then
         echo "⏭️  $f — пропущено (графіка/інтерактив)"
+        skip=$((skip+1))
+        continue
+    fi
+    if [ $MODE = next ] && in_list "$f" "$NEXT_SKIP"; then
+        echo "⏭️  $f — пропущено (полотно/pty - лише C#, tests/csharp_only/)"
         skip=$((skip+1))
         continue
     fi
@@ -112,27 +145,11 @@ if [ -f "modules/main.nx" ]; then
     fi
 fi
 
-# JIT (superinstruction-оптимізація гарячих циклів, VirtualMachine.cs):
-# найважливіша перевірка — вивід З NX_JIT увімкненим (типово) і з
-# NX_JIT=0 має бути ПОБАЙТОВО однаковим. Розбіжність означає, що
-# superinstruction десь порушує семантику, а не просто прискорює.
-if [ -f "test_jit_superops.nx" ]; then
-    jit_on=$(timeout "$TIMEOUT_SEC" "$EXE" test_jit_superops.nx 2>&1)
-    jit_off=$(timeout "$TIMEOUT_SEC" env NX_JIT=0 "$EXE" test_jit_superops.nx 2>&1)
-    if [ "$jit_on" = "$jit_off" ]; then
-        echo "✅ test_jit_superops.nx — NX_JIT=1 і NX_JIT=0 дають однаковий вивід"
-        pass=$((pass+1))
-    else
-        echo "❌ test_jit_superops.nx — вивід NX_JIT=1 і NX_JIT=0 РІЗНИТЬСЯ"
-        fail=$((fail+1)); failed+=("test_jit_superops.nx — розбіжність JIT on/off")
-    fi
-fi
-
 # REPL: глобальна var і func, оголошені на одному рядку, мають лишатись
 # видимими й зі своїм значенням на наступних рядках (VirtualMachine.Globals
 # + Compiler.Compile(knownGlobals) в Nx.cs). print() при цьому не
 # повинен повторюватись на кожному наступному рядку.
-repl_out=$(printf 'var x = 5\nfunc double(n) { return n * 2 }\nprint(x)\nprint(double(x))\nexit()\n' | timeout "$TIMEOUT_SEC" "$EXE" 2>&1)
+repl_out=$(printf 'var x = 5\nfunc double(n) { return n * 2 }\nprint(x)\nprint(double(x))\nexit()\n' | timeout "$TIMEOUT_SEC" "$REPL" 2>&1)
 repl_clean=$(echo "$repl_out" | sed 's/> //g' | sed '/^Nx REPL\|^Type /d' | grep -v '^[[:space:]]*$')
 if [ "$repl_clean" = "$(printf '5\n10')" ]; then
     echo "✅ REPL — var і func зберігаються між рядками, print не дублюється"
@@ -141,45 +158,6 @@ else
     echo "❌ REPL — стан між рядками не зберігається або вивід продублювався"
     echo "$repl_out" | sed 's/^/       /'
     fail=$((fail+1)); failed+=("REPL — персистентність між рядками")
-fi
-
-# Пісочниця (Sandbox.CheckPath): symlink усередині робочої директорії,
-# що веде за її межі, раніше читався безперешкодно (Path.GetFullPath
-# лише нормалізує ТЕКСТ шляху, symlink на диску не резолвить). Готуємо
-# секретний файл ЗА межами tests/, symlink на нього ВСЕРЕДИНІ tests/,
-# і перевіряємо, що NX_SANDBOX=1 коректно блокує читання крізь нього.
-secret_file=$(mktemp)
-echo "секрет-поза-sandbox" > "$secret_file"
-ln -sf "$secret_file" escape_link.txt
-sandbox_out=$(timeout "$TIMEOUT_SEC" env NX_SANDBOX=1 "$EXE" test_sandbox_symlink.nx 2>&1)
-rm -f escape_link.txt "$secret_file"
-if echo "$sandbox_out" | grep -q "Спіймано: OK" && ! echo "$sandbox_out" | grep -q "секрет-поза-sandbox"; then
-    echo "✅ test_sandbox_symlink.nx — symlink-обхід пісочниці заблоковано"
-    pass=$((pass+1))
-else
-    echo "❌ test_sandbox_symlink.nx — symlink дозволив вийти за межі пісочниці"
-    echo "$sandbox_out" | sed 's/^/       /'
-    fail=$((fail+1)); failed+=("test_sandbox_symlink.nx — обхід пісочниці через symlink")
-fi
-
-# dbOpen() раніше не проходив через Sandbox.CheckPath (на відміну від
-# readFile/writeFile тощо) - NX_SANDBOX=1 не заважав відкрити/створити базу
-# ЗА межами робочої директорії. Готуємо теку-ціль поза tests/, перевіряємо,
-# що NX_SANDBOX=1 блокує dbOpen("../db_sandbox_escape_target/...") і що
-# теку так і не створено.
-db_escape_target="$TESTS_DIR/../db_sandbox_escape_target"
-rm -rf "$db_escape_target"
-db_sandbox_out=$(timeout "$TIMEOUT_SEC" env NX_SANDBOX=1 "$EXE" test_db_sandbox_escape.nx 2>&1)
-db_escape_created=0
-[ -e "$db_escape_target" ] && db_escape_created=1
-rm -rf "$db_escape_target"
-if echo "$db_sandbox_out" | grep -q "Спіймано: OK" && [ "$db_escape_created" -eq 0 ]; then
-    echo "✅ test_db_sandbox_escape.nx — dbOpen() за межі робочої директорії заблоковано"
-    pass=$((pass+1))
-else
-    echo "❌ test_db_sandbox_escape.nx — dbOpen() дозволив вийти за межі пісочниці"
-    echo "$db_sandbox_out" | sed 's/^/       /'
-    fail=$((fail+1)); failed+=("test_db_sandbox_escape.nx — dbOpen() обходить пісочницю")
 fi
 
 # PackageManager: ключ залежності з nx.json ("nx install") чи аргумент
@@ -197,7 +175,7 @@ echo "canary" > "$pkg_canary"
 cat > "$pkg_work/nx.json" <<'EOF'
 {"dependencies": {"..": "octocat/Hello-World"}}
 EOF
-pkg_out=$(cd "$pkg_work" && timeout "$TIMEOUT_SEC" "$EXE" install 2>&1)
+pkg_out=$(cd "$pkg_work" && timeout "$TIMEOUT_SEC" "$PKG" install 2>&1)
 pkg_canary_survived=0
 [ -f "$pkg_canary" ] && pkg_canary_survived=1
 rm -rf "$pkg_work" "$pkg_canary"
@@ -246,22 +224,6 @@ else
 fi
 rm -f /tmp/nx_ws_server.log
 
-# "nx ast файл.nx" (AstJsonDumper.cs): AST у канонічній JSON-схемі, яку
-# читає anylint (github.com/Faneraiy14/anylint) через NyxilumProvider.
-# Перевіряємо форму, а не повний дамп - схема стабільна, конкретне дерево
-# може вирости новими вузлами й це не має ламати цей тест.
-ast_out=$(timeout "$TIMEOUT_SEC" "$EXE" ast test_ast_dump.nx 2>&1)
-if echo "$ast_out" | grep -q '"type":"FunctionDecl","line":7,"attributes":{"name":"f"}' \
-    && echo "$ast_out" | grep -q '"type":"Return"' \
-    && echo "$ast_out" | grep -q '"type":"CatchClause".*"children":\[{"type":"Block","line":13,"attributes":{},"children":\[\]}\]'; then
-    echo "✅ test_ast_dump.nx — 'nx ast' видає канонічний JSON (FunctionDecl/Return/порожній CatchClause)"
-    pass=$((pass+1))
-else
-    echo "❌ test_ast_dump.nx — 'nx ast' видав щось несподіване"
-    echo "$ast_out" | sed 's/^/       /'
-    fail=$((fail+1)); failed+=("test_ast_dump.nx — форма AST-дампу зламана")
-fi
-
 # break/continue/return з try всередині циклу (Compiler.EmitTryEndsForLoopExit,
 # RETURN у VirtualMachine.cs): обробник try мусить зніматись. Раніше
 # фінальний throw "ловили" застарілі обробники і main() крутився по колу.
@@ -276,6 +238,11 @@ else
     echo "❌ test_try_loop_exit.nx — застарілий обробник try (код $tle_code)"
     echo "$tle_out" | head -20 | sed 's/^/       /'
     fail=$((fail+1)); failed+=("test_try_loop_exit.nx — обробник try не знято")
+fi
+
+# C#-специфічне (JIT, NX_SANDBOX, nx ast) - лише з C#-nx
+if [ $MODE = cs ]; then
+    . "$TESTS_DIR/csharp_only/checks.sh"
 fi
 
 # var state (Фаза E7) - лише на верхньому рівні: у функції це помилка компіляції
