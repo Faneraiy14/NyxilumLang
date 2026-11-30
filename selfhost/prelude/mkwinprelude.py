@@ -1,6 +1,6 @@
 # mkwinprelude.py - X64WinPrelude.nx з X64Prelude.nx (H5): спільна частина береться як є, а
 # системні функції (syscall) замінюються версіями на kernel32 (wincall). Після зміни X64Prelude.nx:
-#   python3 src/NyxilumLang/Native/mkwinprelude.py src/NyxilumLang/Native/X64Prelude.nx src/NyxilumLang/Native/X64WinPrelude.nx
+#   python3 selfhost/prelude/mkwinprelude.py selfhost/prelude/X64Prelude.nx selfhost/prelude/X64WinPrelude.nx
 # CI перевіряє, що X64WinPrelude.nx збігається з тим, що дає цей скрипт.
 import re, sys
 src = open(sys.argv[1]).read()

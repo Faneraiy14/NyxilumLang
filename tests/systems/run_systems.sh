@@ -68,7 +68,7 @@ else bad "лексер/парсер на Nx" "selfhost/dump_*.nx не скомп
 
 # S8 крок 5: компілятор на Nx (selfhost/nxc.nx) дає побайтово той самий .s, що C#, на всіх тестах;
 # розкрутка: nxc (зібраний C#) збирає себе -> стадія 2, вона знову себе -> стадія 3; .s стадій 2 і 3 і C# однакові
-PRE="$(cd ../.. && pwd)/src/NyxilumLang/Native/X64Prelude.nx"
+PRE="$(cd ../.. && pwd)/selfhost/prelude/X64Prelude.nx"
 if "$NX" compile-native ../../selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/dev/null 2>&1; then
     cbad=""; cn=0
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*; + nyxvm на Nyx (H6)

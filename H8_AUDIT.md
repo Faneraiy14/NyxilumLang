@@ -23,6 +23,8 @@ C# заморожено як еталон, основний компілятор
    `src/NyxilumLang/Native/X64Prelude.nx` (рядок 11), `bootstrap.sh`, `build_lib.sh` і ~12 інших місць —
    теж. Перед заморозкою `src/` їх треба винести (C# бере їх як EmbeddedResource — у csproj
    досить змінити `Include`).
+   **Зроблено (крок 1, 30.11.2026):** `X64Prelude.nx`, `X64WinPrelude.nx`, `mkwinprelude.py` —
+   у `selfhost/prelude/`; `Arm64Prelude.nx` лишився в `src/` (його читає лише C#-бекенд ARM64, роль E).
 4. Стандартна бібліотека: скрипти беруть `LIB="$(dirname "$NX")/lib"` (копія `lib/` у виході
    dotnet build) — замінити на `$ROOT/lib`.
 5. Ядро для H8 («дві реалізації фронтенду») вже фактично є транзитивно: `compiler/test_e2e.sh`
@@ -135,7 +137,7 @@ C# заморожено як еталон, основний компілятор
 
 | # | Крок | Перевірка | Обсяг |
 |---|---|---|---|
-| 1 | Винести прелюдії (`X64Prelude.nx`, `X64WinPrelude.nx`, `Arm64Prelude.nx`) і `mkwinprelude.py` з `src/NyxilumLang/Native/` у `selfhost/prelude/`; оновити nxc.nx (типовий шлях), bootstrap.sh, build_lib.sh, csproj (EmbeddedResource Include), CI-крок «прелюдія не застаріла» | `.s` nxc = C# як і раніше; bootstrap стадія 2 = 3 | 1–2 год |
+| 1 ✅ | Винести прелюдії (`X64Prelude.nx`, `X64WinPrelude.nx`, `Arm64Prelude.nx`) і `mkwinprelude.py` з `src/NyxilumLang/Native/` у `selfhost/prelude/`; оновити nxc.nx (типовий шлях), bootstrap.sh, build_lib.sh, csproj (EmbeddedResource Include), CI-крок «прелюдія не застаріла» | `.s` nxc = C# як і раніше; bootstrap стадія 2 = 3 | 1–2 год |
 | 2 | Спільний `tests/common.sh`: `NXC` (env → кеш → `selfhost/bootstrap.sh` з насіння), `nxb()` (= `nxc --bytecode --lib $ROOT/lib`, або nx-next), `LIB=$ROOT/lib`; `NX` стає **необов'язковим** | скрипти стартують у контейнері без dotnet | 2–3 год |
 | 3 | Перевести роль B: tests/systems/*_cross.sh з OpenSSL-оракулом (8 шт.), run_systems (основний цикл), nyxvm-nx/{run_equiv, multi_test, api_test, nxhost_test, build_lib} (`BUILD=nxc`/`nxc` типово), win_cross/zip_win_cross (без C#-`.s`) | ті самі лічильники «N з N», що в ROADMAP | 3–5 год |
 | 4 | Перевести роль A: run_nyxvm, gc_stress, run_fuzz, run_diff (шляхи без C#), CI-кроки C API/cube (Linux і MSVC), gen_compiler_blob `--nyxvm` типово | 68/68, 150/150, ASan-кроки зелені | 3–4 год |

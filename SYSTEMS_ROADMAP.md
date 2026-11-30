@@ -46,7 +46,7 @@ Java-версія Voxelin живе й розвивається далі, пок�
 
 **Що вийшло.** `nx compile-native f.nx --target linux-x64` (або `--obj` — лише `.o` без `_start`
 для зшивки з C). Код: `src/NyxilumLang/Native/NativeCodegenX64.cs`, прелюдія на самій мові —
-`Native/X64Prelude.nx` (друк чисел і рядків, `alloc` через mmap). Без libc і без VM.
+`selfhost/prelude/X64Prelude.nx` (до H8 - `src/NyxilumLang/Native/`) (друк чисел і рядків, `alloc` через mmap). Без libc і без VM.
 
 Мова системного режиму (коротко):
 ```

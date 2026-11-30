@@ -15,7 +15,7 @@ NX="${NX:-nx}"
 mkdir -p "$OUT"
 export NX_LIB="$(cd "$D/.." && pwd)/lib"
 if [ "$BUILD" = nxc ]; then
-    "${NXC:?NXC - шлях до зібраного nxc}" "$D/api.nx" -o "$OUT/nyxvm-nx.s" --obj --prelude "$D/../src/NyxilumLang/Native/X64Prelude.nx" >/dev/null
+    "${NXC:?NXC - шлях до зібраного nxc}" "$D/api.nx" -o "$OUT/nyxvm-nx.s" --obj --prelude "$D/../selfhost/prelude/X64Prelude.nx" >/dev/null
     as --64 "$OUT/nyxvm-nx.s" -o "$OUT/nyxvm-nx.o"
 else
     "$NX" compile-native "$D/api.nx" -o "$OUT/nyxvm-nx" --target linux-x64 --obj >/dev/null

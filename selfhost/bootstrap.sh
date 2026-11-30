@@ -11,7 +11,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${2:-$(mktemp -d)}"; mkdir -p "$OUT"
-PRE="$ROOT/src/NyxilumLang/Native/X64Prelude.nx"
+PRE="$ROOT/selfhost/prelude/X64Prelude.nx"
 SEED="${1:-}"
 if [ -z "$SEED" ]; then
     url=$(sed -n 's/^url: //p' "$ROOT/selfhost/SEED"); sum=$(sed -n 's/^sha256: //p' "$ROOT/selfhost/SEED")
