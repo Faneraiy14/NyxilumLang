@@ -9,7 +9,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SECS="${1:-60}"
 W="${FUZZ_WORK:-$(mktemp -d)}"
 mkdir -p "$W"
-NX="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
+. "$ROOT/tests/common.sh"
 CFLAGS="-g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -I$ROOT/nyxvm/include"
 set -e
 for t in fuzz_nxb fuzz_source; do
@@ -18,12 +18,11 @@ done
 mkdir -p "$W/seed_nx" "$W/seed_nxb" "$W/corp_nx" "$W/corp_nxb"
 cp "$ROOT"/tests/*.nx "$W/seed_nx/"
 cp "$ROOT"/tests/fuzz/regress/nxb-* "$W/seed_nxb/" 2>/dev/null   # колишні знахідки - щоразу
-if [ -x "$NX" ] || [ -x "$NX.exe" ]; then
-    for f in $(grep -v '^#' "$ROOT/tests/nyxvm/tests.txt" | tr -d '\r'); do
-        [ -n "$f" ] || continue
-        NX_NO_CACHE=1 "$NX" build --bytecode "$ROOT/tests/$f" -o "$W/seed_nxb/$(basename "$f").nxb" >/dev/null 2>&1 || true
-    done
-fi
+# насіння .nxb - від nxc (tests/common.sh; H8: .NET не потрібен)
+for f in $(grep -v '^#' "$ROOT/tests/nyxvm/tests.txt" | tr -d '\r'); do
+    [ -n "$f" ] || continue
+    nxb "$ROOT/tests/$f" "$W/seed_nxb/$(basename "$f").nxb" >/dev/null 2>&1 || true
+done
 set +e
 bad=0
 cd "$W"

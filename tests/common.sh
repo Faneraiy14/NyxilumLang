@@ -9,6 +9,8 @@
 #   NX           — C#-nx, НЕОБОВ'ЯЗКОВИЙ: env NX / NX_EXE → Release-збірка, якщо є; інакше порожньо.
 #                  NX_NO_CS=1 — вдавати, що C# нема (так працює job no-dotnet)
 #   nx_have_cs   — код 0, якщо C#-nx є
+#   nxc_elf SRC OUT — нативний Linux x86-64 через nxc
+#   golden КЛЮЧ cmd... — еталонний вивід: C# наживо / tests/golden/КЛЮЧ.out (див. нижче)
 # Кеш: ${NX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/nyxilumlang}; ключ nxc — sha256 від
 # selfhost/*.nx + прелюдії, тож після зміни компілятора він перебирається сам.
 
@@ -76,9 +78,34 @@ nx_need_nxc() {
 }
 
 nxb() {   # nxb SRC OUT [ще аргументи nxc]
-    nx_need_nxc || return 1
     _src="$1"; _out="$2"; shift 2
+    # не Linux (Windows/macOS у CI): насіння - Linux ELF, тож без NXC байткод робить C#
+    if [ -z "${NXC:-}" ] && [ "$(uname -s)" != Linux ] && nx_have_cs; then
+        NX_NO_CACHE=1 "$NX" build --bytecode "$_src" -o "$_out"; return
+    fi
+    nx_need_nxc || return 1
     "$NXC" --bytecode "$_src" -o "$_out" --lib "$LIB" "$@"
+}
+
+# --- еталон виводу (H8 крок 7): C# наживо або заморожене золото tests/golden/ ---
+NX_GOLDEN="$ROOT/tests/golden"
+# golden КЛЮЧ команда... — друкує stdout+stderr команди і рядок "[код N]":
+#   NX_GOLDEN_WRITE=1 — виконати (C#) і записати tests/golden/КЛЮЧ.out;
+#   C#-nx є і не NX_USE_GOLDEN=1 — виконати наживо;
+#   інакше — вміст tests/golden/КЛЮЧ.out (нема файла — "[нема золота: ...]", код 3).
+# Команду з "$NX" передавай як є: без C# вона не виконується.
+golden() {
+    _g="$NX_GOLDEN/$1.out"; shift
+    if [ -n "${NX_GOLDEN_WRITE:-}" ]; then
+        mkdir -p "$(dirname "$_g")"
+        { "$@" 2>&1 </dev/null; echo "[код $?]"; } > "$_g"; cat "$_g"
+    elif nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; then
+        "$@" 2>&1 </dev/null; echo "[код $?]"
+    elif [ -f "$_g" ]; then
+        cat "$_g"
+    else
+        echo "[нема золота: tests/golden/${_g#"$NX_GOLDEN/"}]"; return 3
+    fi
 }
 
 nxc_elf() {   # nxc_elf SRC OUT [ще аргументи nxc] — нативний Linux x86-64 (замість C# compile-native --target linux-x64)

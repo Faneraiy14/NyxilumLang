@@ -1,12 +1,13 @@
 #!/bin/bash
 # ============================================================
 # run_nyxvm.sh — Фаза E2 (EMBED_ROADMAP.md): кожен тест зі списку
-# tests/nyxvm/tests.txt компілюється в .nxb (nx build --bytecode) і
-# виконується двічі — C#-VM (nx f.nxb) і nyxvm на C. Вивід (stdout+stderr)
-# і код виходу мають збігатися ПОБАЙТОВО.
+# tests/nyxvm/tests.txt компілюється в .nxb (nxc --bytecode, tests/common.sh) і
+# виконується nyxvm на C; вивід (stdout+stderr) і код виходу мають ПОБАЙТОВО
+# збігатися з C#-VM (nx f.nxb) — наживо, якщо C#-nx є, інакше з золотом
+# tests/golden/nyxvm/ (H8: .NET не потрібен; NX_USE_GOLDEN=1 — золото навіть з C#).
 #
 # Запуск:  bash tests/nyxvm/run_nyxvm.sh
-#   NX_EXE  — шлях до nx (типово Release-збірка net10.0)
+#   NX_EXE  — шлях до C#-nx (типово Release-збірка net10.0, якщо є)
 #   NYXVM   — шлях до готової nyxvm; без нього скрипт сам збирає її
 #             компілятором ${CC:-cc} (чистий C11)
 #   SOURCE=1 — nyxvm запускає сам .nx (вшитий компілятор, Фаза E8),
@@ -16,9 +17,7 @@
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TESTS_DIR="$(cd "$HERE/.." && pwd)"
 ROOT="$(cd "$TESTS_DIR/.." && pwd)"
-EXE="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
-if [ ! -f "$EXE" ] && [ -f "$EXE.exe" ]; then EXE="$EXE.exe"; fi
-if [ ! -f "$EXE" ]; then echo "Не знайдено nx: $EXE"; exit 1; fi
+. "$ROOT/tests/common.sh"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -35,11 +34,11 @@ pass=0; fail=0; failed=()
 for f in $(grep -v '^#' "$HERE/tests.txt" | tr -d '\r'); do
     [ -n "$f" ] || continue
     b="${f%.nx}.nxb"    # поруч із .nx: відносні шляхи ті самі
-    if ! "$EXE" build --bytecode "$f" -o "$b" >"$TMP/build.log" 2>&1; then
+    if ! nxb "$f" "$b" >"$TMP/build.log" 2>&1; then
         echo "❌ $f — не скомпілювався: $(head -c 300 "$TMP/build.log")"
         fail=$((fail+1)); failed+=("$f"); continue
     fi
-    out1=$(timeout $T "$EXE" "$b" 2>&1 </dev/null; echo "[код $?]")
+    out1=$(golden "nyxvm/${f%.nx}" timeout $T "$NX" "$b")
     if [ "${SOURCE:-}" = 1 ]; then src="$f"; else src="$b"; fi
     out2=$(timeout $T "$NYXVM" "$src" 2>&1 </dev/null; echo "[код $?]")
     rm -f "$b"

@@ -2,7 +2,9 @@
 # ============================================================
 # gc_stress.sh — Фаза E3 (EMBED_ROADMAP.md): збирач nyxvm під безперервними
 # виділеннями. Короткий прогін (ITER_SHORT кроків) звіряється з C#-VM
-# побайтово; довгий (ITER_LONG) — лише nyxvm. Критерії:
+# побайтово (наживо, якщо C#-nx є; інакше золото tests/golden/gc_stress/ - для
+# типового ITER_SHORT); довгий (ITER_LONG) — лише nyxvm. .nxb робить nxc
+# (tests/common.sh; H8: .NET не потрібен). Критерії:
 #   1) пам'ять стала: купа після кожного циклу (NX_GC_TRACE) у другій
 #      половині прогону в середньому не більша, ніж у першій (+10%), і
 #      пік довгого прогону <= 2 x пік короткого. Саме тренд, а не разовий
@@ -23,8 +25,7 @@
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-EXE="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
-[ -f "$EXE" ] || EXE="$EXE.exe"
+. "$ROOT/tests/common.sh"
 SHORT=${ITER_SHORT:-200000}
 LONG=${ITER_LONG:-5000000}
 export NX_GC_BUDGET_US=${NX_GC_BUDGET_US:-1000}
@@ -37,15 +38,15 @@ fi
 
 build() {   # $1 - кроків, $2 - вихідний .nxb
     sed "s/^var ITERATIONS = .*/var ITERATIONS = $1/" "$HERE/gc_stress.nx" > "$TMP/s.nx"
-    "$EXE" build --bytecode "$TMP/s.nx" -o "$2" >/dev/null || exit 1
+    nxb "$TMP/s.nx" "$2" >/dev/null || exit 1
 }
 stat() { grep -o "$1 [0-9.]*" "$2" | head -1 | awk '{print $NF}'; }
 
 build "$SHORT" "$TMP/short.nxb"
 build "$LONG" "$TMP/long.nxb"
 
-ref=$("$EXE" "$TMP/short.nxb" 2>&1)
-got=$(NX_GC_STATS=1 "$NYXVM" "$TMP/short.nxb" 2>"$TMP/short.gc")
+ref=$(golden "gc_stress/short_$SHORT" "$NX" "$TMP/short.nxb")
+got=$(NX_GC_STATS=1 "$NYXVM" "$TMP/short.nxb" 2>"$TMP/short.gc" </dev/null; echo "[код $?]")
 echo "короткий ($SHORT): $(cat "$TMP/short.gc")"
 fail=0
 [ "$ref" == "$got" ] || { echo "❌ вивід nyxvm != C#-VM: '$got' / '$ref'"; fail=1; }

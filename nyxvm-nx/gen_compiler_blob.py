@@ -4,7 +4,7 @@
 nyxvm/tools/gen_compiler_blob.py робить для C-версії, але дані - рядкові літерали base64
 (розкодовує nyxvm-nx/blob.nx).
 
-    python3 nyxvm-nx/gen_compiler_blob.py                 # збирає nx (C#)
+    python3 nyxvm-nx/gen_compiler_blob.py                 # збирає nxc (H8; NX_EXE=... - C#-nx)
     python3 nyxvm-nx/gen_compiler_blob.py --nyxvm X       # збирає nyxvm X (--build), напр. сама nyxvm-nx
     python3 nyxvm-nx/gen_compiler_blob.py --check         # лише звірити (run_equiv.sh)
 
@@ -26,9 +26,16 @@ def build_nxb(nyxvm):
         out = os.path.join(t, "c.nxb")
         if nyxvm:
             cmd = [nyxvm, "--build", ENTRY, "-o", out]
-        else:
-            nx = os.environ.get("NX_EXE") or os.environ.get("NX") or os.path.join(ROOT, "src", "NyxilumLang", "bin", "Release", "net10.0", "Nx")
+        elif os.environ.get("NX_EXE") or os.environ.get("NX"):
+            nx = os.environ.get("NX_EXE") or os.environ.get("NX")
             cmd = [nx, "build", "--bytecode", ENTRY, "-o", out]
+        else:
+            # H8: типово nxc (tests/common.sh: $NXC, кеш або насіння), без .NET
+            sh = '. "$1/tests/common.sh" && nx_need_nxc >&2 && printf %s "$NXC"'
+            r = subprocess.run(["bash", "-c", sh, "-", ROOT], capture_output=True, text=True, env=dict(os.environ, ROOT=ROOT))
+            if r.returncode != 0 or not r.stdout:
+                sys.exit("не вдалося отримати nxc (tests/common.sh):\n" + r.stderr)
+            cmd = [r.stdout, "--bytecode", ENTRY, "-o", out, "--lib", os.path.join(ROOT, "lib")]
         env = dict(os.environ, NX_NO_CACHE="1")
         r = subprocess.run(cmd, capture_output=True, text=True, env=env)
         if r.returncode != 0 or not os.path.exists(out):
