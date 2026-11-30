@@ -169,7 +169,7 @@ C# заморожено як еталон, основний компілятор
 | 10 ✅ | `check` (і, за рішенням, `ast`) без C#: `nxlint --check` або `nxc --check` з текстом «Parse Error: … на рядку N, стовпець M» | vscode-розширення показує помилку; = C# на всіх файлах | 2–4 год (`ast` — ще ~1 день) |
 | 11 ✅ | *(після «так» власника)* `nx` = nx-next: диспетчер підкоманд (`format/lint/check/install/uninstall/update` → nxfmt/nxlint/nxpkg; без аргументів → nxrepl; `compile-native` → nxc), `--version` | run_all через `nx`; vscode `nx check` | 1 день |
 | 12 | Релізи й інсталятори: release.yml у NyxilumNode без `dotnet publish` (nx-next + tools + lib; macOS — лише nx-next); install-nx.sh/.ps1, `update-self` на новий формат архіву; процес оновлення насіння nxc | чиста машина: інсталятор → `nx file.nx`, `nx format` | 1–2 дні |
-| 13 | Заморозка: `src/README` «історичний еталон, не змінювати», ROADMAP H8 ✅, документація (INSTALL, README) — nx-next як основний | — | 2–3 год |
+| 13 ✅ | Заморозка: `src/README` «історичний еталон, не змінювати», ROADMAP H8 ✅, документація (INSTALL, README) — nx-next як основний | — | 2–3 год |
 
 Разом без рішень власника: **≈ 4–6 днів**. Кроки 1–6 (≈ 2 дні) уже дають «CI зелений без .NET» для
 всього, крім еталонних порівнянь.

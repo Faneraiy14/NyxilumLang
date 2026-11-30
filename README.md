@@ -36,15 +36,24 @@ func main() {
 ## Quick Start
 
 Prebuilt binary (no .NET required) — see [INSTALL.md](INSTALL.md), available
-for Windows, Linux, and Mac. From source (requires the
-[.NET SDK 10](https://dotnet.microsoft.com/download), cross-platform):
+for Windows, Linux, and Mac.
+
+From source — **no .NET needed** (since H8, see [H8_AUDIT.md](H8_AUDIT.md)): a C compiler
+and CMake build `nx` (the VM `nyxvm` + host `nxhost`); the tools (`format`, `lint`,
+`check`, `install`, REPL, `compile-native`) are written in NyxilumLang itself and built by
+the self-hosted compiler `nxc`, which bootstraps from a released seed (Linux x86-64):
 
 ```bash
-dotnet build src/NyxilumLang -f net10.0 -p:EnableWindowsTargeting=true
+cmake -S nxhost -B nxhost/build -DCMAKE_BUILD_TYPE=Release && cmake --build nxhost/build
+sh tools/build_tools.sh              # -> nxhost/build/tools/ (next to nx-next)
+nxhost/build/nx-next examples.nx     # in the tree the binary is still called nx-next
 ```
 
-(The csproj multi-targets `net10.0-windows;net10.0` — without `-f net10.0
--p:EnableWindowsTargeting=true`, the build fails on Linux/Mac with NETSDK1100.)
+The original C# implementation (`src/`) is **frozen** (tag `cs-final`): it is kept as the
+reference for tests (`tests/golden/`) and for what the new `nx` does not have yet —
+Nx IDE, `gui*`/`surface*` graphics, `pty*`, old native targets (i386, ARM64, NyxOS).
+Building it still needs the [.NET SDK 10](https://dotnet.microsoft.com/download):
+`dotnet build src/NyxilumLang -f net10.0 -p:EnableWindowsTargeting=true`.
 
 Windows:
 

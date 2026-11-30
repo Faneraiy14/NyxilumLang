@@ -36,15 +36,24 @@ func main() {
 ## Швидкий старт
 
 Готовий бінарник (без .NET) — розділ [INSTALL.md](INSTALL.md), є для Windows,
-Linux і Mac. З вихідного коду (потрібен [.NET SDK 10](https://dotnet.microsoft.com/download),
-крос-платформний):
+Linux і Mac.
+
+З вихідного коду — **.NET не потрібен** (з H8, див. [H8_AUDIT.md](H8_AUDIT.md)): компілятор C
+і CMake збирають `nx` (віртуальна машина `nyxvm` + господар `nxhost`); інструменти (`format`,
+`lint`, `check`, `install`, REPL, `compile-native`) написані на самій NyxilumLang і збираються
+самохостним компілятором `nxc`, який розкручується з опублікованого насіння (Linux x86-64):
 
 ```bash
-dotnet build src/NyxilumLang -f net10.0 -p:EnableWindowsTargeting=true
+cmake -S nxhost -B nxhost/build -DCMAKE_BUILD_TYPE=Release && cmake --build nxhost/build
+sh tools/build_tools.sh              # -> nxhost/build/tools/ (поруч із nx-next)
+nxhost/build/nx-next приклад.nx      # у дереві бінарник поки зветься nx-next
 ```
 
-(csproj мультитаргетить `net10.0-windows;net10.0` — без `-f net10.0
--p:EnableWindowsTargeting=true` на Linux/Mac збірка впаде з NETSDK1100.)
+Початкова реалізація на C# (`src/`) **заморожена** (тег `cs-final`): лишається еталоном для
+тестів (`tests/golden/`) і для того, чого новий `nx` ще не має, — Nx IDE, графіка `gui*`/`surface*`,
+`pty*`, старі нативні цілі (i386, ARM64, NyxOS). Її збірці й далі потрібен
+[.NET SDK 10](https://dotnet.microsoft.com/download):
+`dotnet build src/NyxilumLang -f net10.0 -p:EnableWindowsTargeting=true`.
 
 Windows:
 
