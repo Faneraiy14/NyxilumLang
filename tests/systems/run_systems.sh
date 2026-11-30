@@ -52,29 +52,48 @@ if nxc_elf http_server.nx "$W/hs" >/dev/null 2>&1; then
 else bad "HTTP-сервер" "не скомпілювався"; fi
 
 # S8: лексер і парсер на Nx (selfhost/) дають те саме, що C# (nx dump-tokens / nx dump-ast), на всіх .nx
-# репозиторію, включно з selfhost_cases/ (крайні випадки й помилки - текст помилки теж має збігтися)
-if ! nx_have_cs; then echo "⚠️  C#-nx нема - лексер/парсер на Nx = C# пропущено (золото - H8 крок 7)"
-elif nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
+# репозиторію, включно з selfhost_cases/ (крайні випадки й помилки - текст помилки теж має збігтися).
+# H8: без C#-nx - золото tests/golden/dump/{tokens,ast}.idx: рядок «sha256(шлях+вміст) код sha256(виводу)».
+# Ключ за вмістом: файл, змінений чи доданий після заморозки C#, лічиться як «без золота», не провал.
+# NX_GOLDEN_WRITE=1 з C# - перезаписати індекси.
+if nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
    nxc_elf ../../selfhost/dump_ast.nx "$W/da" >/dev/null 2>&1; then
-    lt=0; lbad=""; pbad=""
+    GD="$ROOT/tests/golden/dump"
+    live=""; { nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; } || [ -n "${NX_GOLDEN_WRITE:-}" ] && live=1
+    [ -n "${NX_GOLDEN_WRITE:-}" ] && { mkdir -p "$GD"; : > "$W/tokens.idx"; : > "$W/ast.idx"; }
+    lt=0; ln=0; lbad=""; pbad=""
     while IFS= read -r f; do
         lt=$((lt + 1))
-        "$NX" dump-tokens "$f" > "$W/lc.out" 2>&1; lce=$?
+        key=$({ printf '%s\n' "$f"; cat "$f"; } | sha256sum | cut -c1-32)
         "$W/dt" "$f" > "$W/ln.out" 2>&1; lne=$?
-        if [ $lce != $lne ] || ! cmp -s "$W/lc.out" "$W/ln.out"; then lbad="$lbad $f"; fi
-        "$NX" dump-ast "$f" > "$W/pc.out" 2>&1; pce=$?
         "$W/da" "$f" > "$W/pn.out" 2>&1; pne=$?
-        if [ $pce != $pne ] || ! cmp -s "$W/pc.out" "$W/pn.out"; then pbad="$pbad $f"; fi
+        if [ -n "$live" ]; then
+            "$NX" dump-tokens "$f" > "$W/lc.out" 2>&1; lce=$?
+            "$NX" dump-ast "$f" > "$W/pc.out" 2>&1; pce=$?
+            if [ $lce != $lne ] || ! cmp -s "$W/lc.out" "$W/ln.out"; then lbad="$lbad $f"; fi
+            if [ $pce != $pne ] || ! cmp -s "$W/pc.out" "$W/pn.out"; then pbad="$pbad $f"; fi
+            if [ -n "${NX_GOLDEN_WRITE:-}" ]; then
+                echo "$key $lce $(sha256sum < "$W/lc.out" | cut -c1-32)" >> "$W/tokens.idx"
+                echo "$key $pce $(sha256sum < "$W/pc.out" | cut -c1-32)" >> "$W/ast.idx"
+            fi
+        else
+            lg=$(grep -m1 "^$key " "$GD/tokens.idx" 2>/dev/null); pg=$(grep -m1 "^$key " "$GD/ast.idx" 2>/dev/null)
+            [ -n "$lg" ] && [ -n "$pg" ] || { ln=$((ln + 1)); continue; }
+            [ "$lg" = "$key $lne $(sha256sum < "$W/ln.out" | cut -c1-32)" ] || lbad="$lbad $f"
+            [ "$pg" = "$key $pne $(sha256sum < "$W/pn.out" | cut -c1-32)" ] || pbad="$pbad $f"
+        fi
     done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | sed 's|^|../../|')
-    if [ -z "$lbad" ]; then ok "лексер на Nx = C# ($lt файлів)"; else bad "лексер на Nx" "$lbad"; fi
-    if [ -z "$pbad" ]; then ok "парсер на Nx = C# ($lt файлів)"; else bad "парсер на Nx" "$pbad"; fi
+    [ -n "${NX_GOLDEN_WRITE:-}" ] && { sort -u "$W/tokens.idx" > "$GD/tokens.idx"; sort -u "$W/ast.idx" > "$GD/ast.idx"; }
+    src=$([ -n "$live" ] && echo "C#" || echo "золото C#, без золота (змінені після заморозки): $ln")
+    if [ -z "$lbad" ]; then ok "лексер на Nx = C# ($lt файлів; $src)"; else bad "лексер на Nx" "$lbad"; fi
+    if [ -z "$pbad" ]; then ok "парсер на Nx = C# ($lt файлів; $src)"; else bad "парсер на Nx" "$pbad"; fi
 else bad "лексер/парсер на Nx" "selfhost/dump_*.nx не скомпілювались"; fi
 
 # S8 крок 5: компілятор на Nx (selfhost/nxc.nx) дає побайтово той самий .s, що C#, на всіх тестах;
 # розкрутка: nxc (з насіння, tests/common.sh) збирає себе -> стадія 2, вона знову себе -> стадія 3; .s однакові
 # (.s = C# і тексти помилок = C# - лише коли C#-nx є)
 if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude "$PRE" >/dev/null 2>&1; then
-  if ! nx_have_cs; then echo "⚠️  C#-nx нема - .s nxc = C# пропущено (золото - H8 крок 7)"
+  if ! nx_have_cs; then echo "⚠️  C#-nx нема - «.s nxc = C#» пропущено (свідомо: після заморозки еталон .s - сам nxc, H8_AUDIT §5 крок 7)"
   else
     cbad=""; cn=0
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*; + nyxvm на Nyx (H6)
