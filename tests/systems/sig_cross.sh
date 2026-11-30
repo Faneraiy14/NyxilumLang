@@ -9,10 +9,10 @@
 #   ECDSA ми не приймаємо (TLS 1.3 - лише незжаті), неканонічний y >= p у ключі Ed25519 ми
 #   відкидаємо за RFC 8032 §5.1.3, OpenSSL приймає.
 # Нема cryptography - ⚠️ і вихід 0 (вектори RFC у 27/28 обов'язкові й так).
-# Запуск: bash tests/systems/sig_cross.sh [seed]   (NX=... - інший nx; SIG_N=... - ключів на криву, типово 200)
+# Запуск: bash tests/systems/sig_cross.sh [seed]   (NXC=... - інший nxc; SIG_N=... - ключів на криву, типово 200)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 ROOT="$(cd ../.. && pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
 N="${SIG_N:-200}"
 SEED="${1:-1}"
 export NX_LIB="$ROOT/lib" NX_NO_CACHE=1
@@ -69,7 +69,7 @@ func main() -> int32 {
     return 0
 }
 EOF
-if ! out=$("$NX" compile-native "$W/drv.nx" -o "$W/drv" --target linux-x64 2>&1); then
+if ! out=$(nxc_elf "$W/drv.nx" "$W/drv" 2>&1); then
     echo "❌ драйвер не скомпілювався"; printf '%s\n' "$out" | head -8; exit 1
 fi
 

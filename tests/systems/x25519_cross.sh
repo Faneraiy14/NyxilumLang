@@ -5,10 +5,10 @@
 #   (від p до 2^255 - 1); точки малого порядку - нульовий результат: у нас false, в OpenSSL помилка;
 #   обмін ключами: X25519(a, X25519(b, 9)) = X25519(b, X25519(a, 9)) і = OpenSSL.
 # Нема cryptography - ⚠️ і вихід 0 (вектори RFC у 20_sys_x25519 обов'язкові й так).
-# Запуск: bash tests/systems/x25519_cross.sh   (NX=... - інший nx; X25519_N=... - кількість пар, типово 3000)
+# Запуск: bash tests/systems/x25519_cross.sh   (NXC=... - інший nxc; X25519_N=... - кількість пар, типово 3000)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 ROOT="$(cd ../.. && pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
 N="${X25519_N:-3000}"
 export NX_LIB="$ROOT/lib" NX_NO_CACHE=1
 # C#-nx бере sys/* з lib/ поруч із собою (копія при збірці); NX_PATH - щоб брати з репозиторію й без перезбирання
@@ -49,7 +49,7 @@ func main() -> int32 {
     return 0
 }
 EOF
-if ! out=$("$NX" compile-native "$W/drv.nx" -o "$W/drv" --target linux-x64 2>&1); then
+if ! out=$(nxc_elf "$W/drv.nx" "$W/drv" 2>&1); then
     echo "❌ драйвер не скомпілювався"; printf '%s\n' "$out" | head -8; exit 1
 fi
 

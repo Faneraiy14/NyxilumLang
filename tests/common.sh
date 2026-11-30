@@ -80,3 +80,9 @@ nxb() {   # nxb SRC OUT [ще аргументи nxc]
     _src="$1"; _out="$2"; shift 2
     "$NXC" --bytecode "$_src" -o "$_out" --lib "$LIB" "$@"
 }
+
+nxc_elf() {   # nxc_elf SRC OUT [ще аргументи nxc] — нативний Linux x86-64 (замість C# compile-native --target linux-x64)
+    nx_need_nxc || return 1
+    _src="$1"; _out="$2"; shift 2
+    "$NXC" "$_src" -o "$_out" --elf --prelude "$PRELUDE" --lib "$LIB" "$@"
+}

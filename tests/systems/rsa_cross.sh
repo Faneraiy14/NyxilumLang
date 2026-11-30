@@ -9,10 +9,10 @@
 # двічі: сіль рівно довжини хешу (як TLS 1.3) і будь-яка (PSS.AUTO).
 # OpenSSL - ЛИШЕ тут, у тесті; у мові його немає. Вектори RFC 8448 - у 25_sys_rsa.nx.
 # Нема cryptography - ⚠️ і вихід 0.
-# Запуск: bash tests/systems/rsa_cross.sh   (NX=... - інший nx; SEED=... - інше зерно; RSA_ROUNDS=... - повтори, типово 2)
+# Запуск: bash tests/systems/rsa_cross.sh   (NXC=... - інший nxc; SEED=... - інше зерно; RSA_ROUNDS=... - повтори, типово 2)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 ROOT="$(cd ../.. && pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
 export NX_LIB="$ROOT/lib" NX_NO_CACHE=1
 # C#-nx бере sys/* з lib/ поруч із собою (копія при збірці); NX_PATH - щоб брати з репозиторію й без перезбирання
 export NX_PATH="${NX_PATH:-$ROOT/lib}"
@@ -20,7 +20,7 @@ if ! python3 -c "from cryptography.hazmat.primitives.asymmetric import rsa" 2>/d
     echo "⚠️  Python cryptography не знайдено - звіряння з OpenSSL пропущено"; exit 0
 fi
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
-"$NX" compile-native rsa_cross.nx -o "$W/drv" --target linux-x64 >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ rsa_cross.nx не скомпілювався"; exit 1; }
+nxc_elf rsa_cross.nx "$W/drv" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ rsa_cross.nx не скомпілювався"; exit 1; }
 python3 - "$W" "${SEED:-1}" "${RSA_ROUNDS:-2}" <<'PY'
 import hashlib, random, subprocess, sys, time
 from cryptography.hazmat.primitives.asymmetric import rsa, padding, utils

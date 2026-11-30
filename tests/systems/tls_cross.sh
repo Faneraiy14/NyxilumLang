@@ -3,14 +3,14 @@
 # (OpenSSL - лише тут, у тесті): усі набори шифрів, сертифікати RSA/P-256/P-384/Ed25519 з
 # проміжним CA, HelloRetryRequest; і відмова на поганих ланцюжках (протермінований, чуже ім'я,
 # без проміжного, чужий підпис, лист як видавець, чужий корінь).
-# Запуск: bash tests/systems/tls_cross.sh   (NX=...)
+# Запуск: bash tests/systems/tls_cross.sh   (NXC=...)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 ROOT="$(cd ../.. && pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
 export NX_LIB="$ROOT/lib" NX_PATH="${NX_PATH:-$ROOT/lib}"
 python3 -c "import cryptography" 2>/dev/null && command -v openssl >/dev/null || { echo "⚠️  немає cryptography або openssl - TLS проти OpenSSL пропущено"; exit 0; }
 W="$(mktemp -d)"; SP=""; trap '[ -n "$SP" ] && kill $SP 2>/dev/null; rm -rf "$W"' EXIT
-"$NX" compile-native tls_get.nx -o "$W/tg" --target linux-x64 >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ tls_get.nx не скомпілювався"; exit 1; }
+nxc_elf tls_get.nx "$W/tg" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ tls_get.nx не скомпілювався"; exit 1; }
 python3 tls_pki.py "$W" || exit 1
 PORT=$((40000 + RANDOM % 20000)); fail=0; n=0
 run() {  # назва очікуване сертифікат ключ корінь [аргументи openssl...]

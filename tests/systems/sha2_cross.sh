@@ -4,13 +4,13 @@
 # даних і ключів довжин 0..~66 КБ (межі блоків 55/56/63/64/111/112/127/128 - обов'язково),
 # HKDF з порожньою й довгою сіллю й довжинами до 255 блоків. OpenSSL - ЛИШЕ тут, у тесті;
 # у мові його немає (рішення С 29.11.2026). Вектори стандартів - у 23_sys_sha2.nx.
-# Запуск: bash tests/systems/sha2_cross.sh   (NX=... - інший nx; SEED=... - інше зерно)
+# Запуск: bash tests/systems/sha2_cross.sh   (NXC=... - інший nxc; SEED=... - інше зерно)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 ROOT="$(cd ../.. && pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
 export NX_LIB="$ROOT/lib" NX_PATH="${NX_PATH:-$ROOT/lib}"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
-"$NX" compile-native sha2_cross.nx -o "$W/drv" --target linux-x64 >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ sha2_cross.nx не скомпілювався"; exit 1; }
+nxc_elf sha2_cross.nx "$W/drv" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ sha2_cross.nx не скомпілювався"; exit 1; }
 python3 - "$W" "${SEED:-1}" <<'PY'
 import hashlib, hmac, os, random, subprocess, sys
 w, seed = sys.argv[1], int(sys.argv[2])

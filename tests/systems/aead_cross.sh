@@ -4,14 +4,15 @@
 # тисячі випадкових ключів, nonce, AAD і текстів (усі крайні довжини 0, 1, 15, 16, 17, 63, 64, 65 ...
 # до 8 КБ) - побайтово той самий шифротекст і тег, те саме відкриття і відхилення підробок
 # (біт у шифротексті, тезі, AAD, nonce, ключі; обрізання; зайвий байт).
-# Запуск: bash tests/systems/aead_cross.sh [seed...]   (NX=... - інший nx; без аргументів - seed 1 2)
+# Запуск: bash tests/systems/aead_cross.sh [seed...]   (NXC=... - інший nxc; без аргументів - seed 1 2)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
-NX="${NX:-nx}"
+ROOT="$(cd ../.. && pwd)"
+. "$ROOT/tests/common.sh"
 if ! python3 -c "import cryptography.hazmat.primitives.ciphers.aead" 2>/dev/null; then
     echo "⚠️  немає Python cryptography (pip install cryptography) - звіряння AEAD з OpenSSL пропущено"; exit 0
 fi
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
-"$NX" compile-native aead_cross.nx -o "$W/drv" --target linux-x64 >/dev/null || { echo "❌ aead_cross.nx не скомпілювався"; exit 1; }
+nxc_elf aead_cross.nx "$W/drv" >/dev/null || { echo "❌ aead_cross.nx не скомпілювався"; exit 1; }
 rc=0
 for seed in ${@:-1 2}; do
     python3 aead_cross.py gen "$W/cases.txt" "$W/exp.txt" "$seed" || { echo "❌ seed $seed: генератор упав"; rc=1; continue; }
