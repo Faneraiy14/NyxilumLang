@@ -15,13 +15,15 @@
 #     вичерпних випадках таблиць (кожен блок \p{Is..}, кожна категорія на всьому BMP, кожен клас (?i)).
 #  4. Ліміт кроків (катастрофічний бектрекінг) - як tests/nxhost/regex_limit_test.nx.
 #
-# Запуск:  bash tests/systems/regex_cross.sh        (NX=... - інший nx; потрібні python3, cc)
+# Запуск:  bash tests/systems/regex_cross.sh        (потрібні python3, cc)
+#   H8: драйвери збирає nxc (tests/common.sh); C#-сторона п.2 - наживо, якщо C#-nx є (NX=...),
+#   інакше золото tests/golden/regex_cross/ (для типових SEEDS; NX_GOLDEN_WRITE=1 - перезаписати).
 #          bash tests/systems/regex_cross.sh --gen  - перегенерувати таблиці в lib/sys/regex.nx
 #   SEEDS="syntax:1:3000 ..." - свої набори режим:зерно:кількість
 # ============================================================
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 ROOT="$(cd ../.. && pwd)"
-NX="${NX:-nx}"
+. "$ROOT/tests/common.sh"
 CC="${CC:-cc}"
 SEEDS="${SEEDS:-syntax:1:3000 syntax:2:5000 syntax:3:5000 errors:11:8000 errors:12:8000 unicode:21:8000 unicode:22:8000}"
 export NX_LIB="$ROOT/lib"
@@ -96,7 +98,7 @@ sed -n '/^\/\/ GENERATED-BEGIN$/,/^\/\/ GENERATED-END$/p' "$REGEX_NX" | sed '1d;
 if cmp -s "$W/tables.nx" "$W/tables_in.nx"; then ok "таблиці Юнікоду = nxhost/regex.c"
 else bad "таблиці Юнікоду в regex.nx застарі" "bash tests/systems/regex_cross.sh --gen"; fi
 
-"$NX" compile-native regex_cross.nx -o "$W/drv" --target linux-x64 >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ regex_cross.nx не скомпілювався"; exit 1; }
+nxc_elf regex_cross.nx "$W/drv" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ regex_cross.nx не скомпілювався"; exit 1; }
 
 # ---- випадки ----
 for s in $SEEDS; do
@@ -174,7 +176,8 @@ func _logReplace(a, b, c) {
 '''
 print(s)
 PY
-(cd "$ROOT/tests/nxhost" && "$NX" "$W/log_test.nx") 2>&1 | grep '^\["' | awk '!seen[$0]++' > "$W/js_regex_test.txt"
+golden_gz regex_cross/log_cases "$W/js_regex_test.txt" bash -c 'cd "$1/tests/nxhost" && "$2" "$3" 2>&1 | grep "^\[\"" | awk "!seen[\$0]++"' _ "$ROOT" "$NX" "$W/log_test.nx" ||
+    bad "C#: журнал викликів regex_test.nx (або нема золота)"
 # випадки фазингу - у JSON (без самотніх сурогатів)
 for f in "$W"/fz_*.txt; do
     b=$(basename "$f" .txt)
@@ -200,7 +203,8 @@ for f in "$W"/js_*.txt; do
     # Ліміт купи .NET: на деяких випадкових шаблонах (порожні збіги в циклах, напр. \G* у {1,3})
     # сам .NET Regex їсть пам'ять без меж - 29.11.2026 він з'їв 11 ГБ, і OOM-killer убив сесію разом
     # з терміналом. З лімітом .NET кидає OutOfMemoryException на цьому випадку і йде далі.
-    DOTNET_GCHeapHardLimit=0x60000000 "$NX" regex_cross_cs.nx "$f" > "$W/cs.txt" 2>&1 || { bad "C#: $b - C# упав" "$(tail -3 "$W/cs.txt")"; continue; }
+    DOTNET_GCHeapHardLimit=0x60000000 golden_gz "regex_cross/cs_$b" "$W/cs.txt" bash -c '"$1" regex_cross_cs.nx "$2" 2>&1' _ "$NX" "$f" ||
+        { bad "C#: $b - C# упав (або нема золота)" "$(tail -3 "$W/cs.txt")"; continue; }
     r=$(python3 - "$f" "$W/ours.txt" "$W/cs.txt" <<'PY'
 import re, sys
 cases = open(sys.argv[1], encoding='utf-8').read().split('\n')
@@ -273,7 +277,7 @@ NX
 printf '%s\n' -1 "regex: шаблон '^(a+)+\$' потребує забагато кроків пошуку (катастрофічний бектрекінг) - спростіть шаблон" \
     True "regex: шаблон '(a|aa)*b' потребує забагато кроків пошуку (катастрофічний бектрекінг) - спростіть шаблон" \
     1 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!' > "$W/limit.expected"
-if "$NX" compile-native "$W/limit.nx" -o "$W/limit" --target linux-x64 >/dev/null 2>&1; then
+if nxc_elf "$W/limit.nx" "$W/limit" >/dev/null 2>&1; then
     t0=$(date +%s.%N); "$W/limit" > "$W/limit.out" 2>&1; t1=$(date +%s.%N)
     if cmp -s "$W/limit.expected" "$W/limit.out"; then ok "ліміт кроків як у regex_limit_test ($(python3 -c "print('%.1f' % ($t1 - $t0))") с)"
     else bad "ліміт кроків" "$(diff "$W/limit.expected" "$W/limit.out")"; fi

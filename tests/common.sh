@@ -114,3 +114,23 @@ nxc_elf() {   # nxc_elf SRC OUT [ще аргументи nxc] — нативни
     _src="$1"; _out="$2"; shift 2
     "$NXC" "$_src" -o "$_out" --elf --prelude "$PRELUDE" --lib "$LIB" "$@"
 }
+
+# golden_gz КЛЮЧ ВИХІД команда... — як golden, але для великих виводів: stdout команди -> файл ВИХІД
+# (stderr - як є), повертає код команди; золото - tests/golden/КЛЮЧ.gz (gzip -9n).
+#   NX_GOLDEN_WRITE=1 — виконати (C#) і записати .gz; C#-nx є і не NX_USE_GOLDEN=1 — наживо;
+#   інакше — розпакувати золото (нема — повідомлення в stderr, код 3).
+golden_gz() {
+    _g="$NX_GOLDEN/$1.gz"; _o="$2"; shift 2
+    if [ -n "${NX_GOLDEN_WRITE:-}" ] || { nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; }; then
+        "$@" > "$_o"; _rc=$?
+        if [ -n "${NX_GOLDEN_WRITE:-}" ]; then
+            mkdir -p "$(dirname "$_g")"; gzip -9n < "$_o" > "$_g"
+            [ $_rc = 0 ] || echo "tests/common.sh: увага - еталон $1 записано з кодом $_rc" >&2
+        fi
+        return $_rc
+    elif [ -f "$_g" ]; then
+        gzip -dc "$_g" > "$_o"
+    else
+        echo "нема золота: tests/golden/${_g#"$NX_GOLDEN/"}" >&2; return 3
+    fi
+}

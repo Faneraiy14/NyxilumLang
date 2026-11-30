@@ -2,11 +2,15 @@
 # Перехресна перевірка sys/json (системний режим) проти toJson(fromJson(...)) динамічної мови (C#-VM).
 #   json_cross.py gen  cases.txt kinds.txt [seed]  - тексти JSON (по одному в рядку) і їхні класи
 #   json_cross.py cmp  kinds.txt ours.txt cs.txt   - порівняти вивід двох реалізацій
+#   json_cross.py hash < cs.txt > cs.sha           - стиснути вивід C# до хешів рядків (H8: золото
+#                                                    tests/golden/json_cross/ - 100 КБ замість 13 МБ);
+#                                                    cmp розпізнає такий файл за першим рядком "#sha1"
 # Класи: ok - правильний JSON (запис має збігтися побайтово); bad - неправильний (наш розбір мусить
 # відхилити; C# поблажливий і часто приймає - лише рахуємо); fuzz - зіпсований правильний текст
 # (якщо наш розбір прийняв - C# мусить дати те саме).
 # Відома різниця запису: керівні символи U+0000-U+001F (крім \n \r \t) ми пишемо як \b \f \u00XX,
 # C# - сирими; такі рядки порівнюються після заміни наших послідовностей на сирі символи.
+import hashlib
 import random
 import re
 import sys
@@ -189,10 +193,25 @@ def unescape_ctrl(line):
     return bytes(out)
 
 
+def h1(line):
+    return hashlib.sha1(line).hexdigest()[:20].encode()
+
+
+def hash_cs():
+    out = [b'#sha1']
+    for line in sys.stdin.buffer.read().split(b'\n')[:-1]:
+        out.append(b'ERR' if line == b'ERR' else h1(line))
+    sys.stdout.buffer.write(b'\n'.join(out) + b'\n')
+
+
 def cmp(kinds_path, ours_path, cs_path):
     kinds = open(kinds_path).read().split('\n')[:-1]
     ours = open(ours_path, 'rb').read().split(b'\n')[:-1]
     cs = open(cs_path, 'rb').read().split(b'\n')[:-1]
+    hashed = bool(cs) and cs[0] == b'#sha1'
+    if hashed:
+        cs = cs[1:]
+    same = (lambda o, c: h1(o) == c) if hashed else (lambda o, c: o == c)
     if not (len(kinds) == len(ours) == len(cs)):
         print('різна кількість рядків: класів %d, наших %d, C# %d' % (len(kinds), len(ours), len(cs)))
         return 1
@@ -214,10 +233,10 @@ def cmp(kinds_path, ours_path, cs_path):
             if not cerr:
                 stat['fuzz_err_cs_ok'] += 1
             continue
-        if oerr or cerr or (o != c and unescape_ctrl(o) != c):
+        if oerr or cerr or (not same(o, c) and not same(unescape_ctrl(o), c)):
             fails.append((i, 'різниця', o, c))
             continue
-        if o != c:
+        if not same(o, c):
             stat['ctrl'] += 1
         elif k == 'ok':
             stat['ok'] += 1
@@ -237,5 +256,7 @@ def cmp(kinds_path, ours_path, cs_path):
 if __name__ == '__main__':
     if sys.argv[1] == 'gen':
         gen(sys.argv[2], sys.argv[3], int(sys.argv[4]) if len(sys.argv) > 4 else 1)
+    elif sys.argv[1] == 'hash':
+        hash_cs()
     else:
         sys.exit(cmp(sys.argv[2], sys.argv[3], sys.argv[4]))
