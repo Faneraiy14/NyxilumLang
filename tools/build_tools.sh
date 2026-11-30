@@ -11,11 +11,13 @@ PE=""; [ "${2:-}" = --pe ] && PE=1
 nx_need_nxc
 mkdir -p "$OUT/prelude"
 cd "$ROOT"
-for t in nxfmt nxlint nxcheck nxpkg nxrepl; do
+# Windows: поки лише nxcheck - nxfmt/nxlint/nxpkg/nxrepl кличуть Linux-syscall (tools/util.nx), порт на wincall - TODO
+TOOLS="nxfmt nxlint nxcheck nxpkg nxrepl"; [ -n "$PE" ] && TOOLS="nxcheck"
+for t in $TOOLS; do
     if [ -n "$PE" ]; then "$NXC" tools/$t.nx -o "$OUT/$t.exe" --pe --target windows-x64 >/dev/null
     else "$NXC" tools/$t.nx -o "$OUT/$t" --elf >/dev/null; fi
 done
-if [ -n "$PE" ]; then (cd selfhost && "$NXC" nxc.nx -o "$OUT/nxc.exe" --pe --target windows-x64 >/dev/null)
+if [ -n "$PE" ]; then "$NXC" selfhost/nxc.nx -o "$OUT/nxc.exe" --pe --target windows-x64 >/dev/null
 else cp "$NXC" "$OUT/nxc"; chmod +x "$OUT/nxc"; fi
 cp selfhost/prelude/X64Prelude.nx selfhost/prelude/X64WinPrelude.nx "$OUT/prelude/"
 echo "інструменти: $OUT"
