@@ -7,23 +7,23 @@
 #   по черзі шматками по 1000 інструкцій; по черзі по 1 інструкції (найдрібніше переплетення);
 #   у двох потоках одночасно (--threads); у трьох потоках з тексту .nx (компілятор у кожній VM).
 # Підсумок: «збіглось N з M».
-#   NX       — шлях до nx (типово Release-збірка net10.0)
-#   BUILD=nxc — зібрати nyxvm-nx і multi_test самохостним nxc (інакше $NX compile-native)
+#   (H8: .NET не потрібен - усе робить nxc з tests/common.sh; NXC=... - інший nxc)
+#   BUILD=cs — зібрати nyxvm-nx і multi_test C#-компілятором (NX=... - C#-nx)
 #   T        — тайм-аут одного запуску, с (типово 60)
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-NX="${NX:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
-[ -x "$NX" ] || { echo "Не знайдено nx: $NX"; exit 1; }
+. "$ROOT/tests/common.sh"
+nx_need_nxc || exit 1
 export NX_NO_CACHE=1 NX_HEADLESS=1 NX_LIB="$ROOT/lib"
 W=$(mktemp -d); trap 'rm -rf "$W"; rm -f "$ROOT"/tests/*.mt.nxb' EXIT
 T=${T:-60}
 
-if [ "${BUILD:-}" = nxc ]; then
-    (cd "$ROOT" && "$NX" compile-native selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/dev/null &&
-     "$W/nxc" nyxvm-nx/nyxvm.nx -o "$W/nyxvm-nx" --elf >/dev/null &&
-     "$W/nxc" nyxvm-nx/multi_test.nx -o "$W/multi_test" --elf >/dev/null) || { echo "не зібралось (nxc)"; exit 1; }
+if [ "${BUILD:-}" != cs ]; then
+    (cd "$ROOT" && nxc_elf nyxvm-nx/nyxvm.nx "$W/nyxvm-nx" >/dev/null &&
+     nxc_elf nyxvm-nx/multi_test.nx "$W/multi_test" >/dev/null) || { echo "не зібралось (nxc)"; exit 1; }
 else
+    nx_have_cs || { echo "BUILD=cs: нема C#-nx"; exit 1; }
     (cd "$ROOT" && "$NX" compile-native nyxvm-nx/nyxvm.nx -o "$W/nyxvm-nx" --target linux-x64 >/dev/null &&
      "$NX" compile-native nyxvm-nx/multi_test.nx -o "$W/multi_test" --target linux-x64 >/dev/null) || { echo "не зібралось"; exit 1; }
 fi
@@ -34,7 +34,7 @@ key() { local k=${1%.nx}; echo "${k//\//_}"; }   # еталон у $W: nyxvm/a/b
 LIST=()
 for f in $(grep -v '^#' "$ROOT/tests/nyxvm/tests.txt" | tr -d '\r'); do
     [ -n "$f" ] || continue
-    "$NX" build --bytecode "$f" -o "${f%.nx}.mt.nxb" >/dev/null 2>&1 || { echo "❌ $f не скомпілювався"; continue; }
+    nxb "$f" "${f%.nx}.mt.nxb" >/dev/null 2>&1 || { echo "❌ $f не скомпілювався"; continue; }
     k=$(key "$f")
     timeout $T "$VM" "${f%.nx}.mt.nxb" >"$W/$k.ref" 2>/dev/null </dev/null; echo "[код $?]" >>"$W/$k.ref"
     timeout $T "$VM" "$f" >"$W/$k.sref" 2>/dev/null </dev/null; echo "[код $?]" >>"$W/$k.sref"
@@ -75,7 +75,7 @@ done
 # довше й справді одночасно: 4 потоки з виділеннями й збирачем (gc_stress.nx, 100000 кроків) і
 # ще 2 - компілятор мови на compiler/main.nx у своїх VM
 sed "s/^var ITERATIONS = .*/var ITERATIONS = 100000/" "$ROOT/tests/nyxvm/gc_stress.nx" > "$W/gs.nx"
-"$NX" build --bytecode "$W/gs.nx" -o "$W/gs.nxb" >/dev/null 2>&1
+nxb "$W/gs.nx" "$W/gs.nxb" >/dev/null 2>&1
 timeout $T "$VM" "$W/gs.nxb" >"$W/gs.ref" 2>/dev/null </dev/null; echo "[код $?]" >>"$W/gs.ref"
 timeout $T "$VM" "$ROOT/compiler/main.nx" >"$W/cm.ref" 2>/dev/null </dev/null; echo "[код $?]" >>"$W/cm.ref"
 rm -f "$W"/o.*

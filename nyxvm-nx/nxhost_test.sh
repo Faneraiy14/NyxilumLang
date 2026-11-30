@@ -8,12 +8,13 @@
 #      не порівнюються;
 #   2. regex nx-next: tests/nxhost/regex_test.nx і regex_limit_test.nx;
 #   3. spawn/канали: test_concurrency.nx і stress_concurrency.nx - кожен 5 запусків поспіль;
-#   4. крос-сумісність з C#-nx (CROSS=0 - пропустити): tests/nxhost/db_cross.sh, zip_cross.sh,
-#      net_cross.sh (лише localhost) з NX_NEXT = nx-next(nyxvm-nx).
-# Запуск: bash nyxvm-nx/nxhost_test.sh     (BUILD=nxc - бібліотека від самохостного nxc;
-#         NX=... - інший nx; TMPDIR - де тимчасове)
+#   4. крос-сумісність з C#-nx (CROSS=0 або нема C#-nx - пропустити): tests/nxhost/db_cross.sh,
+#      zip_cross.sh, net_cross.sh (лише localhost) з NX_NEXT = nx-next(nyxvm-nx).
+# Бібліотеку збирає nxc (H8: .NET не потрібен; NXC=... - інший nxc; BUILD=cs - C#-компілятором).
+# Запуск: bash nyxvm-nx/nxhost_test.sh     (NX=... - C#-nx для п.4; TMPDIR - де тимчасове)
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NX="${NX:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
+. "$ROOT/tests/common.sh"
+nx_need_nxc || exit 1
 export NX NX_NO_CACHE=1 NX_HEADLESS=1
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 pass=0; fail=0
@@ -21,11 +22,10 @@ ok() { echo "✅ $1"; pass=$((pass + 1)); }
 bad() { echo "❌ $1"; [ -n "$2" ] && printf '%s\n' "$2" | head -12 | sed 's/^/    /'; fail=$((fail + 1)); }
 
 # бібліотека і два nx-next
-if [ "${BUILD:-}" = nxc ]; then
-    "$NX" compile-native "$ROOT/selfhost/nxc.nx" -o "$W/nxc" --target linux-x64 >/dev/null || { echo "nxc не зібрався"; exit 1; }
-    NXC="$W/nxc" bash "$ROOT/nyxvm-nx/build_lib.sh" "$W/lib" nxc >/dev/null || { echo "libnyxvm-nx.a не зібралась (nxc)"; exit 1; }
+if [ "${BUILD:-}" = cs ]; then
+    bash "$ROOT/nyxvm-nx/build_lib.sh" "$W/lib" cs >/dev/null || { echo "libnyxvm-nx.a не зібралась (C#)"; exit 1; }
 else
-    bash "$ROOT/nyxvm-nx/build_lib.sh" "$W/lib" >/dev/null || { echo "libnyxvm-nx.a не зібралась"; exit 1; }
+    bash "$ROOT/nyxvm-nx/build_lib.sh" "$W/lib" nxc >/dev/null || { echo "libnyxvm-nx.a не зібралась (nxc)"; exit 1; }
 fi
 cmk() {   # cmk <тека> [параметри cmake]
     local d="$1"; shift
@@ -95,7 +95,8 @@ for t in test_concurrency.nx stress_concurrency.nx; do
 done
 
 # --- 4. крос-сумісність з C#-nx ---
-if [ "${CROSS:-1}" != 0 ]; then
+if [ "${CROSS:-1}" != 0 ] && ! nx_have_cs; then echo "⚠️  C#-nx нема - крос-сумісність db/zip/net з C# пропущено (золото - H8 крок 7)"
+elif [ "${CROSS:-1}" != 0 ]; then
     for s in db_cross zip_cross net_cross; do
         if NX_EXE="$NX" NX_NEXT="$NN" timeout 600 bash "$ROOT/tests/nxhost/$s.sh" >"$W/x.log" 2>&1; then ok "tests/nxhost/$s.sh з nyxvm-nx ($(tail -1 "$W/x.log"))"
         else bad "tests/nxhost/$s.sh з nyxvm-nx" "$(grep -E '❌|💥' "$W/x.log" | head -8; tail -3 "$W/x.log")"; fi

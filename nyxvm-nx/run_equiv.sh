@@ -7,10 +7,12 @@
 # Підсумок: «збіглось N з M».
 #
 # Запуск:  bash nyxvm-nx/run_equiv.sh
-#   NX       — шлях до nx (типово Release-збірка net10.0)
+#   (H8: .NET не потрібен - .nxb і nyxvm-nx робить nxc з tests/common.sh)
+#   NXC      — готовий nxc (без нього - з насіння, кешується)
+#   NX       — C#-nx; потрібен лише для BUILD=cs і COMPILER=1
 #   NYXVM_C  — готова C nyxvm (без неї збирається ${CC:-cc})
-#   NYXVM_NX — готова nyxvm-nx (без неї збирається $NX compile-native)
-#   BUILD=nxc — зібрати nyxvm-nx самохостним nxc (selfhost/nxc.nx --elf)
+#   NYXVM_NX — готова nyxvm-nx (без неї збирається nxc --elf)
+#   BUILD=cs — зібрати nyxvm-nx C#-компілятором (compile-native), як до H8
 #   ALL=1    — замість tests.txt усі tests/*.nx, які C nyxvm виконує без
 #              «недоступна в nyxvm» і без помилки збирання
 #   T        — тайм-аут одного запуску, с (типово 30)
@@ -32,8 +34,8 @@
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-NX="${NX:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
-[ -x "$NX" ] || { echo "Не знайдено nx: $NX"; exit 1; }
+. "$ROOT/tests/common.sh"
+nx_need_nxc || exit 1
 export NX_NO_CACHE=1 NX_HEADLESS=1 NX_LIB="$ROOT/lib"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 T=${T:-30}
@@ -44,18 +46,18 @@ if [ -z "$NYXVM_C" ]; then
 fi
 if [ -z "$NYXVM_NX" ]; then
     NYXVM_NX="$W/nyxvm-nx"
-    if [ "${BUILD:-}" = nxc ]; then
-        (cd "$ROOT" && "$NX" compile-native selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/dev/null &&
-         "$W/nxc" nyxvm-nx/nyxvm.nx -o "$NYXVM_NX" --elf >/dev/null) || { echo "nyxvm-nx не зібралась (nxc)"; exit 1; }
+    if [ "${BUILD:-}" = cs ]; then
+        nx_have_cs || { echo "BUILD=cs: нема C#-nx"; exit 1; }
+        (cd "$ROOT" && "$NX" compile-native nyxvm-nx/nyxvm.nx -o "$NYXVM_NX" --target linux-x64 >/dev/null) || { echo "nyxvm-nx не зібралась (C#)"; exit 1; }
     else
-        (cd "$ROOT" && "$NX" compile-native nyxvm-nx/nyxvm.nx -o "$NYXVM_NX" --target linux-x64 >/dev/null) || { echo "nyxvm-nx не зібралась"; exit 1; }
+        (cd "$ROOT" && nxc_elf nyxvm-nx/nyxvm.nx "$NYXVM_NX" >/dev/null) || { echo "nyxvm-nx не зібралась (nxc)"; exit 1; }
     fi
 fi
 
 pass=0; fail=0; total=0; failed=()
 # вшитий компілятор (compiler_blob.nx) збігається з compiler/ і lib/
 total=$((total+1))
-if NX_EXE="$NX" python3 "$HERE/gen_compiler_blob.py" --check; then pass=$((pass+1))
+if if nx_have_cs; then NX_EXE="$NX" python3 "$HERE/gen_compiler_blob.py" --check; else python3 "$HERE/gen_compiler_blob.py" --check --nyxvm "$NYXVM_NX"; fi; then pass=$((pass+1))
 else fail=$((fail+1)); failed+=("compiler_blob.nx застарів"); fi
 
 cd "$ROOT/tests" || exit 1
@@ -77,7 +79,7 @@ for f in $LIST; do
         fi
         continue
     fi
-    if ! "$NX" build --bytecode "$f" -o "$b" >"$W/build.log" 2>&1; then
+    if ! nxb "$f" "$b" >"$W/build.log" 2>&1; then
         [ "${ALL:-}" = 1 ] && continue
         total=$((total+1)); fail=$((fail+1)); failed+=("$f (не скомпілювався)")
         echo "❌ $f — не скомпілювався: $(head -c 200 "$W/build.log")"; continue
@@ -99,7 +101,7 @@ done
 # випадкові коректні програми (диференційне тестування, як tests/fuzz/run_diff.sh)
 for ((s = 1; s <= ${GEN:-0}; s++)); do
     python3 "$ROOT/tests/fuzz/gen_program.py" "$s" > "$W/g.nx"
-    "$NX" build --bytecode "$W/g.nx" -o "$W/g.nxb" >/dev/null 2>&1 || continue
+    nxb "$W/g.nx" "$W/g.nxb" >/dev/null 2>&1 || continue
     out1=$(timeout $T "$NYXVM_C" "$W/g.nxb" 2>&1 </dev/null; echo "[код $?]")
     out2=$(timeout $T "$NYXVM_NX" "$W/g.nxb" 2>&1 </dev/null; echo "[код $?]")
     total=$((total+1))
@@ -112,7 +114,7 @@ done
 if [ "${MUTATE:-0}" -gt 0 ]; then
     seeds=()
     for f in test_closures test_maps test_trycatch test_coroutines test_methods test_stdlib test_inheritance; do
-        "$NX" build --bytecode "$f.nx" -o "$W/seed_$f.nxb" >/dev/null 2>&1 && seeds+=("$W/seed_$f.nxb")
+        nxb "$f.nx" "$W/seed_$f.nxb" >/dev/null 2>&1 && seeds+=("$W/seed_$f.nxb")
     done
     for f in "$ROOT"/tests/fuzz/regress/nxb-*; do seeds+=("$f"); done
     for ((s = 1; s <= MUTATE; s++)); do
@@ -159,7 +161,8 @@ if [ "${BUILDS:-}" = 1 ]; then
 fi
 
 # компілятор мови, що сам працює на nyxvm-nx (велика справжня програма)
-if [ "${COMPILER:-}" = 1 ]; then
+if [ "${COMPILER:-}" = 1 ] && ! nx_have_cs; then echo "⚠️  COMPILER=1 потребує C#-nx (compiler/test_e2e.sh) - пропущено"
+elif [ "${COMPILER:-}" = 1 ]; then
     files=$(cd "$ROOT" && ls tests/*.nx compiler/*.nx selfhost/*.nx lib/*.nx)
     r=$(cd "$ROOT" && NX_EXE="$NX" NYXVM="$NYXVM_NX" bash compiler/test_e2e.sh $files 2>&1)
     echo "$r" | tail -5
