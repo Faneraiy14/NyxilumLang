@@ -8,7 +8,7 @@
 #      не порівнюються;
 #   2. regex nx-next: tests/nxhost/regex_test.nx і regex_limit_test.nx;
 #   3. spawn/канали: test_concurrency.nx і stress_concurrency.nx - кожен 5 запусків поспіль;
-#   4. крос-сумісність з C#-nx (CROSS=0 або нема C#-nx - пропустити): tests/nxhost/db_cross.sh,
+#   4. крос-сумісність з C#-nx (CROSS=0 - пропустити; без C#-nx - золото): tests/nxhost/db_cross.sh,
 #      zip_cross.sh, net_cross.sh (лише localhost) з NX_NEXT = nx-next(nyxvm-nx).
 # Бібліотеку збирає nxc (H8: .NET не потрібен; NXC=... - інший nxc; BUILD=cs - C#-компілятором).
 # Запуск: bash nyxvm-nx/nxhost_test.sh     (NX=... - C#-nx для п.4; TMPDIR - де тимчасове)
@@ -95,8 +95,7 @@ for t in test_concurrency.nx stress_concurrency.nx; do
 done
 
 # --- 4. крос-сумісність з C#-nx ---
-if [ "${CROSS:-1}" != 0 ] && ! nx_have_cs; then echo "⚠️  C#-nx нема - крос-сумісність db/zip/net з C# пропущено (золото - H8 крок 7)"
-elif [ "${CROSS:-1}" != 0 ]; then
+if [ "${CROSS:-1}" != 0 ]; then   # без C#-nx - золото C# (db, net) і nx-next з обох боків (H8 крок 7)
     for s in db_cross zip_cross net_cross; do
         if NX_EXE="$NX" NX_NEXT="$NN" timeout 600 bash "$ROOT/tests/nxhost/$s.sh" >"$W/x.log" 2>&1; then ok "tests/nxhost/$s.sh з nyxvm-nx ($(tail -1 "$W/x.log"))"
         else bad "tests/nxhost/$s.sh з nyxvm-nx" "$(grep -E '❌|💥' "$W/x.log" | head -8; tail -3 "$W/x.log")"; fi

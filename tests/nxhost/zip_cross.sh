@@ -18,16 +18,18 @@
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-NX="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
+. "$ROOT/tests/common.sh"
 NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
-for b in "$NX" "$NEXT"; do
-    [ -x "$b" ] || { echo "Не знайдено: $b"; exit 1; }
-done
+[ -x "$NEXT" ] || { echo "Не знайдено: $NEXT"; exit 1; }
+# H8: без C#-nx роль cs грає теж nx-next - лишаються сторонні еталони (unzip -t, Python
+# zipfile, сторонні архіви) і узгодженість nx-next із собою. Архіви тут пакуються з
+# випадкових даних, тож заморозити вивід C# не можна; живе порівняння з C# - за наявності C#.
+nx_have_cs || echo "(C#-nx нема: сторона cs - теж nx-next)"
 export NX_NO_CACHE=1
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 fail=0; pass=0
-bin() { [ "$1" = cs ] && echo "$NX" || echo "$NEXT"; }
+bin() { if [ "$1" = cs ] && nx_have_cs; then echo "$NX"; else echo "$NEXT"; fi; }
 run() {   # run <cs|nn> <скрипт> <аргументи...>
     local who="$1" s="$2"; shift 2
     (cd "$W" && "$(bin "$who")" "$HERE/$s" "$@" 2>&1) | sed "s#$W#W#g"

@@ -17,17 +17,19 @@
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-NX="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
+. "$ROOT/tests/common.sh"
 NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
-for b in "$NX" "$NEXT"; do
-    [ -x "$b" ] || { echo "Не знайдено: $b"; exit 1; }
-done
+[ -x "$NEXT" ] || { echo "Не знайдено: $NEXT"; exit 1; }
+# H8: без C#-nx роль cs грає теж nx-next (секції 1, 2, 4 - узгодженість nx-next із собою),
+# а сумісність із C# перевіряє секція 0 - заморожене золото tests/golden/db/ (sha256 файлів
+# бази, які пише C#, і його дамп). NX_GOLDEN_WRITE=1 з C# - перезаписати золото.
+G="$ROOT/tests/golden/db"
 export NX_NO_CACHE=1
 W="$(mktemp -d)"
 trap 'rm -rf "$W"' EXIT
 cp "$HERE/db_write.nx" "$HERE/db_dump.nx" "$W/"
 fail=0; pass=0
-bin() { [ "$1" = cs ] && echo "$NX" || echo "$NEXT"; }
+bin() { if [ "$1" = cs ] && nx_have_cs; then echo "$NX"; else echo "$NEXT"; fi; }
 
 # run <cs|nn> <тека-роботи> <скрипт> <аргументи...> - вивід без тек роботи
 run() {
@@ -50,6 +52,29 @@ same_files() {   # same_files <назва> <тека1> <тека2>
 }
 
 fresh() { rm -rf "$W/$1"; mkdir -p "$W/$1"; }
+
+echo "== 0. Формат бази = C# (золото: sha256 файлів і дамп)"
+hashes() { (cd "$1" && for f in nyxilumdb.snap nyxilumdb.wal; do [ -e "$f" ] && echo "$f $(sha256sum < "$f" | cut -c1-64)"; done); }
+for mode in close crash; do
+    for set in a big; do
+        k="${mode}_$set"; fresh g
+        if [ -n "${NX_GOLDEN_WRITE:-}" ]; then
+            nx_have_cs || { echo "NX_GOLDEN_WRITE потребує C#-nx"; exit 1; }
+            mkdir -p "$G"
+            run cs "$W/g" db_write.nx db $mode $set >/dev/null
+            hashes "$W/g/db" > "$G/$k.sha256"
+            run cs "$W/g" db_dump.nx db > "$G/$k.dump"
+        fi
+        [ -f "$G/$k.sha256" ] || { fail=$((fail + 1)); echo "  ПРОВАЛ нема золота tests/golden/db/$k.*"; continue; }
+        fresh g
+        run nn "$W/g" db_write.nx db $mode $set >/dev/null
+        hashes "$W/g/db" > "$W/h"
+        check "nx-next пише ті самі байти, що C# ($mode, $set)" "$G/$k.sha256" "$W/h"
+        run nn "$W/g" db_dump.nx db > "$W/d"
+        check "nx-next читає так само, як C# ($mode, $set)" "$G/$k.dump" "$W/d"
+    done
+done
+nx_have_cs || echo "  (C#-nx нема: у секціях 1, 2, 4 обидві сторони - nx-next)"
 
 echo "== 1. Запис одним - читання іншим"
 for mode in close crash; do

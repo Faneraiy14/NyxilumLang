@@ -16,11 +16,17 @@
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-NX="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
+. "$ROOT/tests/common.sh"
 NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
-for b in "$NX" "$NEXT"; do
-    [ -x "$b" ] || { echo "Не знайдено: $b"; exit 1; }
-done
+[ -x "$NEXT" ] || { echo "Не знайдено: $NEXT"; exit 1; }
+# H8: без C#-nx (або NX_USE_GOLDEN=1) логи пари C#/C# і TLS-клієнта C# беруться із
+# заморожених tests/golden/net/; NX_GOLDEN_WRITE=1 з C# - перезаписати.
+G="$ROOT/tests/golden/net"
+if nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; then SIDES="cs nn"; else SIDES="nn"; fi
+gold() {   # gold <файл-логу> <ключ>: записати в золото або взяти з нього
+    if [ -n "${NX_GOLDEN_WRITE:-}" ]; then mkdir -p "$G"; cp "$1" "$G/$2"
+    elif [ "$SIDES" = nn ]; then cp "$G/$2" "$1" 2>/dev/null || { echo "  ПРОВАЛ нема золота tests/golden/net/$2"; fail=$((fail + 1)); }; fi
+}
 export NX_NO_CACHE=1
 unset NX_HTTP_HOST
 W="$(mktemp -d)"
@@ -57,8 +63,8 @@ wait_port() {   # чекати, поки сервер почне слухати 
 }
 
 echo "1. httpServer / http* / ws* / tcp*"
-for sv in cs nn; do
-    for cl in cs nn; do
+for sv in $SIDES; do
+    for cl in $SIDES; do
         port=$(free_port); dead=$(free_port)
         "$(bin $sv)" net_server.nx "$port" > "srv_$sv$cl.log" 2>&1 &
         spid=$!; pids+=("$spid")
@@ -73,7 +79,9 @@ for sv in cs nn; do
         [ "$sv" = cs ] && sed -i 's#^raw без Host 1.0 => HTTP/1.1 400 Bad Request|.*Invalid url: http://\[.*$#raw без Host 1.0 => HTTP/1.1 404 Not Found|Content-Type: text/html|Server: Microsoft-NetCore/2.0|Content-Length: 30|Connection: close|Keep-Alive: true||<h1>Not Found (Not Found)</h1>#' "cl_$sv$cl.log"
     done
 done
+gold cl_cscs.log cl_cscs.log; gold srv_cscs.log srv_cscs.log
 for p in csnn nncs nnnn; do
+    [ "$SIDES" = nn ] && [ $p != nnnn ] && continue
     check "клієнт ($p)" cl_cscs.log "cl_$p.log"
     check "сервер ($p)" srv_cscs.log "srv_$p.log"
 done
@@ -84,7 +92,7 @@ if command -v openssl >/dev/null; then
     openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj "/CN=localhost" \
         -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
     tls_case() {   # tls_case <назва> <ім'я> <v|n> [SSL_CERT_FILE]
-        for who in cs nn; do
+        for who in $SIDES; do
             port=$(free_port)
             timeout 20 openssl s_server -quiet -accept "$port" -cert cert.pem -key key.pem -rev </dev/null >/dev/null 2>&1 &
             local sp=$!
@@ -93,8 +101,10 @@ if command -v openssl >/dev/null; then
             else "$(bin $who)" net_tls.nx "$port" "$2" "$3" > "tls_$who.log" 2>&1; fi
             kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null
         done
+        tls_n=$((tls_n + 1)); gold tls_cs.log "tls_$tls_n.log"   # номер кейсу (порядок нижче)
         check "$1" tls_cs.log tls_nn.log
     }
+    tls_n=0
     tls_case "самопідписаний, перевірка" localhost v
     tls_case "самопідписаний, без перевірки" localhost n
     tls_case "чуже ім'я, перевірка" wronghost v
