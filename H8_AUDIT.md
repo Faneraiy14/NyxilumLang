@@ -133,12 +133,14 @@ C# заморожено як еталон, основний компілятор
 - Зовні: NyxilumIDE кличе `nxPath()` (той самий бінарник) і `lint`; anylint — `nx ast`;
   NyxilumMcp-інструменти (`nyxilum_run/format/lint/check/repl`) — перевірити окремо.
 
+**Зроблено (крок 2, 30.11.2026):** `tests/common.sh` — `nx_need_nxc` (env → кеш за sha256 selfhost/*.nx+прелюдії → насіння + 2 стадії, ~2 с; запасний — C#), `nxb`, `LIB=$ROOT/lib`, `NX` необов'язковий (`NX_NO_CS=1`). Перевірено: кеш == стадія 3 розкрутки; `nxb` = C# `build --bytecode` на tests/*.nx 101/101; працює з sh і bash. Скрипти переводяться на нього в кроках 3–4.
+
 ## 5. План H8 (від дешевого й цінного)
 
 | # | Крок | Перевірка | Обсяг |
 |---|---|---|---|
 | 1 ✅ | Винести прелюдії (`X64Prelude.nx`, `X64WinPrelude.nx`, `Arm64Prelude.nx`) і `mkwinprelude.py` з `src/NyxilumLang/Native/` у `selfhost/prelude/`; оновити nxc.nx (типовий шлях), bootstrap.sh, build_lib.sh, csproj (EmbeddedResource Include), CI-крок «прелюдія не застаріла» | `.s` nxc = C# як і раніше; bootstrap стадія 2 = 3 | 1–2 год |
-| 2 | Спільний `tests/common.sh`: `NXC` (env → кеш → `selfhost/bootstrap.sh` з насіння), `nxb()` (= `nxc --bytecode --lib $ROOT/lib`, або nx-next), `LIB=$ROOT/lib`; `NX` стає **необов'язковим** | скрипти стартують у контейнері без dotnet | 2–3 год |
+| 2 ✅ | Спільний `tests/common.sh`: `NXC` (env → кеш → `selfhost/bootstrap.sh` з насіння), `nxb()` (= `nxc --bytecode --lib $ROOT/lib`, або nx-next), `LIB=$ROOT/lib`; `NX` стає **необов'язковим** | скрипти стартують у контейнері без dotnet | 2–3 год |
 | 3 | Перевести роль B: tests/systems/*_cross.sh з OpenSSL-оракулом (8 шт.), run_systems (основний цикл), nyxvm-nx/{run_equiv, multi_test, api_test, nxhost_test, build_lib} (`BUILD=nxc`/`nxc` типово), win_cross/zip_win_cross (без C#-`.s`) | ті самі лічильники «N з N», що в ROADMAP | 3–5 год |
 | 4 | Перевести роль A: run_nyxvm, gc_stress, run_fuzz, run_diff (шляхи без C#), CI-кроки C API/cube (Linux і MSVC), gen_compiler_blob `--nyxvm` типово | 68/68, 150/150, ASan-кроки зелені | 3–4 год |
 | 5 | **Головна H8-перевірка** `selfhost/test_frontends.sh`: на всіх `.nx` репо (tests, compiler, selfhost, lib, tools) байти `.nxb` і текст помилки від E8 (`nx-next build`/`nyxvm --build`) = `nxc --bytecode`; замінює test_bytecode.sh + test_e2e.sh (C#-частини) | 308/308 як зараз | 3–4 год (нормалізація тексту помилок) |
