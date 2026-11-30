@@ -125,6 +125,8 @@ func gcNew(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
     h.size = size
     if vm.PERM_MODE {
         h.mark = 2
+        h.next = vm.PERM_ALL
+        vm.PERM_ALL = h
     } else {
         // під час позначення новий об'єкт одразу чорний: цей цикл його не збере, а атомарний
         // крок не мусить шукати нових (як gc.c)
@@ -475,7 +477,24 @@ func sbGrow(vm: ptr<VM>, b: ptr<SB>, need: int64) -> bool {
     }
     var nc = b.cap * 2
     while nc < b.len + need {
-        nc = nc * 2
+        if nc > 268435456 {
+            nc = 536870912
+        } else {
+            nc = nc * 2
+        }
+    }
+    // ліміт пам'яті програми (C API, --max-mem): буфер не росте понад 2x ліміту (як sb_grow у C)
+    if vm.MEM_LIMIT > 0 {
+        var lim = vm.MEM_LIMIT * 2
+        var avail: int64 = 0
+        if vm.HEAP_BYTES < lim {
+            avail = lim - vm.HEAP_BYTES
+        }
+        if nc * 2 > avail {
+            b.over = true
+            vm.BOMB = 1
+            return false
+        }
     }
     b.s = asptr(realloc(b.s, nc * 2))
     b.cap = nc
@@ -774,7 +793,8 @@ struct Func {
     name: ptr<Str>
     native: ptr<Str>
     addr: int64
-    ncap: int64
+    ncap: int32
+    gen: int32   // версія коду (Фаза E7): після перезавантаження адреса стара
     capSlots: ptr<int64>
     capVals: ptr<int64>
 }
@@ -1171,6 +1191,10 @@ func netTypeName(v: int64) -> ptr<uint8> {
         return "NyxilumLang.Runtime.NxFunctionRef"
     }
     if isCoro(v) {
+        if gcHdr(vptr(v)).type == 6 {
+            // об'єкт програми (C: непрозорий не VM - таке ж ім'я, як таблиця функцій)
+            return "System.Collections.Generic.Dictionary`2[System.String,System.Func`2[System.Object[],System.Object]]"
+        }
         return "NyxilumLang.VM.NxCoroutine"
     }
     // службові значення верхнього кадру (слоти 0 і 1)
@@ -1215,7 +1239,7 @@ func sbNetToString(vm: ptr<VM>, b: ptr<SB>, v: int64) {
         }
     } else if isFunc(v) {
         sbFuncName(vm, b, vfunc(v))
-    } else if isCoro(v) {
+    } else if isCoro(v) && gcHdr(vptr(v)).type == 5 {
         sbPutc8(vm, b, "<coroutine>")
     } else {
         sbPutc8(vm, b, netTypeName(v))

@@ -74,9 +74,10 @@ PRE="$(cd ../.. && pwd)/src/NyxilumLang/Native/X64Prelude.nx"
 if "$NX" compile-native ../../selfhost/nxc.nx -o "$W/nxc" --target linux-x64 >/dev/null 2>&1; then
     cbad=""; cn=0
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*; + nyxvm на Nyx (H6)
-    # і multi_test (кілька VM nyxvm-nx у потоках, H6 крок 3a)
-    for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx x509_dump.nx rsa_cross.nx tls_get.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx ../../nyxvm-nx/nyxvm.nx ../../nyxvm-nx/multi_test.nx; do
+    # і multi_test (кілька VM nyxvm-nx у потоках, H6 крок 3a), і api.nx - C API бібліотекою (--obj, крок 3b)
+    for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx x509_dump.nx rsa_cross.nx tls_get.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx ../../nyxvm-nx/nyxvm.nx ../../nyxvm-nx/multi_test.nx ../../nyxvm-nx/api.nx; do
         n="${f%.nx}"; n="${n//\//_}"; o=""; [ -f "c/$n.c" ] && o="--obj"
+        case "$f" in */nyxvm-nx/api.nx) o="--obj" ;; esac
         "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 $o >/dev/null 2>&1
         "$W/nxc" "$f" -o "$W/nx_$n.s" $o --prelude "$PRE" >/dev/null 2>&1
         cn=$((cn + 1)); cmp -s "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"

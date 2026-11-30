@@ -3,6 +3,7 @@
 // вбудованих функцій (sort, mapArr...) просто передають false нагору.
 import "load.nx"
 import "coro.nx"
+import "host.nx"
 
 // ---------- стек ----------
 func push(vm: ptr<VM>, v: int64) {
@@ -129,8 +130,26 @@ func popFrame(vm: ptr<VM>) {
     vm.CUR_USED = r.used
 }
 
+// Фаза E7: функція-значення, створене до перезавантаження: іменовану знаходимо за іменем у
+// новій версії, лямбду - ні (її код міг змінитись як завгодно)
+func funcFresh(vm: ptr<VM>, f: ptr<Func>) -> bool {
+    if f.native != null || int64(f.gen) == vm.GEN {
+        return true
+    }
+    var a: int64 = 0
+    if f.name != null && dictGet(vm.FUNC_INDEX, strv(f.name), addr(a)) {
+        f.addr = asInt(a)
+        f.gen = int32(vm.GEN)
+        return true
+    }
+    if f.name != null {
+        return failPSS(vm, "Функції '", f.name, "' після перезавантаження скрипта нема")
+    }
+    return failC(vm, "Лямбда створена в попередній версії скрипта (до перезавантаження) - створіть її заново")
+}
+
 func applyCaptured(vm: ptr<VM>, f: ptr<Func>) {
-    for i in 0..f.ncap {
+    for i in 0..int64(f.ncap) {
         curSet(vm, f.capSlots[i], f.capVals[i])
     }
 }
@@ -1547,6 +1566,22 @@ func opCallMethod(vm: ptr<VM>) -> int64 {
         }
         return 0
     }
+    if isHost(obj) {
+        // об'єкт програми-господаря: метод - C-функція, argv[0] - сам об'єкт
+        var hargs: ptr<int64> = asptr(alloc(argc * 8 + 8))
+        memcpy(hargs, vm.STACK + vm.SP - 1 - argc, argc * 8 + 8)
+        vm.SP = vm.SP - argc - 1
+        var hr = V_NULL
+        vm.NATIVE_DEPTH = vm.NATIVE_DEPTH + 1
+        var hok = hostMethod(vm, obj, vstr(mname), hargs, argc + 1, addr(hr))
+        vm.NATIVE_DEPTH = vm.NATIVE_DEPTH - 1
+        free(hargs)
+        if !hok {
+            return -1
+        }
+        push(vm, hr)
+        return 0
+    }
     failPSS(vm, "Спроба виклику методу '", vstr(mname), "' на об'єкті, що не є структурою")
     return -1
 }
@@ -1573,6 +1608,7 @@ func opMakeClosure(vm: ptr<VM>) -> int64 {
     var lst = constAt(vm, si)
     var f: ptr<Func> = asptr(gcNew(vm, 4, 48))
     f.addr = a
+    f.gen = int32(vm.GEN)
     if isArr(lst) {
         var sl = varr(lst)
         f.capSlots = asptr(alloc((sl.len + 1) * 8))
@@ -1591,12 +1627,12 @@ func opMakeClosure(vm: ptr<VM>) -> int64 {
             if slot >= 0 && slot < vm.CUR_CAP && vm.CUR_SLOTS[slot] != V_UNSET {
                 var v = vm.CUR_SLOTS[slot]
                 var k: int64 = 0
-                while k < f.ncap && f.capSlots[k] != slot {
+                while k < int64(f.ncap) && f.capSlots[k] != slot {
                     k = k + 1
                 }
                 f.capSlots[k] = slot
                 f.capVals[k] = v
-                if k == f.ncap {
+                if k == int64(f.ncap) {
                     f.ncap = f.ncap + 1
                 }
             }
@@ -1637,6 +1673,10 @@ func opCallValue(vm: ptr<VM>) -> int64 {
         }
         push(vm, r)
         return 0
+    }
+    if f.gen != int32(vm.GEN) && !funcFresh(vm, f) {
+        free(args)
+        return -1
     }
     if !pushCall(vm, f.addr) {
         free(args)
@@ -1748,6 +1788,9 @@ func bombFail(vm: ptr<VM>) {
 func vmInvoke(vm: ptr<VM>, f: ptr<Func>, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
     if f.native != null {
         return callNativeByName(vm, f.native, args, argc, out)
+    }
+    if f.gen != int32(vm.GEN) && !funcFresh(vm, f) {
+        return false
     }
     if vm.NATIVE_DEPTH > 200 {
         return failC(vm, "Занадто глибока вкладеність колбеків вбудованих функцій (понад 200) - рекурсія крізь sort/mapArr/filter?")

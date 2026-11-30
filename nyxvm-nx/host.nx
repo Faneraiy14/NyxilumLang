@@ -1,0 +1,141 @@
+// nyxvm на Nyx: функції й об'єкти програми-господаря (C API, Фаза E4; порт частини
+// nyxvm/src/api.c). Реєструє їх господар через api.nx (nyx_register, nyx_class_new...);
+// тут - те, що потрібно самому циклу VM: пошук extern-функції за іменем, виклик C-функції
+// (NyxCFunction через callptr, System V), методи об'єктів програми, фіналізатор.
+// У CLI (nyxvm.nx) господаря нема: NHOST = 0, об'єктів програми не буває.
+//
+// Об'єкт програми - значення з тегом FFFF (як корутина), але тип у заголовку купи 6
+// (корутина - 5): vcoro для нього дає null.
+import "state.nx"
+
+// C-функція: int fn(NyxVM*, int argc, const NyxVal *argv, NyxVal *ret, void *ud)
+struct HostFn {
+    name: ptr<Str>
+    arity: int64
+    fn: ptr<void>
+    ud: ptr<void>
+}
+
+// NyxClass з nyxvm.h (непрозорий для C)
+struct HostClass {
+    vm: ptr<VM>
+    name: ptr<Str>
+    finalize: ptr<void>   // void finalize(void *ptr, void *ud) або null
+    ud: ptr<void>
+    methods: ptr<HostFn>
+    nmethods: int64
+    cap: int64
+    retain: ptr<void>
+}
+
+struct HostObj {
+    cls: ptr<HostClass>
+    p: ptr<void>
+}
+
+func isHost(v: int64) -> bool {
+    if ((v >> 48) & 65535) != 65535 {
+        return false
+    }
+    var p = vptr(v)
+    return p != null && gcHdr(p).type == 6
+}
+
+func vhost(v: int64) -> ptr<HostObj> {
+    if isHost(v) {
+        return asptr(v & 281474976710655)
+    }
+    return asptr(0)
+}
+
+// номер зареєстрованої функції за іменем, -1 - нема
+func hostFind(vm: ptr<VM>, name: ptr<Str>) -> int64 {
+    if vm.NHOST == 0 || vm.HOST_INDEX == null {
+        return -1
+    }
+    var idx: int64 = 0
+    if !dictGet(vm.HOST_INDEX, strv(name), addr(idx)) {
+        return -1
+    }
+    return asInt(idx)
+}
+
+// виклик C-функції; method - argv[0] сам об'єкт (arity - без нього)
+func hostCallFn(vm: ptr<VM>, h: ptr<HostFn>, method: bool, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    var selfN: int64 = 0
+    var what: ptr<uint8> = "extern-функція"
+    if method {
+        selfN = 1
+        what = "метод"
+    }
+    if h.arity >= 0 && argc != h.arity + selfN {
+        var b = sbNew()
+        sbPutc8(vm, b, what)
+        sbPutc8(vm, b, " '")
+        sbPutStr(vm, b, h.name)
+        sbPutc8(vm, b, "' чекає ")
+        sbPutInt(vm, b, h.arity)
+        sbPutc8(vm, b, " арг., а передано ")
+        sbPutInt(vm, b, argc - selfN)
+        return failS(vm, sbDone(vm, b))
+    }
+    var ret: ptr<int64> = asptr(alloc(8))
+    ret[0] = V_NULL
+    free(vm.RAISE_MSG)
+    vm.RAISE_MSG = asptr(0)
+    var argv = args
+    if argc == 0 {
+        argv = ret   // C не читає, але не null
+    }
+    // NATIVE_DEPTH уже збільшив той, хто викликає (opCallNative, opCallValue, opCallMethod):
+    // збирач не працює, доки C тримає значення
+    var savedSafe = vm.NATIVE_SAFE
+    var rc = callptr(h.fn, vm, argc, argv, ret, h.ud) & 4294967295
+    vm.NATIVE_SAFE = savedSafe
+    var r = ret[0]
+    free(ret)
+    if rc != 0 {
+        if vm.RAISE_MSG != null {
+            return failS(vm, strC(vm, vm.RAISE_MSG))
+        }
+        var b2 = sbNew()
+        sbPutc8(vm, b2, what)
+        sbPutc8(vm, b2, " '")
+        sbPutStr(vm, b2, h.name)
+        sbPutc8(vm, b2, "' повернула помилку ")
+        sbPutInt(vm, b2, rc)
+        return failS(vm, sbDone(vm, b2))
+    }
+    out[0] = r
+    return true
+}
+
+func hostCallIdx(vm: ptr<VM>, i: int64, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    return hostCallFn(vm, vm.HOSTFNS + i, false, args, argc, out)
+}
+
+// obj.метод(...) на об'єкті програми; args[0] - сам об'єкт
+func hostMethod(vm: ptr<VM>, obj: int64, mname: ptr<Str>, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    var c = vhost(obj).cls
+    for i in 0..c.nmethods {
+        var m = c.methods + i
+        if strEq16(m.name, mname) {
+            return hostCallFn(vm, m, true, args, argc, out)
+        }
+    }
+    var b = sbNew()
+    sbPutc8(vm, b, "Метод '")
+    sbPutStr(vm, b, mname)
+    sbPutc8(vm, b, "' не знайдено в об'єкті '")
+    sbPutStr(vm, b, c.name)
+    sbPutc8(vm, b, "'")
+    return failS(vm, sbDone(vm, b))
+}
+
+// збирач звільняє об'єкт програми (або nyx_free)
+func hostFinalize(o: ptr<HostObj>) {
+    var c = o.cls
+    if c != null && c.finalize != null {
+        callptr(c.finalize, o.p, c.ud)
+    }
+}

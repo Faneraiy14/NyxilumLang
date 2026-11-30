@@ -193,6 +193,28 @@ ELF; розкрутка пройдена (стадія 2 == стадія 3 == C#
   SysV, тест 30). Лишилось до C API: api.nx (~72 функції nyxvm.h), `nyx_free` (звільнити купу
   й постійні об'єкти), колбек виводу, `nyx_register`, share.c, E7, режим `.so` у прелюдії
   (без `__nx_tls_init`, `__nx_threaded` з першого виклику), вивід `.a`/`.so`.
+- **Крок 3b (30.11.2026)**: C API господаря - `nyxvm-nx/api.nx`, усі 72 функції
+  `nyxvm/include/nyxvm.h` (+ `nyx_exit_code`) з тією самою поведінкою; C-програма лінкується з
+  `libnyxvm-nx.a` замість `nyxvm/src/*.c` без змін у коді. Збирання - `nyxvm-nx/build_lib.sh`:
+  `compile-native api.nx --obj` (або `nxc --obj`, `.s` однаковий - api.nx у списку
+  `run_systems.sh`), `objcopy --keep-global-symbol='nyx_*'` (прелюдія й модулі VM - `alloc`,
+  `free`, `exit`, `memcpy`... - не перекривають libc господаря), `ar`. Режим прелюдії не
+  знадобився: `_start` з `__nx_tls_init` у `--obj` нема, nyxvm-nx не вживає `tls()`, глобальні -
+  сталі в `.data`, а `nyx_new` вмикає `__nx_threaded` (аллокатор із замком). Нове в модулях:
+  `host.nx` (C-функції й об'єкти програми: тег FFFF як у корутини, тип купи 6; виклик
+  `NyxCFunction` через `callptr`), `share.nx` (NyxPack між VM, порт share.c), постійні об'єкти в
+  списку `PERM_ALL` (`nyx_free` звільняє все: купу, константи, кадри, буфери, класи), версія коду
+  `GEN` у Func/Coro (Фаза E7: `nyx_reload_*`; `Func.ncap` став int32, розмір 48 як у C),
+  компілятор `.nx` - в окремій VM (`compileText`, режим fs для `nyx_compile_file_fs`), буфер
+  рядка не росте понад 2x ліміту пам'яті (як sb_grow у C). `nyxvm-nx/api_test.sh`: tests/nyxvm/
+  {api, api stress, sandbox, reload, reload stress, source, threads, threads 8x2} з C nyxvm і з
+  nyxvm-nx - вивід і код однакові, ASan/UBSan господаря, `api_leak.c` (купа nyxvm-nx після кожного
+  кола nyx_new..nyx_free - та сама до байта), embed-examples/cube лише збирається - 13/13
+  (BUILD=nxc 14/14). Відмінності: вивід скрипта йде прямо у fd 1 (C nyxvm - через stdio, тож при
+  змішуванні з printf господаря у файл/канал порядок може різнитись - господар робить
+  fflush(stdout)); NX_GC_TRACE у бібліотеці не читається. Ще нема: `.so`; nxhost (nx-next) з
+  nyxvm-nx - він уживає внутрішні функції C nyxvm (`flush_out`, `str_from_utf8`, `str_to_utf8`,
+  regex.c - ще `net_to_string`, `str_from_utf16` з nx.h).
 
 ## H7 — Інструменти
 - IDE (вже на Nyx), форматер, лінтер, REPL, пакетний менеджер — на Nyx, без C#.
