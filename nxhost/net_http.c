@@ -491,7 +491,11 @@ static int read_body(NxhConn *c, long long deadline, int chunked, long long clen
                     long long sz = 0;
                     size_t i = 0;
                     int any = 0;
-                    while (b + i < nlp && hexv(b[i]) >= 0) { sz = sz * 16 + hexv(b[i]); i++; any = 1; }
+                    /* розмір chunk понад 2 ГіБ - помилка (раніше sz*16 переповнювався: крах, аудит 2.3) */
+                    while (b + i < nlp && hexv(b[i]) >= 0) {
+                        sz = sz * 16 + hexv(b[i]); i++; any = 1;
+                        if (sz > 0x7fffffffLL) { any = 0; break; }
+                    }
                     if (!any) { snprintf(err, NXH_ERRLEN, "bad chunk"); return NXH_IO_ERR; }
                     c->pos += (size_t)(nlp - b) + 1;
                     if (sz == 0) {
@@ -1206,7 +1210,18 @@ static int srv_parse(SConn *sc, SReq *r, int *ecode, const char **edetail)
             if (!nlp) goto incomplete_body;
             long long sz = 0;
             size_t k = i;
-            while (bp + k < nlp && hexv(bp[k]) >= 0) { sz = sz * 16 + hexv(bp[k]); k++; }
+            int huge = 0;
+            while (bp + k < nlp && hexv(bp[k]) >= 0) {
+                sz = sz * 16 + hexv(bp[k]); k++;
+                if (sz > 0x7fffffffLL) { huge = 1; break; }   /* переповнення sz - крах (аудит 2.3) */
+            }
+            if (huge) {
+                free(body.p);
+                *ecode = 400;
+                *edetail = "Bad chunk size";
+                c->pos += skip + hl;
+                return -1;
+            }
             i = (size_t)(nlp - bp) + 1;
             if (sz == 0) {
                 for (;;) {

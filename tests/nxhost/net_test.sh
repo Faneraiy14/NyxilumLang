@@ -120,6 +120,21 @@ done
 has_nl cl2_cc.log || { fail=$((fail + 1)); echo "  ПРОВАЛ клієнт C не дійшов до кінця"; }
 grep -q "паралельні 3 => one:c" cl2_nn.log || { fail=$((fail + 1)); echo "  ПРОВАЛ зміст ws-логу nx"; }
 
+# переповнення розміру chunk (аудит 2.3): сервер відповідає 400 і живе, клієнт - помилка, не крах
+for who in c n; do
+    B=$CN; [ $who = n ] && B=$NN
+    P=$(free_port); "$B" "$HERE/net_test_server.nx" "$P" > "chs_$who.srv" 2>&1 & sp=$!
+    for _ in $(seq 1 300); do python3 -c "import socket;socket.create_connection(('127.0.0.1',$P),1)" 2>/dev/null && break; sleep 1; done
+    python3 "$HERE/net_chunk_evil.py" srv "$P" > "chs_$who.log" 2>&1
+    kill -0 $sp 2>/dev/null && echo "сервер живий" >> "chs_$who.log"; kill $sp 2>/dev/null; wait $sp 2>/dev/null
+    P2=$(free_port); python3 "$HERE/net_chunk_evil.py" cli "$P2" & pp=$!; sleep 0.5
+    printf 'func main() {\n    for i in 0..2 {\n        try {\n            print(len(httpGet("http://127.0.0.1:%s/")))\n        } catch (e) {\n            print("ПОМИЛКА " + toString(e))\n        }\n    }\n}\nmain()\n' "$P2" > "chc_$who.nx"
+    timeout 60 "$B" "chc_$who.nx" >> "chs_$who.log" 2>&1; echo "код $?" >> "chs_$who.log"; kill $pp 2>/dev/null; wait $pp 2>/dev/null
+done
+check "chunk-переповнення (C == nx)" chs_c.log chs_n.log
+[ "$(grep -c '400 Bad Request' chs_n.log)" = 3 ] && grep -q "сервер живий" chs_n.log && grep -q "^код 0" chs_n.log \
+    || { fail=$((fail + 1)); echo "  ПРОВАЛ chunk-переповнення: крах або не 400"; cat chs_n.log; }
+
 echo
 echo "однаково $pass, різне $fail"
 [ $fail -eq 0 ]
