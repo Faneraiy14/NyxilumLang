@@ -371,8 +371,13 @@ NXH_FN(n_fileModified)
 #else
         struct stat st;
         if (stat(p, &st) == 0) {
-            long long sec = (long long)st.st_mtim.tv_sec;
-            long long msec = sec * 1000 + st.st_mtim.tv_nsec / 1000000;
+#ifdef __APPLE__
+            const struct timespec *mt = &st.st_mtimespec;   /* macOS: st_mtimespec замість st_mtim */
+#else
+            const struct timespec *mt = &st.st_mtim;
+#endif
+            long long sec = (long long)mt->tv_sec;
+            long long msec = sec * 1000 + mt->tv_nsec / 1000000;
             ms = (double)msec;
         }
 #endif

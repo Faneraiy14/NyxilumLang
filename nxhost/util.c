@@ -11,6 +11,10 @@
 #else
 #include <unistd.h>
 #include <limits.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>   /* _NSGetExecutablePath */
+#include <stdint.h>
+#endif
 #endif
 
 char *nxh_str(NyxVM *vm, NyxVal v)
@@ -246,6 +250,13 @@ char *nxh_full_path(const char *p)
 char *nxh_exe_path(void)
 {
     char buf[PATH_MAX + 1];
+#ifdef __APPLE__
+    /* macOS: /proc нема - шлях від dyld, далі realpath (символьні посилання, як readlink на Linux) */
+    char raw[PATH_MAX + 1];
+    uint32_t size = sizeof raw;
+    if (_NSGetExecutablePath(raw, &size) != 0 || !realpath(raw, buf)) return strdup("nx-next");
+    return strdup(buf);
+#endif
     ssize_t n = readlink("/proc/self/exe", buf, PATH_MAX);
     if (n <= 0) return strdup("nx-next");
     buf[n] = 0;
