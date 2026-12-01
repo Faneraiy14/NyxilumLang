@@ -27,16 +27,26 @@ func hcUnlock(mx: ptr<int32>) {
     __nx_unlock(mx)
 }
 
-func hcBroadcast(seq: ptr<int32>) {
+// виклик під замком. waiters - скільки потоків спить у hcWait (теж під замком): syscall лише коли
+// хтось чекає; one - будити одного (канал: одне повідомлення = один споживач), інакше всіх
+// (аудит 2.5: futex-wake на кожен send будив усіх - у 29 разів повільніше за C на 300 споживачах)
+func hcBroadcast(seq: ptr<int32>, waiters: ptr<int32>, one: bool) {
     atomicAdd(seq, 1)
-    syscall(202, seq, 129, 2147483647, 0, 0, 0)
+    if waiters[0] > 0 {
+        var n: int64 = 2147483647
+        if one {
+            n = 1
+        }
+        syscall(202, seq, 129, n, 0, 0, 0)
+    }
 }
 
 // чекати зміни seq (виклик під замком mx; замок відпускається на час сну). dl - момент
 // монотонного годинника (нс); ms < 0 - без обмеження. false - час вийшов.
-func hcWait(mx: ptr<int32>, seq: ptr<int32>, ms: int64, dl: int64) -> bool {
+func hcWait(mx: ptr<int32>, seq: ptr<int32>, waiters: ptr<int32>, ms: int64, dl: int64) -> bool {
     var v = atomicLoad(seq)
     if ms < 0 {
+        waiters[0] = waiters[0] + 1
         hcUnlock(mx)
         syscall(202, seq, 128, v, 0, 0, 0)
     } else {
@@ -47,12 +57,14 @@ func hcWait(mx: ptr<int32>, seq: ptr<int32>, ms: int64, dl: int64) -> bool {
         var ts: ptr<int64> = asptr(stackbuf(16))
         ts[0] = (dl - now) / 1000000000
         ts[1] = (dl - now) % 1000000000
+        waiters[0] = waiters[0] + 1
         hcUnlock(mx)
         syscall(202, seq, 128, v, ts, 0, 0)
     }
     while atomicSwap(mx, 2) != 0 {
         syscall(202, mx, 128, 2, 0, 0, 0)
     }
+    waiters[0] = waiters[0] - 1
     return true
 }
 
@@ -158,6 +170,7 @@ func hcReap() {
 struct HcWorker {
     mx: int32
     seq: int32
+    waiters: int32
     refs: int64                // потік + хендли в усіх VM + пакети
     done: int64
     // вхід: заповнює батько до старту потоку, далі - лише потік воркера
@@ -282,7 +295,7 @@ func hcWorkerMain(w: ptr<HcWorker>) {
     w.error = error
     w.allocs = allocs
     w.done = 1
-    hcBroadcast(addr(w.seq))
+    hcBroadcast(addr(w.seq), addr(w.waiters), false)
     hcUnlock(addr(w.mx))
     hcWorkerRelease(asptr(w), asptr(0))
 }
@@ -389,7 +402,7 @@ func n_workerJoin(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
     nyx_flush(vm)
     var dl = hcDeadline(ms)
     hcLock(addr(w.mx))
-    while w.done == 0 && hcWait(addr(w.mx), addr(w.seq), ms, dl) {
+    while w.done == 0 && hcWait(addr(w.mx), addr(w.seq), addr(w.waiters), ms, dl) {
     }
     var done = w.done != 0
     var allocs: int64 = 0
@@ -420,6 +433,7 @@ func n_workerJoin(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
 struct HcChan {
     mx: int32
     seq: int32
+    waiters: int32
     refs: int64
     q: ptr<int64>              // кільцева черга ptr<NyxPack>
     head: int64
@@ -498,7 +512,7 @@ func n_channelSend(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     }
     c.q[(c.head + c.n) % c.cap] = int64(p)
     c.n = c.n + 1
-    hcBroadcast(addr(c.seq))
+    hcBroadcast(addr(c.seq), addr(c.waiters), true)
     hcUnlock(addr(c.mx))
     ret[0] = nyx_null()
     return 0
@@ -519,7 +533,7 @@ func n_channelReceive(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64
     nyx_flush(vm)
     var dl = hcDeadline(ms)
     hcLock(addr(c.mx))
-    while c.n == 0 && hcWait(addr(c.mx), addr(c.seq), ms, dl) {
+    while c.n == 0 && hcWait(addr(c.mx), addr(c.seq), addr(c.waiters), ms, dl) {
     }
     var p: ptr<NyxPack> = null
     var got = c.n > 0
