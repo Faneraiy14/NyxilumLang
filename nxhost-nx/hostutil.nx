@@ -1,0 +1,383 @@
+// nxhost-nx: спільне для модулів господаря (як nxhost/host.h + util.c).
+// Функція скрипта: func f(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32
+// (0 - гаразд, результат у ret[0]; помилка - return hRaise(vm, "текст")), реєстрація -
+// hReg(vm, "ім'я", арність, funcaddr(f)). Рядки - ptr<uint8> UTF-8 з нулем; пам'ять господаря
+// не звільняємо там, де C-версія цього не потребувала б для коректності (процес-інструмент).
+import "version.nx"
+import "sys/proc"
+
+var NL: ptr<uint8> = "\n"
+var HOST_SCRIPT_ARGS: ptr<ptr<uint8>> = null
+var HOST_SCRIPT_ARGC: int64 = 0
+var HOST_SCRIPT_DIR: ptr<uint8> = null
+var HOST_IDX_MSG: ptr<uint8> = "Index was outside the bounds of the array."
+
+// типи значень (nyxvm.h NYX_T_*)
+var T_NULL: int32 = 0
+var T_BOOL: int32 = 1
+var T_NUMBER: int32 = 2
+var T_STRING: int32 = 3
+var T_ARRAY: int32 = 4
+var T_MAP: int32 = 5
+
+func hostInit() {
+    if isWindows() {
+        NL = "\r\n"
+    }
+}
+
+func hReg(vm: ptr<VM>, name: ptr<uint8>, arity: int32, fn: ptr<void>) {
+    nyx_register(vm, name, arity, fn, asptr(0))
+}
+
+func hRaise(vm: ptr<VM>, msg: ptr<uint8>) -> int32 {
+    return nyx_raise(vm, msg)
+}
+
+func hRaise3(vm: ptr<VM>, a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) -> int32 {
+    return nyx_raise(vm, hCat3(a, b, c))
+}
+
+// NXH_NEED: замало аргументів - текст як у C#
+func hNeed(vm: ptr<VM>, argc: int32, n: int32) -> bool {
+    if argc < n {
+        nyx_raise(vm, HOST_IDX_MSG)
+        return false
+    }
+    return true
+}
+
+func hDup(s: ptr<uint8>) -> ptr<uint8> {
+    var n = strLen(s)
+    var r: ptr<uint8> = asptr(alloc(n + 1))
+    memcpy(r, s, n + 1)
+    return r
+}
+
+func hSub(s: ptr<uint8>, from: int64, to: int64) -> ptr<uint8> {
+    var n = to - from
+    if n < 0 {
+        n = 0
+    }
+    var r: ptr<uint8> = asptr(alloc(n + 1))
+    memcpy(r, s + from, n)
+    r[n] = 0
+    return r
+}
+
+func hCat3(a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) -> ptr<uint8> {
+    var la = strLen(a)
+    var lb = strLen(b)
+    var lc = strLen(c)
+    var r: ptr<uint8> = asptr(alloc(la + lb + lc + 1))
+    memcpy(r, a, la)
+    memcpy(r + la, b, lb)
+    memcpy(r + la + lb, c, lc + 1)
+    return r
+}
+
+// args[i]?.ToString() ?? "" - копія UTF-8
+func hStr(vm: ptr<VM>, v: int64) -> ptr<uint8> {
+    if nyx_type(v) == T_NULL {
+        return hDup("")
+    }
+    return hDup(nyx_to_string(vm, v))
+}
+
+func hString(vm: ptr<VM>, s: ptr<uint8>) -> int64 {
+    if s == null {
+        return nyx_string(vm, "")
+    }
+    return nyx_string(vm, s)
+}
+
+// Convert.ToDouble (nxh_num): false - помилку піднято (повернути 2)
+var H_NUM: float64 = 0.0
+
+func hNum(vm: ptr<VM>, v: int64) -> bool {
+    var t = nyx_type(v)
+    if t == T_NUMBER || t == T_NULL || t == T_BOOL {
+        H_NUM = nyx_to_number(v)
+        if t == T_BOOL {
+            H_NUM = 0.0
+            if nyx_to_bool(v) != 0 {
+                H_NUM = 1.0
+            }
+        }
+        return true
+    }
+    if t == T_STRING {
+        var bits: int64 = 0
+        if parseNetDouble(vstr(v), addr(bits)) {
+            H_NUM = bitsToFloat64(bits)
+            return true
+        }
+        nyx_raise(vm, hCat3("The input string '", nyx_to_string(vm, v), "' was not in a correct format."))
+        return false
+    }
+    if t == T_ARRAY {
+        nyx_raise(vm, "Unable to cast object of type 'System.Collections.Generic.List`1[System.Object]' to type 'System.IConvertible'.")
+    } else if t == T_MAP {
+        nyx_raise(vm, "Unable to cast object of type 'NyxilumLang.Runtime.NxMap' to type 'System.IConvertible'.")
+    } else {
+        nyx_raise(vm, "Unable to cast object to type 'System.IConvertible'.")
+    }
+    return false
+}
+
+// (int)Convert.ToDouble (nxh_trunc) -> H_INT
+var H_INT: int64 = 0
+
+func hTrunc(vm: ptr<VM>, v: int64) -> bool {
+    if !hNum(vm, v) {
+        return false
+    }
+    var d = H_NUM
+    if !(d > -2147483649.0 && d < 2147483648.0) {
+        H_INT = -2147483648
+    } else {
+        H_INT = int64(d)
+    }
+    return true
+}
+
+// Convert.ToInt32 (nxh_int32): банківське заокруглення -> H_INT
+func hInt32(vm: ptr<VM>, v: int64) -> bool {
+    if !hNum(vm, v) {
+        return false
+    }
+    var r = mRint(H_NUM)
+    if !(r >= -2147483648.0 && r <= 2147483647.0) {
+        nyx_raise(vm, "Value was either too large or too small for an Int32.")
+        return false
+    }
+    H_INT = int64(r)
+    return true
+}
+
+// Math.Round(x, digits) - до парного, як .NET
+func hRound(vm: ptr<VM>, x: float64, digits: int64) -> float64 {
+    var p = mPow(vm, 10.0, float64(digits))
+    var r = mRint(x * p) / p
+    if r != r || r - r != 0.0 {
+        return x
+    }
+    return r
+}
+
+// ---------- шляхи ----------
+
+func hIsSep(c: uint8) -> bool {
+    return c == 47 || (isWindows() && c == 92)
+}
+
+func hPathJoin(a: ptr<uint8>, b: ptr<uint8>) -> ptr<uint8> {
+    var n = strLen(a)
+    if n > 0 && hIsSep(a[n - 1]) {
+        return hCat3(a, "", b)
+    }
+    if isWindows() {
+        return hCat3(a, "\\", b)
+    }
+    return hCat3(a, "/", b)
+}
+
+// Path.GetDirectoryName (nxh_dirname)
+func hDirName(p: ptr<uint8>) -> ptr<uint8> {
+    var i = strLen(p)
+    while i > 0 && !hIsSep(p[i - 1]) {
+        i = i - 1
+    }
+    if i == 0 {
+        return hDup("")
+    }
+    var keep = i - 1
+    if keep == 0 {
+        keep = 1
+    }
+    if isWindows() && keep == 2 && p[1] == 58 {
+        keep = 3
+    }
+    return hSub(p, 0, keep)
+}
+
+func hIsFile(p: ptr<uint8>) -> bool {
+    var fi: FileInfo
+    return p[0] != 0 && fileInfo(p, fi) == 0 && !fi.isDir
+}
+
+// що є за шляхом: 0 - нічого, 1 - файл, 2 - тека
+func hKind(p: ptr<uint8>) -> int64 {
+    var fi: FileInfo
+    if p[0] == 0 || fileInfo(p, fi) != 0 {
+        return 0
+    }
+    if fi.isDir {
+        return 2
+    }
+    return 1
+}
+
+// Path.GetFullPath (nxh_full_path, POSIX): від cwd, без «.» і «..», кінцевий «/» зберігається
+func hFullPath(p: ptr<uint8>) -> ptr<uint8> {
+    var all = p
+    if p[0] != 47 {
+        var base = cwd()
+        if base == null {
+            base = "/"
+        }
+        all = hCat3(base, "/", p)
+    }
+    var n = strLen(all)
+    var out: ptr<uint8> = asptr(alloc(n + 2))
+    var o: int64 = 0
+    var s: int64 = 0
+    while s < n {
+        while s < n && all[s] == 47 {
+            s = s + 1
+        }
+        if s >= n {
+            break
+        }
+        var e = s
+        while e < n && all[e] != 47 {
+            e = e + 1
+        }
+        var k = e - s
+        if k == 1 && all[s] == 46 {
+            // «.» - пропустити
+        } else if k == 2 && all[s] == 46 && all[s + 1] == 46 {
+            while o > 0 && out[o - 1] != 47 {
+                o = o - 1
+            }
+            if o > 0 {
+                o = o - 1
+            }
+        } else {
+            out[o] = 47
+            memcpy(out + o + 1, all + s, k)
+            o = o + 1 + k
+        }
+        s = e
+    }
+    var pl = strLen(p)
+    if o == 0 {
+        out[o] = 47
+        o = o + 1
+    } else if pl > 0 && p[pl - 1] == 47 {
+        out[o] = 47
+        o = o + 1
+    }
+    out[o] = 0
+    return out
+}
+
+// strerror(errno) glibc - для текстів помилок ОС (nxh_os_error); e > 0
+func hOsError(e: int64) -> ptr<uint8> {
+    if e < 0 {
+        e = 0 - e
+    }
+    if e == 1 { return "Operation not permitted" }
+    if e == 2 { return "No such file or directory" }
+    if e == 5 { return "Input/output error" }
+    if e == 9 { return "Bad file descriptor" }
+    if e == 12 { return "Cannot allocate memory" }
+    if e == 13 { return "Permission denied" }
+    if e == 16 { return "Device or resource busy" }
+    if e == 17 { return "File exists" }
+    if e == 18 { return "Invalid cross-device link" }
+    if e == 20 { return "Not a directory" }
+    if e == 21 { return "Is a directory" }
+    if e == 22 { return "Invalid argument" }
+    if e == 24 { return "Too many open files" }
+    if e == 26 { return "Text file busy" }
+    if e == 27 { return "File too large" }
+    if e == 28 { return "No space left on device" }
+    if e == 30 { return "Read-only file system" }
+    if e == 31 { return "Too many links" }
+    if e == 32 { return "Broken pipe" }
+    if e == 36 { return "File name too long" }
+    if e == 39 { return "Directory not empty" }
+    if e == 40 { return "Too many levels of symbolic links" }
+    if e == 110 { return "Connection timed out" }
+    if e == 111 { return "Connection refused" }
+    if e == 122 { return "Disk quota exceeded" }
+    return hCat3("Unknown error ", hInt(e), "")
+}
+
+// ---------- стан запуску ----------
+
+func setScriptArgs(av: ptr<ptr<uint8>>, n: int64) {
+    HOST_SCRIPT_ARGS = av
+    HOST_SCRIPT_ARGC = n
+}
+
+func setScriptDir(d: ptr<uint8>) {
+    HOST_SCRIPT_DIR = d
+}
+
+// ---------- інструменти (tools/ поруч із nx) ----------
+
+func hExeName(name: ptr<uint8>) -> ptr<uint8> {
+    if isWindows() {
+        return hCat3(name, ".exe", "")
+    }
+    return name
+}
+
+// $NX_TOOLS, tools/ поруч із nx, поруч із nx; null - нема
+func findTool(name: ptr<uint8>) -> ptr<uint8> {
+    var dir = hDirName(exePath())
+    var env = envGet("NX_TOOLS")
+    var exe = hExeName(name)
+    if env != null && env[0] != 0 && hIsFile(hPathJoin(env, exe)) {
+        return hPathJoin(env, exe)
+    }
+    var t = hPathJoin(hPathJoin(dir, "tools"), exe)
+    if hIsFile(t) {
+        return t
+    }
+    t = hPathJoin(dir, exe)
+    if hIsFile(t) {
+        return t
+    }
+    return null
+}
+
+// запустити інструмент з аргументами av[0..ac-1]; код його виходу
+func runTool(name: ptr<uint8>, what: ptr<uint8>, av: ptr<ptr<uint8>>, ac: int64) -> int32 {
+    var t = findTool(name)
+    if t == null {
+        fdWriteStr(2, "nx: «")
+        fdWriteStr(2, what)
+        fdWriteStr(2, "» - інструмент ")
+        fdWriteStr(2, hExeName(name))
+        fdWriteStr(2, " не знайдено (шукаю в $NX_TOOLS, tools/ поруч із nx і поруч із nx)\n")
+        return 1
+    }
+    var c = procNew(t)
+    var i: int64 = 0
+    while i < ac {
+        c.arg(av[i])
+        i = i + 1
+    }
+    var p = c.start()
+    if p == null {
+        fdWriteStr(2, "nx: не вдалося запустити ")
+        fdWriteStr(2, t)
+        fdWriteStr(2, ": ")
+        fdWriteStr(2, hOsError(c.err))
+        fdWriteStr(2, "\n")
+        return 1
+    }
+    p.wait()
+    return int32(p.code)
+}
+
+// ціле -> новий рядок
+func hInt(v: int64) -> ptr<uint8> {
+    var b: ptr<uint8> = asptr(alloc(32))
+    var n = fmtInt(b, v)
+    b[n] = 0
+    return b
+}
