@@ -304,10 +304,10 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 |---|---|---|
 | 2.1 | каркас nxhost-nx (CLI, імпорти, lib/, tools) + os, fs, time, crypto | ✅ (01.12.2026) os, fs, time (свій TZif), crypto; аудит ✅ |
 | 2.2 | процеси (proc.c → lib/sys/proc), regex (→ lib/sys/regex), zip/deflate (→ lib/sys/zip) | ✅ (01.12.2026); аудит ✅ (0074f53: витоки hpStart, release() без UAF, EINTR, ENOTDIR). Відомо: regex ~4× повільніша за C |
-| 2.3 | мережа: tcp, http (клієнт і сервер), ws, tls (→ lib/sys/http, ws, tls13 — свій TLS) | |
+| 2.3 | мережа: tcp, http (клієнт і сервер), ws, tls (→ lib/sys/http, ws, tls13 — свій TLS) | ✅ (07f87b6); аудит ✅ (6846466: віддалений крах через розмір chunk — і в C; TLS caFile ексклюзивний). Відкрито: ліміт тіла, квадратичний chunked, busy-loop при EMFILE, slowloris (DoS, як у C); TLS лише 1.3; dns лише IPv4 |
 | 2.4 | БД NyxilumDb (порт db.c; формат = C#/C, db_cross.sh) | ✅ (4197742, lib/sys/db.nx); аудит ✅ (fe12baa). Windows — «поки не підтримано» (2.6) |
-| 2.4b | **пісочниця NX_SANDBOX=1** (nxhost/sandbox.c → nxhost-nx): зараз у nxhost-nx не діє — writeFile/dbOpen виходять за теку (аудит 2.4). Блокує 2.7. Разом — витоки тимчасових рядків у всіх обгортках (leak_test.sh) і глобальний стан H_NUM/TM_*/CR_LEN/_reInit перед 2.5 | |
-| 2.5 | spawn і канали у звичайному режимі (потоки lib/sys, воркер-VM) | |
+| 2.4b | пісочниця NX_SANDBOX=1 (nxhost/sandbox.c → nxhost-nx/sandbox.nx) | ✅ (9cdb55a); аудит ✅ (e1bae09: дві втечі через symlink — і в C, і в C#; закрито в C і nx). Рішення за автором: import поза текою, osEnv/nxPath у пісочниці. Витоки обгорток ✅ (57a4015, leak_test.sh) |
+| 2.5 | spawn і канали у звичайному режимі (потоки lib/sys, воркер-VM) | ✅ (25e6e87, hostconc.nx; глобальний стан під замками/out-параметри); run_compare 84 однаково, 4 не підтримано (pty, surface*). Аудит — у роботі |
 | 2.6 | Windows: nxhost-nx як PE (X64WinPrelude, wincall), CI | |
 | 2.7 | реліз: `nx` = nxhost-nx на Linux і Windows (macOS — C nxhost до Mach-O в Етапі 3); C-модулі nxhost прибрати там, де заміна є | |
 
