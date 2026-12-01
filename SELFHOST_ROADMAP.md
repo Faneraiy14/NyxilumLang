@@ -308,7 +308,7 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 | 2.4 | БД NyxilumDb (порт db.c; формат = C#/C, db_cross.sh) | ✅ (4197742, lib/sys/db.nx); аудит ✅ (fe12baa). Windows — «поки не підтримано» (2.6) |
 | 2.4b | пісочниця NX_SANDBOX=1 (nxhost/sandbox.c → nxhost-nx/sandbox.nx) | ✅ (9cdb55a); аудит ✅ (e1bae09: дві втечі через symlink — і в C, і в C#; закрито в C і nx). Рішення за автором: import поза текою, osEnv/nxPath у пісочниці. Витоки обгорток ✅ (57a4015, leak_test.sh) |
 | 2.5 | spawn і канали у звичайному режимі (потоки lib/sys, воркер-VM) | ✅ (25e6e87, hostconc.nx; глобальний стан під замками/out-параметри); run_compare 84 однаково, 4 не підтримано (pty, surface*). Аудит — у роботі |
-| 2.6 | Windows: nxhost-nx як PE (X64WinPrelude, wincall), CI | |
+| 2.6 | Windows: nxhost-nx як PE (X64WinPrelude, wincall), CI | ✅ під wine (tests/nxhost/win_compare.sh: 84/3/4/0 = Linux; 29 tests/systems .exe, у т.ч. db); у CI - job windows, continue-on-error до першого зеленого прогону на справжній Windows. Аудит - ще ні. Лишилось: sandbox лише текстова перевірка, nxrepl/format/lint на Windows (tools/util.nx), db flock - через share-режим CreateFileW |
 | 2.7 | реліз: `nx` = nxhost-nx на Linux і Windows (macOS — C nxhost до Mach-O в Етапі 3); C-модулі nxhost прибрати там, де заміна є | |
 
 **Етап 3 — нове.**
