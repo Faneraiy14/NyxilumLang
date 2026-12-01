@@ -421,7 +421,7 @@ static int cmd_compile_native(int argc, char **argv)
         printf("Native compile error: ціль '%s' є лише в старому nx на C# (новий nx: linux-x64, windows-x64)" NL, target);
         return 1;
     }
-    char *av[8];
+    char *av[10];
     int k = 0;
     av[k++] = argv[2];
     av[k++] = "-o";
@@ -430,6 +430,12 @@ static int cmd_compile_native(int argc, char **argv)
     else av[k++] = strcmp(target, "linux-x64") ? "--pe" : "--elf";
     av[k++] = "--target";
     av[k++] = (char *)target;
+    /* стандартна бібліотека (import "strings") - тека lib/ поруч із nx, як при `nx файл.nx` */
+    char *lib = stdlib_dir();
+    if (lib) {
+        av[k++] = "--lib";
+        av[k++] = lib;
+    }
     return run_tool("nxc", "compile-native", k, av);
 }
 

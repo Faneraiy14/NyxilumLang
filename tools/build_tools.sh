@@ -1,6 +1,7 @@
 #!/bin/sh
 # H8 крок 11: зібрати інструменти нового nx у теку (типово nxhost/build/tools/ - поруч із nx-next):
-#   nxfmt nxlint nxcheck nxpkg nxrepl (nxc, системний діалект) + сам nxc і prelude/ для compile-native.
+#   nxfmt nxlint nxcheck nxpkg nxrepl (nxc, системний діалект) + сам nxc і prelude/ для compile-native,
+#   update-self.nx (скрипт для `nx update-self`).
 #   sh tools/build_tools.sh [тека] [--pe]     (--pe - Windows .exe, збирається тим самим Linux-nxc)
 # nxc - tests/common.sh (кеш/насіння). macOS: інструментів нема (nxc не пише Mach-O).
 set -e
@@ -20,4 +21,6 @@ done
 if [ -n "$PE" ]; then "$NXC" selfhost/nxc.nx -o "$OUT/nxc.exe" --pe --target windows-x64 >/dev/null
 else cp "$NXC" "$OUT/nxc"; chmod +x "$OUT/nxc"; fi
 cp selfhost/prelude/X64Prelude.nx selfhost/prelude/X64WinPrelude.nx "$OUT/prelude/"
+# nx update-self - скрипт мови (виконує сам nx), однаковий для всіх ОС
+cp tools/update-self.nx "$OUT/"
 echo "інструменти: $OUT"
