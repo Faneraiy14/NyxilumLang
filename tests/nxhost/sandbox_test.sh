@@ -43,6 +43,17 @@ for who in c nx; do
     mkdir -p "$W/free/$who/box"; (cd "$W/free/$who/box" && NX_SANDBOX=0 "$([ $who = c ] && echo "$CB" || echo "$NB")" "$W/free.nx.src" > "$W/free.$who" 2>&1)
 done
 cmp -s "$W/free.c" "$W/free.nx" && [ "$(head -1 "$W/free.nx")" = True ] && [ -f "$W/free/nx/free.txt" ] && ok "NX_SANDBOX=0: обмежень нема" || bad "NX_SANDBOX=0: $(cat "$W/free.nx")"
+# втечі з аудиту 2.4b: ".." після symlink і висяче посилання - заборонено в ОБОХ (не лише C == Nyx)
+for who in c nx; do
+    E="$W/esc/$who"; mkdir -p "$E/box/real" "$E/out"; echo SECRET > "$E/out/secret.txt"
+    ln -s ../out "$E/box/lnkd"; ln -s ../out/newfile "$E/box/dang"; ln -s ../outnew "$E/box/dangd"; ln -s real "$E/box/inl"
+    (cd "$E/box" && NX_SANDBOX=1 "$([ $who = c ] && echo "$CB" || echo "$NB")" "$HERE/sandbox_esc.nx" 2>&1 | sed "s#$E#E#g") > "$W/esc.$who"
+    n=$(grep -c "ПОМИЛКА.*Пісочниця" "$W/esc.$who"); t=$(grep -c ": True$" "$W/esc.$who")
+    if [ "$n" = 6 ] && [ "$t" = 3 ] && [ "$(ls "$E")" = "$(printf 'box\nout')" ] && [ "$(ls "$E/out")" = secret.txt ]; then
+        ok "$who: втечі lnkd/.. і висяче посилання заблоковано, легальні шляхи працюють"
+    else bad "$who: втеча з пісочниці"; cat "$W/esc.$who"; ls -R "$E" | head -20; fi
+done
+cmp -s "$W/esc.c" "$W/esc.nx" && ok "втечі: тексти C == Nyx" || { bad "втечі: тексти розбігаються"; diff "$W/esc.c" "$W/esc.nx"; }
 # витоки: пікова пам'ять 20000 ітерацій перевірок під пісочницею (раніше hFullPath губив ~8 КБ на виклик)
 mkdir -p "$W/lk"; kb=$(cd "$W/lk" && NX_SANDBOX=1 /usr/bin/time -f %M "$NB" "$HERE/sandbox_leak.nx" 2>&1 >/dev/null | tail -1)
 [ "${kb:-999999}" -lt 60000 ] && ok "пам'ять під пісочницею: $kb КБ (поріг 60000)" || bad "витік під пісочницею: $kb КБ"

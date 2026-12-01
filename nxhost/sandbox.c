@@ -58,57 +58,60 @@ static int inside(const char *p, const char *root)
 }
 
 #ifndef _WIN32
-/* як ResolveRealPath у C#: по компонентах від кореня, на кожному розкриваючи
- * ланцюжок symlink до кінця; неіснуючі частини лишаються як є. NULL - цикл. */
-static char *resolve_real(const char *full)
+/* Фізичне розкриття шляху (аудит 2.4b, 02.12.2026): raw - абсолютний, НЕ нормалізований.
+ * По компонентах від кореня: ".." - батько ВЖЕ розкритого префікса (лексичне прибирання ".."
+ * пропускало "lnk/../x" назовні), кожне посилання - і висяче (lstat, не stat) - підставляється
+ * в решту шляху. NULL - понад 40 посилань. (C# ResolveRealPath має ті самі дві діри.) */
+static char *resolve_real(const char *raw)
 {
     char *cur = strdup("/");
-    const char *s = full;
+    char *rest = strdup(raw);
+    size_t s = 0;
     int links = 0;
-    while (*s) {
-        while (*s == '/') s++;
-        if (!*s) break;
-        const char *e = strchr(s, '/');
-        size_t n = e ? (size_t)(e - s) : strlen(s);
+    for (;;) {
+        while (rest[s] == '/') s++;
+        if (!rest[s]) break;
+        size_t e = s;
+        while (rest[e] && rest[e] != '/') e++;
+        size_t n = e - s;
+        if (n == 1 && rest[s] == '.') { s = e; continue; }
+        if (n == 2 && rest[s] == '.' && rest[s + 1] == '.') {
+            char *q = strrchr(cur, '/');
+            if (q == cur) cur[1] = 0; else *q = 0;
+            s = e;
+            continue;
+        }
         size_t cl = strlen(cur);
         char *next = malloc(cl + n + 2);
         memcpy(next, cur, cl);
         size_t k = cl;
         if (k == 0 || next[k - 1] != '/') next[k++] = '/';
-        memcpy(next + k, s, n);
+        memcpy(next + k, rest + s, n);
         next[k + n] = 0;
+        struct stat lst;
+        if (lstat(next, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+            char buf[PATH_MAX + 1];
+            ssize_t m = readlink(next, buf, PATH_MAX);
+            free(next);
+            if (m <= 0 || ++links > 40) { free(cur); free(rest); return NULL; }
+            buf[m] = 0;
+            size_t rl = strlen(rest + e);
+            char *nr = malloc((size_t)m + rl + 2);
+            memcpy(nr, buf, (size_t)m);
+            nr[m] = '/';
+            memcpy(nr + m + 1, rest + e, rl + 1);
+            if (buf[0] == '/') cur[1] = 0;
+            free(rest);
+            rest = nr;
+            s = 0;
+            continue;
+        }
         free(cur);
         cur = next;
-        s += n;
-        for (;;) {
-            struct stat st, lst;
-            if (stat(cur, &st) != 0) break;                     /* File.Exists || Directory.Exists */
-            if (lstat(cur, &lst) != 0 || !S_ISLNK(lst.st_mode)) break;
-            char buf[PATH_MAX + 1];
-            ssize_t m = readlink(cur, buf, PATH_MAX);
-            if (m <= 0) break;
-            buf[m] = 0;
-            if (++links > 40) { free(cur); return NULL; }
-            char *t;
-            if (buf[0] == '/') t = nxh_full_path(buf);
-            else {
-                char *dir = nxh_dirname(cur);
-                size_t dl = strlen(dir), bl = strlen(buf);
-                char *j = malloc(dl + bl + 2);
-                memcpy(j, dir, dl);
-                j[dl] = '/';
-                memcpy(j + dl + 1, buf, bl + 1);
-                t = nxh_full_path(j);
-                free(j);
-                free(dir);
-            }
-            free(cur);
-            cur = t;
-        }
+        s = e;
     }
-    char *r = nxh_full_path(cur);
-    free(cur);
-    return r;
+    free(rest);
+    return cur;
 }
 #endif
 
@@ -126,10 +129,20 @@ int nxh_sandbox_path(NyxVM *vm, const char *path)
     }
 #ifndef _WIN32
     else {
-        char *res = resolve_real(full);
+        char *raw;
+        if (path[0] == '/') raw = strdup(path);
+        else {
+            size_t rl = strlen(root), pl = strlen(path);
+            raw = malloc(rl + pl + 2);
+            memcpy(raw, root, rl);
+            raw[rl] = '/';
+            memcpy(raw + rl + 1, path, pl + 1);
+        }
+        char *res = resolve_real(raw);
+        free(raw);
         if (!res) rc = nyx_raise(vm, "Пісочниця: забагато рівнів символічних посилань у шляху.");
         else {
-            if (strcmp(res, full) && !inside(res, root))
+            if (!inside(res, root))
                 rc = nxh_raisef(vm, "Пісочниця: символічне посилання веде поза робочу директорію ('%s' → '%s')", path, res);
             free(res);
         }

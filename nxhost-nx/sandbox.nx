@@ -190,22 +190,45 @@ func sbReadlink(p: ptr<uint8>) -> ptr<uint8> {
 
 // як ResolveRealPath у C#: по компонентах від кореня, на кожному розкриваючи ланцюжок symlink до
 // кінця; неіснуючі частини лишаються як є. null - цикл. Лише POSIX.
-func sbResolveReal(full: ptr<uint8>) -> ptr<uint8> {
+// Фізичне розкриття шляху (аудит 2.4b): raw - абсолютний, НЕ нормалізований (з "..").
+// По компонентах від кореня: ".." - батько ВЖЕ розкритого префікса (не лексично - інакше
+// "lnk/../x" втікав), кожне посилання (і висяче - через lstat) підставляється в решту шляху.
+// null - понад 40 посилань.
+func sbResolveReal(raw: ptr<uint8>) -> ptr<uint8> {
     var cur = hDup("/")
+    var rest = hDup(raw)
     var s: int64 = 0
     var links: int64 = 0
-    while full[s] != 0 {
-        while full[s] == 47 {
+    while true {
+        while rest[s] == 47 {
             s = s + 1
         }
-        if full[s] == 0 {
+        if rest[s] == 0 {
             break
         }
         var e = s
-        while full[e] != 0 && full[e] != 47 {
+        while rest[e] != 0 && rest[e] != 47 {
             e = e + 1
         }
         var n = e - s
+        if n == 1 && rest[s] == 46 {
+            s = e
+            continue
+        }
+        if n == 2 && rest[s] == 46 && rest[s + 1] == 46 {
+            var cl0 = strLen(cur)
+            var q = cl0 - 1
+            while q > 0 && cur[q] != 47 {
+                q = q - 1
+            }
+            if q <= 0 {
+                cur[1] = 0
+            } else {
+                cur[q] = 0
+            }
+            s = e
+            continue
+        }
         var cl = strLen(cur)
         var next: ptr<uint8> = asptr(alloc(cl + n + 2))
         memcpy(next, cur, cl)
@@ -214,46 +237,36 @@ func sbResolveReal(full: ptr<uint8>) -> ptr<uint8> {
             next[k] = 47
             k = k + 1
         }
-        memcpy(next + k, full + s, n)
+        memcpy(next + k, rest + s, n)
         next[k + n] = 0
+        if sbIsLink(next) {
+            var buf = sbReadlink(next)
+            free(next)
+            links = links + 1
+            if buf == null || links > 40 {
+                if buf != null {
+                    free(buf)
+                }
+                free(cur)
+                free(rest)
+                return null
+            }
+            var nr = hCat3(buf, "/", rest + e)
+            if buf[0] == 47 {
+                cur[1] = 0
+            }
+            free(buf)
+            free(rest)
+            rest = nr
+            s = 0
+            continue
+        }
         free(cur)
         cur = next
         s = e
-        while true {
-            if !hIsFile(cur) && !isDir(cur) {
-                break
-            }
-            if !sbIsLink(cur) {
-                break
-            }
-            var buf = sbReadlink(cur)
-            if buf == null {
-                break
-            }
-            links = links + 1
-            if links > 40 {
-                free(buf)
-                free(cur)
-                return null
-            }
-            var t: ptr<uint8> = null
-            if buf[0] == 47 {
-                t = hFullPath(buf)
-            } else {
-                var dir = hDirName(cur)
-                var j = hCat3(dir, "/", buf)
-                t = hFullPath(j)
-                free(j)
-                free(dir)
-            }
-            free(buf)
-            free(cur)
-            cur = t
-        }
     }
-    var r = hFullPath(cur)
-    free(cur)
-    return r
+    free(rest)
+    return cur
 }
 
 // nxh_raisef: текст обрізається до 2047 байтів; m (тимчасове) звільняється
@@ -287,11 +300,18 @@ func sbCheckPath(vm: ptr<VM>, path: ptr<uint8>) -> int32 {
     } else if isWindows() {
         rc = 0
     } else {
-        var res = sbResolveReal(full)
+        var raw: ptr<uint8> = null
+        if path[0] == 47 {
+            raw = hDup(path)
+        } else {
+            raw = hCat3(root, "/", path)
+        }
+        var res = sbResolveReal(raw)
+        free(raw)
         if res == null {
             rc = nyx_raise(vm, "Пісочниця: забагато рівнів символічних посилань у шляху.")
         } else {
-            if !strEq(res, full) && !sbInside(res, root) {
+            if !sbInside(res, root) {
                 var a = hCat3("Пісочниця: символічне посилання веде поза робочу директорію ('", path, "' → '")
                 var m = hCat3(a, res, "')")
                 free(a)
