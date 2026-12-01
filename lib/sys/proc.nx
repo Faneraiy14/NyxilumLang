@@ -65,6 +65,12 @@ struct ProcCmd {
         self.argc = self.argc + 1
     }
 
+    // argv[0], відмінний від програми (procNew(шлях) ставить argv[0] = шлях)
+    func ProcCmd.setArg0(s: ptr<uint8>) {
+        free(asptr(self.args[0]))
+        self.args[0] = int64(__proc_dup(s, strLen(s)))
+    }
+
     func ProcCmd.__envPut(entry: ptr<uint8>, nameLen: int64) {
         var i: int64 = 0
         while i < self.envc {
@@ -194,6 +200,13 @@ struct Proc {
     errCap: int64
     hproc: int64         // Windows: HANDLE процесу (0 - нема)
     killSig: int64       // Windows: «сигнал» останнього kill (TerminateProcess з кодом 128 + сигнал)
+    lk: Mutex            // pump: замок буферів out/err і лічильника
+    cv: Cond             // pump: «потік читання завершився»
+    pumpAlive: int64     // pump: скільки потоків читання ще працює
+    outEof: bool
+    errEof: bool
+    tOut: ptr<Thread>
+    tErr: ptr<Thread>
 
     // записати все в stdin процесу; n або -errno (-32 - процес закрив свій кінець)
     func Proc.write(buf: ptr<void>, n: int64) -> int64 {
@@ -366,6 +379,9 @@ struct Proc {
                 return true
             }
             if r < 0 {
+                // хтось уже забрав статус - як у wait(): готово, код невідомий
+                self.done = true
+                self.code = -1
                 return false
             }
             self.__status(int64(st))
@@ -389,8 +405,224 @@ struct Proc {
         return 0
     }
 
+    // Фонове читання: по потоку на stdout і stderr, що безперервно збирають вивід у self.out / self.err
+    // (під замком self.lk) - без взаємного блокування на великих обсягах, вивід доступний ще до кінця
+    // процесу (p.snap). Канали переходять у власність потоків (outFd/errFd стають -1, закриває потік).
+    func Proc.pump() {
+        self.pumpAlive = 2
+        self.__pumpOne(0)
+        self.__pumpOne(1)
+    }
+
+    func Proc.__pumpOne(which: int64) {
+        var fd = self.outFd
+        if which == 1 {
+            fd = self.errFd
+            self.errFd = -1
+        } else {
+            self.outFd = -1
+        }
+        var t: ptr<Thread> = asptr(0)
+        if fd >= 0 {
+            var job = new(_ProcPump)
+            job.p = self
+            job.fd = fd
+            job.which = which
+            t = spawn(funcaddr(__proc_pump_main), job)
+            if t == null {
+                free(job)
+            }
+        }
+        if t == null {
+            // каналу нема чи потік не вдалося створити
+            if fd >= 0 {
+                __proc_close(fd)
+            }
+            self.__pumpDone(which)
+        } else if which == 1 {
+            self.tErr = t
+        } else {
+            self.tOut = t
+        }
+    }
+
+    func Proc.__pumpDone(which: int64) {
+        self.lk.lock()
+        if which == 1 {
+            self.errEof = true
+        } else {
+            self.outEof = true
+        }
+        self.pumpAlive = self.pumpAlive - 1
+        self.cv.broadcast()
+        self.lk.unlock()
+    }
+
+    // скільки потоків pump ще читає
+    func Proc.pumpActive() -> int64 {
+        self.lk.lock()
+        var n = self.pumpAlive
+        self.lk.unlock()
+        return n
+    }
+
+    // дочекатися кінця виводу (обох потоків) і прибрати потоки
+    func Proc.pumpWait() {
+        self.lk.lock()
+        while self.pumpAlive > 0 {
+            self.cv.wait(addr(self.lk))
+        }
+        self.lk.unlock()
+        self.pumpJoin()
+    }
+
+    // прибрати завершені потоки pump (нічого, якщо ще читають)
+    func Proc.pumpJoin() {
+        if self.pumpActive() > 0 {
+            return
+        }
+        if self.tOut != null {
+            join(self.tOut)
+            self.tOut = asptr(0)
+        }
+        if self.tErr != null {
+            join(self.tErr)
+            self.tErr = asptr(0)
+        }
+    }
+
+    // копія зібраного поки що виводу (which: 0 - stdout, 1 - stderr) з нулем у кінці (alloc);
+    // *len - довжина, *eof - потік уже закрито
+    func Proc.snap(which: int64, len: ptr<int64>, eof: ptr<bool>) -> ptr<uint8> {
+        self.lk.lock()
+        var d = self.out
+        var n = self.outLen
+        var e = self.outEof
+        if which == 1 {
+            d = self.err
+            n = self.errLen
+            e = self.errEof
+        }
+        var r: ptr<uint8> = asptr(alloc(n + 1))
+        if n > 0 {
+            memcpy(r, d, n)
+        }
+        r[n] = 0
+        self.lk.unlock()
+        len[0] = n
+        eof[0] = e
+        return r
+    }
+
+    // SIGKILL (чи sig) процесу й усіх його нащадків (Linux: дерево за /proc); 0 або -errno
+    func Proc.killTree(sig: int64) -> int64 {
+        if isWindows() {
+            return __proc_kill_win(self, sig)
+        }
+        if self.done {
+            return -3
+        }
+        var cap: int64 = 64
+        var n: int64 = 0
+        var tree: ptr<int64> = asptr(alloc(cap * 8))
+        tree[n] = self.pid
+        n = n + 1
+        var pcap: int64 = 1024
+        var cnt: int64 = 0
+        var pids: ptr<int64> = asptr(alloc(pcap * 8))
+        var ppids: ptr<int64> = asptr(alloc(pcap * 8))
+        var d = dirOpen("/proc")
+        if d != null {
+            while true {
+                var name = d.next()
+                if name == null {
+                    break
+                }
+                var pid: int64 = 0
+                var k: int64 = 0
+                while name[k] >= 48 && name[k] <= 57 {
+                    pid = pid * 10 + int64(name[k] - 48)
+                    k = k + 1
+                }
+                if name[k] != 0 || k == 0 || pid <= 0 {
+                    continue
+                }
+                var path = __proc_cat3("/proc/", name, "/stat")
+                var len: int64 = 0
+                var buf = fileReadAll(path, addr(len))
+                free(path)
+                if buf == null {
+                    continue
+                }
+                // "pid (comm) S ppid ..." - comm може містити дужки: від останньої ')'
+                var r: int64 = len
+                while r > 0 && buf[r - 1] != 41 {
+                    r = r - 1
+                }
+                if r == 0 {
+                    free(buf)
+                    continue
+                }
+                var i = r
+                while i < len && buf[i] == 32 {
+                    i = i + 1
+                }
+                i = i + 1
+                while i < len && buf[i] == 32 {
+                    i = i + 1
+                }
+                var pp: int64 = 0
+                var digits = false
+                while i < len && buf[i] >= 48 && buf[i] <= 57 {
+                    pp = pp * 10 + int64(buf[i] - 48)
+                    digits = true
+                    i = i + 1
+                }
+                free(buf)
+                if !digits {
+                    continue
+                }
+                if cnt == pcap {
+                    pcap = pcap * 2
+                    pids = asptr(realloc(pids, pcap * 8))
+                    ppids = asptr(realloc(ppids, pcap * 8))
+                }
+                pids[cnt] = pid
+                ppids[cnt] = pp
+                cnt = cnt + 1
+            }
+            d.close()
+        }
+        var a: int64 = 0
+        while a < n {
+            var b: int64 = 0
+            while b < cnt {
+                if ppids[b] == tree[a] {
+                    if n == cap {
+                        cap = cap * 2
+                        tree = asptr(realloc(tree, cap * 8))
+                    }
+                    tree[n] = pids[b]
+                    n = n + 1
+                }
+                b = b + 1
+            }
+            a = a + 1
+        }
+        var j: int64 = 0
+        while j < n {
+            syscall(62, tree[j], sig)
+            j = j + 1
+        }
+        free(tree)
+        free(pids)
+        free(ppids)
+        return 0
+    }
+
     // закрити канали, звільнити буфери й сам Proc (не чекає процес)
     func Proc.release() {
+        self.pumpJoin()
         self.closeIn()
         if self.outFd >= 0 {
             fdClose(self.outFd)
@@ -489,6 +721,50 @@ func procFindInPath(name: ptr<uint8>) -> ptr<uint8> {
 }
 
 // ---------- внутрішнє ----------
+struct _ProcPump {
+    p: ptr<Proc>
+    fd: int64
+    which: int64
+}
+
+// потік Proc.pump: читає канал до кінця в буфер p.out / p.err
+func __proc_pump_main(arg: ptr<void>) -> int64 {
+    var job: ptr<_ProcPump> = asptr(arg)
+    var p = job.p
+    var fd = job.fd
+    var which = job.which
+    free(job)
+    var buf: ptr<uint8> = asptr(alloc(4096))
+    while true {
+        var n = __proc_read(fd, buf, 4096)
+        if n <= 0 {
+            break
+        }
+        p.lk.lock()
+        if which == 1 {
+            __proc_buf_add(addr(p.err), addr(p.errLen), addr(p.errCap), buf, n)
+        } else {
+            __proc_buf_add(addr(p.out), addr(p.outLen), addr(p.outCap), buf, n)
+        }
+        p.lk.unlock()
+    }
+    free(buf)
+    __proc_close(fd)
+    p.__pumpDone(which)
+    return 0
+}
+
+func __proc_cat3(a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) -> ptr<uint8> {
+    var la = strLen(a)
+    var lb = strLen(b)
+    var lc = strLen(c)
+    var r: ptr<uint8> = asptr(alloc(la + lb + lc + 1))
+    memcpy(r, a, la)
+    memcpy(r + la, b, lb)
+    memcpy(r + la + lb, c, lc + 1)
+    return r
+}
+
 func __proc_dup(s: ptr<uint8>, n: int64) -> ptr<uint8> {
     var r: ptr<uint8> = asptr(alloc(n + 1))
     memcpy(r, s, n)
