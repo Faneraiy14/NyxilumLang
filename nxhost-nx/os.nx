@@ -50,6 +50,348 @@ func n_osArchitecture(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64
     return 0
 }
 
+// ---------- osPlatform: RuntimeInformation.OSDescription ----------
+// Linux: PRETTY_NAME з /etc/os-release, інакше uname. Windows: TODO крок 2.6
+func osUname() -> ptr<uint8> {
+    var u: ptr<uint8> = stackbuf(390)
+    if syscall(63, u) != 0 {
+        return null
+    }
+    var s = hCat3(u, " ", u + 130)
+    var t = hCat3(s, " ", u + 195)
+    free(s)
+    return t
+}
+
+func n_osPlatform(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var buf: ptr<uint8> = null
+    var len: int64 = 0
+    var f = fileReadAll("/etc/os-release", addr(len))
+    if f != null {
+        var i: int64 = 0
+        while i < len {
+            var e = i
+            while e < len && f[e] != 10 {
+                e = e + 1
+            }
+            if e - i >= 12 && strStarts(f + i, "PRETTY_NAME=") {
+                var vs = i + 12
+                var ve = vs
+                while ve < e && f[ve] != 13 {
+                    ve = ve + 1
+                }
+                var n = ve - vs
+                if n >= 2 && (f[vs] == 34 || f[vs] == 39) && f[ve - 1] == f[vs] {
+                    vs = vs + 1
+                    n = n - 2
+                }
+                if n > 511 {
+                    n = 511
+                }
+                buf = hSub(f, vs, vs + n)
+                break
+            }
+            i = e + 1
+        }
+    }
+    if buf == null || buf[0] == 0 {
+        var u = osUname()
+        if u != null {
+            if strLen(u) > 511 {
+                u[511] = 0
+            }
+            buf = u
+        }
+    }
+    if buf == null {
+        buf = ""
+    }
+    ret[0] = hString(vm, buf)
+    return 0
+}
+
+// ---------- osMemory: робочий набір (/proc/self/statm), МБ ----------
+// ціле з s, починаючи з *pp (пропускає пробіли); false - цифр нема
+func osScanNum(s: ptr<uint8>, pp: ptr<int64>, out: ptr<int64>) -> bool {
+    var i = pp[0]
+    while s[i] == 32 || s[i] == 10 || s[i] == 9 {
+        i = i + 1
+    }
+    if s[i] < 48 || s[i] > 57 {
+        return false
+    }
+    var v: int64 = 0
+    while s[i] >= 48 && s[i] <= 57 {
+        v = v * 10 + int64(s[i] - 48)
+        i = i + 1
+    }
+    pp[0] = i
+    out[0] = v
+    return true
+}
+
+func osPageSize() -> int64 {
+    // sysconf(_SC_PAGESIZE) на x86-64 Linux
+    return 4096
+}
+
+func n_osMemory(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    // Windows: TODO крок 2.6 (GetProcessMemoryInfo)
+    var rss: int64 = 0
+    var f = fileReadAll("/proc/self/statm", null)
+    if f != null {
+        var pos: int64 = 0
+        var pages: int64 = 0
+        if osScanNum(f, addr(pos), addr(pages)) {
+            if !osScanNum(f, addr(pos), addr(rss)) {
+                rss = 0
+            }
+        } else {
+            rss = 0
+        }
+        free(f)
+    }
+    ret[0] = nyx_number(float64((rss * osPageSize()) / 1048576))
+    return 0
+}
+
+// ---------- osCpuCount ----------
+func osPopcount8(b: int64) -> int64 {
+    var n: int64 = 0
+    while b != 0 {
+        n = n + (b & 1)
+        b = b >> 1
+    }
+    return n
+}
+
+// sysconf(_SC_NPROCESSORS_ONLN): /sys/devices/system/cpu/online ("0-7,9")
+func osCpuOnline() -> int64 {
+    var f = fileReadAll("/sys/devices/system/cpu/online", null)
+    var n: int64 = 0
+    if f != null {
+        var pos: int64 = 0
+        var a: int64 = 0
+        while osScanNum(f, addr(pos), addr(a)) {
+            var b = a
+            if f[pos] == 45 {
+                pos = pos + 1
+                if !osScanNum(f, addr(pos), addr(b)) {
+                    break
+                }
+            }
+            n = n + (b - a + 1)
+            if f[pos] == 44 {
+                pos = pos + 1
+            } else {
+                break
+            }
+        }
+        free(f)
+    }
+    if n > 0 {
+        return n
+    }
+    return 1
+}
+
+func osCpuCount() -> int64 {
+    // Windows: TODO крок 2.6 (GetSystemInfo)
+    var set: ptr<uint8> = asptr(alloc(128))
+    memset(set, 0, 128)
+    var r = syscall(204, 0, 128, set)
+    var n: int64 = 0
+    if r > 0 {
+        for i in 0..128 {
+            n = n + osPopcount8(int64(set[i]))
+        }
+    }
+    free(set)
+    if n > 0 {
+        return n
+    }
+    return osCpuOnline()
+}
+
+func n_osCpuCount(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    ret[0] = nyx_number(float64(osCpuCount()))
+    return 0
+}
+
+// ---------- osDiskFree ----------
+func n_osDiskFree(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    // Windows: TODO крок 2.6 (GetDiskFreeSpaceExW для тому зі шляху)
+    // .NET на Unix: DriveInfo(Path.GetPathRoot(...)) - це завжди "/"
+    var st: ptr<int64> = asptr(stackbuf(120))
+    var r = syscall(137, "/", st)
+    if r < 0 {
+        return hRaise(vm, hOsError(r))
+    }
+    var fr = st[9]
+    if fr == 0 {
+        fr = st[1]
+    }
+    var freeb = float64(st[4]) * float64(fr)
+    var total = float64(st[2]) * float64(fr)
+    var o = nyx_struct_new(vm)
+    nyx_field_set(vm, o, "freeGB", nyx_number(hRound(vm, freeb / 1024.0 / 1024.0 / 1024.0, 2)))
+    nyx_field_set(vm, o, "totalGB", nyx_number(hRound(vm, total / 1024.0 / 1024.0 / 1024.0, 2)))
+    ret[0] = o
+    return 0
+}
+
+// ---------- osProcessList: pid, name, memMB, cpuPercent ----------
+struct OsProc {
+    pid: int64
+    name: ptr<uint8>
+    mem: float64
+    cpu0: float64
+    cpu1: float64
+    seen: bool
+}
+
+// /proc/<pid>/stat: ім'я (comm), utime+stime (тіки), rss (сторінки).
+// name != null - вказівник на нове ім'я (alloc) у *name; res[0]=cpu мс, res[1]=пам'ять МБ
+func osReadStat(pid: int64, name: ptr<ptr<uint8>>, res: ptr<float64>) -> bool {
+    // Windows: TODO крок 2.6 (Toolhelp32 / GetProcessTimes)
+    var path = hCat3("/proc/", hInt(pid), "/stat")
+    var fd = fileOpen(path)
+    free(path)
+    if fd < 0 {
+        return false
+    }
+    var buf: ptr<uint8> = asptr(alloc(4096))
+    var n = fdRead(fd, buf, 4095)
+    fdClose(fd)
+    if n < 0 {
+        n = 0
+    }
+    buf[n] = 0
+    var l: int64 = -1
+    var r: int64 = -1
+    for i in 0..n {
+        if buf[i] == 40 && l < 0 {
+            l = i
+        }
+        if buf[i] == 41 {
+            r = i
+        }
+    }
+    if l < 0 || r < 0 || r < l {
+        free(buf)
+        return false
+    }
+    if name != null {
+        var k = r - l - 1
+        if k > 259 {
+            k = 259
+        }
+        name[0] = hSub(buf, l + 1, l + 1 + k)
+    }
+    var ut: int64 = 0
+    var st: int64 = 0
+    var rss: int64 = 0
+    var p = r + 2
+    var field: int64 = 3
+    while p < n && buf[p] != 0 && field <= 24 {
+        var q = p
+        var v: int64 = 0
+        while buf[q] >= 48 && buf[q] <= 57 {
+            v = v * 10 + int64(buf[q] - 48)
+            q = q + 1
+        }
+        if field == 14 {
+            ut = v
+        } else if field == 15 {
+            st = v
+        } else if field == 24 {
+            rss = v
+        }
+        var e = p
+        while e < n && buf[e] != 32 {
+            e = e + 1
+        }
+        if e >= n {
+            break
+        }
+        p = e + 1
+        field = field + 1
+    }
+    free(buf)
+    res[0] = float64(ut + st) * 1000.0 / 100.0
+    res[1] = float64((rss * osPageSize()) / 1048576)
+    return true
+}
+
+func n_osProcessList(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var res: ptr<float64> = asptr(alloc(16))
+    var cap: int64 = 256
+    var n: int64 = 0
+    var a: ptr<ptr<OsProc>> = asptr(alloc(cap * 8))
+    var d = dirOpen("/proc")
+    if d != null {
+        var nm = d.next()
+        while nm != null {
+            var pid: int64 = 0
+            var ok = nm[0] != 0
+            var j: int64 = 0
+            while nm[j] != 0 {
+                if nm[j] < 48 || nm[j] > 57 {
+                    ok = false
+                    break
+                }
+                pid = pid * 10 + int64(nm[j] - 48)
+                j = j + 1
+            }
+            if ok && pid > 0 {
+                var pn: ptr<uint8> = null
+                if osReadStat(pid, addr(pn), res) {
+                    if n == cap {
+                        cap = cap * 2
+                        a = asptr(realloc(a, cap * 8))
+                    }
+                    var p = new(OsProc)
+                    p.pid = pid
+                    p.name = pn
+                    p.cpu0 = res[0]
+                    p.seen = false
+                    a[n] = p
+                    n = n + 1
+                }
+            }
+            nm = d.next()
+        }
+        d.close()
+    }
+    nyx_flush(vm)
+    sleepMs(200)
+    for i in 0..n {
+        var p = a[i]
+        if osReadStat(p.pid, null, res) {
+            p.cpu1 = res[0]
+            p.mem = res[1]
+            p.seen = true
+        }
+    }
+    var cpus = float64(osCpuCount())
+    var list = nyx_array_new(vm)
+    for i in 0..n {
+        var p = a[i]
+        if !p.seen {
+            continue
+        }
+        var cpu = hRound(vm, (p.cpu1 - p.cpu0) / 200.0 / cpus * 100.0, 1)
+        var o = nyx_struct_new(vm)
+        nyx_array_push(vm, list, o)
+        nyx_field_set(vm, o, "pid", nyx_number(float64(p.pid)))
+        nyx_field_set(vm, o, "name", hString(vm, p.name))
+        nyx_field_set(vm, o, "memMB", nyx_number(p.mem))
+        nyx_field_set(vm, o, "cpuPercent", nyx_number(cpu))
+    }
+    ret[0] = list
+    return 0
+}
+
 func registerOs(vm: ptr<VM>) {
     hReg(vm, "scriptArgs", -1, funcaddr(n_scriptArgs))
     hReg(vm, "scriptDir", -1, funcaddr(n_scriptDir))
@@ -57,4 +399,9 @@ func registerOs(vm: ptr<VM>) {
     hReg(vm, "nxPath", -1, funcaddr(n_nxPath))
     hReg(vm, "osEnv", -1, funcaddr(n_osEnv))
     hReg(vm, "osArchitecture", -1, funcaddr(n_osArchitecture))
+    hReg(vm, "osPlatform", -1, funcaddr(n_osPlatform))
+    hReg(vm, "osMemory", -1, funcaddr(n_osMemory))
+    hReg(vm, "osCpuCount", -1, funcaddr(n_osCpuCount))
+    hReg(vm, "osDiskFree", -1, funcaddr(n_osDiskFree))
+    hReg(vm, "osProcessList", -1, funcaddr(n_osProcessList))
 }

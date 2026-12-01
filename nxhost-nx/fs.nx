@@ -1,3 +1,281 @@
-// nxhost-nx: fs (поки порожньо)
+// nxhost-nx: файли й теки (nxhost/fs.c): makeDir, dirExists, deleteDir, listDir,
+// movePath, copyFile, fileModified. Тексти помилок - як у .NET (і в C-версії).
+// Windows: TODO крок 2.6 (усі гілки #ifdef _WIN32 з fs.c: UTF-16, FindFirstFileW, MoveFileExW...)
+
+func fsNotFoundPart(vm: ptr<VM>, p: ptr<uint8>) -> int32 {
+    return hRaise3(vm, "Could not find a part of the path '", hFullPath(p), "'.")
+}
+
+func fsEmptyPath(vm: ptr<VM>) -> int32 {
+    return hRaise(vm, "The value cannot be an empty string. (Parameter 'path')")
+}
+
+func fsMkdirOne(p: ptr<uint8>) -> bool {
+    var r = syscall(83, p, 511)
+    return r == 0 || r == -17
+}
+
+func n_makeDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var p = hStr(vm, argv[0])
+    if p[0] == 0 {
+        return fsEmptyPath(vm)
+    }
+    var k = hKind(p)
+    if k == 1 {
+        return hRaise3(vm, "The file '", hFullPath(p), "' already exists.")
+    }
+    if k == 0 {
+        var f = hFullPath(p)
+        var n = strLen(f)
+        var i: int64 = 1
+        while i <= n {
+            if i == n || hIsSep(f[i]) {
+                var c = f[i]
+                f[i] = 0
+                // Windows: TODO крок 2.6 (корінь диска "C:" пропускати)
+                if hKind(f) != 2 {
+                    if hKind(f) == 1 || !fsMkdirOne(f) {
+                        f[i] = c
+                        return fsNotFoundPart(vm, p)
+                    }
+                }
+                f[i] = c
+            }
+            i = i + 1
+        }
+    }
+    ret[0] = nyx_bool(1)
+    return 0
+}
+
+func n_dirExists(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var p = hStr(vm, argv[0])
+    ret[0] = nyx_bool(int32(hKind(p) == 2))
+    return 0
+}
+
+// рекурсивне видалення (як rm_tree_utf8): true - усе вдалося
+func fsRmTree(p: ptr<uint8>) -> bool {
+    var d = dirOpen(p)
+    var ok = true
+    if d != null {
+        var st: ptr<uint8> = stackbuf(144)
+        var name = d.next()
+        while name != null {
+            var c = hCat3(p, "/", name)
+            var isd = false
+            if syscall(6, c, st) == 0 {
+                var m: ptr<uint32> = asptr(st + 24)
+                isd = (m[0] & 61440) == 16384
+            }
+            if isd {
+                if !fsRmTree(c) {
+                    ok = false
+                }
+            } else if syscall(87, c) != 0 {
+                ok = false
+            }
+            free(c)
+            name = d.next()
+        }
+        d.close()
+    }
+    // Windows: TODO крок 2.6 (RemoveDirectoryW / DeleteFileW, readonly)
+    if syscall(84, p) != 0 {
+        ok = false
+    }
+    return ok
+}
+
+func n_deleteDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var p = hStr(vm, argv[0])
+    if hKind(p) != 2 {
+        ret[0] = nyx_bool(0)
+        return 0
+    }
+    if !fsRmTree(p) {
+        return hRaise3(vm, "Access to the path '", hFullPath(p), "' is denied.")
+    }
+    ret[0] = nyx_bool(1)
+    return 0
+}
+
+func n_listDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var p = hStr(vm, argv[0])
+    if p[0] == 0 {
+        return fsEmptyPath(vm)
+    }
+    if hKind(p) != 2 {
+        return fsNotFoundPart(vm, p)
+    }
+    var arr = nyx_array_new(vm)
+    // Windows: TODO крок 2.6 (FindFirstFileW)
+    var d = dirOpen(p)
+    if d == null {
+        return hRaise3(vm, "Access to the path '", hFullPath(p), "' is denied.")
+    }
+    var name = d.next()
+    while name != null {
+        nyx_array_push(vm, arr, hString(vm, name))
+        name = d.next()
+    }
+    d.close()
+    ret[0] = arr
+    return 0
+}
+
+func n_movePath(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var from = hStr(vm, argv[0])
+    var to = hStr(vm, argv[1])
+    if hKind(to) != 0 {
+        return hRaise3(vm, "movePath: '", to, "' вже існує")
+    }
+    if hKind(from) == 0 {
+        return hRaise3(vm, "movePath: '", from, "' не існує")
+    }
+    // Windows: TODO крок 2.6 (MoveFileExW з MOVEFILE_COPY_ALLOWED)
+    var r = syscall(82, from, to)
+    if r < 0 {
+        if r == -2 {
+            return fsNotFoundPart(vm, to)
+        }
+        return hRaise(vm, hOsError(r))
+    }
+    ret[0] = nyx_bool(1)
+    return 0
+}
+
+func n_copyFile(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var from = hStr(vm, argv[0])
+    var to = hStr(vm, argv[1])
+    if from[0] == 0 {
+        return hRaise(vm, "The value cannot be an empty string. (Parameter 'sourceFileName')")
+    }
+    if to[0] == 0 {
+        return hRaise(vm, "The value cannot be an empty string. (Parameter 'destFileName')")
+    }
+    if hKind(from) != 1 {
+        return hRaise3(vm, "Could not find file '", hFullPath(from), "'.")
+    }
+    var kt = hKind(to)
+    if kt == 2 {
+        return hRaise3(vm, "The target file '", hFullPath(to), "' is a directory, not a file.")
+    }
+    if kt == 1 {
+        return hRaise3(vm, "The file '", hFullPath(to), "' already exists.")
+    }
+    // Windows: TODO крок 2.6 (CopyFileW)
+    var inFd = syscall(2, from, 0, 0)
+    var outFd: int64 = -1
+    var err: int64 = 0
+    var st: ptr<uint8> = stackbuf(144)
+    if inFd < 0 {
+        err = inFd
+    } else if syscall(5, inFd, st) < 0 {
+        err = -9
+    } else {
+        var m: ptr<uint32> = asptr(st + 24)
+        outFd = syscall(2, to, 193, int64(m[0] & 511))
+        if outFd < 0 {
+            err = outFd
+        }
+    }
+    var rc: int32 = 0
+    if inFd < 0 || outFd < 0 {
+        if err == -2 {
+            rc = fsNotFoundPart(vm, to)
+        } else {
+            rc = hRaise(vm, hOsError(err))
+        }
+    } else {
+        var buf: ptr<uint8> = asptr(alloc(65536))
+        var n: int64 = 1
+        var e: int64 = 0
+        while true {
+            n = syscall(0, inFd, buf, 65536)
+            if n <= 0 {
+                if n < 0 {
+                    e = n
+                }
+                break
+            }
+            var w: int64 = 0
+            while w < n {
+                var k = syscall(1, outFd, buf + w, n - w)
+                if k <= 0 {
+                    e = k
+                    n = -1
+                    break
+                }
+                w = w + k
+            }
+            if n < 0 {
+                break
+            }
+        }
+        free(buf)
+        if n < 0 {
+            if e == 0 {
+                rc = hRaise(vm, "Success")
+            } else {
+                rc = hRaise(vm, hOsError(e))
+            }
+        }
+    }
+    if inFd >= 0 {
+        fdClose(inFd)
+    }
+    if outFd >= 0 {
+        fdClose(outFd)
+    }
+    if rc == 0 {
+        ret[0] = nyx_bool(1)
+    }
+    return rc
+}
+
+// мс від 1970 (UTC), -1 - файла нема
+func n_fileModified(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var p = hStr(vm, argv[0])
+    var ms: float64 = -1.0
+    if hKind(p) == 1 {
+        // Windows: TODO крок 2.6 (GetFileAttributesExW, FILETIME -> мс)
+        var st: ptr<int64> = asptr(stackbuf(144))
+        if syscall(4, p, st) == 0 {
+            ms = float64(st[11] * 1000 + st[12] / 1000000)
+        }
+    }
+    ret[0] = nyx_number(ms)
+    return 0
+}
+
 func registerFs(vm: ptr<VM>) {
+    hReg(vm, "makeDir", -1, funcaddr(n_makeDir))
+    hReg(vm, "dirExists", -1, funcaddr(n_dirExists))
+    hReg(vm, "deleteDir", -1, funcaddr(n_deleteDir))
+    hReg(vm, "listDir", -1, funcaddr(n_listDir))
+    hReg(vm, "movePath", -1, funcaddr(n_movePath))
+    hReg(vm, "copyFile", -1, funcaddr(n_copyFile))
+    hReg(vm, "fileModified", -1, funcaddr(n_fileModified))
 }
