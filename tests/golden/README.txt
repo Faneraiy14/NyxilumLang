@@ -11,7 +11,8 @@ tests/golden/ — заморожені еталонні виводи C#-реал
   nxpkg/ (результати кроків), regex_fuzz/ (.NET Regex), json_cross/ (хеші рядків).
 Шляхи машини нормалізуються (@WORK@, @ROOT@, @T@, @PORT@), час - TZ=UTC, де це важливо.
 Windows: якщо поруч є КЛЮЧ.win.out - golden бере його (математика CRT MSVC дає інший останній знак
-double, ніж glibc: nyxvm/test_math_game - asin, tan; живий C# на Windows друкував так само).
+double, ніж glibc: nyxvm/test_math_game - asin, tan; nyxvm/test_vec - кватерніони, записано з CI
+Windows через NX_GOLDEN_DUMP / артефакт golden-dump-windows; власні перевірки тесту там проходять).
 Усе золото - без перетворення кінців рядків (.gitattributes: tests/golden/** -text).
 
 Змінні:

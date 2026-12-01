@@ -371,13 +371,18 @@ NXH_FN(n_fileModified)
 #else
         struct stat st;
         if (stat(p, &st) == 0) {
-#ifdef __APPLE__
-            const struct timespec *mt = &st.st_mtimespec;   /* macOS: st_mtimespec замість st_mtim */
+#if defined(__APPLE__) && defined(_POSIX_C_SOURCE) && !defined(_DARWIN_C_SOURCE)
+            /* macOS у режимі POSIX (host.h): st_mtime + st_mtimensec */
+            long long sec = (long long)st.st_mtime;
+            long long nsec = (long long)st.st_mtimensec;
+#elif defined(__APPLE__)
+            long long sec = (long long)st.st_mtimespec.tv_sec;
+            long long nsec = (long long)st.st_mtimespec.tv_nsec;
 #else
-            const struct timespec *mt = &st.st_mtim;
+            long long sec = (long long)st.st_mtim.tv_sec;
+            long long nsec = (long long)st.st_mtim.tv_nsec;
 #endif
-            long long sec = (long long)mt->tv_sec;
-            long long msec = sec * 1000 + mt->tv_nsec / 1000000;
+            long long msec = sec * 1000 + nsec / 1000000;
             ms = (double)msec;
         }
 #endif
