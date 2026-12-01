@@ -1,12 +1,16 @@
 #!/bin/bash
-# nyxvm-nx бібліотекою для C-господаря (H6 крок 3b): libnyxvm-nx.a з тим самим C API, що
-# nyxvm/include/nyxvm.h - C-програма лінкується з нею замість nyxvm/src/*.c:
+# nyxvm-nx бібліотекою для C-господаря (H6 крок 3b; .so - крок 4): libnyxvm-nx.a і libnyxvm-nx.so з
+# тим самим C API, що nyxvm/include/nyxvm.h - C-програма лінкується з ними замість nyxvm/src/*.c:
 #   gcc -Inyxvm/include main.c libnyxvm-nx.a -o main
+#   gcc -Inyxvm/include main.c -L. -lnyxvm-nx -Wl,-rpath,'$ORIGIN' -o main   (або dlopen)
 #
 # 1. api.nx --obj (nxc + as; або C# compile-native): об'єкт без _start;
 # 2. objcopy: глобальними лишаються лише nyx_* - прелюдія й модулі VM (alloc, free, exit,
 #    memcpy...) не перекривають libc господаря;
-# 3. ar: статична бібліотека.
+# 3. ar: статична бібліотека;
+# 4. ld -shared: спільна. Перекомпіляції не треба - код nxc і так позиційно-незалежний (лише
+#    RIP-відносні PC32/PLT32, жодної абсолютної адреси); -z text перевіряє це при кожній збірці,
+#    -z defs - що бібліотека самодостатня (не тягне libc: виклики ОС - свої syscall).
 # Запуск: bash nyxvm-nx/build_lib.sh ВИХІДНА_ТЕКА [nxc|cs]   (типово nxc - $NXC або з насіння, tests/common.sh;
 #         cs - C#-nx, NX=... - інший nx)
 set -e
@@ -26,4 +30,7 @@ fi
 objcopy --wildcard --keep-global-symbol='nyx_*' "$OUT/nyxvm-nx.o" "$OUT/nyxvm-nx-lib.o"
 rm -f "$OUT/libnyxvm-nx.a"
 ar rcs "$OUT/libnyxvm-nx.a" "$OUT/nyxvm-nx-lib.o"
+ld -shared -z text -z defs -z noexecstack -z relro -z now --hash-style=both -soname libnyxvm-nx.so \
+    -o "$OUT/libnyxvm-nx.so" "$OUT/nyxvm-nx-lib.o"
 echo "$OUT/libnyxvm-nx.a"
+echo "$OUT/libnyxvm-nx.so"

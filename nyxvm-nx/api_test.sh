@@ -1,7 +1,9 @@
 #!/bin/bash
 # C API nyxvm-nx (H6 крок 3b): ті самі C-тести господаря, що для C nyxvm
-# (tests/nyxvm/{api,sandbox,reload,source,threads}/*_test.c), зібрані двічі - з nyxvm/src/*.c і з
-# libnyxvm-nx.a (build_lib.sh) - мусять дати однаковий вивід і код виходу. Плюс:
+# (tests/nyxvm/{api,sandbox,reload,source,threads}/*_test.c), зібрані тричі - з nyxvm/src/*.c, з
+# libnyxvm-nx.a і з libnyxvm-nx.so (build_lib.sh) - мусять дати однаковий вивід і код виходу. Плюс:
+#   - .so: експортує лише nyx_*, без текстових релокацій і без залежностей; dlopen/dlsym (як
+#     ctypes чи інша мова) - і дві VM у різних потоках;
 #   - api_test з ASan/UBSan господаря (витоки C-боку, фіналізатори при nyx_free);
 #   - api_leak.c - купа nyxvm-nx після кожного кола nyx_new..nyx_free повертається до того ж числа;
 #   - embed-examples/cube лише збирається з libnyxvm-nx.a (вікно - не запускаємо);
@@ -26,6 +28,8 @@ if nx_have_cs; then
     if cmp -s "$W/lib/nyxvm-nx.s" "$W/libcs/nyxvm-nx.s"; then ok "api.nx: .s від nxc = .s від C#"; else bad "api.nx: .s від nxc != C#"; fi
 fi
 ALIB="$W/lib/libnyxvm-nx.a"
+SLIB="$W/lib/libnyxvm-nx.so"
+SO_LINK="-L$W/lib -lnyxvm-nx -Wl,-rpath,$W/lib"
 # усі функції nyxvm.h є в бібліотеці
 grep -oE '\bnyx_[a-z_]+ *\(' "$ROOT/nyxvm/include/nyxvm.h" | tr -d ' (' | sort -u > "$W/h.txt"
 nm "$W/lib/nyxvm-nx-lib.o" | awk '$2 == "T" { print $3 }' | sort -u > "$W/o.txt"
@@ -33,6 +37,12 @@ miss=$(comm -23 "$W/h.txt" "$W/o.txt" | tr '\n' ' ')
 if [ -z "$miss" ]; then ok "усі $(wc -l < "$W/h.txt") функцій nyxvm.h є в libnyxvm-nx.a"; else bad "у бібліотеці нема:" "$miss"; fi
 glob=$(nm "$W/lib/nyxvm-nx-lib.o" | awk '$2 ~ /^[TDBR]$/ && $3 !~ /^nyx_/ { print $3 }' | head -5)
 if [ -z "$glob" ]; then ok "глобальні символи - лише nyx_* (libc господаря не перекрито)"; else bad "зайві глобальні символи" "$glob"; fi
+# .so: ті самі функції, нічого зайвого назовні, без TEXTREL і NEEDED
+nm -D --defined-only "$SLIB" | awk '{ print $3 }' | sort -u > "$W/so.txt"
+miss=$(comm -23 "$W/h.txt" "$W/so.txt" | tr '\n' ' '); extra=$(grep -v '^nyx_' "$W/so.txt" | head -5 | tr '\n' ' ')
+dyn=$(readelf -d "$SLIB" | grep -E 'TEXTREL|NEEDED')
+if [ -z "$miss$extra$dyn" ]; then ok "libnyxvm-nx.so: $(wc -l < "$W/so.txt") символів nyx_*, без TEXTREL і залежностей"
+else bad "libnyxvm-nx.so" "нема: $miss; зайве: $extra; $dyn"; fi
 
 # байткод тестів
 nxb "$T/api/api_test.nx" "$W/api.nxb" >/dev/null &&
@@ -45,6 +55,7 @@ build() {
     local t="$1" src="$T/$1/$1_test.c"
     gcc -std=c11 -O1 $INC -o "$W/${t}_c" "$src" "$ROOT"/nyxvm/src/*.c -lm -pthread 2>"$W/err" || { bad "$t: не зібрався з C nyxvm" "$(cat "$W/err")"; return 1; }
     gcc -std=c11 -O1 $INC -o "$W/${t}_nx" "$src" "$ALIB" -lm -pthread 2>"$W/err" || { bad "$t: не зібрався з libnyxvm-nx.a" "$(cat "$W/err")"; return 1; }
+    gcc -std=c11 -O1 $INC -o "$W/${t}_so" "$src" $SO_LINK -lm -pthread 2>"$W/err" || { bad "$t: не зібрався з libnyxvm-nx.so" "$(cat "$W/err")"; return 1; }
 }
 
 # запуск обох з однаковими аргументами: вивід (stdout+stderr) і код однакові
@@ -55,6 +66,10 @@ cmp_run() {
     if [ $ce != $ne ]; then bad "$name: код $ne, у C nyxvm $ce" "$(tail -5 "$W/n.out")"
     elif ! cmp -s "$W/c.out" "$W/n.out"; then bad "$name: вивід різний" "$(diff "$W/c.out" "$W/n.out")"
     else ok "$name = C nyxvm ($(tail -1 "$W/n.out"))"; fi
+    (cd "$W" && eval "${PRE:-}" && timeout 300 stdbuf -o0 "./${t}_so" "$@") > "$W/s.out" 2>&1; local se=$?
+    if [ $ce != $se ]; then bad "$name (.so): код $se, у C nyxvm $ce" "$(tail -5 "$W/s.out")"
+    elif ! cmp -s "$W/c.out" "$W/s.out"; then bad "$name (.so): вивід різний" "$(diff "$W/c.out" "$W/s.out")"
+    else ok "$name (.so) = C nyxvm"; fi
 }
 
 if build api; then
@@ -83,6 +98,11 @@ if gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-s
     r1=$(ASAN_OPTIONS=detect_leaks=1 timeout 300 "$W/api_asan" "$W/api.nxb" 2>&1) && r2=$(ASAN_OPTIONS=detect_leaks=1 timeout 300 "$W/api_asan" "$W/api.nxb" stress 2>&1) &&
         ok "api з ASan/UBSan (і stress)" || bad "api з ASan" "$r1$r2"
 else bad "api з ASan не зібрався" "$(cat "$W/err")"; fi
+
+# dlopen: господар без лінкування з бібліотекою (так її вантажать інші мови)
+if gcc -std=c11 -O1 -Wall -Wextra -Werror $INC -o "$W/dl" "$ROOT/nyxvm-nx/api_dlopen.c" -ldl -pthread 2>"$W/err"; then
+    if r=$(timeout 120 "$W/dl" "$SLIB" 2>&1); then ok "${r#✅ }"; else bad "dlopen" "$r"; fi
+else bad "api_dlopen не зібрався" "$(cat "$W/err")"; fi
 
 # витоки самої nyxvm-nx
 if gcc -std=c11 -O1 -Wall -Wextra $INC -o "$W/leak" "$ROOT/nyxvm-nx/api_leak.c" "$ALIB" -lm 2>"$W/err"; then
