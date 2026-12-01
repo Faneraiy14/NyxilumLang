@@ -51,6 +51,10 @@ for f in $(grep -v '^#' "$HERE/tests.txt" | tr -d '\r'); do
     else
         echo "❌ $f — вивід різний (< C#-VM, > nyxvm):"
         diff <(echo "$out1") <(echo "$out2") | head -12
+        # NX_GOLDEN_DUMP=тека - зберегти вивід nyxvm (формат золота): напр. для КЛЮЧ.win.out з CI Windows
+        if [ -n "${NX_GOLDEN_DUMP:-}" ]; then
+            mkdir -p "$NX_GOLDEN_DUMP/$(dirname "$f")"; printf '%s\n' "$out2" > "$NX_GOLDEN_DUMP/${f%.nx}.out"
+        fi
         fail=$((fail+1)); failed+=("$f")
     fi
 done
