@@ -3,7 +3,18 @@
 // Windows: TODO крок 2.6 (усі гілки #ifdef _WIN32 з fs.c: UTF-16, FindFirstFileW, MoveFileExW...)
 
 func fsNotFoundPart(vm: ptr<VM>, p: ptr<uint8>) -> int32 {
-    return hRaise3(vm, "Could not find a part of the path '", hFullPath(p), "'.")
+    var fp = hFullPath(p)
+    var rc = hRaise3(vm, "Could not find a part of the path '", fp, "'.")
+    free(fp)
+    return rc
+}
+
+// "<a><повний шлях p><c>" як виняток; повний шлях звільняється
+func fsRaiseFull(vm: ptr<VM>, a: ptr<uint8>, p: ptr<uint8>, c: ptr<uint8>) -> int32 {
+    var fp = hFullPath(p)
+    var rc = hRaise3(vm, a, fp, c)
+    free(fp)
+    return rc
 }
 
 func fsEmptyPath(vm: ptr<VM>) -> int32 {
@@ -21,13 +32,14 @@ func n_makeDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
     }
     var p = hStr(vm, argv[0])
     if p[0] == 0 {
+        free(p)
         return fsEmptyPath(vm)
     }
+    var rc: int32 = 0
     var k = hKind(p)
     if k == 1 {
-        return hRaise3(vm, "The file '", hFullPath(p), "' already exists.")
-    }
-    if k == 0 {
+        rc = fsRaiseFull(vm, "The file '", p, "' already exists.")
+    } else if k == 0 {
         var f = hFullPath(p)
         var n = strLen(f)
         var i: int64 = 1
@@ -39,16 +51,21 @@ func n_makeDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
                 if hKind(f) != 2 {
                     if hKind(f) == 1 || !fsMkdirOne(f) {
                         f[i] = c
-                        return fsNotFoundPart(vm, p)
+                        rc = fsNotFoundPart(vm, p)
+                        break
                     }
                 }
                 f[i] = c
             }
             i = i + 1
         }
+        free(f)
     }
-    ret[0] = nyx_bool(1)
-    return 0
+    free(p)
+    if rc == 0 {
+        ret[0] = nyx_bool(1)
+    }
+    return rc
 }
 
 func n_dirExists(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -57,6 +74,7 @@ func n_dirExists(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     }
     var p = hStr(vm, argv[0])
     ret[0] = nyx_bool(int32(hKind(p) == 2))
+    free(p)
     return 0
 }
 
@@ -99,14 +117,18 @@ func n_deleteDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     }
     var p = hStr(vm, argv[0])
     if hKind(p) != 2 {
+        free(p)
         ret[0] = nyx_bool(0)
         return 0
     }
+    var rc: int32 = 0
     if !fsRmTree(p) {
-        return hRaise3(vm, "Access to the path '", hFullPath(p), "' is denied.")
+        rc = fsRaiseFull(vm, "Access to the path '", p, "' is denied.")
+    } else {
+        ret[0] = nyx_bool(1)
     }
-    ret[0] = nyx_bool(1)
-    return 0
+    free(p)
+    return rc
 }
 
 func n_listDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -115,17 +137,23 @@ func n_listDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
     }
     var p = hStr(vm, argv[0])
     if p[0] == 0 {
+        free(p)
         return fsEmptyPath(vm)
     }
     if hKind(p) != 2 {
-        return fsNotFoundPart(vm, p)
+        var rc1 = fsNotFoundPart(vm, p)
+        free(p)
+        return rc1
     }
     var arr = nyx_array_new(vm)
     // Windows: TODO крок 2.6 (FindFirstFileW)
     var d = dirOpen(p)
     if d == null {
-        return hRaise3(vm, "Access to the path '", hFullPath(p), "' is denied.")
+        var rc2 = fsRaiseFull(vm, "Access to the path '", p, "' is denied.")
+        free(p)
+        return rc2
     }
+    free(p)
     var name = d.next()
     while name != null {
         nyx_array_push(vm, arr, hString(vm, name))
@@ -142,22 +170,27 @@ func n_movePath(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
     }
     var from = hStr(vm, argv[0])
     var to = hStr(vm, argv[1])
+    var rc: int32 = 0
     if hKind(to) != 0 {
-        return hRaise3(vm, "movePath: '", to, "' вже існує")
-    }
-    if hKind(from) == 0 {
-        return hRaise3(vm, "movePath: '", from, "' не існує")
-    }
-    // Windows: TODO крок 2.6 (MoveFileExW з MOVEFILE_COPY_ALLOWED)
-    var r = syscall(82, from, to)
-    if r < 0 {
-        if r == -2 {
-            return fsNotFoundPart(vm, to)
+        rc = hRaise3(vm, "movePath: '", to, "' вже існує")
+    } else if hKind(from) == 0 {
+        rc = hRaise3(vm, "movePath: '", from, "' не існує")
+    } else {
+        // Windows: TODO крок 2.6 (MoveFileExW з MOVEFILE_COPY_ALLOWED)
+        var r = syscall(82, from, to)
+        if r < 0 {
+            if r == -2 {
+                rc = fsNotFoundPart(vm, to)
+            } else {
+                rc = hRaise(vm, hOsError(r))
+            }
+        } else {
+            ret[0] = nyx_bool(1)
         }
-        return hRaise(vm, hOsError(r))
     }
-    ret[0] = nyx_bool(1)
-    return 0
+    free(from)
+    free(to)
+    return rc
 }
 
 func n_copyFile(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -166,6 +199,17 @@ func n_copyFile(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
     }
     var from = hStr(vm, argv[0])
     var to = hStr(vm, argv[1])
+    var rc0 = fsCopyChecked(vm, from, to)
+    if rc0 == 0 {
+        ret[0] = nyx_bool(1)
+    }
+    free(from)
+    free(to)
+    return rc0
+}
+
+// перевірки й копіювання; 0 - гаразд, інакше помилку піднято (from/to звільняє викликач)
+func fsCopyChecked(vm: ptr<VM>, from: ptr<uint8>, to: ptr<uint8>) -> int32 {
     if from[0] == 0 {
         return hRaise(vm, "The value cannot be an empty string. (Parameter 'sourceFileName')")
     }
@@ -173,14 +217,14 @@ func n_copyFile(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
         return hRaise(vm, "The value cannot be an empty string. (Parameter 'destFileName')")
     }
     if hKind(from) != 1 {
-        return hRaise3(vm, "Could not find file '", hFullPath(from), "'.")
+        return fsRaiseFull(vm, "Could not find file '", from, "'.")
     }
     var kt = hKind(to)
     if kt == 2 {
-        return hRaise3(vm, "The target file '", hFullPath(to), "' is a directory, not a file.")
+        return fsRaiseFull(vm, "The target file '", to, "' is a directory, not a file.")
     }
     if kt == 1 {
-        return hRaise3(vm, "The file '", hFullPath(to), "' already exists.")
+        return fsRaiseFull(vm, "The file '", to, "' already exists.")
     }
     // Windows: TODO крок 2.6 (CopyFileW)
     var inFd = syscall(2, from, 0, 0)
@@ -246,9 +290,6 @@ func n_copyFile(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
     if outFd >= 0 {
         fdClose(outFd)
     }
-    if rc == 0 {
-        ret[0] = nyx_bool(1)
-    }
     return rc
 }
 
@@ -266,6 +307,7 @@ func n_fileModified(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
             ms = float64(st[11] * 1000 + st[12] / 1000000)
         }
     }
+    free(p)
     ret[0] = nyx_number(ms)
     return 0
 }

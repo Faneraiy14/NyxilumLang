@@ -1,8 +1,17 @@
 // nxhost-nx: спільне для модулів господаря (як nxhost/host.h + util.c).
 // Функція скрипта: func f(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32
 // (0 - гаразд, результат у ret[0]; помилка - return hRaise(vm, "текст")), реєстрація -
-// hReg(vm, "ім'я", арність, funcaddr(f)). Рядки - ptr<uint8> UTF-8 з нулем; пам'ять господаря
-// не звільняємо там, де C-версія цього не потребувала б для коректності (процес-інструмент).
+// hReg(vm, "ім'я", арність, funcaddr(f)). Рядки - ptr<uint8> UTF-8 з нулем.
+//
+// ПРАВИЛО ПАМ'ЯТІ (довгий скрипт викликає ці функції тисячі разів - витік росте безмежно):
+//  - усе ТИМЧАСОВЕ звільняємо: результати hStr/hDup/hSub/hCat3/hInt/hFullPath/hDirName/hPathJoin/
+//    hCwd/hExe, буфери, структури new(...), результати lib/sys, що повертають alloc-пам'ять.
+//    Рядок у VM віддаємо через nyx_string/nyx_string_n/nyx_string_utf16/hString - вони КОПІЮЮТЬ,
+//    тож після цього тимчасове можна free. nyx_raise теж копіює повідомлення (hRaise/hRaise3).
+//  - НЕ звільняємо: рядкові літерали ("..." - у .data; free на них ламає купу), результат
+//    envGet (вказівник у середовище процесу), nyx_to_string (буфер VM, vm.TOSTR_BUF), глобальні
+//    HOST_SCRIPT_*, результат hOsError (літерал чи кеш), пам'ять, якою володіє хтось інший.
+//  - hRaise3 НЕ звільняє свої аргументи: тимчасові a/b/c звільняє викликач після виклику.
 import "version.nx"
 import "sys/proc"
 
@@ -40,7 +49,9 @@ func hRaise3(vm: ptr<VM>, a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) -> int32 
     if strLen(m) > 2047 {
         m[2047] = 0
     }
-    return nyx_raise(vm, m)
+    var rc = nyx_raise(vm, m)
+    free(m)
+    return rc
 }
 
 // NXH_NEED: замало аргументів - текст як у C#
@@ -117,7 +128,7 @@ func hNum(vm: ptr<VM>, v: int64) -> bool {
             H_NUM = bitsToFloat64(bits)
             return true
         }
-        nyx_raise(vm, hCat3("The input string '", nyx_to_string(vm, v), "' was not in a correct format."))
+        hRaise3(vm, "The input string '", nyx_to_string(vm, v), "' was not in a correct format.")
         return false
     }
     if t == T_ARRAY {
@@ -678,8 +689,26 @@ func hOsError(e: int64) -> ptr<uint8> {
     if e == 133 {
         return "Memory page has hardware error"
     }
-    return hCat3("Unknown error ", hInt(e), "")
+    // невідомий errno: рядок кешується (по одному на значення), тож результат hOsError ніколи не звільняється
+    if e < 4096 {
+        if HOS_UNK == null {
+            HOS_UNK = asptr(alloc(4096 * 8))
+            memset(HOS_UNK, 0, 4096 * 8)
+        }
+        if HOS_UNK[e] == null {
+            var n = hInt(e)
+            HOS_UNK[e] = hCat3("Unknown error ", n, "")
+            free(n)
+        }
+        return HOS_UNK[e]
+    }
+    var n2 = hInt(e)
+    var r = hCat3("Unknown error ", n2, "")
+    free(n2)
+    return r
 }
+
+var HOS_UNK: ptr<ptr<uint8>> = null
 
 // ---------- стан запуску ----------
 
@@ -703,20 +732,34 @@ func hExeName(name: ptr<uint8>) -> ptr<uint8> {
 
 // $NX_TOOLS, tools/ поруч із nx, поруч із nx; null - нема
 func findTool(name: ptr<uint8>) -> ptr<uint8> {
-    var dir = hDirName(hExe())
+    var me = hExe()
+    var dir = hDirName(me)
+    free(me)
     var env = envGet("NX_TOOLS")
     var exe = hExeName(name)
-    if env != null && env[0] != 0 && hIsFile(hPathJoin(env, exe)) {
-        return hPathJoin(env, exe)
+    var t: ptr<uint8> = null
+    if env != null && env[0] != 0 {
+        t = hPathJoin(env, exe)
+        if hIsFile(t) {
+            free(dir)
+            return t
+        }
+        free(t)
     }
-    var t = hPathJoin(hPathJoin(dir, "tools"), exe)
+    var td = hPathJoin(dir, "tools")
+    t = hPathJoin(td, exe)
+    free(td)
     if hIsFile(t) {
+        free(dir)
         return t
     }
+    free(t)
     t = hPathJoin(dir, exe)
+    free(dir)
     if hIsFile(t) {
         return t
     }
+    free(t)
     return null
 }
 
@@ -795,11 +838,11 @@ func hCwd() -> ptr<uint8> {
     return null
 }
 
-// nxh_exe_path: шлях до nx, без /proc - "nx-next" (як C)
+// nxh_exe_path: шлях до nx, без /proc - "nx-next" (як C). Завжди alloc-копія: викликач звільняє.
 func hExe() -> ptr<uint8> {
     var p = exePath()
     if p == null {
-        return "nx-next"
+        return hDup("nx-next")
     }
     return p
 }
