@@ -302,10 +302,11 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 (одна реалізація), у nxhost-nx — тонкі обгортки. Після кожного кроку — незалежний аудит.
 | Крок | Що | Стан |
 |---|---|---|
-| 2.1 | каркас nxhost-nx (CLI, імпорти, lib/, tools) + os, fs, time, crypto | каркас ✅ (run_compare: 74 однаково, 0 різних); модулі — у роботі |
-| 2.2 | процеси (proc.c → lib/sys/proc), regex (→ lib/sys/regex), zip/deflate (→ lib/sys/zip) | |
+| 2.1 | каркас nxhost-nx (CLI, імпорти, lib/, tools) + os, fs, time, crypto | ✅ (01.12.2026) os, fs, time (свій TZif), crypto; аудит ✅ |
+| 2.2 | процеси (proc.c → lib/sys/proc), regex (→ lib/sys/regex), zip/deflate (→ lib/sys/zip) | ✅ (01.12.2026); аудит ✅ (0074f53: витоки hpStart, release() без UAF, EINTR, ENOTDIR). Відомо: regex ~4× повільніша за C |
 | 2.3 | мережа: tcp, http (клієнт і сервер), ws, tls (→ lib/sys/http, ws, tls13 — свій TLS) | |
-| 2.4 | БД NyxilumDb (порт db.c; формат = C#/C, db_cross.sh) | |
+| 2.4 | БД NyxilumDb (порт db.c; формат = C#/C, db_cross.sh) | ✅ (4197742, lib/sys/db.nx); аудит ✅ (fe12baa). Windows — «поки не підтримано» (2.6) |
+| 2.4b | **пісочниця NX_SANDBOX=1** (nxhost/sandbox.c → nxhost-nx): зараз у nxhost-nx не діє — writeFile/dbOpen виходять за теку (аудит 2.4). Блокує 2.7. Разом — витоки тимчасових рядків у всіх обгортках (leak_test.sh) і глобальний стан H_NUM/TM_*/CR_LEN/_reInit перед 2.5 | |
 | 2.5 | spawn і канали у звичайному режимі (потоки lib/sys, воркер-VM) | |
 | 2.6 | Windows: nxhost-nx як PE (X64WinPrelude, wincall), CI | |
 | 2.7 | реліз: `nx` = nxhost-nx на Linux і Windows (macOS — C nxhost до Mach-O в Етапі 3); C-модулі nxhost прибрати там, де заміна є | |
