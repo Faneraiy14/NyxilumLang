@@ -40,7 +40,23 @@
 
 int nyx_exit_code(const NyxVM *vm);   /* nyxvm: код з exit(n), -1 - не викликали */
 
-#define NXH_VERSION "Nx v2.0.0-dev (nyxvm)"   /* H8: новий nx; C#-nx - v1.x (тег cs-final) */
+/* H8: новий nx; C#-nx - v1.x (тег cs-final). Реліз підставляє номер з тегу: cmake -DNX_VERSION=2.0.0-beta */
+#ifndef NXH_VERSION_NUM
+#define NXH_VERSION_NUM "2.0.0-dev"
+#endif
+#define NXH_VERSION "Nx v" NXH_VERSION_NUM " (nyxvm)"
+/* платформа релізу (ім'я архіву nx-<rid>) - для update-self */
+#if defined(_WIN32)
+#define NXH_RID "win-x64"
+#elif defined(__APPLE__) && defined(__aarch64__)
+#define NXH_RID "osx-arm64"
+#elif defined(__APPLE__)
+#define NXH_RID "osx-x64"
+#elif defined(__aarch64__)
+#define NXH_RID "linux-arm64"
+#else
+#define NXH_RID "linux-x64"
+#endif
 
 static int is_file(const char *p)
 {
@@ -345,6 +361,43 @@ static int run_tool(const char *name, const char *what, int ac, char **av)
 #endif
 }
 
+/* nx update-self [--check] [--force] [--version vX] -> скрипт tools/update-self.nx (на самій мові,
+ * виконується цим самим nx): аргументи скрипта - шлях до nx, версія, платформа, далі - як є */
+static int cmd_update_self(int argc, char **argv)
+{
+    char *exe = nxh_exe_path(), *dir = nxh_dirname(exe);
+    const char *env = getenv("NX_TOOLS");
+    char *cands[2];
+    int k = 0;
+    if (env && *env) cands[k++] = join3(env, DSEP, "update-self.nx");
+    char *td = join3(dir, DSEP, "tools");
+    cands[k++] = join3(td, DSEP, "update-self.nx");
+    free(td);
+    char *script = NULL;
+    for (int i = 0; i < k; i++) {
+        if (!script && is_file(cands[i])) script = cands[i];
+        else free(cands[i]);
+    }
+    if (!script) {
+        fprintf(stderr, "nx: «update-self» - tools/update-self.nx не знайдено поруч із nx\n");
+        return 1;
+    }
+    int n = argc - 2;
+    char **av = malloc((size_t)(n + 4) * sizeof(char *));
+    av[0] = exe;
+    av[1] = NXH_VERSION_NUM;
+    av[2] = NXH_RID;
+    for (int i = 0; i < n; i++) av[3 + i] = argv[2 + i];
+    av[3 + n] = NULL;
+    nxh_script_args = av;
+    nxh_script_argc = n + 3;
+    char *full = nxh_full_path(script);
+    nxh_script_dir = nxh_dirname(full);
+    free(full);
+    free(dir);
+    return run_file(script);
+}
+
 /* nx compile-native файл.nx -o вихід [--target linux-x64|windows-x64] [--obj] -> nxc */
 static int cmd_compile_native(int argc, char **argv)
 {
@@ -399,6 +452,7 @@ static int cli_main(int argc, char **argv)
               "              nx compile-native файл.nx -o програма [--target linux-x64|windows-x64] [--obj]\n"
               "              nx format|lint|check|ast файл.nx\n"
               "              nx install [owner/repo[@ref]] | uninstall ім'я | update [ім'я]\n"
+              "              nx update-self [--check] [--force]  - оновити nx до нового релізу\n"
               "              nx --version\n"
               "NX_SANDBOX=1 - пісочниця: файли лише в робочій теці, без мережі й процесів\n", stdout);
         return 0;
@@ -413,6 +467,7 @@ static int cli_main(int argc, char **argv)
     if (!strcmp(cmd, "install") || (argc > 2 && !strcmp(cmd, "uninstall")) || !strcmp(cmd, "update"))
         return run_tool("nxpkg", cmd, argc - 1, argv + 1);
     if (!strcmp(cmd, "compile-native")) return cmd_compile_native(argc, argv);
+    if (!strcmp(cmd, "update-self")) return cmd_update_self(argc, argv);
     if (!strcmp(cmd, "--version") || !strcmp(cmd, "-v")) {
         printf("%s" NL, NXH_VERSION);
         return 0;

@@ -1,0 +1,274 @@
+// tools/update-self.nx — `nx update-self` нового nx (H8 крок 12). Звичайний скрипт мови: його
+// виконує сам nx (nxhost/main.c, cmd_update_self), тому однаковий на Linux, macOS і Windows.
+//
+// Аргументи від nx: шлях до nx, його версія (2.0.0-beta), платформа (linux-x64, win-x64, osx-arm64…),
+// далі — від користувача:  --check (лише сказати, чи є нове)  --force (перевстановити)
+//                          --version v2.0.0-beta (конкретний реліз)
+//
+// Звідки: релізи github.com/Faneraiy14/NyxilumNode гілки 2.x (і бети теж — v1.x це старий nx
+// на C#, на нього не «оновлюємось»). Архів nx-<платформа>.tar.gz (zip на Windows) завантажує
+// curl (є на Linux, macOS і Windows 10+), розпаковує tar або zipExtract у теку .nx-update поруч
+// із nx (той самий диск — перейменування замість копіювання), далі файли міняються місцями.
+//
+// Для перевірок без мережі: NX_UPDATE_RELEASES=файл.json — список релізів замість API GitHub
+// (browser_download_url може бути file:///…, curl це вміє).
+
+var REPO = "Faneraiy14/NyxilumNode"
+
+func fail(msg) {
+    print("update-self: " + msg)
+    exit(1)
+}
+
+// "2.0.0-beta.2" -> [2, 0, 0, "beta", 2]; без суфікса — [2, 0, 0, "", 0]
+func parseVer(v) {
+    var s = v
+    if startsWith(s, "v") {
+        s = substring(s, 1, len(s) - 1)
+    }
+    var pre = ""
+    var dash = indexOf(s, "-")
+    if dash >= 0 {
+        pre = substring(s, dash + 1, len(s) - dash - 1)
+        s = substring(s, 0, dash)
+    }
+    var parts = split(s, ".")
+    if len(parts) != 3 {
+        return null
+    }
+    var label = pre
+    var num = 0
+    var dot = indexOf(pre, ".")
+    if dot >= 0 {
+        label = substring(pre, 0, dot)
+        num = toInt(substring(pre, dot + 1, len(pre) - dot - 1))
+    }
+    return [toInt(parts[0]), toInt(parts[1]), toInt(parts[2]), label, num]
+}
+
+// <0, 0, >0 як у compare; реліз без суфікса новіший за будь-яку бету того ж номера
+func cmpVer(a, b) {
+    for i in 0..3 {
+        if a[i] != b[i] {
+            return a[i] - b[i]
+        }
+    }
+    if a[3] == b[3] {
+        return a[4] - b[4]
+    }
+    if a[3] == "" {
+        return 1
+    }
+    if b[3] == "" {
+        return -1
+    }
+    if a[3] < b[3] {
+        return -1
+    }
+    return 1
+}
+
+func dirOf(path, sep) {
+    var parts = split(path, sep)
+    var out = ""
+    for i in 0..len(parts) - 1 {
+        if i > 0 {
+            out = out + sep
+        }
+        out = out + parts[i]
+    }
+    return out
+}
+
+func baseOf(path, sep) {
+    var parts = split(path, sep)
+    return parts[len(parts) - 1]
+}
+
+func run(cmd, args) {
+    var r = procRun(cmd, args)
+    if r.exitCode != 0 {
+        fail(cmd + " завершився з кодом " + toString(r.exitCode) + ": " + trim(r.stderr))
+    }
+}
+
+func loadReleases() {
+    var local = osEnv("NX_UPDATE_RELEASES")
+    if !isNull(local) && local != "" {
+        return fromJson(readFile(local))
+    }
+    var h = newMap()
+    mapSet(h, "User-Agent", "nx-update-self")
+    mapSet(h, "Accept", "application/vnd.github+json")
+    var res = null
+    try {
+        res = httpRequest("https://api.github.com/repos/" + REPO + "/releases?per_page=50", "GET", "", h)
+    } catch (e) {
+        fail("не вдалося спитати GitHub (нема мережі?): " + toString(e))
+    }
+    if mapGet(res, "status") != 200 {
+        fail("GitHub відповів " + toString(mapGet(res, "status")))
+    }
+    return fromJson(mapGet(res, "body"))
+}
+
+// Увесь код верхнього рівня — у main(): var, оголошена в блоці на верхньому рівні файлу,
+// не читається (вада мови, ЗРОБИТИ.txt / nyxilum-memory 20261201-2015-0de).
+func main() {
+    // ---------- аргументи ----------
+    var args = scriptArgs()
+    var exe = args[0]
+    var curText = args[1]
+    var rid = args[2]
+    var checkOnly = false
+    var force = false
+    var wanted = ""
+    var i = 3
+    while (i < len(args)) {
+        var a = args[i]
+        if a == "--check" {
+            checkOnly = true
+        } else if a == "--force" {
+            force = true
+        } else if a == "--version" && i + 1 < len(args) {
+            i = i + 1
+            wanted = args[i]
+            if !startsWith(wanted, "v") {
+                wanted = "v" + wanted
+            }
+        } else {
+            fail("невідомий аргумент '" + a + "' (є: --check, --force, --version vX.Y.Z)")
+        }
+        i = i + 1
+    }
+
+    var win = startsWith(rid, "win")
+    var sep = "/"
+    if win {
+        sep = "\\"
+    }
+    var ext = ".tar.gz"
+    if win {
+        ext = ".zip"
+    }
+    var assetName = "nx-" + rid + ext
+    var cur = parseVer(curText)
+    if isNull(cur) {
+        fail("незрозуміла поточна версія: " + curText)
+    }
+
+    // ---------- вибрати реліз ----------
+    var best = null
+    var bestVer = null
+    for rel in loadReleases() {
+        var tag = mapGet(rel, "tag_name")
+        var v = parseVer(tag)
+        if isNull(v) || v[0] < 2 || mapGet(rel, "draft") == true {
+            continue
+        }
+        if wanted != "" && tag != wanted {
+            continue
+        }
+        if isNull(best) || cmpVer(v, bestVer) > 0 {
+            best = rel
+            bestVer = v
+        }
+    }
+    if isNull(best) {
+        if wanted != "" {
+            fail("реліз " + wanted + " не знайдено (нового nx, v2+)")
+        }
+        fail("релізів нового nx (v2+) не знайдено")
+    }
+    var tag = mapGet(best, "tag_name")
+    print("Встановлено: v" + curText + "   найновіший: " + tag)
+    if checkOnly {
+        if cmpVer(bestVer, cur) > 0 {
+            print("Є оновлення: nx update-self")
+        } else {
+            print("Оновлення нема.")
+        }
+        exit(0)
+    }
+    if cmpVer(bestVer, cur) <= 0 && !force && wanted == "" {
+        print("Уже найновіша версія (перевстановити: nx update-self --force).")
+        exit(0)
+    }
+
+    var url = null
+    for a in mapGet(best, "assets") {
+        if mapGet(a, "name") == assetName {
+            url = mapGet(a, "browser_download_url")
+        }
+    }
+    if isNull(url) {
+        fail("у релізі " + tag + " нема архіву " + assetName + " (платформа не підтримується?)")
+    }
+
+    // ---------- куди ставити ----------
+    var dir = dirOf(exe, sep)
+    if startsWith(dir, "/usr") || startsWith(dir, "/opt") {
+        fail("nx встановлено пакетом системи (" + dir + ") — онови його так само, як ставив (.deb/.pkg з " + tag + ")")
+    }
+    var work = dir + sep + ".nx-update"
+    if dirExists(work) {
+        deleteDir(work)
+    }
+    try {
+        makeDir(work)
+    } catch (e) {
+        fail("нема права писати в " + dir + ": " + toString(e))
+    }
+    var archive = work + sep + assetName
+    var unpacked = work + sep + "new"
+    makeDir(unpacked)
+
+    print("Завантажую " + url)
+    run("curl", ["-fsSL", "-o", archive, url])
+    if win {
+        zipExtract(archive, unpacked)
+    } else {
+        run("tar", ["-xzf", archive, "-C", unpacked])
+    }
+    var exeName = baseOf(exe, sep)
+    var newExe = unpacked + sep + exeName
+    if !fileExists(newExe) {
+        fail("в архіві нема " + exeName + " — архів пошкоджений або не той")
+    }
+
+    // усе, крім самого nx: теки (lib, tools…) замінюються цілком, файли — по одному
+    for name in listDir(unpacked) {
+        if name == exeName {
+            continue
+        }
+        var src = unpacked + sep + name
+        var dst = dir + sep + name
+        if dirExists(dst) {
+            deleteDir(dst)
+        } else if fileExists(dst) {
+            deleteFile(dst)
+        }
+        movePath(src, dst)
+    }
+    // сам nx: працюючий файл можна перейменувати (і на Windows), але не перезаписати
+    var old = exe + ".old"
+    if fileExists(old) {
+        try {
+            deleteFile(old)
+        } catch (e) {
+            old = exe + ".old2"
+            if fileExists(old) {
+                deleteFile(old)
+            }
+        }
+    }
+    movePath(exe, old)
+    movePath(newExe, exe)
+    if !win {
+        deleteFile(old)
+    }
+    deleteDir(work)
+    print("Готово: nx оновлено до " + tag + ".")
+}
+
+main()
