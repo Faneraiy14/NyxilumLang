@@ -7,6 +7,12 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# macOS: host.h вмикає _POSIX_C_SOURCE, а в такому режимі заголовки Darwin ховають свої розширення
+# (st_mtimespec, _SC_NPROCESSORS_ONLN...) - _DARWIN_C_SOURCE повертає повний набір
+if(APPLE)
+  add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
+
 set(NYXVM_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../nyxvm)
 # Господар бачить лише C API (nyxvm/include/nyxvm.h), тож VM можна підмінити:
 # -DNYXVM_NX_LIB=.../libnyxvm-nx.a - nyxvm на Nyx (nyxvm-nx/build_lib.sh, H6)
