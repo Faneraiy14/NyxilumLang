@@ -10,7 +10,11 @@
 # 3. ar: статична бібліотека;
 # 4. ld -shared: спільна. Перекомпіляції не треба - код nxc і так позиційно-незалежний (лише
 #    RIP-відносні PC32/PLT32, жодної абсолютної адреси); -z text перевіряє це при кожній збірці,
-#    -z defs - що бібліотека самодостатня (не тягне libc: виклики ОС - свої syscall).
+#    -z defs - що бібліотека самодостатня (не тягне libc: виклики ОС - свої syscall); -Bsymbolic -
+#    внутрішні виклики nyx_* ідуть у СВОЮ копію (інша копія з RTLD_GLOBAL їх не перехопить).
+#    Контракт .so: спершу nyx_free усіх VM (і потоки VM завершені), лише потім dlclose; купа
+#    (mmap) після dlclose лишається змапленою - ~4 МБ адресного простору на кожен цикл
+#    dlopen..dlclose (для одного завантаження на процес - неважливо).
 # Запуск: bash nyxvm-nx/build_lib.sh ВИХІДНА_ТЕКА [nxc|cs]   (типово nxc - $NXC або з насіння, tests/common.sh;
 #         cs - C#-nx, NX=... - інший nx)
 set -e
@@ -30,7 +34,7 @@ fi
 objcopy --wildcard --keep-global-symbol='nyx_*' "$OUT/nyxvm-nx.o" "$OUT/nyxvm-nx-lib.o"
 rm -f "$OUT/libnyxvm-nx.a"
 ar rcs "$OUT/libnyxvm-nx.a" "$OUT/nyxvm-nx-lib.o"
-ld -shared -z text -z defs -z noexecstack -z relro -z now --hash-style=both -soname libnyxvm-nx.so \
+ld -shared -Bsymbolic -z text -z defs -z noexecstack -z relro -z now --hash-style=both -soname libnyxvm-nx.so \
     -o "$OUT/libnyxvm-nx.so" "$OUT/nyxvm-nx-lib.o"
 echo "$OUT/libnyxvm-nx.a"
 echo "$OUT/libnyxvm-nx.so"

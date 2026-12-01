@@ -42,7 +42,7 @@ enum {
 };
 
 NyxVM *nyx_new(void);
-void nyx_free(NyxVM *vm);
+void nyx_free(NyxVM *vm);   /* libnyxvm-nx.so: усі nyx_free (і потоки VM завершені) - до dlclose */
 
 /* Завантажити байткод з пам'яті або з файлу. */
 int nyx_load_bytes(NyxVM *vm, const unsigned char *data, size_t size);

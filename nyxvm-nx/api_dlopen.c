@@ -1,6 +1,7 @@
 // libnyxvm-nx.so через dlopen/dlsym (H6 крок 4): господар НЕ лінкується з бібліотекою - так її
 // вантажать інші мови (Python ctypes, рушії з плагінами). Дві VM у двох потоках одночасно:
 // скрипт компілюється з тексту (вшитий компілятор), викликає C-колбек, C викликає функцію скрипта.
+// Контракт: nyx_free усіх VM до dlclose (build_lib.sh).
 // Запуск: api_dlopen ШЛЯХ/libnyxvm-nx.so
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -57,12 +58,12 @@ int main(int argc, char **argv) {
     LOAD(nyx_new); LOAD(nyx_free); LOAD(nyx_load_source); LOAD(nyx_run); LOAD(nyx_call); LOAD(nyx_error);
     LOAD(nyx_register); LOAD(nyx_number); LOAD(nyx_to_number); LOAD(nyx_to_string); LOAD(nyx_string);
     // внутрішні символи (прелюдія, модулі VM) назовні не видно
-    if (dlsym(h, "alloc") || dlsym(h, "memcpy") || dlsym(h, "exit")) { printf("❌ внутрішній символ видно через dlsym\n"); return 1; }
+    if (dlsym(h, "__nx_alloc") || dlsym(h, "exit") || dlsym(h, "vmNew")) { printf("❌ внутрішній символ видно через dlsym\n"); return 1; }
 
     Job a = { .mul = 2 }, b = { .mul = 3 };
     pthread_t ta, tb;
-    pthread_create(&ta, NULL, work, &a);
-    pthread_create(&tb, NULL, work, &b);
+    if (pthread_create(&ta, NULL, work, &a) != 0) { printf("❌ pthread_create\n"); return 1; }
+    if (pthread_create(&tb, NULL, work, &b) != 0) { printf("❌ pthread_create\n"); return 1; }
     pthread_join(ta, NULL);
     pthread_join(tb, NULL);
     const char *wa = "6765:02468", *wb = "6765:036912";
