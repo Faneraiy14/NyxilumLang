@@ -3,7 +3,12 @@
 //
 // Аргументи від nx: шлях до nx, його версія (2.0.0-beta), платформа (linux-x64, win-x64, osx-arm64…),
 // далі — від користувача:  --check (лише сказати, чи є нове)  --force (перевстановити)
-//                          --version v2.0.0-beta (конкретний реліз)
+//                          --version v2.0.0-beta (конкретний реліз)  --beta (і бети, навіть зі стабільної)
+// Зі стабільної версії — лише стабільні релізи; з бети/dev — і бети. Реліз без архіву для цієї
+// платформи пропускається (бере найновіший, де він є). Архів звіряється з <архів>.sha256 з того ж
+// релізу (sha256sum / shasum / certutil), адреса — лише github.com/<REPO>/releases/download/.
+// Заміна з відкатом: старі файли спершу відкладаються в .nx-update/old, на будь-якій помилці
+// повертаються на місце.
 //
 // Звідки: релізи github.com/Faneraiy14/NyxilumNode гілки 2.x (і бети теж — v1.x це старий nx
 // на C#, на нього не «оновлюємось»). Архів nx-<платформа>.tar.gz (zip на Windows) завантажує
@@ -20,7 +25,7 @@ func fail(msg) {
     exit(1)
 }
 
-// "2.0.0-beta.2" -> [2, 0, 0, "beta", 2]; без суфікса — [2, 0, 0, "", 0]
+// "2.0.0-beta.2" -> [2, 0, 0, "beta", 2]; без суфікса — [2, 0, 0, "", 0]; кривий тег -> null
 func parseVer(v) {
     var s = v
     if startsWith(s, "v") {
@@ -37,35 +42,60 @@ func parseVer(v) {
         return null
     }
     var label = pre
-    var num = 0
+    var numText = "0"
     var dot = indexOf(pre, ".")
     if dot >= 0 {
         label = substring(pre, 0, dot)
-        num = toInt(substring(pre, dot + 1, len(pre) - dot - 1))
+        numText = substring(pre, dot + 1, len(pre) - dot - 1)
     }
-    return [toInt(parts[0]), toInt(parts[1]), toInt(parts[2]), label, num]
+    if indexOf(label, "-") >= 0 || indexOf(label, ".") >= 0 {
+        return null
+    }
+    var r = null
+    try {
+        r = [toInt(parts[0]), toInt(parts[1]), toInt(parts[2]), label, toInt(numText)]
+    } catch (e) {
+        return null   // напр. v2.0.0-beta.x, v2.0.0-beta.2-hotfix — такий тег просто пропускається
+    }
+    for i in 0..3 {
+        if toString(r[i]) != parts[i] {
+            return null
+        }
+    }
+    if toString(r[4]) != numText {
+        return null
+    }
+    return r
 }
 
-// <0, 0, >0 як у compare; реліз без суфікса новіший за будь-яку бету того ж номера
+// вага суфікса: dev < будь-яка бета/rc < без суфікса
+func preRank(label) {
+    if label == "" {
+        return 2
+    }
+    if label == "dev" {
+        return 0
+    }
+    return 1
+}
+
+// <0, 0, >0 як у compare
 func cmpVer(a, b) {
     for i in 0..3 {
         if a[i] != b[i] {
             return a[i] - b[i]
         }
     }
-    if a[3] == b[3] {
-        return a[4] - b[4]
+    if preRank(a[3]) != preRank(b[3]) {
+        return preRank(a[3]) - preRank(b[3])
     }
-    if a[3] == "" {
+    if a[3] != b[3] {
+        if a[3] < b[3] {
+            return -1
+        }
         return 1
     }
-    if b[3] == "" {
-        return -1
-    }
-    if a[3] < b[3] {
-        return -1
-    }
-    return 1
+    return a[4] - b[4]
 }
 
 func dirOf(path, sep) {
@@ -86,10 +116,16 @@ func baseOf(path, sep) {
 }
 
 func run(cmd, args) {
-    var r = procRun(cmd, args)
+    var r = null
+    try {
+        r = procRun(cmd, args)
+    } catch (e) {
+        fail("не вдалося запустити " + cmd + ": " + toString(e))
+    }
     if r.exitCode != 0 {
         fail(cmd + " завершився з кодом " + toString(r.exitCode) + ": " + trim(r.stderr))
     }
+    return r
 }
 
 func loadReleases() {
@@ -111,6 +147,54 @@ func loadReleases() {
     return fromJson(r.stdout)
 }
 
+func assetUrl(rel, name) {
+    var url = null
+    var assets = mapGet(rel, "assets")
+    if isNull(assets) {
+        return null
+    }
+    for a in assets {
+        if mapGet(a, "name") == name {
+            url = mapGet(a, "browser_download_url")
+        }
+    }
+    return url
+}
+
+// sha256 файлу системним засобом (у VM sha256 на самій мові - хвилина на мегабайт)
+func sha256File(path, win) {
+    if win {
+        var r = run("certutil", ["-hashfile", path, "SHA256"])
+        var lines = split(replace(r.stdout, "\r", ""), "\n")
+        if len(lines) < 2 {
+            fail("certutil: незрозумілий вивід")
+        }
+        return toLower(replace(trim(lines[1]), " ", ""))
+    }
+    var r2 = null
+    try {
+        r2 = procRun("sha256sum", [path])
+    } catch (e) {
+        r2 = null
+    }
+    if isNull(r2) || r2.exitCode != 0 {
+        r2 = run("shasum", ["-a", "256", path])
+    }
+    return toLower(split(trim(r2.stdout), " ")[0])
+}
+
+func removePath(p) {
+    if dirExists(p) {
+        deleteDir(p)
+    } else if fileExists(p) {
+        deleteFile(p)
+    }
+}
+
+func pathExists(p) {
+    return dirExists(p) || fileExists(p)
+}
+
 // Увесь код верхнього рівня — у main(): var, оголошена в блоці на верхньому рівні файлу,
 // не читається (вада мови, ЗРОБИТИ.txt / nyxilum-memory 20261201-2015-0de).
 func main() {
@@ -121,6 +205,7 @@ func main() {
     var rid = args[2]
     var checkOnly = false
     var force = false
+    var beta = false
     var wanted = ""
     var i = 3
     while (i < len(args)) {
@@ -129,6 +214,8 @@ func main() {
             checkOnly = true
         } else if a == "--force" {
             force = true
+        } else if a == "--beta" {
+            beta = true
         } else if a == "--version" && i + 1 < len(args) {
             i = i + 1
             wanted = args[i]
@@ -136,7 +223,7 @@ func main() {
                 wanted = "v" + wanted
             }
         } else {
-            fail("невідомий аргумент '" + a + "' (є: --check, --force, --version vX.Y.Z)")
+            fail("невідомий аргумент '" + a + "' (є: --check, --force, --beta, --version vX.Y.Z)")
         }
         i = i + 1
     }
@@ -155,17 +242,35 @@ func main() {
     if isNull(cur) {
         fail("незрозуміла поточна версія: " + curText)
     }
+    var local = osEnv("NX_UPDATE_RELEASES")
+    var testing = !isNull(local) && local != ""
+    // зі стабільної - лише стабільні, поки не попросили --beta
+    var stableOnly = cur[3] == "" && !beta
 
     // ---------- вибрати реліз ----------
     var best = null
     var bestVer = null
+    var skippedNoAsset = ""
     for rel in loadReleases() {
         var tag = mapGet(rel, "tag_name")
+        if isNull(tag) {
+            continue
+        }
         var v = parseVer(tag)
         if isNull(v) || v[0] < 2 || mapGet(rel, "draft") == true {
             continue
         }
-        if wanted != "" && tag != wanted {
+        if wanted != "" {
+            if tag != wanted {
+                continue
+            }
+        } else if stableOnly && v[3] != "" {
+            continue
+        }
+        if isNull(assetUrl(rel, assetName)) {
+            if skippedNoAsset == "" {
+                skippedNoAsset = tag
+            }
             continue
         }
         if isNull(best) || cmpVer(v, bestVer) > 0 {
@@ -174,8 +279,14 @@ func main() {
         }
     }
     if isNull(best) {
+        if skippedNoAsset != "" {
+            fail("у релізі " + skippedNoAsset + " нема архіву " + assetName + " (для цієї платформи ще не зібрано)")
+        }
         if wanted != "" {
             fail("реліз " + wanted + " не знайдено (нового nx, v2+)")
+        }
+        if stableOnly {
+            fail("стабільних релізів нового nx (v2+) ще нема; бети: nx update-self --beta")
         }
         fail("релізів нового nx (v2+) не знайдено")
     }
@@ -194,36 +305,43 @@ func main() {
         exit(0)
     }
 
-    var url = null
-    for a in mapGet(best, "assets") {
-        if mapGet(a, "name") == assetName {
-            url = mapGet(a, "browser_download_url")
-        }
+    var url = assetUrl(best, assetName)
+    var sumUrl = assetUrl(best, assetName + ".sha256")
+    var allowed = "https://github.com/" + REPO + "/releases/download/"
+    if !testing && !startsWith(url, allowed) {
+        fail("неочікувана адреса архіву: " + url)
     }
-    if isNull(url) {
-        fail("у релізі " + tag + " нема архіву " + assetName + " (платформа не підтримується?)")
+    if isNull(sumUrl) || (!testing && !startsWith(sumUrl, allowed)) {
+        fail("у релізі " + tag + " нема " + assetName + ".sha256 — без перевірки не оновлюю")
     }
 
     // ---------- куди ставити ----------
     var dir = dirOf(exe, sep)
-    if startsWith(dir, "/usr") || startsWith(dir, "/opt") {
-        fail("nx встановлено пакетом системи (" + dir + ") — онови його так само, як ставив (.deb/.pkg з " + tag + ")")
+    if startsWith(dir, "/usr/") || startsWith(dir, "/opt/") {
+        fail("nx лежить у системній теці (" + dir + ") — онови його так само, як ставив")
     }
     var work = dir + sep + ".nx-update"
-    if dirExists(work) {
-        deleteDir(work)
-    }
     try {
+        removePath(work)
         makeDir(work)
     } catch (e) {
         fail("нема права писати в " + dir + ": " + toString(e))
     }
     var archive = work + sep + assetName
     var unpacked = work + sep + "new"
+    var backup = work + sep + "old"
     makeDir(unpacked)
+    makeDir(backup)
 
     print("Завантажую " + url)
     run("curl", ["-fsSL", "-o", archive, url])
+    run("curl", ["-fsSL", "-o", archive + ".sha256", sumUrl])
+    var want = toLower(split(trim(readFile(archive + ".sha256")), " ")[0])
+    var got = sha256File(archive, win)
+    if len(want) != 64 || got != want {
+        deleteDir(work)
+        fail("контрольна сума архіву не збігається (очікувалась " + want + ", вийшла " + got + ") — нічого не змінено")
+    }
     if win {
         zipExtract(archive, unpacked)
     } else {
@@ -232,41 +350,76 @@ func main() {
     var exeName = baseOf(exe, sep)
     var newExe = unpacked + sep + exeName
     if !fileExists(newExe) {
-        fail("в архіві нема " + exeName + " — архів пошкоджений або не той")
+        deleteDir(work)
+        fail("в архіві нема " + exeName + " — архів пошкоджений або не той; нічого не змінено")
     }
 
-    // усе, крім самого nx: теки (lib, tools…) замінюються цілком, файли — по одному
-    for name in listDir(unpacked) {
-        if name == exeName {
-            continue
-        }
-        var src = unpacked + sep + name
-        var dst = dir + sep + name
-        if dirExists(dst) {
-            deleteDir(dst)
-        } else if fileExists(dst) {
-            deleteFile(dst)
-        }
-        movePath(src, dst)
-    }
-    // сам nx: працюючий файл можна перейменувати (і на Windows), але не перезаписати
+    // ---------- заміна з відкатом ----------
+    // nx: працюючий файл можна перейменувати (і на Windows), але не перезаписати
     var old = exe + ".old"
-    if fileExists(old) {
+    if pathExists(old) {
         try {
-            deleteFile(old)
+            removePath(old)
         } catch (e) {
             old = exe + ".old2"
-            if fileExists(old) {
-                deleteFile(old)
-            }
+            removePath(old)
         }
     }
-    movePath(exe, old)
-    movePath(newExe, exe)
-    if !win {
-        deleteFile(old)
+    var moved = []
+    var placed = []
+    var exeMoved = false
+    try {
+        for name in listDir(unpacked) {
+            if name == exeName {
+                continue
+            }
+            var dst = dir + sep + name
+            if pathExists(dst) {
+                movePath(dst, backup + sep + name)
+                append(moved, name)
+            }
+            movePath(unpacked + sep + name, dst)
+            append(placed, name)
+        }
+        movePath(exe, old)
+        exeMoved = true
+        movePath(newExe, exe)
+    } catch (e) {
+        var problems = ""
+        try {
+            if exeMoved && !fileExists(exe) {
+                movePath(old, exe)
+            }
+        } catch (e2) {
+            problems = problems + " nx: " + toString(e2) + " (є " + old + ");"
+        }
+        for name in placed {
+            try {
+                removePath(dir + sep + name)
+            } catch (e3) {
+                problems = problems + " " + name + ": " + toString(e3) + ";"
+            }
+        }
+        for name in moved {
+            try {
+                movePath(backup + sep + name, dir + sep + name)
+            } catch (e4) {
+                problems = problems + " " + name + ": " + toString(e4) + " (старе в " + backup + ");"
+            }
+        }
+        if problems != "" {
+            fail("заміна не вдалася (" + toString(e) + "), і відкат неповний:" + problems)
+        }
+        fail("заміна не вдалася (" + toString(e) + ") — повернуто попередню версію")
     }
-    deleteDir(work)
+    if !win {
+        removePath(old)
+    }
+    try {
+        deleteDir(work)
+    } catch (e) {
+        print("(не вдалося прибрати " + work + " — можна видалити вручну)")
+    }
     print("Готово: nx оновлено до " + tag + ".")
 }
 
