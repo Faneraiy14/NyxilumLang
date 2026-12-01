@@ -29,6 +29,8 @@ import "base64.nx"
 struct TlsConfig {
     caFile: ptr<uint8>       // null - системний /etc/ssl/certs/ca-certificates.crt (Windows: _tlsWinRoots)
     now: int64               // 0 - справжній час; інакше секунди Unix (для тестів)
+    noVerify: bool           // true - ланцюжок і ім'я не перевіряти (підпис CertificateVerify - так)
+    extraCaFile: ptr<uint8>  // ще один PEM з коренями ДО системних (SSL_CERT_FILE у господаря nx)
 }
 
 struct Tls {
@@ -63,6 +65,9 @@ struct Tls {
     done: bool               // рукостискання завершено успішно - лише тоді read/write
     ccsCount: int64
     kuCount: int64           // KeyUpdate поспіль без даних (захист від затоплення)
+    nameBad: bool            // перевірка: ім'я хоста не збіглося із сертифікатом (t.err - про це)
+    chainFlag: ptr<uint8>    // перевірка: що не так із ланцюжком - "UntrustedRoot", "NotTimeValid",
+                             // "NotValidForUsage", "PartialChain" (як X509ChainStatusFlags); null - гаразд
 
     // ---------- записи ----------
 
@@ -741,8 +746,16 @@ func _tlsCaOk(c: ptr<X509>, below: int64) -> bool {
     return true
 }
 
-// перевірити ланцюжок certs[0..n) (certs[0] - сервера) до кореня з roots
-func _tlsVerifyChain(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, host: ptr<uint8>, cfg: ptr<TlsConfig>) -> bool {
+// відмова перевірки ланцюжка: прапор (як X509ChainStatusFlags) і причина
+func _tlsChainFail(t: ptr<Tls>, flag: ptr<uint8>, why: ptr<uint8>) -> bool {
+    if t.chainFlag == null {
+        t.chainFlag = flag
+    }
+    return t.fail(why)
+}
+
+// корені: системні (кеш) або caFile; плюс extraCaFile / SSL_CERT_FILE (ще один PEM, додається до них)
+func _tlsRootsFor(cfg: ptr<TlsConfig>) -> ptr<TlsRoots> {
     var roots = _tlsSystemRoots
     if cfg != null && cfg.caFile != null {
         roots = tlsLoadRoots(cfg.caFile)
@@ -754,26 +767,79 @@ func _tlsVerifyChain(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, host: ptr<uin
         }
         _tlsSystemRoots = roots
     }
+    // додаткові корені: cfg.extraCaFile або, якщо не задано, змінна SSL_CERT_FILE (як у OpenSSL/curl)
+    var extra: ptr<uint8> = null
+    if cfg != null {
+        extra = cfg.extraCaFile
+    }
+    if extra == null {
+        extra = envGet("SSL_CERT_FILE")
+        if extra != null && extra[0] == 0 {
+            extra = null
+        }
+    }
+    if extra != null {
+        var ex = tlsLoadRoots(extra)
+        if ex != null && ex.count > 0 {
+            var base: int64 = 0
+            if roots != null {
+                base = roots.count
+            }
+            var m = new(TlsRoots)
+            m.count = base + ex.count
+            m.ders = asptr(alloc(m.count * 8 + 8))
+            m.lens = asptr(alloc(m.count * 8 + 8))
+            m.certs = asptr(alloc(m.count * 8 + 8))
+            for i in 0..base {
+                m.ders[i] = roots.ders[i]
+                m.lens[i] = roots.lens[i]
+                m.certs[i] = roots.certs[i]
+            }
+            for i in 0..ex.count {
+                m.ders[base + i] = ex.ders[i]
+                m.lens[base + i] = ex.lens[i]
+                m.certs[base + i] = ex.certs[i]
+            }
+            return m
+        }
+    }
+    return roots
+}
+
+// перевірити ланцюжок certs[0..n) (certs[0] - сервера) до кореня з roots; ім'я хоста - окремо
+// (t.nameBad), але t.err при розбіжності імені - про ім'я, як і раніше
+func _tlsVerifyChain(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, host: ptr<uint8>, cfg: ptr<TlsConfig>) -> bool {
+    var leaf = certs[0]
+    var nameBad = !x509MatchHost(leaf, host)
+    var ok = _tlsVerifyChainOnly(t, certs, n, cfg)
+    if nameBad {
+        t.nameBad = true
+        t.err = "сертифікат не для цього імені хоста"
+        t.failed = true
+        return false
+    }
+    return ok
+}
+
+func _tlsVerifyChainOnly(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, cfg: ptr<TlsConfig>) -> bool {
+    var roots = _tlsRootsFor(cfg)
     if roots == null || roots.count == 0 {
-        return t.fail("немає кореневих сертифікатів (CA)")
+        return _tlsChainFail(t, "UntrustedRoot", "немає кореневих сертифікатів (CA)")
     }
     var now = _tlsNow(cfg)
     _tlsSigBudget = 24
     var leaf = certs[0]
-    if !x509MatchHost(leaf, host) {
-        return t.fail("сертифікат не для цього імені хоста")
-    }
     if leaf.hasEku && !leaf.ekuServerAuth {
-        return t.fail("сертифікат не для серверів (EKU)")
+        return _tlsChainFail(t, "NotValidForUsage", "сертифікат не для серверів (EKU)")
     }
     if leaf.hasKeyUsage && (leaf.keyUsage & 1) == 0 {
-        return t.fail("ключ сертифіката не для підпису (keyUsage)")
+        return _tlsChainFail(t, "NotValidForUsage", "ключ сертифіката не для підпису (keyUsage)")
     }
     var cur = leaf
     var depth: int64 = 0
     while depth < 10 {
         if now < cur.notBefore || now > cur.notAfter {
-            return t.fail("сертифікат протерміновано або ще не дійсний")
+            return _tlsChainFail(t, "NotTimeValid", "сертифікат протерміновано або ще не дійсний")
         }
         // корінь, що підписав cur?
         for i in 0..roots.count {
@@ -797,12 +863,12 @@ func _tlsVerifyChain(t: ptr<Tls>, certs: ptr<ptr<X509>>, n: int64, host: ptr<uin
             }
         }
         if next == null {
-            return t.fail("ланцюжок не веде до довіреного кореня")
+            return _tlsChainFail(t, "UntrustedRoot", "ланцюжок не веде до довіреного кореня")
         }
         cur = next
         depth = depth + 1
     }
-    return t.fail("задовгий ланцюжок")
+    return _tlsChainFail(t, "PartialChain", "задовгий ланцюжок")
 }
 
 // ---------- рукостискання ----------
@@ -1240,8 +1306,14 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
         return t
     }
     tr.update(cp - 4, cn + 4)
-    if !_tlsVerifyChain(t, certs, nc, host, cfg) {
-        return t
+    var verify = true
+    if cfg != null && cfg.noVerify {
+        verify = false
+    }
+    if verify {
+        if !_tlsVerifyChain(t, certs, nc, host, cfg) {
+            return t
+        }
     }
 
     // CertificateVerify
