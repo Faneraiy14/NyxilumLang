@@ -103,6 +103,9 @@ golden() {
     elif nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; then
         { "$@" 2>&1 </dev/null; echo "[код $?]"; } | "${GOLDEN_FILTER:-cat}"
     elif [ -f "$_g" ]; then
+        # Windows: КЛЮЧ.win.out, якщо є - там, де математика CRT MSVC дає інший останній знак
+        # double, ніж glibc (живий C# на Windows друкує так само, як nyxvm на MSVC)
+        case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) [ -f "${_g%.out}.win.out" ] && _g="${_g%.out}.win.out" ;; esac
         cat "$_g"
     else
         echo "[нема золота: tests/golden/${_g#"$NX_GOLDEN/"}]"; return 3
