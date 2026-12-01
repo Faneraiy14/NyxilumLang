@@ -14,5 +14,6 @@ if [ "$FMT" = --pe ]; then RID=win-x64; EXE="$OUT/nx.exe"; PRE="$ROOT/selfhost/p
 else RID=linux-x64; EXE="$OUT/nx"; PRE="$PRELUDE"; fi
 # version.nx - згенерований (у .gitignore), як -DNX_VERSION у cmake
 printf '// згенеровано nxhost-nx/build.sh\nvar NX_VERSION_NUM: ptr<uint8> = "%s"\nvar NX_RID: ptr<uint8> = "%s"\nvar NX_VERSION: ptr<uint8> = "Nx v%s (nyxvm)"\n' "$VER" "$RID" "$VER" > "$D/version.nx"
-"$NXC" "$D/main.nx" -o "$EXE" "$FMT" --prelude "$PRE" --lib "$ROOT/lib"
+if [ "$FMT" = --pe ]; then TGT="--target windows-x64"; else TGT=""; fi
+"$NXC" "$D/main.nx" -o "$EXE" "$FMT" $TGT --prelude "$PRE" --lib "$ROOT/lib"
 echo "$EXE"

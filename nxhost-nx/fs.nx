@@ -1,6 +1,6 @@
 // nxhost-nx: файли й теки (nxhost/fs.c): makeDir, dirExists, deleteDir, listDir,
 // movePath, copyFile, fileModified. Тексти помилок - як у .NET (і в C-версії).
-// Windows: TODO крок 2.6 (усі гілки #ifdef _WIN32 з fs.c: UTF-16, FindFirstFileW, MoveFileExW...)
+// Windows: гілки if isWindows() (прелюдія: makeDir/removeFile/renamePath; решта - wincall).
 
 func fsNotFoundPart(vm: ptr<VM>, p: ptr<uint8>) -> int32 {
     var fp = hFullPath(p)
@@ -22,8 +22,14 @@ func fsEmptyPath(vm: ptr<VM>) -> int32 {
 }
 
 func fsMkdirOne(p: ptr<uint8>) -> bool {
-    var r = syscall(83, p, 511)
-    return r == 0 || r == -17
+    if isWindows() {
+        var wr = makeDir(p)
+        return wr == 0 || wr == -17
+    } else {
+        var r = syscall(83, p, 511)
+        return r == 0 || r == -17
+    }
+    return false
 }
 
 func n_makeDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -47,8 +53,8 @@ func n_makeDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
             if i == n || hIsSep(f[i]) {
                 var c = f[i]
                 f[i] = 0
-                // Windows: TODO крок 2.6 (корінь диска "C:" пропускати)
-                if hKind(f) != 2 {
+                var root = isWindows() && i == 2 && f[1] == 58   // корінь диска "C:" пропускаємо
+                if !root && hKind(f) != 2 {
                     if hKind(f) == 1 || !fsMkdirOne(f) {
                         f[i] = c
                         rc = fsNotFoundPart(vm, p)
@@ -88,7 +94,34 @@ func fsRmTree(p: ptr<uint8>) -> bool {
         while name != null {
             var c = hCat3(p, "/", name)
             var isd = false
-            if syscall(6, c, st) == 0 {
+            if isWindows() {
+                // як rm_tree у C: тека без reparse point - рекурсія, посилання на теку - RemoveDirectoryW,
+                // файл - зняти readonly і DeleteFileW
+                var w = __nx_wpath(c)
+                var a = wincall("GetFileAttributesW", w) & 4294967295
+                if a != 4294967295 && (a & 16) != 0 && (a & 1024) == 0 {
+                    isd = true
+                } else if a != 4294967295 && (a & 16) != 0 {
+                    if removeDir(c) != 0 {
+                        ok = false
+                    }
+                    a = 4294967295
+                } else if a != 4294967295 {
+                    if (a & 1) != 0 {
+                        wincall("SetFileAttributesW", w, a & 4294967294)
+                    }
+                    if removeFile(c) != 0 {
+                        ok = false
+                    }
+                    a = 4294967295
+                }
+                free(w)
+                if a == 4294967295 {
+                    free(c)
+                    name = d.next()
+                    continue
+                }
+            } else if syscall(6, c, st) == 0 {
                 var m: ptr<uint32> = asptr(st + 24)
                 isd = (m[0] & 61440) == 16384
             }
@@ -96,6 +129,8 @@ func fsRmTree(p: ptr<uint8>) -> bool {
                 if !fsRmTree(c) {
                     ok = false
                 }
+            } else if isWindows() {
+                ok = false
             } else if syscall(87, c) != 0 {
                 ok = false
             }
@@ -104,8 +139,11 @@ func fsRmTree(p: ptr<uint8>) -> bool {
         }
         d.close()
     }
-    // Windows: TODO крок 2.6 (RemoveDirectoryW / DeleteFileW, readonly)
-    if syscall(84, p) != 0 {
+    if isWindows() {
+        if removeDir(p) != 0 {
+            ok = false
+        }
+    } else if syscall(84, p) != 0 {
         ok = false
     }
     return ok
@@ -146,7 +184,6 @@ func n_listDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
         return rc1
     }
     var arr = nyx_array_new(vm)
-    // Windows: TODO крок 2.6 (FindFirstFileW)
     var d = dirOpen(p)
     if d == null {
         var rc2 = fsRaiseFull(vm, "Access to the path '", p, "' is denied.")
@@ -176,16 +213,30 @@ func n_movePath(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
     } else if hKind(from) == 0 {
         rc = hRaise3(vm, "movePath: '", from, "' не існує")
     } else {
-        // Windows: TODO крок 2.6 (MoveFileExW з MOVEFILE_COPY_ALLOWED)
-        var r = syscall(82, from, to)
-        if r < 0 {
-            if r == -2 {
-                rc = fsNotFoundPart(vm, to)
+        if isWindows() {
+            // MoveFileExW(.., MOVEFILE_COPY_ALLOWED)
+            var wf = __nx_wpath(from)
+            var wt = __nx_wpath(to)
+            var wok = wincall("MoveFileExW", wf, wt, 2) & 4294967295
+            var wle = wincall("GetLastError") & 4294967295
+            free(wf)
+            free(wt)
+            if wok == 0 {
+                rc = hWinRaise(vm, wle)
             } else {
-                rc = hRaise(vm, hOsError(r))
+                ret[0] = nyx_bool(1)
             }
         } else {
-            ret[0] = nyx_bool(1)
+            var r = syscall(82, from, to)
+            if r < 0 {
+                if r == -2 {
+                    rc = fsNotFoundPart(vm, to)
+                } else {
+                    rc = hRaise(vm, hOsError(r))
+                }
+            } else {
+                ret[0] = nyx_bool(1)
+            }
         }
     }
     free(from)
@@ -226,71 +277,92 @@ func fsCopyChecked(vm: ptr<VM>, from: ptr<uint8>, to: ptr<uint8>) -> int32 {
     if kt == 1 {
         return fsRaiseFull(vm, "The file '", to, "' already exists.")
     }
-    // Windows: TODO крок 2.6 (CopyFileW)
-    var inFd = syscall(2, from, 0, 0)
-    var outFd: int64 = -1
-    var err: int64 = 0
-    var st: ptr<uint8> = stackbuf(144)
-    if inFd < 0 {
-        err = inFd
-    } else if syscall(5, inFd, st) < 0 {
-        err = -9
-    } else {
-        var m: ptr<uint32> = asptr(st + 24)
-        outFd = syscall(2, to, 193, int64(m[0] & 511))
-        if outFd < 0 {
-            err = outFd
+    if isWindows() {
+        var wf = __nx_wpath(from)
+        var wt = __nx_wpath(to)
+        var wok = wincall("CopyFileW", wf, wt, 1) & 4294967295
+        var wle = wincall("GetLastError") & 4294967295
+        free(wf)
+        free(wt)
+        if wok == 0 {
+            return hWinRaise(vm, wle)
         }
+        return 0
+    } else {
+        return fsCopyPosix(vm, from, to)
     }
-    var rc: int32 = 0
-    if inFd < 0 || outFd < 0 {
-        if err == -2 {
-            rc = fsNotFoundPart(vm, to)
+    return 0
+}
+
+// Linux: syscall лише тут; у PE-збірці викликається тільки з гілки else
+func fsCopyPosix(vm: ptr<VM>, from: ptr<uint8>, to: ptr<uint8>) -> int32 {
+    if !isWindows() {
+        var inFd = syscall(2, from, 0, 0)
+        var outFd: int64 = -1
+        var err: int64 = 0
+        var st: ptr<uint8> = stackbuf(144)
+        if inFd < 0 {
+            err = inFd
+        } else if syscall(5, inFd, st) < 0 {
+            err = -9
         } else {
-            rc = hRaise(vm, hOsError(err))
-        }
-    } else {
-        var buf: ptr<uint8> = asptr(alloc(65536))
-        var n: int64 = 1
-        var e: int64 = 0
-        while true {
-            n = syscall(0, inFd, buf, 65536)
-            if n <= 0 {
-                if n < 0 {
-                    e = n
-                }
-                break
+            var m: ptr<uint32> = asptr(st + 24)
+            outFd = syscall(2, to, 193, int64(m[0] & 511))
+            if outFd < 0 {
+                err = outFd
             }
-            var w: int64 = 0
-            while w < n {
-                var k = syscall(1, outFd, buf + w, n - w)
-                if k <= 0 {
-                    e = k
-                    n = -1
+        }
+        var rc: int32 = 0
+        if inFd < 0 || outFd < 0 {
+            if err == -2 {
+                rc = fsNotFoundPart(vm, to)
+            } else {
+                rc = hRaise(vm, hOsError(err))
+            }
+        } else {
+            var buf: ptr<uint8> = asptr(alloc(65536))
+            var n: int64 = 1
+            var e: int64 = 0
+            while true {
+                n = syscall(0, inFd, buf, 65536)
+                if n <= 0 {
+                    if n < 0 {
+                        e = n
+                    }
                     break
                 }
-                w = w + k
+                var w: int64 = 0
+                while w < n {
+                    var k = syscall(1, outFd, buf + w, n - w)
+                    if k <= 0 {
+                        e = k
+                        n = -1
+                        break
+                    }
+                    w = w + k
+                }
+                if n < 0 {
+                    break
+                }
             }
+            free(buf)
             if n < 0 {
-                break
+                if e == 0 {
+                    rc = hRaise(vm, "Success")
+                } else {
+                    rc = hRaise(vm, hOsError(e))
+                }
             }
         }
-        free(buf)
-        if n < 0 {
-            if e == 0 {
-                rc = hRaise(vm, "Success")
-            } else {
-                rc = hRaise(vm, hOsError(e))
-            }
+        if inFd >= 0 {
+            fdClose(inFd)
         }
+        if outFd >= 0 {
+            fdClose(outFd)
+        }
+        return rc
     }
-    if inFd >= 0 {
-        fdClose(inFd)
-    }
-    if outFd >= 0 {
-        fdClose(outFd)
-    }
-    return rc
+    return 0
 }
 
 // мс від 1970 (UTC), -1 - файла нема
@@ -301,10 +373,21 @@ func n_fileModified(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     var p = hStr(vm, argv[0])
     var ms: float64 = -1.0
     if hKind(p) == 1 {
-        // Windows: TODO крок 2.6 (GetFileAttributesExW, FILETIME -> мс)
-        var st: ptr<int64> = asptr(stackbuf(144))
-        if syscall(4, p, st) == 0 {
-            ms = float64(st[11] * 1000 + st[12] / 1000000)
+        if isWindows() {
+            // GetFileAttributesExW: ftLastWriteTime (100 нс від 1601) -> мс від 1970
+            var d = stackbuf(40)
+            var w = __nx_wpath(p)
+            var ok = wincall("GetFileAttributesExW", w, 0, d) & 4294967295
+            free(w)
+            if ok != 0 {
+                var ft: ptr<int64> = asptr(d + 20)
+                ms = float64((ft[0] - 116444736000000000) / 10000)
+            }
+        } else {
+            var st: ptr<int64> = asptr(stackbuf(144))
+            if syscall(4, p, st) == 0 {
+                ms = float64(st[11] * 1000 + st[12] / 1000000)
+            }
         }
     }
     free(p)

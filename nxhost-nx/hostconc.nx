@@ -29,42 +29,79 @@ func hcUnlock(mx: ptr<int32>) {
 
 // виклик під замком. waiters - скільки потоків спить у hcWait (теж під замком): syscall лише коли
 // хтось чекає; one - будити одного (канал: одне повідомлення = один споживач), інакше всіх
-// (аудит 2.5: futex-wake на кожен send будив усіх - у 29 разів повільніше за C на 300 споживачах)
+// (аудит 2.5: futex-wake на кожен send будив усіх - у 29 разів повільніше за C на 300 споживачах).
+// Windows: futex нема - очікувальники опитують seq, будити нікого.
 func hcBroadcast(seq: ptr<int32>, waiters: ptr<int32>, one: bool) {
     atomicAdd(seq, 1)
-    if waiters[0] > 0 {
-        var n: int64 = 2147483647
-        if one {
-            n = 1
+    if !isWindows() {
+        if waiters[0] > 0 {
+            var n: int64 = 2147483647
+            if one {
+                n = 1
+            }
+            syscall(202, seq, 129, n, 0, 0, 0)
         }
-        syscall(202, seq, 129, n, 0, 0, 0)
     }
+}
+
+// Windows: замок - спін з SwitchToThread (як Mutex прелюдії, 0/1), очікування зміни seq - опитування
+// (SwitchToThread, після кількох тисяч обертів Sleep(1))
+func hcWaitWin(mx: ptr<int32>, seq: ptr<int32>, ms: int64, dl: int64) -> bool {
+    if isWindows() {
+        var v = atomicLoad(seq)
+        if ms >= 0 && monoNanos() >= dl {
+            return false
+        }
+        hcUnlock(mx)
+        var spins: int64 = 0
+        var ok = true
+        while atomicLoad(seq) == v {
+            if ms >= 0 && monoNanos() >= dl {
+                ok = false
+                break
+            }
+            spins = spins + 1
+            if spins < 2000 {
+                wincall("SwitchToThread")
+            } else {
+                wincall("Sleep", 1)
+            }
+        }
+        __nx_lock(mx)
+        return ok
+    }
+    return false
 }
 
 // чекати зміни seq (виклик під замком mx; замок відпускається на час сну). dl - момент
 // монотонного годинника (нс); ms < 0 - без обмеження. false - час вийшов.
 func hcWait(mx: ptr<int32>, seq: ptr<int32>, waiters: ptr<int32>, ms: int64, dl: int64) -> bool {
-    var v = atomicLoad(seq)
-    if ms < 0 {
-        waiters[0] = waiters[0] + 1
-        hcUnlock(mx)
-        syscall(202, seq, 128, v, 0, 0, 0)
+    if isWindows() {
+        return hcWaitWin(mx, seq, ms, dl)
     } else {
-        var now = monoNanos()
-        if now >= dl {
-            return false
+        var v = atomicLoad(seq)
+        if ms < 0 {
+            waiters[0] = waiters[0] + 1
+            hcUnlock(mx)
+            syscall(202, seq, 128, v, 0, 0, 0)
+        } else {
+            var now = monoNanos()
+            if now >= dl {
+                return false
+            }
+            var ts: ptr<int64> = asptr(stackbuf(16))
+            ts[0] = (dl - now) / 1000000000
+            ts[1] = (dl - now) % 1000000000
+            waiters[0] = waiters[0] + 1
+            hcUnlock(mx)
+            syscall(202, seq, 128, v, ts, 0, 0)
         }
-        var ts: ptr<int64> = asptr(stackbuf(16))
-        ts[0] = (dl - now) / 1000000000
-        ts[1] = (dl - now) % 1000000000
-        waiters[0] = waiters[0] + 1
-        hcUnlock(mx)
-        syscall(202, seq, 128, v, ts, 0, 0)
+        while atomicSwap(mx, 2) != 0 {
+            syscall(202, mx, 128, 2, 0, 0, 0)
+        }
+        waiters[0] = waiters[0] - 1
+        return true
     }
-    while atomicSwap(mx, 2) != 0 {
-        syscall(202, mx, 128, 2, 0, 0, 0)
-    }
-    waiters[0] = waiters[0] - 1
     return true
 }
 

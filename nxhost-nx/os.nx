@@ -49,7 +49,9 @@ func n_osEnv(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: pt
         return hRaise(vm, "The value cannot be an empty string. (Parameter 'variable')")
     }
     // envGet - вказівник у середовище процесу: не звільняємо
-    ret[0] = hString(vm, envGet(name))
+    var ev = envGet(name)
+    ret[0] = hString(vm, ev)
+    hEnvFree(ev)
     free(name)
     return 0
 }
@@ -60,73 +62,110 @@ func n_osArchitecture(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64
 }
 
 // ---------- osPlatform: RuntimeInformation.OSDescription ----------
-// Linux: PRETTY_NAME з /etc/os-release, інакше uname. Windows: TODO крок 2.6
+// Linux: PRETTY_NAME з /etc/os-release, інакше uname. Windows: "Microsoft Windows M.m.build" (RtlGetVersion)
 func osUname() -> ptr<uint8> {
-    var u: ptr<uint8> = stackbuf(390)
-    if syscall(63, u) != 0 {
-        return null
+    if !isWindows() {
+        var u: ptr<uint8> = stackbuf(390)
+        if syscall(63, u) != 0 {
+            return null
+        }
+        var s = hCat3(u, " ", u + 130)
+        var t = hCat3(s, " ", u + 195)
+        free(s)
+        return t
     }
-    var s = hCat3(u, " ", u + 130)
-    var t = hCat3(s, " ", u + 195)
-    free(s)
-    return t
+    return null
+}
+
+func osWinVersion() -> ptr<uint8> {
+    if isWindows() {
+        // RtlGetVersion(OSVERSIONINFOW): size(4) major(4) minor(4) build(4) ...; 276 байтів
+        var vi: ptr<uint8> = stackbuf(280)
+        memset(vi, 0, 280)
+        var vu: ptr<uint32> = asptr(vi)
+        vu[0] = 276
+        if (wincall("ntdll.dll!RtlGetVersion", vi) & 4294967295) != 0 {
+            return hDup("Microsoft Windows")
+        }
+        var a = hInt(int64(vu[1]))
+        var b = hInt(int64(vu[2]))
+        var c = hInt(int64(vu[3]))
+        var s1 = hCat3("Microsoft Windows ", a, ".")
+        var s2 = hCat3(s1, b, ".")
+        var s3 = hCat3(s2, c, "")
+        free(a)
+        free(b)
+        free(c)
+        free(s1)
+        free(s2)
+        return s3
+    }
+    return null
 }
 
 func n_osPlatform(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
-    var buf: ptr<uint8> = null
-    var bufOwn = false
-    var len: int64 = 0
-    var f = fileReadAll("/etc/os-release", addr(len))
-    if f != null {
-        var i: int64 = 0
-        while i < len {
-            var e = i
-            while e < len && f[e] != 10 {
-                e = e + 1
+    if isWindows() {
+        var wv = osWinVersion()
+        ret[0] = hString(vm, wv)
+        free(wv)
+        return 0
+    } else {
+        var buf: ptr<uint8> = null
+        var bufOwn = false
+        var len: int64 = 0
+        var f = fileReadAll("/etc/os-release", addr(len))
+        if f != null {
+            var i: int64 = 0
+            while i < len {
+                var e = i
+                while e < len && f[e] != 10 {
+                    e = e + 1
+                }
+                if e - i >= 12 && strStarts(f + i, "PRETTY_NAME=") {
+                    var vs = i + 12
+                    var ve = vs
+                    while ve < e && f[ve] != 13 {
+                        ve = ve + 1
+                    }
+                    var n = ve - vs
+                    if n >= 2 && (f[vs] == 34 || f[vs] == 39) && f[ve - 1] == f[vs] {
+                        vs = vs + 1
+                        n = n - 2
+                    }
+                    if n > 511 {
+                        n = 511
+                    }
+                    buf = hSub(f, vs, vs + n)
+                    bufOwn = true
+                    break
+                }
+                i = e + 1
             }
-            if e - i >= 12 && strStarts(f + i, "PRETTY_NAME=") {
-                var vs = i + 12
-                var ve = vs
-                while ve < e && f[ve] != 13 {
-                    ve = ve + 1
-                }
-                var n = ve - vs
-                if n >= 2 && (f[vs] == 34 || f[vs] == 39) && f[ve - 1] == f[vs] {
-                    vs = vs + 1
-                    n = n - 2
-                }
-                if n > 511 {
-                    n = 511
-                }
-                buf = hSub(f, vs, vs + n)
-                bufOwn = true
-                break
-            }
-            i = e + 1
+            free(f)
         }
-        free(f)
-    }
-    if buf == null || buf[0] == 0 {
+        if buf == null || buf[0] == 0 {
+            if bufOwn {
+                free(buf)
+                buf = null
+                bufOwn = false
+            }
+            var u = osUname()
+            if u != null {
+                if strLen(u) > 511 {
+                    u[511] = 0
+                }
+                buf = u
+                bufOwn = true
+            }
+        }
+        if buf == null {
+            buf = ""
+        }
+        ret[0] = hString(vm, buf)
         if bufOwn {
             free(buf)
-            buf = null
-            bufOwn = false
         }
-        var u = osUname()
-        if u != null {
-            if strLen(u) > 511 {
-                u[511] = 0
-            }
-            buf = u
-            bufOwn = true
-        }
-    }
-    if buf == null {
-        buf = ""
-    }
-    ret[0] = hString(vm, buf)
-    if bufOwn {
-        free(buf)
+        return 0
     }
     return 0
 }
@@ -157,22 +196,36 @@ func osPageSize() -> int64 {
 }
 
 func n_osMemory(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
-    // Windows: TODO крок 2.6 (GetProcessMemoryInfo)
-    var rss: int64 = 0
-    var f = fileReadAll("/proc/self/statm", null)
-    if f != null {
-        var pos: int64 = 0
-        var pages: int64 = 0
-        if osScanNum(f, addr(pos), addr(pages)) {
-            if !osScanNum(f, addr(pos), addr(rss)) {
+    if isWindows() {
+        // PROCESS_MEMORY_COUNTERS: cb(4) PageFaultCount(4) PeakWorkingSetSize(8) WorkingSetSize(8) ...
+        var pm: ptr<int64> = asptr(stackbuf(80))
+        memset(pm, 0, 80)
+        var pu: ptr<uint32> = asptr(pm)
+        pu[0] = 72
+        var wset: int64 = 0
+        if (wincall("K32GetProcessMemoryInfo", wincall("GetCurrentProcess"), pm, 72) & 4294967295) != 0 {
+            wset = pm[2]
+        }
+        ret[0] = nyx_number(float64(wset / 1048576))
+        return 0
+    } else {
+        var rss: int64 = 0
+        var f = fileReadAll("/proc/self/statm", null)
+        if f != null {
+            var pos: int64 = 0
+            var pages: int64 = 0
+            if osScanNum(f, addr(pos), addr(pages)) {
+                if !osScanNum(f, addr(pos), addr(rss)) {
+                    rss = 0
+                }
+            } else {
                 rss = 0
             }
-        } else {
-            rss = 0
+            free(f)
         }
-        free(f)
+        ret[0] = nyx_number(float64((rss * osPageSize()) / 1048576))
+        return 0
     }
-    ret[0] = nyx_number(float64((rss * osPageSize()) / 1048576))
     return 0
 }
 
@@ -217,21 +270,30 @@ func osCpuOnline() -> int64 {
 }
 
 func osCpuCount() -> int64 {
-    // Windows: TODO крок 2.6 (GetSystemInfo)
-    var set: ptr<uint8> = asptr(alloc(128))
-    memset(set, 0, 128)
-    var r = syscall(204, 0, 128, set)
-    var n: int64 = 0
-    if r > 0 {
-        for i in 0..128 {
-            n = n + osPopcount8(int64(set[i]))
+    if isWindows() {
+        // SYSTEM_INFO (48 байтів): dwNumberOfProcessors - зі зсуву 32
+        var si: ptr<uint8> = stackbuf(64)
+        memset(si, 0, 64)
+        wincall("GetSystemInfo", si)
+        var np: ptr<uint32> = asptr(si + 32)
+        return int64(np[0])
+    } else {
+        var set: ptr<uint8> = asptr(alloc(128))
+        memset(set, 0, 128)
+        var r = syscall(204, 0, 128, set)
+        var n: int64 = 0
+        if r > 0 {
+            for i in 0..128 {
+                n = n + osPopcount8(int64(set[i]))
+            }
         }
+        free(set)
+        if n > 0 {
+            return n
+        }
+        return osCpuOnline()
     }
-    free(set)
-    if n > 0 {
-        return n
-    }
-    return osCpuOnline()
+    return 1
 }
 
 func n_osCpuCount(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -241,19 +303,55 @@ func n_osCpuCount(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
 
 // ---------- osDiskFree ----------
 func n_osDiskFree(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
-    // Windows: TODO крок 2.6 (GetDiskFreeSpaceExW для тому зі шляху)
-    // .NET на Unix: DriveInfo(Path.GetPathRoot(...)) - це завжди "/"
-    var st: ptr<int64> = asptr(stackbuf(120))
-    var r = syscall(137, "/", st)
-    if r < 0 {
-        return hRaise(vm, hOsError(r))
+    var freeb: float64 = 0.0
+    var total: float64 = 0.0
+    if isWindows() {
+        // том, що містить шлях: корінь повного шляху ("C:\\")
+        var path: ptr<uint8> = null
+        if argc > 0 {
+            path = hStr(vm, argv[0])
+        } else {
+            path = hCwd()
+        }
+        if path == null {
+            path = hDup(".")
+        }
+        var pp: ptr<uint8> = path
+        if path[0] == 0 {
+            pp = "."
+        }
+        var full = hFullPath(pp)
+        free(path)
+        var w = __nx_wide(full)
+        free(full)
+        var root: ptr<uint16> = asptr(alloc(1100))
+        if (wincall("GetVolumePathNameW", w, root, 520) & 4294967295) == 0 {
+            root[0] = 0
+        }
+        var q: ptr<int64> = asptr(stackbuf(24))
+        var ok = wincall("GetDiskFreeSpaceExW", root, q, q + 1, q + 2) & 4294967295
+        var le = wincall("GetLastError") & 4294967295
+        free(w)
+        free(root)
+        if ok == 0 {
+            return hWinRaise(vm, le)
+        }
+        freeb = float64(q[0])
+        total = float64(q[1])
+    } else {
+        // .NET на Unix: DriveInfo(Path.GetPathRoot(...)) - це завжди "/"
+        var st: ptr<int64> = asptr(stackbuf(120))
+        var r = syscall(137, "/", st)
+        if r < 0 {
+            return hRaise(vm, hOsError(r))
+        }
+        var fr = st[9]
+        if fr == 0 {
+            fr = st[1]
+        }
+        freeb = float64(st[4]) * float64(fr)
+        total = float64(st[2]) * float64(fr)
     }
-    var fr = st[9]
-    if fr == 0 {
-        fr = st[1]
-    }
-    var freeb = float64(st[4]) * float64(fr)
-    var total = float64(st[2]) * float64(fr)
     var o = nyx_struct_new(vm)
     nyx_field_set(vm, o, "freeGB", nyx_number(hRound(vm, freeb / 1024.0 / 1024.0 / 1024.0, 2)))
     nyx_field_set(vm, o, "totalGB", nyx_number(hRound(vm, total / 1024.0 / 1024.0 / 1024.0, 2)))
@@ -274,76 +372,147 @@ struct OsProc {
 // /proc/<pid>/stat: ім'я (comm), utime+stime (тіки), rss (сторінки).
 // name != null - вказівник на нове ім'я (alloc) у *name; res[0]=cpu мс, res[1]=пам'ять МБ
 func osReadStat(pid: int64, name: ptr<ptr<uint8>>, res: ptr<float64>) -> bool {
-    // Windows: TODO крок 2.6 (Toolhelp32 / GetProcessTimes)
-    var ps = hInt(pid)
-    var path = hCat3("/proc/", ps, "/stat")
-    free(ps)
-    var fd = fileOpen(path)
-    free(path)
-    if fd < 0 {
-        return false
-    }
-    var buf: ptr<uint8> = asptr(alloc(4096))
-    var n = fdRead(fd, buf, 4095)
-    fdClose(fd)
-    if n < 0 {
-        n = 0
-    }
-    buf[n] = 0
-    var l: int64 = -1
-    var r: int64 = -1
-    for i in 0..n {
-        if buf[i] == 40 && l < 0 {
-            l = i
+    if isWindows() {
+        // OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + GetProcessTimes + K32GetProcessMemoryInfo
+        var h = wincall("OpenProcess", 4096, 0, pid)
+        if h == 0 {
+            return false
         }
-        if buf[i] == 41 {
-            r = i
+        var ft: ptr<int64> = asptr(stackbuf(32))
+        var okt = wincall("GetProcessTimes", h, ft, ft + 1, ft + 2, ft + 3) & 4294967295
+        var pm: ptr<int64> = asptr(stackbuf(80))
+        memset(pm, 0, 80)
+        var pu: ptr<uint32> = asptr(pm)
+        pu[0] = 72
+        var mem: int64 = 0
+        if (wincall("K32GetProcessMemoryInfo", h, pm, 72) & 4294967295) != 0 {
+            mem = pm[2] / 1048576
         }
-    }
-    if l < 0 || r < 0 || r < l {
+        wincall("CloseHandle", h)
+        if okt == 0 {
+            return false
+        }
+        res[0] = float64(ft[2] + ft[3]) / 10000.0
+        res[1] = float64(mem)
+        return true
+    } else {
+        var ps = hInt(pid)
+        var path = hCat3("/proc/", ps, "/stat")
+        free(ps)
+        var fd = fileOpen(path)
+        free(path)
+        if fd < 0 {
+            return false
+        }
+        var buf: ptr<uint8> = asptr(alloc(4096))
+        var n = fdRead(fd, buf, 4095)
+        fdClose(fd)
+        if n < 0 {
+            n = 0
+        }
+        buf[n] = 0
+        var l: int64 = -1
+        var r: int64 = -1
+        for i in 0..n {
+            if buf[i] == 40 && l < 0 {
+                l = i
+            }
+            if buf[i] == 41 {
+                r = i
+            }
+        }
+        if l < 0 || r < 0 || r < l {
+            free(buf)
+            return false
+        }
+        if name != null {
+            var k = r - l - 1
+            if k > 259 {
+                k = 259
+            }
+            name[0] = hSub(buf, l + 1, l + 1 + k)
+        }
+        var ut: int64 = 0
+        var st: int64 = 0
+        var rss: int64 = 0
+        var p = r + 2
+        var field: int64 = 3
+        while p < n && buf[p] != 0 && field <= 24 {
+            var q = p
+            var v: int64 = 0
+            while buf[q] >= 48 && buf[q] <= 57 {
+                v = v * 10 + int64(buf[q] - 48)
+                q = q + 1
+            }
+            if field == 14 {
+                ut = v
+            } else if field == 15 {
+                st = v
+            } else if field == 24 {
+                rss = v
+            }
+            var e = p
+            while e < n && buf[e] != 32 {
+                e = e + 1
+            }
+            if e >= n {
+                break
+            }
+            p = e + 1
+            field = field + 1
+        }
         free(buf)
-        return false
+        res[0] = float64(ut + st) * 1000.0 / 100.0
+        res[1] = float64((rss * osPageSize()) / 1048576)
+        return true
     }
-    if name != null {
-        var k = r - l - 1
-        if k > 259 {
-            k = 259
+    return false
+}
+
+// Toolhelp32: усі процеси; ім'я без ".exe", pid 0 - "Idle"; cpu0 - перший замір (якщо доступний)
+func osWinListProcs(res: ptr<float64>, pa: ptr<ptr<ptr<OsProc>>>, pn: ptr<int64>, pcap: ptr<int64>) {
+    if isWindows() {
+        var snap = wincall("CreateToolhelp32Snapshot", 2, 0)
+        if snap == -1 {
+            return
         }
-        name[0] = hSub(buf, l + 1, l + 1 + k)
+        var pe: ptr<uint8> = asptr(alloc(576))
+        var pu: ptr<uint32> = asptr(pe)
+        pu[0] = 568
+        var more = wincall("Process32FirstW", snap, pe) & 4294967295
+        while more != 0 {
+            var pid = int64(pu[2])
+            var nm = __nx_utf8(asptr(pe + 44))
+            var l = strLen(nm)
+            if l > 4 && nm[l - 4] == 46 && (nm[l - 3] | 32) == 101 && (nm[l - 2] | 32) == 120 && (nm[l - 1] | 32) == 101 {
+                nm[l - 4] = 0
+            }
+            if pid == 0 {
+                free(nm)
+                nm = hDup("Idle")
+            }
+            if strLen(nm) > 259 {
+                nm[259] = 0
+            }
+            var p = new(OsProc)
+            p.pid = pid
+            p.name = nm
+            p.cpu0 = -1.0
+            if osReadStat(pid, null, res) {
+                p.cpu0 = res[0]
+            }
+            if pn[0] == pcap[0] {
+                pcap[0] = pcap[0] * 2
+                pa[0] = asptr(realloc(pa[0], pcap[0] * 8))
+            }
+            var arr = pa[0]
+            arr[pn[0]] = p
+            pn[0] = pn[0] + 1
+            more = wincall("Process32NextW", snap, pe) & 4294967295
+        }
+        wincall("CloseHandle", snap)
+        free(pe)
     }
-    var ut: int64 = 0
-    var st: int64 = 0
-    var rss: int64 = 0
-    var p = r + 2
-    var field: int64 = 3
-    while p < n && buf[p] != 0 && field <= 24 {
-        var q = p
-        var v: int64 = 0
-        while buf[q] >= 48 && buf[q] <= 57 {
-            v = v * 10 + int64(buf[q] - 48)
-            q = q + 1
-        }
-        if field == 14 {
-            ut = v
-        } else if field == 15 {
-            st = v
-        } else if field == 24 {
-            rss = v
-        }
-        var e = p
-        while e < n && buf[e] != 32 {
-            e = e + 1
-        }
-        if e >= n {
-            break
-        }
-        p = e + 1
-        field = field + 1
-    }
-    free(buf)
-    res[0] = float64(ut + st) * 1000.0 / 100.0
-    res[1] = float64((rss * osPageSize()) / 1048576)
-    return true
 }
 
 func n_osProcessList(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -351,7 +520,12 @@ func n_osProcessList(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>
     var cap: int64 = 256
     var n: int64 = 0
     var a: ptr<ptr<OsProc>> = asptr(alloc(cap * 8))
-    var d = dirOpen("/proc")
+    var d: ptr<Dir> = null
+    if isWindows() {
+        osWinListProcs(res, addr(a), addr(n), addr(cap))
+    } else {
+        d = dirOpen("/proc")
+    }
     if d != null {
         var nm = d.next()
         while nm != null {

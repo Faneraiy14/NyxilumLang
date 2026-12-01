@@ -5,7 +5,8 @@
 // Тонка обгортка над lib/sys/proc.nx (fork/execve/канали/kill/wait, фонове читання виводу
 // Proc.pump - окремий потік на stdout і stderr, як у C-версії). Тут лише поведінка господаря:
 // пошук програми (hpResolve), аргументи з рядка (rawArgs), оточення, тексти помилок, текст потоку
-// з кінцями рядків ОС (hpText). Windows: TODO крок 2.6.
+// з кінцями рядків ОС (hpText). Windows: запуск - lib/sys/proc.nx (CreateProcessW), пошук програми
+// лишається за ним (як у C: CreateProcessW сама шукає), тож hpResolve там віддає команду як є.
 // Без глобальних змінних: клас хендла шукається у VM за іменем, станом володіє сам хендл.
 
 struct HpProc {
@@ -28,65 +29,71 @@ func hpJoin(d: ptr<uint8>, f: ptr<uint8>) -> ptr<uint8> {
 
 // Process.ResolvePath: абсолютний - як є; тека nx; поточна тека; PATH (лише виконувані). null - нема.
 func hpResolve(cmd: ptr<uint8>) -> ptr<uint8> {
-    if cmd[0] == 47 {
+    if isWindows() {
         return hDup(cmd)
-    }
-    // проміжні рядки звільняються: procRun у довгому скрипті - тисячі разів (аудит 2.2)
-    var exe = exePath()
-    var dir: ptr<uint8> = null
-    if exe == null {
-        dir = hDup("")
     } else {
-        dir = hDirName(exe)
-        free(exe)
-    }
-    var c = hpJoin(dir, cmd)
-    free(dir)
-    if hpPoolFile(c) {
-        return c
-    }
-    free(c)
-    var wd = hCwd()
-    if wd != null {
-        c = hpJoin(wd, cmd)
-        free(wd)
+        if cmd[0] == 47 {
+            return hDup(cmd)
+        }
+        // проміжні рядки звільняються: procRun у довгому скрипті - тисячі разів (аудит 2.2)
+        var exe = exePath()
+        var dir: ptr<uint8> = null
+        if exe == null {
+            dir = hDup("")
+        } else {
+            dir = hDirName(exe)
+            free(exe)
+        }
+        var c = hpJoin(dir, cmd)
+        free(dir)
         if hpPoolFile(c) {
             return c
         }
         free(c)
-    }
-    var i: int64 = 0
-    while cmd[i] != 0 {
-        if cmd[i] == 47 {
+        var wd = hCwd()
+        if wd != null {
+            c = hpJoin(wd, cmd)
+            free(wd)
+            if hpPoolFile(c) {
+                return c
+            }
+            free(c)
+        }
+        var i: int64 = 0
+        while cmd[i] != 0 {
+            if cmd[i] == 47 {
+                return null
+            }
+            i = i + 1
+        }
+        var path = envGet("PATH")
+        if path == null {
             return null
         }
-        i = i + 1
-    }
-    var path = envGet("PATH")
-    if path == null {
+        // (Linux: envGet - вказівник у середовище, не звільняємо)
+        var n = strLen(path)
+        var s: int64 = 0
+        while s < n {
+            while s < n && path[s] == 58 {
+                s = s + 1
+            }
+            if s >= n {
+                break
+            }
+            var e = s
+            while e < n && path[e] != 58 {
+                e = e + 1
+            }
+            var seg = hSub(path, s, e)
+            c = hpJoin(seg, cmd)
+            free(seg)
+            if hpPoolFile(c) && syscall(21, c, 1) == 0 {
+                return c
+            }
+            free(c)
+            s = e
+        }
         return null
-    }
-    var n = strLen(path)
-    var s: int64 = 0
-    while s < n {
-        while s < n && path[s] == 58 {
-            s = s + 1
-        }
-        if s >= n {
-            break
-        }
-        var e = s
-        while e < n && path[e] != 58 {
-            e = e + 1
-        }
-        var seg = hSub(path, s, e)
-        c = hpJoin(seg, cmd)
-        free(seg)
-        if hpPoolFile(c) && syscall(21, c, 1) == 0 {
-            return c
-        }
-        free(c)
-        s = e
     }
     return null
 }
@@ -344,7 +351,7 @@ func hpStart(vm: ptr<VM>, argc: int32, argv: ptr<int64>) -> ptr<HpProc> {
         }
         e1 = e1 + 1
     }
-    var ppid = hInt(syscall(39))
+    var ppid = hInt(pid())
     c.env("NX_PARENT_PID", ppid)
     free(ppid)
     if dir != null {
@@ -359,7 +366,13 @@ func hpStart(vm: ptr<VM>, argc: int32, argv: ptr<int64>) -> ptr<HpProc> {
     var err = c.err
     c.release()
     if p == null {
-        hpStartError(vm, cmd, exe, dir, hOsError(err))
+        var why = hOsError(err)
+        if isWindows() && err == -2 {
+            why = "The system cannot find the file specified."
+        } else if isWindows() && err == -13 {
+            why = "Access is denied."
+        }
+        hpStartError(vm, cmd, exe, dir, why)
     }
     free(exe)
     free(cmd)

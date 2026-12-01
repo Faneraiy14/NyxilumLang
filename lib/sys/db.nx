@@ -477,7 +477,11 @@ func _dbSys(n: int64, a: int64, b: int64, c: int64) -> int64 {
 
 func _dbFsync(f: ptr<ZFile>) -> int64 {
     if isWindows() {
-        return 0 - 38
+        // FlushFileBuffers: дані на диск (як fsync)
+        if (wincall("FlushFileBuffers", __nx_h(f.fd)) & 4294967295) != 0 {
+            return 0
+        }
+        return 0 - 5
     } else {
         return syscall(74, f.fd)
     }
@@ -486,7 +490,20 @@ func _dbFsync(f: ptr<ZFile>) -> int64 {
 
 func _dbTruncate(f: ptr<ZFile>, len: int64) -> int64 {
     if isWindows() {
-        return 0 - 38
+        // ftruncate: SetFilePointerEx(len) + SetEndOfFile, позиція файла - як була
+        var h = __nx_h(f.fd)
+        var cur: ptr<int64> = asptr(stackbuf(8))
+        cur[0] = 0
+        if (wincall("SetFilePointerEx", h, 0, cur, 1) & 4294967295) == 0 {
+            return 0 - 5
+        }
+        var old = cur[0]
+        var rc: int64 = 0
+        if (wincall("SetFilePointerEx", h, len, 0, 0) & 4294967295) == 0 || (wincall("SetEndOfFile", h) & 4294967295) == 0 {
+            rc = 0 - 5
+        }
+        wincall("SetFilePointerEx", h, old, 0, 0)
+        return rc
     } else {
         return syscall(77, f.fd, len)
     }
@@ -502,11 +519,60 @@ func _dbOpenFile(path: ptr<uint8>, access: int64, mode: int64, share: int64, err
         return asptr(0)
     }
     if isWindows() {
-        // Windows: TODO крок 2.6
-        err[0] = _zipDup("NyxilumDb: Windows поки не підтримано")
-        return asptr(0)
+        return _dbOpenWin(path, access, mode, share, err)
     } else {
         return _dbOpenLinux(path, access, mode, share, err)
+    }
+    return asptr(0)
+}
+
+// Windows-гілка _dbOpenFile (як nxh_fopen у C): CreateFileW; share задає саме блокування
+// (flock на Unix емулює те, що Windows робить сама)
+func _dbOpenWin(path: ptr<uint8>, access: int64, mode: int64, share: int64, err: ptr<ptr<uint8>>) -> ptr<ZFile> {
+    if isWindows() {
+        var acc: int64 = 0
+        if (access & 1) != 0 {
+            acc = acc | 2147483648
+        }
+        if (access & 2) != 0 {
+            acc = acc | 1073741824
+        }
+        var sh: int64 = 3
+        if share == 0 {
+            sh = 0
+        } else if share == 1 {
+            sh = 1
+        }
+        var disp: int64 = 3
+        if mode == 1 {
+            disp = 4
+        } else if mode == 2 {
+            disp = 2
+        }
+        var w = __nx_wpath(path)
+        var h = wincall("CreateFileW", w, acc, sh, 0, disp, 128, 0)
+        var le = wincall("GetLastError") & 4294967295
+        free(w)
+        if h == -1 {
+            // ERROR_SHARING_VIOLATION / LOCK_VIOLATION - «використовується іншим процесом»
+            var en: int64 = 5
+            if le == 2 || le == 3 || le == 123 {
+                en = 2
+            } else if le == 5 {
+                en = 13
+            } else if le == 32 || le == 33 {
+                en = 11
+            } else if le == 80 || le == 183 {
+                en = 17
+            }
+            // .NET: «нема файлу» при створенні - вина теки
+            err[0] = _zipIoErr(path, en, mode != 0)
+            return asptr(0)
+        }
+        var f = new(ZFile)
+        f.fd = h
+        f.path = _zipFullPath(path)
+        return f
     }
     return asptr(0)
 }

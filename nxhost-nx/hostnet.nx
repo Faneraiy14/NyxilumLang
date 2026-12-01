@@ -3003,11 +3003,74 @@ func hnSrvListen(s: ptr<HnServer>, port: int64, errOut: ptr<ptr<uint8>>) -> bool
         errOut[0] = hOsError(0 - fd)
         return false
     }
-    var fl = syscall(72, fd, 3, 0)
-    syscall(72, fd, 4, fl | 2048)   // неблокувальний слухач
+    hnNonblock(fd, true)   // неблокувальний слухач
     s.lfd[s.nl] = fd
     s.nl = s.nl + 1
     return true
+}
+
+// неблокувальний режим сокета: Linux - fcntl O_NONBLOCK, Windows - ioctlsocket(FIONBIO)
+func hnNonblock(fd: int64, on: bool) {
+    if isWindows() {
+        var one: ptr<int32> = asptr(stackbuf(8))
+        one[0] = 0
+        if on {
+            one[0] = 1
+        }
+        wincall("ws2_32.dll!ioctlsocket", fd, 2147772030, one)
+    } else {
+        var fl = syscall(72, fd, 3, 0)
+        if on {
+            syscall(72, fd, 4, fl | 2048)
+        } else {
+            syscall(72, fd, 4, fl & -2049)
+        }
+    }
+}
+
+// масив pollfd: Linux {int32 fd; int16 events; int16 revents} (8 байтів), Windows WSAPOLLFD
+// {SOCKET fd; short events; short revents} (16 байтів, POLLRDNORM = 0x100)
+func hnPfStride() -> int64 {
+    if isWindows() {
+        return 16
+    }
+    return 8
+}
+
+func hnPfSet(pf: ptr<uint8>, i: int64, fd: int64) {
+    var o = pf + i * hnPfStride()
+    if isWindows() {
+        var f64: ptr<int64> = asptr(o)
+        f64[0] = fd
+        var ev: ptr<int16> = asptr(o + 8)
+        ev[0] = 256
+        ev[1] = 0
+    } else {
+        var f32: ptr<int32> = asptr(o)
+        f32[0] = int32(fd)
+        var ev: ptr<int16> = asptr(o + 4)
+        ev[0] = 1
+        ev[1] = 0
+    }
+}
+
+func hnPfReady(pf: ptr<uint8>, i: int64) -> bool {
+    var o = pf + i * hnPfStride()
+    var rv: ptr<int16> = asptr(o + 6)
+    if isWindows() {
+        rv = asptr(o + 10)
+    }
+    return rv[0] != 0
+}
+
+// чекати готовності fd-ів: >0 - є готові, 0 - час, <0 - помилка (tmo мс, -1 без кінця)
+func hnPoll(pf: ptr<uint8>, total: int64, tmo: int64) -> int64 {
+    if isWindows() {
+        return __nx_i32(wincall("ws2_32.dll!WSAPoll", pf, total, tmo))
+    } else {
+        return syscall(7, pf, total, tmo)
+    }
+    return -1
 }
 
 func hnSrvCloseAll(s: ptr<HnServer>) {
@@ -3069,7 +3132,7 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
     s.lfd = asptr(alloc(8 * 8))
     s.conns = vecNew()
     s.threads = vecNew()
-    var env = envGet("NX_HTTP_HOST")
+    var env = envGet("NX_HTTP_HOST")   // (Windows: alloc-рядок, живе до кінця сервера)
     if env == null || hnBlank(env) {
         s.host = hDup("localhost")
     } else if strEq(env, "0.0.0.0") || strEq(env, "*") || strEq(env, "+") {
@@ -3107,27 +3170,21 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
         hnReapThreads(s)
         var nc = s.conns.len
         var total = s.nl + nc
-        var pf: ptr<uint8> = asptr(alloc(total * 8 + 8))
-        var pfd: ptr<int32> = asptr(pf)
-        var pev: ptr<int16> = asptr(pf)
+        var pf: ptr<uint8> = asptr(alloc(total * 16 + 16))
         for i in 0..s.nl {
-            pfd[i * 2] = int32(s.lfd[i])
-            pev[i * 4 + 2] = 1
-            pev[i * 4 + 3] = 0
+            hnPfSet(pf, i, s.lfd[i])
         }
         var snap: ptr<int64> = asptr(alloc(nc * 8 + 8))
         for i in 0..nc {
             var sc0: ptr<HnSConn> = s.conns.getPtr(i)
             snap[i] = int64(sc0)
-            pfd[(s.nl + i) * 2] = int32(sc0.fd)
-            pev[(s.nl + i) * 4 + 2] = 1
-            pev[(s.nl + i) * 4 + 3] = 0
+            hnPfSet(pf, s.nl + i, sc0.fd)
         }
         var tmo: int64 = -1
         if s.threads.len > 0 {
             tmo = 500
         }
-        var pr = syscall(7, pf, total, tmo)
+        var pr = hnPoll(pf, total, tmo)
         var lready = stackbuf(64)
         for i in 0..8 {
             lready[i] = 0
@@ -3138,12 +3195,12 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
         }
         if pr > 0 {
             for i in 0..s.nl {
-                if pev[i * 4 + 3] != 0 {
+                if hnPfReady(pf, i) {
                     lready[i] = 1
                 }
             }
             for i in 0..nc {
-                if pev[(s.nl + i) * 4 + 3] != 0 {
+                if hnPfReady(pf, s.nl + i) {
                     ready[i] = 1
                 }
             }
@@ -3164,7 +3221,7 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
                 continue
             }
             var tmp: ptr<uint8> = asptr(alloc(16384))
-            var rd = syscall(0, want.fd, tmp, 16384)
+            var rd = fdRead(want.fd, tmp, 16384)
             if rd == -11 || rd == -4 {
                 free(tmp)
                 continue
@@ -3240,6 +3297,9 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
                 if fd < 0 {
                     break
                 }
+                if isWindows() {
+                    hnNonblock(fd, false)   // на Windows прийнятий сокет успадковує неблокувальність слухача
+                }
                 var sc = new(HnSConn)
                 sc.fd = fd
                 sc.c = httpConnNew(fd, 30000)
@@ -3252,10 +3312,6 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
 }
 
 func registerNet(vm: ptr<VM>) {
-    if isWindows() {
-        // Windows: TODO крок 2.6 (Winsock: сокети lib/sys вміють, цикл httpServer тут - poll/accept Linux)
-        return
-    }
     // запис у розірване з'єднання - помилка, а не смерть процесу (Tls.writeAll - write, не send)
     __proc_signal(13, 1)
     __proc_sigpipe_off = true
