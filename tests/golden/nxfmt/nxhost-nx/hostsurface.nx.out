@@ -1,8 +1,8 @@
 // nx на Nyx: полотно surface* (Етап 3, GUI крок 1) - порт C# Runtime/Canvas/SoftCanvas.cs,
 // PsfFont.cs, Surface.cs, SurfaceModule.cs, PngWriter.cs. Пікселі малюються в пам'яті однаково на
-// всіх платформах; показ - бекенд (поки лише без вікна: NX_HEADLESS=1 чи NX_STAGE_DIR не задано ->
-// теж без вікна, X11 і Win32 - наступні кроки). Шрифти - вшиті Terminus і Noto (fonts_data.nx,
-// TTF - hostttf.nx).
+// всіх платформах; показ - бекенд: NX_HEADLESS=1 - без вікна, інакше на Linux - вікно X11
+// (hostx11.nx); Win32 і NX_STAGE_DIR - наступні кроки. Шрифти - вшиті Terminus і Noto
+// (fonts_data.nx, TTF - hostttf.nx).
 // Обчислення - ті самі, що в C# (int, Math.Round до парного, double у многокутнику), тож пікселі
 // збігаються з C#-nx побайтово (tests/test_surface_pixels.nx).
 import "../nyxvm-nx/api.nx"
@@ -11,6 +11,7 @@ import "../lib/sys/base64.nx"
 import "hostutil.nx"
 import "fonts_data.nx"
 import "hostttf.nx"
+import "hostx11.nx"
 
 // ---------- шрифт PSF ----------
 struct Psf {
@@ -937,6 +938,14 @@ struct Surf {
     mouseDown: bool
     keys: ptr<Vec>      // ptr<uint8> - назви натиснутих клавіш
     vm: ptr<VM>
+    xw: ptr<XWin>       // вікно X11 (null - без вікна: NX_HEADLESS=1)
+}
+
+// події вікна (якщо є) - у чергу; ms - скільки чекати першої
+func sfPump(vm: ptr<VM>, s: ptr<Surf>, ms: int64) {
+    if s.xw != null && !s.closed {
+        xwPump(vm, s, s.xw, ms)
+    }
 }
 
 var SF_SCALE: float64 = 1.0
@@ -950,6 +959,9 @@ func sfFinalize(p: ptr<void>, ud: ptr<void>) {
         k = k + 1
     }
     s.q.release()
+    if s.xw != null {
+        xwClose(s.xw)
+    }
     free(s.cv.px)
     s.cv.clips.release()
     free(s.cv)
@@ -1232,7 +1244,9 @@ func sfNext(vm: ptr<VM>, s: ptr<Surf>, waitMs: int64) -> int64 {
         if waitMs >= 0 && deadline - sfNowMs() < left {
             left = deadline - sfNowMs()
         }
-        if left >= 1.0 {
+        if s.xw != null {
+            sfPump(vm, s, int64(left))
+        } else if left >= 1.0 {
             sleepMs(int64(left))
         }
     }
@@ -1309,8 +1323,8 @@ func n_surfaceOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     var hl = envGet("NX_HEADLESS")
     var headless = hl != null && strEq(hl, "1")
     hEnvFree(hl)
-    if !headless {
-        return hRaise(vm, "surfaceOpen: вікна в цьому nx ще немає (GUI переноситься з C#-nx, Етап 3); NX_HEADLESS=1 - полотно без вікна")
+    if !headless && isWindows() {
+        return hRaise(vm, "surfaceOpen: вікна на Windows у цьому nx ще немає (GUI переноситься з C#-nx, Етап 3); NX_HEADLESS=1 - полотно без вікна")
     }
     var cv = cvNew(w, h)
     if cv == null {
@@ -1327,6 +1341,23 @@ func n_surfaceOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     s.lastMove = -1
     s.lastTaken = true
     s.vm = vm
+    if !headless {
+        var title: ptr<uint8> = asptr(0)
+        if nyx_type(argv[0]) == T_NULL {
+            title = hDup("NyxilumLang")
+        } else {
+            title = hStr(vm, argv[0])
+        }
+        var err: ptr<uint8> = asptr(0)
+        s.xw = xwOpen(title, cv.w, cv.h, addr(err))
+        free(title)
+        if s.xw == null {
+            sfFinalize(s, asptr(0))
+            var rc = hRaise(vm, err)
+            free(err)
+            return rc
+        }
+    }
     ret[0] = nyx_object(vm, nyx_class_find(vm, "Surface"), s)
     return 0
 }
@@ -1340,6 +1371,10 @@ func n_surfaceClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
         return 2
     }
     s.closed = true
+    if s.xw != null {
+        xwClose(s.xw)
+        s.xw = asptr(0)
+    }
     return 0
 }
 
@@ -1351,6 +1386,7 @@ func n_surfaceIsOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>
     if s == null {
         return 2
     }
+    sfPump(vm, s, 0)
     ret[0] = nyx_bool(int32(!s.closed))
     return 0
 }
@@ -1402,8 +1438,19 @@ func n_surfaceTitle(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     if !hNeed(vm, argc, 2) {
         return 2
     }
-    if sfGet(vm, argv[0]) == null {
+    var s = sfGet(vm, argv[0])
+    if s == null {
         return 2
+    }
+    if s.xw != null && !s.closed {
+        var t: ptr<uint8> = asptr(0)
+        if nyx_type(argv[1]) == T_NULL {
+            t = hDup("")
+        } else {
+            t = hStr(vm, argv[1])
+        }
+        xwSetTitle(s.xw, t)
+        free(t)
     }
     return 0
 }
@@ -1412,8 +1459,13 @@ func n_surfacePresent(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64
     if !hNeed(vm, argc, 1) {
         return 2
     }
-    if sfGet(vm, argv[0]) == null {
+    var s = sfGet(vm, argv[0])
+    if s == null {
         return 2
+    }
+    if s.xw != null && !s.closed {
+        sfPump(vm, s, 0)
+        xwPresent(s.xw, s.cv)
     }
     return 0
 }
@@ -1731,6 +1783,7 @@ func n_surfaceMouseX(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>
     if s == null {
         return 2
     }
+    sfPump(vm, s, 0)
     ret[0] = nyx_number(mFloor(float64(s.mouseX) / SF_SCALE))
     return 0
 }
@@ -1743,6 +1796,7 @@ func n_surfaceMouseY(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>
     if s == null {
         return 2
     }
+    sfPump(vm, s, 0)
     ret[0] = nyx_number(mFloor(float64(s.mouseY) / SF_SCALE))
     return 0
 }
@@ -1755,6 +1809,7 @@ func n_surfaceMouseDown(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int
     if s == null {
         return 2
     }
+    sfPump(vm, s, 0)
     ret[0] = nyx_bool(int32(s.mouseDown))
     return 0
 }
@@ -1767,6 +1822,7 @@ func n_surfaceKeyDown(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64
     if s == null {
         return 2
     }
+    sfPump(vm, s, 0)
     var k: ptr<uint8> = ""
     if nyx_type(argv[1]) != T_NULL {
         k = nyx_to_string(vm, argv[1])

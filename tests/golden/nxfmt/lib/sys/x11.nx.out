@@ -1,0 +1,784 @@
+// sys/x11 - клієнт протоколу X11 для системного режиму (Linux): import "sys/x11"
+// Порт src/NyxilumLang/Runtime/X11/ (C#; та сама лінія rawgui): Unix-сокет /tmp/.X11-unix/X<N>,
+// автентифікація MIT-MAGIC-COOKIE-1 з $XAUTHORITY чи ~/.Xauthority (нема запису - без автентифікації,
+// як Xvfb), розбір відповіді сервера (перший екран, візуал, формати пікселів), запити.
+// На відміну від C# - БЕЗ фонового потоку: пакети читає той, хто чекає (x11Request - відповідь,
+// x11NextEvent - подію); події, що прийшли під час очікування відповіді, ставляться в чергу.
+// Без сторонніх бібліотек (Xlib/xcb не потрібні).
+
+import "std.nx"
+//
+//   var err: ptr<uint8> = asptr(0)
+//   var x = x11Connect(asptr(0), addr(err))      // null - err (alloc-рядок; free)
+//   var wid = x11Id(x)
+//   ... x11Send(x, буфер, n) / x11Request(x, буфер, n) -> відповідь (alloc; free) чи null
+//   var ev = x11NextEvent(x, 16)                  // 32 байти (alloc; free) чи null - минув час
+//   x11Close(x)
+
+struct X11 {
+    fd: int64
+    rbuf: ptr<uint8>
+    rlen: int64
+    rcap: int64
+    ridBase: int64
+    ridMask: int64
+    ridCount: int64
+    maxReqBytes: int64
+    msbImage: bool
+    minKc: int64
+    maxKc: int64
+    root: int64
+    rootDepth: int64
+    rootVisual: int64
+    bpp: int64
+    seq: int64          // номер останнього надісланого запиту (16 біт у пакетах)
+    evq: ptr<Vec>       // події (ptr<uint8>, 32 байти), що прийшли під час очікування відповіді
+    closed: bool
+}
+
+func x11U16(p: ptr<uint8>, o: int64) -> int64 {
+    return int64(p[o]) | (int64(p[o + 1]) << 8)
+}
+
+func x11U32(p: ptr<uint8>, o: int64) -> int64 {
+    return x11U16(p, o) | (x11U16(p, o + 2) << 16)
+}
+
+func x11S16(p: ptr<uint8>, o: int64) -> int64 {
+    var v = x11U16(p, o)
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+func x11Pad(n: int64) -> int64 {
+    return (4 - n % 4) % 4
+}
+
+// запис little-endian у буфер запиту
+func x11P8(b: ptr<StrBuf>, v: int64) {
+    b.byte(v & 255)
+}
+
+func x11P16(b: ptr<StrBuf>, v: int64) {
+    b.byte(v & 255)
+    b.byte((v >> 8) & 255)
+}
+
+func x11P32(b: ptr<StrBuf>, v: int64) {
+    x11P16(b, v & 65535)
+    x11P16(b, (v >> 16) & 65535)
+}
+
+func x11PadTo4(b: ptr<StrBuf>) {
+    while b.len % 4 != 0 {
+        b.byte(0)
+    }
+}
+
+func x11Err(err: ptr<ptr<uint8>>, a: ptr<uint8>, b: ptr<uint8>) {
+    var s = strBufNew()
+    s.add(a)
+    if b != null {
+        s.add(b)
+    }
+    err[0] = s.dup()
+    s.release()
+}
+
+// ---------- ~/.Xauthority ----------
+// записи (big-endian): family(2) addr(2+n) number(2+n) name(2+n) data(2+n)
+func x11BE16(p: ptr<uint8>, o: int64) -> int64 {
+    return (int64(p[o]) << 8) | int64(p[o + 1])
+}
+
+// cookie MIT-MAGIC-COOKIE-1 для дисплея num (рядок цифр); false - нема (тоді без автентифікації)
+func x11Cookie(num: ptr<uint8>, data: ptr<ptr<uint8>>, dlen: ptr<int64>) -> bool {
+    var path = envGet("XAUTHORITY")
+    var own: ptr<uint8> = asptr(0)
+    if path == null || path[0] == 0 {
+        var home = envGet("HOME")
+        if home == null {
+            return false
+        }
+        var sb = strBufNew()
+        sb.add(home)
+        sb.add("/.Xauthority")
+        own = sb.dup()
+        sb.release()
+        path = own
+    }
+    var n: int64 = 0
+    var buf = fileReadAll(path, addr(n))
+    if own != null {
+        free(own)
+    }
+    if buf == null {
+        return false
+    }
+    var found = false
+    var o: int64 = 0
+    var nl = strLen(num)
+    while !found && o + 2 <= n {
+        o = o + 2   // family
+        var fields: ptr<int64> = asptr(stackbuf(64))   // [зсув, довжина] для addr, number, name, data
+        var ok = true
+        for k in 0..4 {
+            if o + 2 > n {
+                ok = false
+                break
+            }
+            var l = x11BE16(buf, o)
+            o = o + 2
+            if o + l > n {
+                ok = false
+                break
+            }
+            fields[k * 2] = o
+            fields[k * 2 + 1] = l
+            o = o + l
+        }
+        if !ok {
+            break
+        }
+        var nameOk = fields[5] == 18 && memEq(buf + fields[4], "MIT-MAGIC-COOKIE-1", 18)
+        var numOk = fields[3] == 0 || (fields[3] == nl && memEq(buf + fields[2], num, nl))
+        if nameOk && numOk {
+            var d: ptr<uint8> = asptr(alloc(fields[7] + 1))
+            memcpy(d, buf + fields[6], fields[7])
+            data[0] = d
+            dlen[0] = fields[7]
+            found = true
+        }
+    }
+    free(buf)
+    return found
+}
+
+// ---------- сокет і читання ----------
+
+func x11SockConnect(path: ptr<uint8>) -> int64 {
+    if isWindows() {
+        return -97
+    } else {
+        var fd = syscall(41, 1, 1 | 524288, 0)   // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
+        if fd < 0 {
+            return fd
+        }
+        var sa: ptr<uint8> = asptr(stackbuf(112))
+        memset(sa, 0, 112)
+        sa[0] = 1
+        var l = strLen(path)
+        if l > 107 {
+            fdClose(fd)
+            return -36
+        }
+        memcpy(sa + 2, path, l)
+        var r = syscall(42, fd, sa, 2 + l + 1)
+        while r == -4 {
+            r = syscall(42, fd, sa, 2 + l + 1)
+        }
+        if r < 0 {
+            fdClose(fd)
+            return r
+        }
+        return fd
+    }
+}
+
+// чекати даних у fd: true - є; ms < 0 - без кінця; EINTR - чекати далі (залишок часу)
+func x11Poll(fd: int64, ms: int64) -> bool {
+    if isWindows() {
+        return pollIn(fd, ms)
+    } else {
+        var deadline = monoNanos() / 1000000 + ms
+        var p: ptr<uint8> = asptr(stackbuf(8))
+        while true {
+            var pfd: ptr<int32> = asptr(p)
+            pfd[0] = int32(fd)
+            var ev: ptr<int16> = asptr(p + 4)
+            ev[0] = 1
+            ev[1] = 0
+            var left = ms
+            if ms > 0 {
+                left = deadline - monoNanos() / 1000000
+                if left < 0 {
+                    left = 0
+                }
+            }
+            var r = syscall(7, p, 1, left)
+            if r == -4 {
+                continue
+            }
+            return r > 0
+        }
+    }
+    return false
+}
+
+// найбільший пакет від сервера (довша відповідь - вважаємо обривом, а не виділяємо гігабайти)
+var X11_MAX_PACKET: int64 = 67108864
+
+// дочитати в буфер, поки в ньому не буде need байтів; ms - скільки чекати ПЕРШИХ даних
+// (-1 - без кінця). false - минув час або з'єднання закрите (x.closed)
+func x11Fill(x: ptr<X11>, need: int64, ms: int64) -> bool {
+    var wait = ms
+    if need > X11_MAX_PACKET {
+        x.closed = true
+        return false
+    }
+    while x.rlen < need {
+        if x.closed {
+            return false
+        }
+        if !x11Poll(x.fd, wait) {
+            return false
+        }
+        if x.rcap - x.rlen < 65536 {
+            var nc = x.rcap * 2
+            if nc < x.rlen + 65536 {
+                nc = x.rlen + 65536
+            }
+            var nb: ptr<uint8> = asptr(realloc(x.rbuf, nc))
+            if nb == null {
+                x.closed = true
+                return false
+            }
+            x.rbuf = nb
+            x.rcap = nc
+        }
+        var r = fdRead(x.fd, x.rbuf + x.rlen, x.rcap - x.rlen)
+        if r == -4 || r == -11 {
+            continue
+        }
+        if r <= 0 {
+            x.closed = true
+            return false
+        }
+        x.rlen = x.rlen + r
+        wait = -1   // пакет почався - дочитати до кінця
+    }
+    return true
+}
+
+func x11Consume(x: ptr<X11>, n: int64) {
+    memmove(x.rbuf, x.rbuf + n, x.rlen - n)
+    x.rlen = x.rlen - n
+}
+
+// наступний пакет (alloc: 32 байти, у відповіді - ще extra); null - минув час / закрито
+func x11ReadPacket(x: ptr<X11>, ms: int64, outLen: ptr<int64>) -> ptr<uint8> {
+    if !x11Fill(x, 32, ms) {
+        return asptr(0)
+    }
+    var total: int64 = 32
+    if x.rbuf[0] == 1 {
+        total = 32 + x11U32(x.rbuf, 4) * 4
+        if !x11Fill(x, total, -1) {
+            return asptr(0)
+        }
+    }
+    var p: ptr<uint8> = asptr(alloc(total))
+    memcpy(p, x.rbuf, total)
+    x11Consume(x, total)
+    outLen[0] = total
+    return p
+}
+
+// ---------- з'єднання ----------
+
+func x11Free(x: ptr<X11>) {
+    for i in 0..x.evq.len {
+        free(asptr(x.evq.data[i]))
+    }
+    x.evq.release()
+    free(x.rbuf)
+    free(x)
+}
+
+func x11Close(x: ptr<X11>) {
+    if x == null {
+        return
+    }
+    fdClose(x.fd)
+    x11Free(x)
+}
+
+// display - ":0" / ":1.0" (null - $DISPLAY); null + err при помилці
+func x11Connect(display: ptr<uint8>, err: ptr<ptr<uint8>>) -> ptr<X11> {
+    var d = display
+    if d == null {
+        d = envGet("DISPLAY")
+    }
+    if d == null || d[0] == 0 {
+        x11Err(err, "X11: змінна DISPLAY не задана (нема графічного сеансу; NX_HEADLESS=1 - полотно без вікна)", asptr(0))
+        return asptr(0)
+    }
+    var i: int64 = 0
+    if strStarts(d, "unix:") {
+        i = 5
+    }
+    if d[i] != 58 {
+        x11Err(err, "X11: не розпізнано DISPLAY (очікується :N): ", d)
+        return asptr(0)
+    }
+    i = i + 1
+    var num = strBufNew()
+    while d[i] >= 48 && d[i] <= 57 {
+        num.byte(int64(d[i]))
+        i = i + 1
+    }
+    if num.len == 0 || (d[i] != 0 && d[i] != 46) {
+        num.release()
+        x11Err(err, "X11: не розпізнано DISPLAY (очікується :N): ", d)
+        return asptr(0)
+    }
+    var path = strBufNew()
+    path.add("/tmp/.X11-unix/X")
+    path.add(num.cstr())
+    var fd = x11SockConnect(path.cstr())
+    if fd < 0 {
+        x11Err(err, "X11: не вдалося з'єднатися з ", path.cstr())
+        path.release()
+        num.release()
+        return asptr(0)
+    }
+    path.release()
+    var cookie: ptr<uint8> = asptr(0)
+    var clen: int64 = 0
+    var hasCookie = x11Cookie(num.cstr(), addr(cookie), addr(clen))
+    num.release()
+
+    var x: ptr<X11> = asptr(alloc(sizeof(X11)))
+    memset(x, 0, sizeof(X11))
+    x.fd = fd
+    x.rcap = 65536
+    x.rbuf = asptr(alloc(x.rcap))
+    x.evq = vecNew()
+
+    var rq = strBufNew()
+    x11P8(rq, 108)   // 'l' - little-endian
+    x11P8(rq, 0)
+    x11P16(rq, 11)
+    x11P16(rq, 0)
+    if hasCookie {
+        x11P16(rq, 18)
+        x11P16(rq, clen)
+    } else {
+        x11P16(rq, 0)
+        x11P16(rq, 0)
+    }
+    x11P16(rq, 0)
+    if hasCookie {
+        rq.add("MIT-MAGIC-COOKIE-1")
+        x11PadTo4(rq)
+        rq.addN(cookie, clen)
+        x11PadTo4(rq)
+        free(cookie)
+    }
+    var w = fdWrite(fd, rq.data, rq.len)
+    rq.release()
+    if w < 0 || !x11Fill(x, 8, 10000) {
+        x11Err(err, "X11: сервер не відповів на підключення", asptr(0))
+        x11Close(x)
+        return asptr(0)
+    }
+    var addLen = x11U16(x.rbuf, 6) * 4
+    if !x11Fill(x, 8 + addLen, 10000) {
+        x11Err(err, "X11: обірвана відповідь на підключення", asptr(0))
+        x11Close(x)
+        return asptr(0)
+    }
+    var st = int64(x.rbuf[0])
+    if st != 1 {
+        var why = strBufNew()
+        if st == 0 {
+            var rl = int64(x.rbuf[1])
+            if rl > addLen {
+                rl = addLen
+            }
+            why.addN(x.rbuf + 8, rl)
+        } else {
+            why.add("сервер вимагає додаткову автентифікацію")
+        }
+        x11Err(err, "X11: підключення відхилено: ", why.cstr())
+        why.release()
+        x11Close(x)
+        return asptr(0)
+    }
+    var r = x.rbuf + 8
+    x.ridBase = x11U32(r, 4)
+    x.ridMask = x11U32(r, 8)
+    var vendorLen = x11U16(r, 16)
+    x.maxReqBytes = x11U16(r, 18) * 4
+    var nScreens = int64(r[20])
+    var nFormats = int64(r[21])
+    x.msbImage = r[22] == 1
+    x.minKc = int64(r[26])
+    x.maxKc = int64(r[27])
+    var o = 32 + vendorLen + x11Pad(vendorLen)
+    var fmtAt = o
+    o = o + nFormats * 8
+    if nScreens < 1 || o + 40 > addLen {
+        x11Err(err, "X11: сервер не повідомив жодного екрана", asptr(0))
+        x11Close(x)
+        return asptr(0)
+    }
+    x.root = x11U32(r, o)
+    x.rootVisual = x11U32(r, o + 32)
+    x.rootDepth = int64(r[o + 38])
+    x.bpp = 0
+    for f in 0..nFormats {
+        if int64(r[fmtAt + f * 8]) == x.rootDepth {
+            x.bpp = int64(r[fmtAt + f * 8 + 1])
+        }
+    }
+    x11Consume(x, 8 + addLen)
+    return x
+}
+
+// новий ідентифікатор ресурсу (вікно, pixmap, gc); 0 - вичерпано
+func x11Id(x: ptr<X11>) -> int64 {
+    x.ridCount = x.ridCount + 1
+    if x.ridCount > x.ridMask {
+        return 0
+    }
+    return x.ridBase | (x.ridCount & x.ridMask)
+}
+
+// запит без відповіді
+func x11Send(x: ptr<X11>, p: ptr<uint8>, n: int64) -> bool {
+    if x.closed {
+        return false
+    }
+    x.seq = x.seq + 1
+    if fdWrite(x.fd, p, n) < 0 {
+        x.closed = true
+        return false
+    }
+    return true
+}
+
+func x11SendBuf(x: ptr<X11>, b: ptr<StrBuf>) -> bool {
+    var ok = x11Send(x, b.data, b.len)
+    b.release()
+    return ok
+}
+
+// запит з відповіддю: відповідь (alloc, 32 + extra байтів) або null (помилка X11, обрив)
+func x11Request(x: ptr<X11>, p: ptr<uint8>, n: int64) -> ptr<uint8> {
+    if !x11Send(x, p, n) {
+        return asptr(0)
+    }
+    var want = x.seq & 65535
+    while true {
+        var len: int64 = 0
+        var pk = x11ReadPacket(x, -1, addr(len))
+        if pk == null {
+            return asptr(0)
+        }
+        var t = int64(pk[0])
+        if t == 0 || t == 1 {
+            if x11U16(pk, 2) == want {
+                if t == 0 {
+                    free(pk)
+                    return asptr(0)
+                }
+                return pk
+            }
+            free(pk)   // помилка чи відповідь на інший запит (помилки запитів без відповіді) - пропустити
+        } else {
+            x.evq.push(int64(pk))
+        }
+    }
+    return asptr(0)
+}
+
+func x11RequestBuf(x: ptr<X11>, b: ptr<StrBuf>) -> ptr<uint8> {
+    var r = x11Request(x, b.data, b.len)
+    b.release()
+    return r
+}
+
+// наступна подія (32 байти, alloc) або null - за ms нічого (0 - не чекати, -1 - без кінця);
+// помилки X11 пропускаються
+func x11NextEvent(x: ptr<X11>, ms: int64) -> ptr<uint8> {
+    if x.evq.len > 0 {
+        var e: ptr<uint8> = asptr(x.evq.data[0])
+        memmove(x.evq.data, x.evq.data + 1, (x.evq.len - 1) * 8)
+        x.evq.len = x.evq.len - 1
+        return e
+    }
+    var deadline = monoNanos() / 1000000 + ms
+    while true {
+        var left = ms
+        if ms > 0 {
+            left = deadline - monoNanos() / 1000000
+            if left < 0 {
+                left = 0
+            }
+        }
+        var len: int64 = 0
+        var pk = x11ReadPacket(x, left, addr(len))
+        if pk == null {
+            return asptr(0)
+        }
+        if pk[0] >= 2 {
+            return pk
+        }
+        free(pk)
+        if ms == 0 && x.rlen < 32 {
+            return asptr(0)
+        }
+    }
+    return asptr(0)
+}
+
+// ---------- запити ----------
+
+func x11InternAtom(x: ptr<X11>, name: ptr<uint8>) -> int64 {
+    var n = strLen(name)
+    var b = strBufNew()
+    x11P8(b, 16)
+    x11P8(b, 0)
+    x11P16(b, (8 + n + x11Pad(n)) / 4)
+    x11P16(b, n)
+    x11P16(b, 0)
+    b.addN(name, n)
+    x11PadTo4(b)
+    var r = x11RequestBuf(x, b)
+    if r == null {
+        return 0
+    }
+    var a = x11U32(r, 8)
+    free(r)
+    return a
+}
+
+// value-list: маска і значення в порядку зростання бітів (vals[k] - для k-го встановленого біта)
+func x11Values(b: ptr<StrBuf>, mask: int64, vals: ptr<int64>, n: int64) {
+    x11P32(b, mask)
+    for i in 0..n {
+        x11P32(b, vals[i])
+    }
+}
+
+// CreateWindow (InputOutput) із BackPixel і EventMask
+func x11CreateWindow(x: ptr<X11>, wid: int64, w: int64, h: int64, back: int64, evmask: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 1)
+    x11P8(b, x.rootDepth)
+    x11P16(b, 10)
+    x11P32(b, wid)
+    x11P32(b, x.root)
+    x11P16(b, 100)
+    x11P16(b, 100)
+    x11P16(b, w)
+    x11P16(b, h)
+    x11P16(b, 0)
+    x11P16(b, 1)
+    x11P32(b, x.rootVisual)
+    x11P32(b, 2 | 2048)   // BackPixel | EventMask
+    x11P32(b, back)
+    x11P32(b, evmask)
+    return x11SendBuf(x, b)
+}
+
+func x11Simple(x: ptr<X11>, op: int64, id: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, op)
+    x11P8(b, 0)
+    x11P16(b, 2)
+    x11P32(b, id)
+    return x11SendBuf(x, b)
+}
+
+func x11MapWindow(x: ptr<X11>, wid: int64) -> bool {
+    return x11Simple(x, 8, wid)
+}
+
+func x11DestroyWindow(x: ptr<X11>, wid: int64) -> bool {
+    return x11Simple(x, 4, wid)
+}
+
+func x11FreePixmap(x: ptr<X11>, pix: int64) -> bool {
+    return x11Simple(x, 54, pix)
+}
+
+// CreateGC з GraphicsExposures = 0
+func x11CreateGC(x: ptr<X11>, gc: int64, drawable: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 55)
+    x11P8(b, 0)
+    x11P16(b, 5)
+    x11P32(b, gc)
+    x11P32(b, drawable)
+    x11P32(b, 65536)
+    x11P32(b, 0)
+    return x11SendBuf(x, b)
+}
+
+func x11CreatePixmap(x: ptr<X11>, pix: int64, w: int64, h: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 53)
+    x11P8(b, x.rootDepth)
+    x11P16(b, 4)
+    x11P32(b, pix)
+    x11P32(b, x.root)
+    x11P16(b, w)
+    x11P16(b, h)
+    return x11SendBuf(x, b)
+}
+
+func x11CopyArea(x: ptr<X11>, src: int64, dst: int64, gc: int64, w: int64, h: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 62)
+    x11P8(b, 0)
+    x11P16(b, 7)
+    x11P32(b, src)
+    x11P32(b, dst)
+    x11P32(b, gc)
+    x11P32(b, 0)
+    x11P32(b, 0)
+    x11P16(b, w)
+    x11P16(b, h)
+    return x11SendBuf(x, b)
+}
+
+// залити прямокутник кольором (ChangeGC Foreground + PolyFillRectangle)
+func x11FillRect(x: ptr<X11>, drawable: int64, gc: int64, color: int64, w: int64, h: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 56)
+    x11P8(b, 0)
+    x11P16(b, 4)
+    x11P32(b, gc)
+    x11P32(b, 4)
+    x11P32(b, color)
+    if !x11SendBuf(x, b) {
+        return false
+    }
+    var f = strBufNew()
+    x11P8(f, 70)
+    x11P8(f, 0)
+    x11P16(f, 5)
+    x11P32(f, drawable)
+    x11P32(f, gc)
+    x11P16(f, 0)
+    x11P16(f, 0)
+    x11P16(f, w)
+    x11P16(f, h)
+    return x11SendBuf(x, f)
+}
+
+// PutImage ZPixmap: рядки data (уже у форматі сервера), stride вирівняний до 4
+func x11PutImage(x: ptr<X11>, drawable: int64, gc: int64, w: int64, h: int64, dy: int64, data: ptr<uint8>, n: int64) -> bool {
+    var b = strBufNew()
+    b.reserve(24 + n + 4)
+    var padded = n + x11Pad(n)
+    x11P8(b, 72)
+    x11P8(b, 2)
+    x11P16(b, (24 + padded) / 4)
+    x11P32(b, drawable)
+    x11P32(b, gc)
+    x11P16(b, w)
+    x11P16(b, h)
+    x11P16(b, 0)
+    x11P16(b, dy)
+    x11P8(b, 0)
+    x11P8(b, x.rootDepth)
+    x11P16(b, 0)
+    b.addN(data, n)
+    x11PadTo4(b)
+    return x11SendBuf(x, b)
+}
+
+// ChangeProperty (Replace) format 8 чи 32; n - кількість одиниць формату
+func x11ChangeProperty(x: ptr<X11>, wid: int64, prop: int64, typ: int64, format: int64, data: ptr<uint8>, n0: int64) -> bool {
+    // довжина запиту - 16 біт у словах: обрізати, щоб не порвати потік
+    var n = n0
+    var maxUnits = (x.maxReqBytes - 32) / (format / 8)
+    if n > maxUnits {
+        n = maxUnits
+    }
+    var bytes = n * (format / 8)
+    var b = strBufNew()
+    x11P8(b, 18)
+    x11P8(b, 0)
+    x11P16(b, (24 + bytes + x11Pad(bytes)) / 4)
+    x11P32(b, wid)
+    x11P32(b, prop)
+    x11P32(b, typ)
+    x11P8(b, format)
+    x11P8(b, 0)
+    x11P16(b, 0)
+    x11P32(b, n)
+    b.addN(data, bytes)
+    x11PadTo4(b)
+    return x11SendBuf(x, b)
+}
+
+// GetImage ZPixmap: відповідь (alloc) чи null
+func x11GetImage(x: ptr<X11>, drawable: int64, px: int64, py: int64, w: int64, h: int64) -> ptr<uint8> {
+    var b = strBufNew()
+    x11P8(b, 73)
+    x11P8(b, 2)
+    x11P16(b, 5)
+    x11P32(b, drawable)
+    x11P16(b, px)
+    x11P16(b, py)
+    x11P16(b, w)
+    x11P16(b, h)
+    x11P32(b, 4294967295)
+    return x11RequestBuf(x, b)
+}
+
+// GetKeyboardMapping для всіх клавіш: відповідь (alloc; head[1] - keysym-ів на клавішу, з 32 - keysym-и)
+func x11GetKeyboardMapping(x: ptr<X11>) -> ptr<uint8> {
+    var b = strBufNew()
+    x11P8(b, 101)
+    x11P8(b, 0)
+    x11P16(b, 2)
+    x11P8(b, x.minKc)
+    x11P8(b, x.maxKc - x.minKc + 1)
+    x11P16(b, 0)
+    return x11RequestBuf(x, b)
+}
+
+// XKB UseExtension 1.0: тоді стан клавіатурних подій несе номер розкладки (біти 13-14)
+func x11EnableXkb(x: ptr<X11>) -> bool {
+    var name = "XKEYBOARD"
+    var b = strBufNew()
+    x11P8(b, 98)
+    x11P8(b, 0)
+    x11P16(b, (8 + 9 + x11Pad(9)) / 4)
+    x11P16(b, 9)
+    x11P16(b, 0)
+    b.addN(name, 9)
+    x11PadTo4(b)
+    var q = x11RequestBuf(x, b)
+    if q == null {
+        return false
+    }
+    var present = q[8] != 0
+    var op = int64(q[9])
+    free(q)
+    if !present {
+        return false
+    }
+    var u = strBufNew()
+    x11P8(u, op)
+    x11P8(u, 0)
+    x11P16(u, 2)
+    x11P16(u, 1)
+    x11P16(u, 0)
+    var r = x11RequestBuf(x, u)
+    if r == null {
+        return false
+    }
+    var ok = r[1] != 0
+    free(r)
+    return ok
+}
+
+[код 0]
