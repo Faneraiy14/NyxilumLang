@@ -636,7 +636,7 @@ func main() {
 - `NX_HEADLESS=1` - a canvas without a window (tests, CI).
 - The new `nx` (nxhost-nx) draws pixel-identically to the C# nx. Window: on Linux - X11 (its own protocol
   client, no Xlib; `DISPLAY`, cookie from `~/.Xauthority`); on Windows - Win32 (user32/gdi32 directly, no WinForms).
-  `surfaceDrawFrame`, `NX_STAGE_DIR` and the clipboard are still being ported (Stage 3). The new `nx` reads
+  `NX_STAGE_DIR` (the Nx IDE stage), `surfaceDrawFrame` and the clipboard work as in the C# nx. The new `nx` reads
   window events while the program waits for events or polls (`surfaceNextEvent`, `surfacePresent`,
   `surfaceKeyDown`...): a program computing for a long time without these calls won't repaint an uncovered window. The largest
   canvas is 65536 pixels per side and 268435456 pixels in total (1 GB); larger is a catchable `surfaceOpen` error.

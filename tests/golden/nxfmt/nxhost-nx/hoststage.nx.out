@@ -1,0 +1,549 @@
+// hoststage.nx - сцена Nx IDE (NX_STAGE_DIR=<тека>) і surfaceDrawFrame у новому nx (Етап 3, GUI
+// крок 4). Порт src/NyxilumLang/Runtime/Canvas/StageBackend.cs: програма, запущена з IDE окремим
+// процесом, не відкриває вікна - кадри пише у файл, події читає з файла.
+//   кадр  - <тека>/frame.raw: "NXST", ширина, висота (int32 LE), пікселі 0x00RRGGBB (uint32 LE);
+//           пишеться у frame.tmp і перейменовується (IDE не бачить половини кадру)
+//   події - рядки, які IDE дописує в <тека>/input.txt:
+//           key <назва> / keyup <назва> / text <символ> / down x y кнопка / up x y кнопка / move x y
+// Бік IDE - surfaceDrawFrame(s, файл, x, y, w, h): кадр, вписаний у прямокутник зі збереженням
+// пропорцій (кеш за часом зміни файла).
+
+import "../nyxvm-nx/api.nx"
+import "hostutil.nx"
+
+struct Stage {
+    dir: ptr<uint8>
+    inputPos: int64       // скільки байтів input.txt уже прочитано
+    lastFrame: int64      // мс останнього записаного кадру
+    last: ptr<uint32>     // копія останнього записаного кадру
+    lastN: int64          // пікселів у last (-1 - ще нічого)
+    lastW: int64          // розмір останнього кадру (40x30 -> 30x40 з тими самими пікселями - новий кадр)
+}
+
+func stPath(st: ptr<Stage>, name: ptr<uint8>) -> ptr<uint8> {
+    var b = strBufNew()
+    b.add(st.dir)
+    var n = strLen(st.dir)
+    if n > 0 && !hIsSep(st.dir[n - 1]) {
+        b.add("/")
+    }
+    b.add(name)
+    var r = b.dup()
+    b.release()
+    return r
+}
+
+// тека з усіма батьківськими (як Directory.CreateDirectory)
+func stMkdirs(dir: ptr<uint8>) {
+    var f = hFullPath(dir)
+    var n = strLen(f)
+    var i: int64 = 1
+    while i <= n {
+        if i == n || hIsSep(f[i]) {
+            var c = f[i]
+            f[i] = 0
+            var root = isWindows() && i == 2 && f[1] == 58
+            if !root && hKind(f) != 2 {
+                fsMkdirOne(f)
+            }
+            f[i] = c
+        }
+        i = i + 1
+    }
+    free(f)
+}
+
+func stOpen(dir: ptr<uint8>) -> ptr<Stage> {
+    var st: ptr<Stage> = asptr(alloc(sizeof(Stage)))
+    memset(st, 0, sizeof(Stage))
+    st.dir = hDup(dir)
+    st.lastN = -1
+    st.lastFrame = -1000000
+    stMkdirs(dir)
+    var inp = stPath(st, "input.txt")
+    var sz = fileSize(inp)
+    if sz > 0 {
+        st.inputPos = sz   // події, записані до старту програми, - не її
+    }
+    free(inp)
+    return st
+}
+
+func stClose(st: ptr<Stage>) {
+    if st == null {
+        return
+    }
+    free(st.dir)
+    if st.last != null {
+        free(st.last)
+    }
+    free(st)
+}
+
+func stNowMs() -> int64 {
+    return monoNanos() / 1000000
+}
+
+func stPresent(st: ptr<Stage>, c: ptr<Canvas>) {
+    var n = c.w * c.h
+    // не частіше ~60 кадрів/с і лише якщо кадр змінився
+    var now = stNowMs()
+    if now - st.lastFrame < 15 && st.lastN == n {
+        return
+    }
+    if st.lastN == n && st.lastW == c.w && memEq(asptr(st.last), asptr(c.px), n * 4) {
+        return
+    }
+    st.lastFrame = now
+    st.lastW = c.w
+    if st.lastN != n {
+        if st.last != null {
+            free(st.last)
+        }
+        st.last = asptr(alloc(n * 4))
+        if st.last == null {
+            st.lastN = -1
+            return
+        }
+        st.lastN = n
+    }
+    memcpy(st.last, c.px, n * 4)
+    var data: ptr<uint8> = asptr(alloc(12 + n * 4))
+    if data == null {
+        return
+    }
+    data[0] = 78
+    data[1] = 88
+    data[2] = 83
+    data[3] = 84
+    var hd: ptr<int32> = asptr(data + 4)
+    hd[0] = int32(c.w)
+    hd[1] = int32(c.h)
+    memcpy(data + 12, c.px, n * 4)
+    var tmp = stPath(st, "frame.tmp")
+    var fin = stPath(st, "frame.raw")
+    if fileWriteAll(tmp, data, 12 + n * 4) >= 0 {
+        renamePath(tmp, fin)
+    }
+    free(tmp)
+    free(fin)
+    free(data)
+}
+
+// число з рядка події (як double.Parse з InvariantCulture для звичайних чисел); false - не число
+func stNum(s: ptr<uint8>, out: ptr<float64>) -> bool {
+    var i: int64 = 0
+    var neg = false
+    if s[0] == 45 {
+        neg = true
+        i = 1
+    } else if s[0] == 43 {
+        i = 1
+    }
+    // ціле з усіх цифр і одне ділення на 10^k: для звичайних координат (7.5, 0.7) - те саме
+    // найближче double, що й double.Parse (накопичення k * цифра давало 0.7000000000000001)
+    var m: int64 = 0
+    var big = 0.0
+    var useBig = false
+    var digits: int64 = 0
+    var frac: int64 = 0
+    var seenDot = false
+    while (s[i] >= 48 && s[i] <= 57) || (s[i] == 46 && !seenDot) {
+        if s[i] == 46 {
+            seenDot = true
+        } else {
+            var dg = int64(s[i]) - 48
+            if !useBig && m > 90000000000000000 {
+                useBig = true
+                big = float64(m)
+            }
+            if useBig {
+                big = big * 10.0 + float64(dg)
+            } else {
+                m = m * 10 + dg
+            }
+            digits = digits + 1
+            if seenDot {
+                frac = frac + 1
+            }
+        }
+        i = i + 1
+    }
+    if digits == 0 || s[i] != 0 {
+        return false
+    }
+    var v = float64(m)
+    if useBig {
+        v = big
+    }
+    var p10 = 1.0
+    for k in 0..frac {
+        p10 = p10 * 10.0
+    }
+    if frac > 0 {
+        v = v / p10
+    }
+    if neg {
+        v = 0.0 - v
+    }
+    out[0] = v
+    return true
+}
+
+func stModsFalse(vm: ptr<VM>, e: int64) {
+    nyx_field_set(vm, e, "ctrl", nyx_bool(0))
+    nyx_field_set(vm, e, "shift", nyx_bool(0))
+    nyx_field_set(vm, e, "alt", nyx_bool(0))
+}
+
+// один рядок input.txt -> подія (0 - рядок не подія)
+func stLine(vm: ptr<VM>, line: ptr<uint8>) -> int64 {
+    var n = strLen(line)
+    while n > 0 && line[n - 1] == 13 {
+        line[n - 1] = 0
+        n = n - 1
+    }
+    var sp: int64 = 0
+    while line[sp] != 0 && line[sp] != 32 {
+        sp = sp + 1
+    }
+    if sp == 0 {
+        return 0
+    }
+    var arg: ptr<uint8> = ""
+    if line[sp] == 32 {
+        arg = line + sp + 1
+    }
+    line[sp] = 0
+    var cmd = line
+    if strEq(cmd, "key") || strEq(cmd, "keyup") {
+        var e = xwEvent(vm, cmd)
+        nyx_field_set(vm, e, "key", hString(vm, arg))
+        stModsFalse(vm, e)
+        return e
+    }
+    if strEq(cmd, "text") {
+        var e2 = xwEvent(vm, "text")
+        nyx_field_set(vm, e2, "text", hString(vm, arg))
+        return e2
+    }
+    if strEq(cmd, "down") || strEq(cmd, "up") || strEq(cmd, "move") {
+        // до трьох чисел через пробіл
+        var nums: ptr<float64> = asptr(stackbuf(24))
+        var cnt: int64 = 0
+        var a = hDup(arg)
+        var p: int64 = 0
+        var start: int64 = 0
+        var ok = true
+        while ok {
+            if a[p] == 32 || a[p] == 0 {
+                var end = a[p]
+                a[p] = 0
+                if cnt < 3 {
+                    if !stNum(a + start, nums + cnt) {
+                        ok = false
+                    }
+                }
+                cnt = cnt + 1
+                if end == 0 {
+                    break
+                }
+                start = p + 1
+            }
+            p = p + 1
+        }
+        free(a)
+        if !ok || cnt < 2 {
+            return 0
+        }
+        var typ: ptr<uint8> = "mousemove"
+        if strEq(cmd, "down") {
+            typ = "mousedown"
+        } else if strEq(cmd, "up") {
+            typ = "mouseup"
+        }
+        var e3 = xwEvent(vm, typ)
+        nyx_field_set(vm, e3, "x", nyx_number(nums[0]))
+        nyx_field_set(vm, e3, "y", nyx_number(nums[1]))
+        if cnt > 2 {
+            nyx_field_set(vm, e3, "button", nyx_number(nums[2]))
+        }
+        stModsFalse(vm, e3)
+        return e3
+    }
+    return 0
+}
+
+// нові завершені рядки input.txt -> події полотна
+func stPump(vm: ptr<VM>, s: ptr<Surf>, st: ptr<Stage>) {
+    // лише хвіст після inputPos (файл росте з кожним рухом миші - не читати його весь щоразу)
+    var inp = stPath(st, "input.txt")
+    var fd = fileOpen(inp)
+    free(inp)
+    if fd < 0 {
+        return
+    }
+    var fsize = fdSeek(fd, 0, 2)
+    if fsize <= st.inputPos {
+        fdClose(fd)
+        return
+    }
+    var want = fsize - st.inputPos
+    if want > 16777216 {
+        want = 16777216
+    }
+    var base = st.inputPos
+    var data: ptr<uint8> = asptr(alloc(want + 1))
+    if data == null || fdSeek(fd, base, 0) != base {
+        if data != null {
+            free(data)
+        }
+        fdClose(fd)
+        return
+    }
+    var got: int64 = 0
+    while got < want {
+        var r = fdRead(fd, data + got, want - got)
+        if r <= 0 {
+            break
+        }
+        got = got + r
+    }
+    fdClose(fd)
+    data[got] = 0
+    // далі - зсуви в буфері data: позиція у файлі = base + зсув
+    var len = got
+    // лише завершені рядки
+    var lastNl: int64 = -1
+    var k = len - 1
+    while k >= 0 {
+        if data[k] == 10 {
+            lastNl = k
+            break
+        }
+        k = k - 1
+    }
+    if lastNl < 0 {
+        // незавершений рядок - дочитати потім; але 16 МБ без кінця рядка - сміття: пропустити,
+        // інакше кожне опитування читало б ті самі 16 МБ
+        st.inputPos = base
+        if got >= 16777216 {
+            st.inputPos = base + got
+        }
+        free(data)
+        return
+    }
+    var i: int64 = 0
+    st.inputPos = base + lastNl + 1
+    while i <= lastNl {
+        var j = i
+        while data[j] != 10 {
+            j = j + 1
+        }
+        data[j] = 0
+        var e = stLine(vm, data + i)
+        if e != 0 {
+            sfPost(vm, s, e)
+        }
+        i = j + 1
+    }
+    free(data)
+}
+
+// ---- бік IDE: кадр з файла (кеш останніх за шляхом і часом зміни) ----
+
+struct StFrame {
+    path: ptr<uint8>
+    stamp: int64          // час зміни з повною точністю ОС (нс на Linux, 100 нс на Windows)
+    ino: int64
+    size: int64
+    cv: ptr<Canvas>
+}
+
+// час зміни (повна точність), inode і розмір; false - нема чи не файл. fileInfo дає лише секунди:
+// IDE читає кадр ~60 разів/с, і кадр, переписаний у ту саму секунду, лишався б старим
+func stStamp(path: ptr<uint8>, stamp: ptr<int64>, ino: ptr<int64>, size: ptr<int64>) -> bool {
+    if isWindows() {
+        var fi: FileInfo
+        if fileInfo(path, fi) != 0 || !fi.isFile {
+            return false
+        }
+        var d = stackbuf(40)
+        var w = __nx_wpath(path)
+        var ok = wincall("GetFileAttributesExW", w, 0, d) & 4294967295
+        free(w)
+        if ok == 0 {
+            return false
+        }
+        var ftp: ptr<int64> = asptr(d + 20)
+        stamp[0] = ftp[0]
+        ino[0] = 0
+        size[0] = fi.size
+        return true
+    } else {
+        var st: ptr<uint8> = stackbuf(144)
+        if syscall(4, path, st) < 0 {
+            return false
+        }
+        var m: ptr<uint32> = asptr(st + 24)
+        if (m[0] & 61440) != 32768 {
+            return false
+        }
+        var q: ptr<int64> = asptr(st)
+        ino[0] = q[1]
+        size[0] = q[6]
+        stamp[0] = q[11] * 1000000000 + q[12]
+        return true
+    }
+    return false
+}
+
+var ST_CACHE: ptr<Vec> = null
+
+func stCacheFind(path: ptr<uint8>) -> ptr<StFrame> {
+    if ST_CACHE == null {
+        return asptr(0)
+    }
+    for i in 0..ST_CACHE.len {
+        var f: ptr<StFrame> = asptr(ST_CACHE.data[i])
+        if strEq(f.path, path) {
+            return f
+        }
+    }
+    return asptr(0)
+}
+
+// кадр або null; полотно належить кешу
+func stLoadFrame(path: ptr<uint8>) -> ptr<Canvas> {
+    var cached = stCacheFind(path)
+    var stamp: int64 = 0
+    var ino: int64 = 0
+    var fsize: int64 = 0
+    if !stStamp(path, addr(stamp), addr(ino), addr(fsize)) {
+        return asptr(0)
+    }
+    if cached != null && cached.stamp == stamp && cached.ino == ino && cached.size == fsize {
+        return cached.cv
+    }
+    var len: int64 = 0
+    var data = fileReadAll(path, addr(len))
+    if data == null {
+        // файл саме перейменовують (як IOException у C#) - останній відомий кадр
+        if cached != null {
+            return cached.cv
+        }
+        return asptr(0)
+    }
+    if len < 12 || data[0] != 78 || data[1] != 88 || data[2] != 83 || data[3] != 84 {
+        free(data)
+        return asptr(0)
+    }
+    var hd: ptr<int32> = asptr(data + 4)
+    var w = int64(hd[0])
+    var h = int64(hd[1])
+    if w <= 0 || h <= 0 || !cvSizeOk(w, h) || len < 12 + w * h * 4 {
+        free(data)
+        return asptr(0)
+    }
+    var cv = cvNew(w, h)
+    if cv == null {
+        free(data)
+        return asptr(0)
+    }
+    memcpy(cv.px, data + 12, w * h * 4)
+    free(data)
+    if cached == null {
+        if ST_CACHE == null {
+            ST_CACHE = vecNew()
+        }
+        cached = asptr(alloc(sizeof(StFrame)))
+        cached.path = hDup(path)
+        cached.cv = asptr(0)
+        ST_CACHE.push(int64(cached))
+    }
+    if cached.cv != null {
+        cvFree(cached.cv)
+    }
+    cached.cv = cv
+    cached.stamp = stamp
+    cached.ino = ino
+    cached.size = fsize
+    return cv
+}
+
+// SoftCanvas.BlitScaled: найближчий піксель, з урахуванням clip
+func cvBlitScaled(d: ptr<Canvas>, src: ptr<Canvas>, dx: int64, dy: int64, dw: int64, dh: int64) {
+    if dw <= 0 || dh <= 0 {
+        return
+    }
+    var y0 = imax(dy, d.cy0)
+    var y1 = imin(dy + dh, d.cy1)
+    var x0 = imax(dx, d.cx0)
+    var x1 = imin(dx + dw, d.cx1)
+    var y = y0
+    while y < y1 {
+        var sy = (y - dy) * src.h / dh
+        var srow = sy * src.w
+        var drow = y * d.w
+        var x = x0
+        while x < x1 {
+            var sx = (x - dx) * src.w / dw
+            d.px[drow + x] = src.px[srow + sx]
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+func n_surfaceDrawFrame(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 6) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var p: ptr<uint8> = asptr(0)
+    if nyx_type(argv[1]) == T_NULL {
+        p = hDup("")
+    } else {
+        p = hStr(vm, argv[1])
+    }
+    if p[0] == 0 {
+        // new FileInfo("") у C# - ArgumentException
+        free(p)
+        return fsEmptyPath(vm)
+    }
+    var frame = stLoadFrame(p)
+    free(p)
+    if frame == null {
+        ret[0] = nyx_null()
+        return 0
+    }
+    var q: ptr<int64> = asptr(stackbuf(32))
+    if !sfR(vm, argv, 2, q) {
+        return 2
+    }
+    var kx = float64(q[2]) / float64(frame.w)
+    var ky = float64(q[3]) / float64(frame.h)
+    var k = kx
+    if ky < kx {
+        k = ky
+    }
+    var dw = cint(float64(frame.w) * k)
+    var dh = cint(float64(frame.h) * k)
+    cvBlitScaled(s.cv, frame, q[0] + (q[2] - dw) / 2, q[1] + (q[3] - dh) / 2, dw, dh)
+    var arr = nyx_array_new(vm)
+    nyx_array_push(vm, arr, nyx_number(float64(frame.w)))
+    nyx_array_push(vm, arr, nyx_number(float64(frame.h)))
+    ret[0] = arr
+    return 0
+}
+
+func cvFree(c: ptr<Canvas>) {
+    free(c.px)
+    c.clips.release()
+    free(c)
+}
+
+[код 0]
