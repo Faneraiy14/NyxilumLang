@@ -21,7 +21,7 @@ if [ $# -gt 0 ]; then FILES=("$@"); else FILES=(tools/cases/repl/*.txt tests/*.n
 # Відомі розбіжності - не REPL, а виконавець: nyxvm (ядро) не має модулів господаря (файли, теки,
 # ОС, процеси, regex, час, мережа, БД, zip, полотно, spawn/канали - їх дає nx-next / NyxilumNode),
 # тож рядки з ними - "Функція '...' недоступна в nyxvm" (і далі - неоголошені змінні).
-KNOWN_HOST="bench_loop calculator test_archive test_bytecode_cache test_chacha20 test_concurrency test_date
+KNOWN_HOST="bench_loop test_lib_log test_lib_timers calculator test_archive test_bytecode_cache test_chacha20 test_concurrency test_date
   test_db_sandbox_escape test_file_bytes test_graphics2d test_graphics3d test_graphics_image_sound test_lib_datetime test_mysql
   test_nyxilumdb test_os_process_disk test_postgres test_process test_pty test_regex test_runtime test_surface
   test_surface_scale test_surface_ttf test_timestamp_number ws_client_check ws_timeout_recovery_check"
