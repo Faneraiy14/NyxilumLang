@@ -78,6 +78,11 @@ for f in fs:
         print(os.path.basename(f), h.get("app_name"), d.get("exception", {}).get("type"), d.get("exception", {}).get("signal"),
               "pc+%#x lr+%#x far=%#x" % (r.get("pc", 0) - base, r.get("lr", 0) - base, r.get("far", 0)),
               "x0-x5:", [hex(v) for v in xs[:6]], "x28:", hex(xs[28]) if len(xs) > 28 else "?")
+        imgs = d["usedImages"]
+        for i, t2 in enumerate(d["threads"]):
+            fr = ["%s+%#x%s" % (imgs[x["imageIndex"]].get("name", "?") if "imageIndex" in x else "?", x.get("imageOffset", 0),
+                                ("(" + x["symbol"] + ")") if "symbol" in x else "") for x in t2.get("frames", [])[:8]]
+            print("   потік", i, "*" if t2.get("triggered") else " ", " <- ".join(fr))
     except Exception as e:
         print(f, "?", e)
 PY
