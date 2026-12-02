@@ -316,7 +316,18 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
   Xlib) на Nyx; Windows — Win32 (user32/gdi32) через `wincall` замість WinForms; macOS — Cocoa
   через рантайм Objective-C (наостанок). З GUI — IDE без C#.
 - **ARM64 у nxc**: перенести наявний C#-бекенд (`NativeCodegenArm64.cs`). Потрібен для Android,
-  Mac на Apple Silicon, Raspberry Pi.
+  Mac на Apple Silicon, Raspberry Pi. План (02.12.2026; C#-бекенд компілює динамічну мову, а nxc —
+  системний діалект, тож бекенд пишеться наново, C# — довідка для прелюдії й syscall):
+  1. ✅ асемблер AArch64 + ELF ARM64 (крок 3.18);
+  2. кодогенератор nxc для AArch64 (AAPCS64: x0–x7 аргументи, d0–d7 дробові; зараз x86-текст
+     розкиданий по codegen_*.nx — окремий codegen_a64 з тим самим обходом дерева), прелюдія
+     Arm64Prelude (системний діалект), `asm`-вставки — з гілкою за архітектурою; перевірка —
+     tests/systems у qemu-aarch64;
+  3. syscall: lib/sys і nxhost-nx пишуть номери x86-64 напряму (171 виклик) — nxc при `--arch arm64`
+     переводить номер x86-64 у номер AArch64 (open/stat/pipe/fork… → openat/fstatat/pipe2/clone з
+     AT_FDCWD), щоб бібліотеки не роздвоювались;
+  4. nxhost-nx (`nx`) на ARM64 Linux: CI у qemu, реліз linux-arm64; далі Android/Termux;
+  5. macOS (нижче) — одразу на ARM64 (Apple Silicon).
 - **macOS** (так — «якщо вже збирається під Windows і Linux, чого б і ні»): Mach-O у своєму
   асемблері, виклики ОС через libSystem (прямі syscall Apple не підтримує), ad-hoc підпис
   (SHA-256 — свій); перевірка — macOS-машини GitHub CI.
@@ -345,6 +356,7 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 | 3.15 | GUI крок 4: сцена Nx IDE (`NX_STAGE_DIR`: кадр у frame.raw, події з input.txt), `surfaceDrawFrame` (кадр сцени, вписаний із пропорціями) — `nxhost-nx/hoststage.nx`; буфер обміну — `nxhost-nx/hostclip.nx` (Linux: wl-copy/xclip/xsel, Windows: user32 напряму; без них — буфер процесу) | ✅ звірено з C#-nx: події, frame.raw побайтово, пікселі drawFrame (з масштабом і clip), буфер обміну на Linux (xclip у Xvfb, без утиліт) і Windows (wine); автотест `tests/nxhost/stage_check.sh` (у CI) |
 | 3.16 | `pty*` у новому `nx` (термінал Nx IDE) — `nxhost-nx/hostpty.nx`: Linux /dev/ptmx + `lib/sys/proc.nx` (нове поле `ptySlave`: setsid, slave — керівний термінал), Windows ConPTY; UTF-8 з U+FFFD як Decoder у C#. Без фонового читача: вивід береться в `ptyRead` (поки не читають, дитина чекає на повному буфері терміналу — у C# дочитував потік); перед `ptyKill` вивід дочитується | ✅ Linux звірено з C#-nx (`tests/nxhost/pty_check.sh`, у CI: розмір, tty, env, ESC, ввід, коди виходу, SIGHUP, Ctrl+C, помилки); Windows — `pty_win.nx` у CI на справжній Windows (під wine ConPTY не працює). Тести Nx IDE на новому `nx`: 19 з 21 (лишились налагоджувач NX_DEBUG і перевірка історії bash, яка падає й на C# у цьому середовищі) |
 | 3.17 | Налагоджувач `NX_DEBUG=1` у новому `nx` (покроковий запуск Nx IDE) — `nyxvm-nx/debug.nx`: рукостискання, s/n/o/c/q, точки зупинки, локальні (назви змінних з `.nxb`) і глобальні, JSON як System.Text.Json (усе поза ASCII — `\uXXXX`). Перевірка лише на повільному шляху `vmSlice` (`vm.GUARD`) — звичайний запуск не сповільнюється | ✅ події збігаються з C#-nx байт у байт (`tests/nxhost/debug_check.sh`, 5 сценаріїв; у CI no-dotnet і windows; під wine теж). **Nx IDE повністю на новому `nx`: усі 20 наборів тестів зелені** (`NX=nx bash tests/run_all.sh` у NyxilumIDE) |
+| 3.18 | ARM64 крок 1: асемблер AArch64 у nxc — `selfhost/asm_a64.nx` (`nxc --asm файл.s -o програма --elf --arch arm64`): синтаксис GNU as, ~150 мнемонік (цілі, логічні з бітовими масками, пам'ять усіх режимів, пари, атомарні, бар'єри, рухома кома, переходи/літерали, adrp + `:lo12:`), статичний ELF64 EM_AARCH64 (секції з межі 4 КБ, сегменти з вирівнюванням 64 КБ). Секції/мітки/дані — спільні з asm.nx. Підмножина (перелік того, чого нема, — у заголовку asm_a64.nx); поза нею — помилка, а не хибні біти | ✅ `tests/a64/asm_check.sh` (у CI linux): `.text` (224 інструкції) і `.data` (escape-и, вісімкові, заповнювачі) побайтово як у aarch64-linux-gnu-as; 124 хибні рядки (ширина й клас регістрів, sp/zr, діапазони, зайві операнди) відкидаються; три аудити з масовим порівнянням проти GNU (~110 тис. згенерованих рядків), знайдене виправлено й додано в тест; програма з власного ELF у qemu-aarch64 — вивід і код як у GNU as + ld |
 
 Знайдено попутно (не з Етапу 3): `nx format` (і C#-еталон, і nxfmt) не екранував рядки назад —
 `"\\"` ставав `"\"`, файл ламався. ✅ Виправлено (аудит ✅): рядки екрануються; запобіжник — результат
