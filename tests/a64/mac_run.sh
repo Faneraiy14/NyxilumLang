@@ -60,5 +60,23 @@ for t in ${MAC_DIAG:-test_process.nx test_bytecode_cache.nx test_os_process_disk
     c=0; (cd tests && tmo 60 "$A/nx/nx" "$t" < /dev/null > "$T/o.txt" 2>&1) || c=$?
     { cat "$T/o.txt"; echo "[код $c]"; } | diff - "tests/golden/compare/$t.out" | head -25
 done
+# звіти macOS про збої (~/Library/Logs/DiagnosticReports): pc/lr/far відносно початку образу
+python3 - <<'PY'
+import glob, json, os
+fs = sorted(glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*.ips")), key=os.path.getmtime)[-4:]
+for f in fs:
+    try:
+        t = open(f).read().split("\n", 1)
+        h = json.loads(t[0]); d = json.loads(t[1])
+        base = d["usedImages"][0]["base"]
+        th = [x for x in d["threads"] if x.get("triggered")][0]["threadState"]
+        r = {k: th[k]["value"] for k in ("pc", "lr", "far", "sp") if k in th}
+        xs = [v.get("value", 0) for v in th.get("x", [])]
+        print(os.path.basename(f), h.get("app_name"), d.get("exception", {}).get("type"), d.get("exception", {}).get("signal"),
+              "pc+%#x lr+%#x far=%#x" % (r.get("pc", 0) - base, r.get("lr", 0) - base, r.get("far", 0)),
+              "x0-x5:", [hex(v) for v in xs[:6]], "x28:", hex(xs[28]) if len(xs) > 28 else "?")
+    except Exception as e:
+        print(f, "?", e)
+PY
 rm -rf "$T"
 exit $fail
