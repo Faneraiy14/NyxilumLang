@@ -56,8 +56,9 @@ nrm_expr() {   # nrm_expr ШЛЯХ МІТКА
     command -v cygpath >/dev/null 2>&1 && w=$(cygpath -m "$p")
     for q in "$w" "$p"; do
         [ -n "$q" ] || continue
-        printf -- "-e s#[A-Za-z]:$(esc "$q")#$m#Ig -e s#$(esc "$(printf '%s' "$q" | tr / '\\')")#$m#Ig "
-        printf -- "-e s#$(esc "$q")#$m#Ig "
+        # %s, а не сам рядок як формат: printf перетворив би «\\3» у шляху на «\3» (зворотне посилання sed)
+        printf '%s' "-e s#[A-Za-z]:$(esc "$q")#$m#Ig -e s#$(esc "$(printf '%s' "$q" | tr / '\\')")#$m#Ig "
+        printf '%s' "-e s#$(esc "$q")#$m#Ig "
     done
 }
 NORM_SED="$(nrm_expr "$WORK" @WORK@)$(nrm_expr "$ROOT" @ROOT@)"
