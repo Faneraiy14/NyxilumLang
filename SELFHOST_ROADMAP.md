@@ -48,7 +48,7 @@ ELF; розкрутка пройдена (стадія 2 == стадія 3 == C#
 - **H3.2 (29.11.2026)**: `nyxvm` потокобезпечна (кілька VM у різних потоках, обмін
   глибокими копіями); у `nx-next` — `spawn`/канали, NyxilumDb (той самий формат файлів),
   zip, мережа (TCP/TLS, HTTP-клієнт і сервер, WebSocket; TLS — системний OpenSSL /
-  SChannel). Крос-тести з C#-`nx` у CI. Не підтримано лише pty, GUI/полотно, `notify`.
+  SChannel). Крос-тести з C#-`nx` у CI. Не підтримано лише GUI/полотно, `notify` (pty — з кроку 3.16).
   Перемкнути `nx` на `nx-next` за замовчуванням — лише з явного «так» С.
 
 ## H4 — Стандартна бібліотека на Nyx
@@ -293,7 +293,7 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 | ОС (osCpuCount, пам'ять, диск, список процесів) | ❌ |
 | БД NyxilumDb (db*) | ❌ — лише C# і C |
 | Потоки й канали (spawn, channel*) у звичайному режимі | ❌ (у системному є) |
-| Графіка, GUI, звук, сповіщення, pty | ❌ — разом з етапом 3 |
+| Графіка, GUI, звук, сповіщення | ❌ — разом з етапом 3 (pty — ✅ крок 3.16, `surface*` — 3.13–3.15) |
 
 Кроки Етапу 2 (план 01.12.2026). Шлях: **`nxhost-nx/` — `nx` на самій мові** (nxhost/main.c
 перенесено на системний діалект поверх nyxvm-nx); функції господаря реєструються тим самим
@@ -343,6 +343,7 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 | 3.13 | GUI крок 2: вікно X11 у новому `nx` на Linux — `lib/sys/x11.nx` (свій клієнт протоколу: Unix-сокет, MIT-cookie, запити, без фонового потоку) і `nxhost-nx/hostx11.nx` (показ змінених рядків PutImage, клавіші з розкладкою, миша, колесо, resize, WM_DELETE_WINDOW) | ✅ звірено з C#-nx у Xvfb: пікселі вікна й вивід подій однакові; автотест `tests/nxhost/x11_check.sh` (Xvfb, у CI) |
 | 3.14 | GUI крок 3: вікно Win32 у новому `nx` на Windows — `nxhost-nx/hostwin32.nx` (user32/gdi32 через `wincall`, без WinForms: кадр SetDIBitsToDevice, клавіші за VK як у C#, WM_CHAR із сурогатами, миша з SetCapture, колесо, WM_SIZE, WM_CLOSE). Віконна процедура — функція nx: у nxc додано трамплін `__nx_wndproc()` (Win64 → конвенція nx) | ✅ під wine у Xvfb зі справжнім введенням XTEST: пікселі вікна = полотно, події як у WinForms-бекенді C# (`tests/nxhost/win32_wine_check.sh`, локально); на справжній Windows — `win32_smoke.nx` у CI |
 | 3.15 | GUI крок 4: сцена Nx IDE (`NX_STAGE_DIR`: кадр у frame.raw, події з input.txt), `surfaceDrawFrame` (кадр сцени, вписаний із пропорціями) — `nxhost-nx/hoststage.nx`; буфер обміну — `nxhost-nx/hostclip.nx` (Linux: wl-copy/xclip/xsel, Windows: user32 напряму; без них — буфер процесу) | ✅ звірено з C#-nx: події, frame.raw побайтово, пікселі drawFrame (з масштабом і clip), буфер обміну на Linux (xclip у Xvfb, без утиліт) і Windows (wine); автотест `tests/nxhost/stage_check.sh` (у CI) |
+| 3.16 | `pty*` у новому `nx` (термінал Nx IDE) — `nxhost-nx/hostpty.nx`: Linux /dev/ptmx + `lib/sys/proc.nx` (нове поле `ptySlave`: setsid, slave — керівний термінал), Windows ConPTY; UTF-8 з U+FFFD як Decoder у C#. Без фонового читача: вивід береться в `ptyRead` (поки не читають, дитина чекає на повному буфері терміналу — у C# дочитував потік); перед `ptyKill` вивід дочитується | ✅ Linux звірено з C#-nx (`tests/nxhost/pty_check.sh`, у CI: розмір, tty, env, ESC, ввід, коди виходу, SIGHUP, Ctrl+C, помилки); Windows — `pty_win.nx` у CI на справжній Windows (під wine ConPTY не працює). Тести Nx IDE на новому `nx`: 19 з 21 (лишились налагоджувач NX_DEBUG і перевірка історії bash, яка падає й на C# у цьому середовищі) |
 
 Знайдено попутно (не з Етапу 3): `nx format` (і C#-еталон, і nxfmt) не екранував рядки назад —
 `"\\"` ставав `"\"`, файл ламався. ✅ Виправлено (аудит ✅): рядки екрануються; запобіжник — результат

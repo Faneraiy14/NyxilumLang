@@ -28,6 +28,8 @@ SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calcula
 KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx"
 # специфічне для Windows/wine - див. SELFHOST_ROADMAP.md, крок 2.6 (заповнюється за результатом прогону)
 WIN_KNOWN_DIFF="${WIN_KNOWN_DIFF:-$KNOWN_DIFF}"
+# під wine ConPTY не працює (дитина пише повз псевдоконсоль) - test_pty лише на справжній Windows
+[ -n "$RUNNER" ] && WIN_KNOWN_DIFF="$WIN_KNOWN_DIFF test_pty.nx"
 SLOW="test_postgres.nx"
 TIMEOUT_SEC="${WIN_TIMEOUT:-60}"
 SLOW_TIMEOUT_SEC=180

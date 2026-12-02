@@ -141,6 +141,9 @@ for z in p_deflate p_stored p_zip64 p_slip p_abs p_bad p_cut p_notzip p_infozip;
         run $who read "$W/$z.zip" "$W/x_$who" "$ent" "$W/one_$who/a.txt" > "$W/r_$who"
         { tree "$W/x_$who"; [ -d "$W/one_$who" ] && tree "$W/one_$who"; } >> "$W/r_$who" 2>/dev/null
         sed -i "s#x_$who#x_WHO#g; s#one_$who#one_WHO#g" "$W/r_$who"
+        # зіпсований deflate: скільки байтів встигло записатись до помилки - залежить від zlib у .NET
+        # (на CI змінилось 12.2026 без змін у коді) - порівнюємо наявність і права, не розмір і вміст
+        [ $z = p_bad ] && awk '$1 == "F" { $4 = "*"; $6 = "*" } { print }' "$W/r_$who" > "$W/r_$who.m" && mv "$W/r_$who.m" "$W/r_$who"
     done
     check "$z: вивід і файли як у C#-nx" "$W/r_cs" "$W/r_sy"
 done
