@@ -1,3 +1,23 @@
+// compiler/codegen.nx - компілятор AST -> байткод на звичайному діалекті
+// (Фаза E8, EMBED_ROADMAP.md). Порт рядок-у-рядок
+// src/NyxilumLang/Compiler/Compiler.cs (+ потрібне з Bytecode.cs).
+//
+// AST - мапи у формі "nx dump-ast-json": "kind" = ім'я класу C#, решта
+// ключів - публічні властивості з тими самими іменами.
+//
+// Константи байткоду - масиви [тег, ...] з тегами формату .nxb:
+//   [0] null, [1, рядок], [2, double], [3, bool], [4, int],
+//   [5, name|null, nativeName|null, адреса] (NxFunctionRef без захоплених),
+//   [6, [константи...]] (список - слоти захоплених змінних лямбди).
+//
+// Публічне: compileProgram(programAst) -> масив байтів .nxb (див.
+// compiler/nxbfile.nx). Помилка компіляції - throw рядка, текст той самий,
+// що Exception.Message у C#.
+//
+// Усі внутрішні імена - з префіксом cg (замикання копіюють значення, тож
+// спільний змінний стан - у глобальних).
+
+// ---------------- опкоди (порядок enum OpCode у Bytecode.cs) ----------------
 var cgOP_LOAD_CONST = 0
 var cgOP_LOAD_VAR = 1
 var cgOP_STORE_VAR = 2
@@ -29,6 +49,7 @@ var cgOP_PRINT = 27
 var cgOP_READ_LINE = 28
 var cgOP_READ_INT = 29
 var cgOP_READ_DOUBLE = 30
+// 31..48: READ_FILE .. TO_DOUBLE (компілятор їх не видає)
 var cgOP_LEN = 49
 var cgOP_ARRAY_NEW = 50
 var cgOP_ARRAY_GET = 51
@@ -48,600 +69,329 @@ var cgOP_SET_GLOBAL = 64
 var cgOP_POP = 65
 var cgOP_HALT = 66
 var cgOP_STATE_SKIP = 67
+// скільки опкодів знає компілятор (OpCode.STATE_SKIP + 1)
 var cgOP_COUNT = 68
 var cgARG_SIZE = 4
+
+// ---------------- стан Bytecode ----------------
 var cgCode = []
 var cgConsts = []
-var cgFuncAddrs = newMap()
-var cgExternList = []
-var cgLineMap = []
-var cgFiles = []
-var cgFileMap = []
+var cgFuncAddrs = newMap()     // FunctionAddresses (порядок вставки)
+var cgExternList = []          // [ім'я, арність]
+var cgLineMap = []             // [зсув, рядок]
+var cgFiles = []               // Фаза E9: імена файлів ([0] - вхідний), якщо є модулі
+var cgFileMap = []             // [зсув, номер файлу]
 var cgCurFile = 0
-var cgVarDecls = []
+var cgVarDecls = []            // [зсув, слот, ім'я]
+
+// ---------------- стан Compiler ----------------
 var cgVars = newMap()
 var cgFunctions = newMap()
 var cgVarCounter = 0
 var cgStructsByName = newMap()
 var cgCurrentStructParent = null
 var cgFuncNestingStack = []
-var cgPendingCalls = []
-var cgPendingFunctionRefs = []
-var cgLoops = []
+var cgPendingCalls = []        // [позиція, ім'я функції]
+var cgPendingFunctionRefs = [] // [константа-funcref, ім'я функції]
+var cgLoops = []               // стек [breakJumps, continueJumps, tryDepth]
 var cgTryDepth = 0
 var cgGlobalNames = newMap()
-var cgAtTopLevel = False
+var cgAtTopLevel = false
 var cgExterns = newMap()
 var cgCompiledFunctionNames = newMap()
 var cgBuiltins = newMap()
 var cgBinOps = newMap()
+
 func cgInitTables() {
-Expression: Binary: =
-  Variable: cgBuiltins
-  Call: newMap
-
-    var names = ["print", "printNoNewLine", "readLine", "readInt", "readDouble", "readFile", "writeFile", "appendFile", "fileExists", "readLines", "readFileBytes", "writeFileBytes", "appendFileBytes", "deleteFile", "makeDir", "dirExists", "deleteDir", "listDir", "movePath", "copyFile", "fileModified", "sqrt", "abs", "pow", "sin", "cos", "tan", "round", "floor", "ceil", "max", "min", "clamp", "asin", "acos", "atan", "atan2", "exp", "log", "sign", "lerp", "pi", "structName", "coroutine", "resume", "yield", "wait", "coDone", "toString", "toInt", "toDouble", "toFixed", "len", "substring", "replace", "toUpper", "toLower", "contains", "startsWith", "endsWith", "split", "join", "trim", "repeat", "indexOf", "reverse", "utf8ByteCount", "append", "pop", "removeAt", "insert", "clear", "slice", "unique", "randomInt", "randomDouble", "secureRandomBytes", "pbkdf2Native", "now", "today", "timestamp", "formatDate", "parseDate", "sleep", "typeOf", "isNumber", "isString", "isArray", "isBool", "isNull", "charCode", "fromCharCode", "newMap", "mapSet", "mapGet", "mapHas", "mapRemove", "mapKeys", "mapValues", "sort", "mapArr", "filter", "reduce", "toJson", "fromJson", "callWithArgs", "osPlatform", "osArchitecture", "osMemory", "osCpuCount", "osEnv", "osCwd", "osProcessList", "osDiskFree", "notify", "nxPath", "scriptArgs", "scriptDir", "httpServer", "httpGet", "urlStatus", "httpPost", "httpRequest", "regexTest", "regexMatch", "regexFindAll", "regexReplace", "wsConnect", "wsSend", "wsReceive", "wsClose", "spawn", "workerJoin", "newChannel", "channelSend", "channelReceive", "createCanvas", "clearCanvas", "drawRect", "drawCircle", "drawLine", "drawText", "presentCanvas", "canvasShouldClose", "closeCanvas", "isKeyDown", "isMouseDown", "getMouseX", "getMouseY", "project3D", "guiWindow", "guiButton", "guiLabel", "guiTextBox", "guiAdd", "guiOnAction", "guiShow", "guiSetText", "guiGetText", "guiCheckbox", "guiDropdown", "guiScrollList", "guiProgressBar", "guiEntry", "guiGetChecked", "guiSetChecked", "guiSetOptions", "guiGetSelected", "guiSetSelected", "guiSetProgress", "timeMs", "rgb", "rgba", "surfaceOpen", "surfaceClose", "surfaceIsOpen", "surfaceWidth", "surfaceHeight", "surfaceTitle", "surfacePresent", "surfaceClear", "surfaceRect", "surfaceRectLine", "surfaceRoundRect", "surfaceCircle", "surfaceCircleLine", "surfaceLine", "surfacePolygon", "surfaceText", "textWidth", "textHeight", "surfaceFont", "surfaceScale", "surfaceClip", "surfaceUnclip", "surfaceNextEvent", "surfaceMouseX", "surfaceMouseY", "surfaceMouseDown", "surfaceKeyDown", "surfaceDrawFrame", "surfaceGetPixel", "surfaceSave", "surfacePostEvent", "clipboardGet", "clipboardSet", "gc_stats", "gc_collect", "gc_limit", "exit", "dbOpen", "dbClose", "dbSet", "dbGet", "dbHas", "dbDelete", "dbKeys", "dbCount", "dbCheckpoint", "procStart", "procRun", "procWait", "procIsRunning", "procKill", "procPid", "procExitCode", "procOutput", "procErrorOutput", "procWrite", "procCloseInput", "ptyStart", "ptyRead", "ptyWrite", "ptyResize", "ptyIsRunning", "ptyExitCode", "ptyKill", "zipExtract", "zipEntries", "zipExtractEntry", "zipCreate", "tcpConnect", "tcpSend", "tcpReceive", "tcpStartTls", "tcpClose"]
+    cgBuiltins = newMap()
+    var names = [
+        "print", "printNoNewLine",
+        "readLine", "readInt", "readDouble",
+        "readFile", "writeFile", "appendFile", "fileExists", "readLines",
+        "readFileBytes", "writeFileBytes", "appendFileBytes",
+        "deleteFile", "makeDir", "dirExists", "deleteDir", "listDir", "movePath", "copyFile", "fileModified",
+        "sqrt", "abs", "pow", "sin", "cos", "tan",
+        "round", "floor", "ceil", "max", "min", "clamp",
+        "asin", "acos", "atan", "atan2", "exp", "log", "sign", "lerp", "pi", "structName",
+        "coroutine", "resume", "yield", "wait", "coDone",
+        "toString", "toInt", "toDouble", "toFixed", "len",
+        "substring", "replace", "toUpper", "toLower", "contains", "startsWith", "endsWith", "split", "join",
+        "trim", "repeat", "indexOf", "reverse", "utf8ByteCount",
+        "append", "pop", "removeAt", "insert", "clear", "slice", "unique",
+        "randomInt", "randomDouble", "secureRandomBytes", "pbkdf2Native",
+        "now", "today", "timestamp", "formatDate", "parseDate", "sleep",
+        "typeOf", "isNumber", "isString", "isArray", "isBool", "isNull",
+        "charCode", "fromCharCode",
+        "newMap", "mapSet", "mapGet", "mapHas", "mapRemove", "mapKeys", "mapValues",
+        "sort", "mapArr", "filter", "reduce", "toJson", "fromJson", "callWithArgs",
+        "osPlatform", "osArchitecture", "osMemory", "osCpuCount", "osEnv", "osCwd",
+        "osProcessList", "osDiskFree", "notify", "nxPath", "scriptArgs", "scriptDir",
+        "httpServer", "httpGet", "urlStatus", "httpPost", "httpRequest",
+        "regexTest", "regexMatch", "regexFindAll", "regexReplace",
+        "wsConnect", "wsSend", "wsReceive", "wsClose",
+        "spawn", "workerJoin", "newChannel", "channelSend", "channelReceive",
+        "createCanvas", "clearCanvas", "drawRect", "drawCircle", "drawLine", "drawText",
+        "presentCanvas", "canvasShouldClose", "closeCanvas",
+        "isKeyDown", "isMouseDown", "getMouseX", "getMouseY", "project3D",
+        "guiWindow", "guiButton", "guiLabel", "guiTextBox", "guiAdd",
+        "guiOnAction", "guiShow", "guiSetText", "guiGetText",
+        "guiCheckbox", "guiDropdown", "guiScrollList", "guiProgressBar", "guiEntry",
+        "guiGetChecked", "guiSetChecked", "guiSetOptions", "guiGetSelected", "guiSetSelected",
+        "guiSetProgress",
+        "timeMs", "rgb", "rgba", "surfaceOpen", "surfaceClose", "surfaceIsOpen", "surfaceWidth", "surfaceHeight", "surfaceTitle",
+        "surfacePresent", "surfaceClear", "surfaceRect", "surfaceRectLine", "surfaceRoundRect", "surfaceCircle",
+        "surfaceCircleLine", "surfaceLine", "surfacePolygon", "surfaceText", "textWidth", "textHeight", "surfaceFont", "surfaceScale",
+        "surfaceClip", "surfaceUnclip", "surfaceNextEvent", "surfaceMouseX", "surfaceMouseY", "surfaceMouseDown",
+        "surfaceKeyDown", "surfaceDrawFrame", "surfaceGetPixel", "surfaceSave", "surfacePostEvent", "clipboardGet", "clipboardSet",
+        "gc_stats", "gc_collect", "gc_limit", "exit",
+        "dbOpen", "dbClose", "dbSet", "dbGet", "dbHas", "dbDelete", "dbKeys", "dbCount", "dbCheckpoint",
+        "procStart", "procRun", "procWait", "procIsRunning", "procKill", "procPid", "procExitCode",
+        "procOutput", "procErrorOutput", "procWrite", "procCloseInput",
+        "ptyStart", "ptyRead", "ptyWrite", "ptyResize", "ptyIsRunning", "ptyExitCode", "ptyKill",
+        "zipExtract", "zipEntries", "zipExtractEntry", "zipCreate",
+        "tcpConnect", "tcpSend", "tcpReceive", "tcpStartTls", "tcpClose"
+    ]
     for n in names {
-Expression: Call: mapSet
-  Variable: cgBuiltins
-  Variable: n
-  Literal: True
-
+        mapSet(cgBuiltins, n, true)
     }
-Expression: Binary: =
-  Variable: cgBinOps
-  Call: newMap
 
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: +
-  Variable: cgOP_ADD
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: -
-  Variable: cgOP_SUB
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: *
-  Variable: cgOP_MUL
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: /
-  Variable: cgOP_DIV
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: %
-  Variable: cgOP_MOD
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: ==
-  Variable: cgOP_EQ
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: !=
-  Variable: cgOP_NEQ
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: <
-  Variable: cgOP_LT
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: <=
-  Variable: cgOP_LTE
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: >
-  Variable: cgOP_GT
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: >=
-  Variable: cgOP_GTE
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: &
-  Variable: cgOP_BIT_AND
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: |
-  Variable: cgOP_BIT_OR
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: ^
-  Variable: cgOP_BIT_XOR
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: <<
-  Variable: cgOP_SHL
-
-Expression: Call: mapSet
-  Variable: cgBinOps
-  Literal: >>
-  Variable: cgOP_SHR
-
+    cgBinOps = newMap()
+    mapSet(cgBinOps, "+", cgOP_ADD)
+    mapSet(cgBinOps, "-", cgOP_SUB)
+    mapSet(cgBinOps, "*", cgOP_MUL)
+    mapSet(cgBinOps, "/", cgOP_DIV)
+    mapSet(cgBinOps, "%", cgOP_MOD)
+    mapSet(cgBinOps, "==", cgOP_EQ)
+    mapSet(cgBinOps, "!=", cgOP_NEQ)
+    mapSet(cgBinOps, "<", cgOP_LT)
+    mapSet(cgBinOps, "<=", cgOP_LTE)
+    mapSet(cgBinOps, ">", cgOP_GT)
+    mapSet(cgBinOps, ">=", cgOP_GTE)
+    mapSet(cgBinOps, "&", cgOP_BIT_AND)
+    mapSet(cgBinOps, "|", cgOP_BIT_OR)
+    mapSet(cgBinOps, "^", cgOP_BIT_XOR)
+    mapSet(cgBinOps, "<<", cgOP_SHL)
+    mapSet(cgBinOps, ">>", cgOP_SHR)
 }
+
 func cgReset() {
-Expression: Binary: =
-  Variable: cgCode
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgConsts
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgFuncAddrs
-  Call: newMap
-
-Expression: Binary: =
-  Variable: cgExternList
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgLineMap
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgFiles
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgFileMap
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgCurFile
-  Literal: 0
-Expression: Binary: =
-  Variable: cgVarDecls
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgVars
-  Call: newMap
-
-Expression: Binary: =
-  Variable: cgFunctions
-  Call: newMap
-
-Expression: Binary: =
-  Variable: cgVarCounter
-  Literal: 0
-Expression: Binary: =
-  Variable: cgStructsByName
-  Call: newMap
-
-Expression: Binary: =
-  Variable: cgCurrentStructParent
-  Literal: 
-Expression: Binary: =
-  Variable: cgFuncNestingStack
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgPendingCalls
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgPendingFunctionRefs
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgLoops
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: cgTryDepth
-  Literal: 0
-Expression: Binary: =
-  Variable: cgGlobalNames
-  Call: newMap
-
-Expression: Binary: =
-  Variable: cgAtTopLevel
-  Literal: False
-Expression: Binary: =
-  Variable: cgExterns
-  Call: newMap
-
-Expression: Binary: =
-  Variable: cgCompiledFunctionNames
-  Call: newMap
-
-Expression: Call: cgInitTables
-
+    cgCode = []
+    cgConsts = []
+    cgFuncAddrs = newMap()
+    cgExternList = []
+    cgLineMap = []
+    cgFiles = []
+    cgFileMap = []
+    cgCurFile = 0
+    cgVarDecls = []
+    cgVars = newMap()
+    cgFunctions = newMap()
+    cgVarCounter = 0
+    cgStructsByName = newMap()
+    cgCurrentStructParent = null
+    cgFuncNestingStack = []
+    cgPendingCalls = []
+    cgPendingFunctionRefs = []
+    cgLoops = []
+    cgTryDepth = 0
+    cgGlobalNames = newMap()
+    cgAtTopLevel = false
+    cgExterns = newMap()
+    cgCompiledFunctionNames = newMap()
+    cgInitTables()
 }
-func cgWriteArg(value: any) {
-Expression: Call: append
-  Variable: cgCode
-  Binary: &
-    Variable: value
-    Literal: 255
 
-Expression: Call: append
-  Variable: cgCode
-  Binary: &
-    Binary: >>
-      Variable: value
-      Literal: 8
-    Literal: 255
-
-Expression: Call: append
-  Variable: cgCode
-  Binary: &
-    Binary: >>
-      Variable: value
-      Literal: 16
-    Literal: 255
-
-Expression: Call: append
-  Variable: cgCode
-  Binary: &
-    Binary: >>
-      Variable: value
-      Literal: 24
-    Literal: 255
-
+// ---------------- Bytecode ----------------
+func cgWriteArg(value) {
+    append(cgCode, value & 255)
+    append(cgCode, (value >> 8) & 255)
+    append(cgCode, (value >> 16) & 255)
+    append(cgCode, (value >> 24) & 255)
 }
-func cgEmit(op: any) {
-Expression: Call: append
-  Variable: cgCode
-  Variable: op
 
+func cgEmit(op) {
+    append(cgCode, op)
 }
-func cgEmit1(op: any, arg: any) {
-Expression: Call: append
-  Variable: cgCode
-  Variable: op
 
-Expression: Call: cgWriteArg
-  Variable: arg
-
+func cgEmit1(op, arg) {
+    append(cgCode, op)
+    cgWriteArg(arg)
 }
-func cgEmit2(op: any, arg1: any, arg2: any) {
-Expression: Call: append
-  Variable: cgCode
-  Variable: op
 
-Expression: Call: cgWriteArg
-  Variable: arg1
-
-Expression: Call: cgWriteArg
-  Variable: arg2
-
+func cgEmit2(op, arg1, arg2) {
+    append(cgCode, op)
+    cgWriteArg(arg1)
+    cgWriteArg(arg2)
 }
-func cgPatchArg(pos: any, value: any) {
-Expression: Binary: =
-  Index: Variable: cgCode [Variable: pos]
-  Binary: &
-    Variable: value
-    Literal: 255
-Expression: Binary: =
-  Index: Variable: cgCode [Binary: +
-  Variable: pos
-  Literal: 1]
-  Binary: &
-    Binary: >>
-      Variable: value
-      Literal: 8
-    Literal: 255
-Expression: Binary: =
-  Index: Variable: cgCode [Binary: +
-  Variable: pos
-  Literal: 2]
-  Binary: &
-    Binary: >>
-      Variable: value
-      Literal: 16
-    Literal: 255
-Expression: Binary: =
-  Index: Variable: cgCode [Binary: +
-  Variable: pos
-  Literal: 3]
-  Binary: &
-    Binary: >>
-      Variable: value
-      Literal: 24
-    Literal: 255
-}
-func cgAddConstant(c: any) {
-Expression: Call: append
-  Variable: cgConsts
-  Variable: c
 
+func cgPatchArg(pos, value) {
+    cgCode[pos] = value & 255
+    cgCode[pos + 1] = (value >> 8) & 255
+    cgCode[pos + 2] = (value >> 16) & 255
+    cgCode[pos + 3] = (value >> 24) & 255
+}
+
+func cgAddConstant(c) {
+    append(cgConsts, c)
     return len(cgConsts) - 1
 }
-func cgConstNull() {
-    return [0]
-}
-func cgConstStr(s: any) {
-    return [1, s]
-}
-func cgConstDouble(d: any) {
-    return [2, d]
-}
-func cgConstBool(b: any) {
-    return [3, b]
-}
-func cgConstInt(i: any) {
-    return [4, i]
-}
-func cgDeclareVar(slot: any, name: any) {
-Expression: Call: append
-  Variable: cgVarDecls
-  Array: [
-    Call: len
-      Variable: cgCode
-,
-    Variable: slot,
-    Variable: name,
-  ]
 
+func cgConstNull() { return [0] }
+func cgConstStr(s) { return [1, s] }
+func cgConstDouble(d) { return [2, d] }
+func cgConstBool(b) { return [3, b] }
+func cgConstInt(i) { return [4, i] }
+
+func cgDeclareVar(slot, name) {
+    append(cgVarDecls, [len(cgCode), slot, name])
 }
-func cgMarkFile(file: any) {
+
+func cgMarkFile(file) {
     if (file == cgCurFile) {
         return
     }
-Expression: Call: append
-  Variable: cgFileMap
-  Array: [
-    Call: len
-      Variable: cgCode
-,
-    Variable: file,
-  ]
-
-Expression: Binary: =
-  Variable: cgCurFile
-  Variable: file
+    append(cgFileMap, [len(cgCode), file])
+    cgCurFile = file
 }
-func cgMarkLine(line: any) {
+
+func cgMarkLine(line) {
     var n = len(cgLineMap)
     if (n > 0 && cgLineMap[n - 1][1] == line) {
         return
     }
-Expression: Call: append
-  Variable: cgLineMap
-  Array: [
-    Call: len
-      Variable: cgCode
-,
-    Variable: line,
-  ]
-
+    append(cgLineMap, [len(cgCode), line])
 }
-func cgCopyMap(m: any) {
+
+// ---------------- допоміжне ----------------
+func cgCopyMap(m) {
     var r = newMap()
     for k in mapKeys(m) {
-Expression: Call: mapSet
-  Variable: r
-  Variable: k
-  Call: mapGet
-    Variable: m
-    Variable: k
-
-
+        mapSet(r, k, mapGet(m, k))
     }
     return r
 }
-func cgJoinStack(count: any) {
+
+func cgJoinStack(count) {
     var s = ""
     for i in 0..count {
         if (i > 0) {
-Expression: Binary: =
-  Variable: s
-  Binary: +
-    Variable: s
-    Literal: ::
+            s = s + "::"
         }
-Expression: Binary: =
-  Variable: s
-  Binary: +
-    Variable: s
-    Index: Variable: cgFuncNestingStack [Variable: i]
+        s = s + cgFuncNestingStack[i]
     }
     return s
 }
-func cgQualifyFunctionName(name: any) {
+
+func cgQualifyFunctionName(name) {
     var n = len(cgFuncNestingStack)
     if (n == 0) {
         return name
     }
     return cgJoinStack(n) + "::" + name
 }
-func cgResolveFunctionName(name: any) {
+
+func cgResolveFunctionName(name) {
     var i = len(cgFuncNestingStack)
     while (i >= 0) {
         var candidate = name
         if (i > 0) {
-Expression: Binary: =
-  Variable: candidate
-  Binary: +
-    Binary: +
-      Call: cgJoinStack
-        Variable: i
-
-      Literal: ::
-    Variable: name
+            candidate = cgJoinStack(i) + "::" + name
         }
         if (mapHas(cgFunctions, candidate)) {
             return candidate
         }
-Expression: Binary: =
-  Variable: i
-  Binary: -
-    Variable: i
-    Literal: 1
+        i = i - 1
     }
     return null
 }
+
 func cgValidateInheritanceChains() {
     for s in mapValues(cgStructsByName) {
         var sName = mapGet(s, "Name")
         var seen = newMap()
-Expression: Call: mapSet
-  Variable: seen
-  Variable: sName
-  Literal: True
-
+        mapSet(seen, sName, true)
         var current = mapGet(s, "ParentName")
         while (current != null) {
-            if (Unary: !
-  Call: mapHas
-    Variable: cgStructsByName
-    Variable: current
-) {
+            if (!mapHas(cgStructsByName, current)) {
                 throw "Структура '" + sName + "' успадковує невідому структуру '" + current + "' (extends " + current + ")"
             }
             if (mapHas(seen, current)) {
                 throw "Циклічне успадкування виявлено біля структури '" + sName + "'"
             }
-Expression: Call: mapSet
-  Variable: seen
-  Variable: current
-  Literal: True
-
-Expression: Binary: =
-  Variable: current
-  Call: mapGet
-    Call: mapGet
-      Variable: cgStructsByName
-      Variable: current
-
-    Literal: ParentName
-
+            mapSet(seen, current, true)
+            current = mapGet(mapGet(cgStructsByName, current), "ParentName")
         }
     }
 }
+
 func cgResolveInheritance() {
     var declared = []
     for k in mapKeys(cgFunctions) {
         if (contains(k, ".")) {
-Expression: Call: append
-  Variable: declared
-  Variable: k
-
+            append(declared, k)
         }
     }
     for s in mapValues(cgStructsByName) {
         if (mapGet(s, "ParentName") == null) {
-Continue
+            continue
         }
         var sName = mapGet(s, "Name")
         var current = mapGet(s, "ParentName")
         var seen = newMap()
-Expression: Call: mapSet
-  Variable: seen
-  Variable: sName
-  Literal: True
-
-        while (current != null && Unary: !
-  Call: mapHas
-    Variable: seen
-    Variable: current
- && mapHas(cgStructsByName, current)) {
-Expression: Call: mapSet
-  Variable: seen
-  Variable: current
-  Literal: True
-
+        mapSet(seen, sName, true)
+        while (current != null && !mapHas(seen, current) && mapHas(cgStructsByName, current)) {
+            mapSet(seen, current, true)
             var ancestor = mapGet(cgStructsByName, current)
             var prefix = current + "."
             for key in declared {
-                if (Unary: !
-  Call: startsWith
-    Variable: key
-    Variable: prefix
-) {
-Continue
+                if (!startsWith(key, prefix)) {
+                    continue
                 }
                 var shortName = substring(key, len(prefix), len(key) - len(prefix))
                 var aliasKey = sName + "." + shortName
                 if (mapHas(cgFunctions, aliasKey)) {
-Continue
+                    continue
                 }
                 var addr = mapGet(cgFunctions, key)
-Expression: Call: mapSet
-  Variable: cgFunctions
-  Variable: aliasKey
-  Variable: addr
-
-Expression: Call: mapSet
-  Variable: cgFuncAddrs
-  Variable: aliasKey
-  Variable: addr
-
+                mapSet(cgFunctions, aliasKey, addr)
+                mapSet(cgFuncAddrs, aliasKey, addr)
             }
-Expression: Binary: =
-  Variable: current
-  Call: mapGet
-    Variable: ancestor
-    Literal: ParentName
-
+            current = mapGet(ancestor, "ParentName")
         }
     }
 }
-func cgLastSegment(name: any) {
+
+func cgLastSegment(name) {
     var parts = split(name, ".")
     return parts[len(parts) - 1]
 }
-func cgResolveMethodOwnerInChain(startStructName: any, methodName: any) {
+
+func cgResolveMethodOwnerInChain(startStructName, methodName) {
     var current = startStructName
     var seen = newMap()
-    while (current != null && Unary: !
-  Call: mapHas
-    Variable: seen
-    Variable: current
- && mapHas(cgStructsByName, current)) {
-Expression: Call: mapSet
-  Variable: seen
-  Variable: current
-  Literal: True
-
+    while (current != null && !mapHas(seen, current) && mapHas(cgStructsByName, current)) {
+        mapSet(seen, current, true)
         var decl = mapGet(cgStructsByName, current)
         for m in mapGet(decl, "Methods") {
             if (cgLastSegment(mapGet(m, "Name")) == methodName) {
                 return current
             }
         }
-Expression: Binary: =
-  Variable: current
-  Call: mapGet
-    Variable: decl
-    Literal: ParentName
-
+        current = mapGet(decl, "ParentName")
     }
     return null
 }
-func cgRegisterExterns(statements: any) {
+
+func cgRegisterExterns(statements) {
     for stmt in statements {
         if (mapGet(stmt, "kind") != "ExternFuncDeclaration") {
-Continue
+            continue
         }
         var name = mapGet(stmt, "Name")
         var line = mapGet(stmt, "Line")
         var where = ""
         if (line > 0) {
-Expression: Binary: =
-  Variable: where
-  Binary: +
-    Binary: +
-      Literal: рядок 
-      Variable: line
-    Literal: : 
+            where = "рядок " + line + ": "
         }
         var arity = len(mapGet(stmt, "Parameters"))
         if (mapHas(cgExterns, name)) {
@@ -649,7 +399,7 @@ Expression: Binary: =
             if (prev != arity) {
                 throw where + "extern-функцію '" + name + "' оголошено двічі з різною кількістю параметрів (" + prev + " і " + arity + ")"
             }
-Continue
+            continue
         }
         if (mapHas(cgFunctions, name)) {
             throw where + "'" + name + "' оголошено і як extern, і як звичайну функцію"
@@ -657,357 +407,154 @@ Continue
         if (mapHas(cgBuiltins, name)) {
             throw where + "extern-функція '" + name + "' збігається з вбудованою функцією мови"
         }
-Expression: Call: mapSet
-  Variable: cgExterns
-  Variable: name
-  Variable: arity
-
-Expression: Call: append
-  Variable: cgExternList
-  Array: [
-    Variable: name,
-    Variable: arity,
-  ]
-
+        mapSet(cgExterns, name, arity)
+        append(cgExternList, [name, arity])
     }
 }
-func cgCompile(program: any) {
-Expression: Call: cgReset
 
+// Compiler.Compile: повертає мапу-байткод (code, consts, funcs, lines, vars, externs)
+func cgCompile(program) {
+    cgReset()
     var statements = mapGet(program, "Statements")
+
     for stmt in statements {
         if (mapGet(stmt, "kind") == "StructDeclaration") {
-Expression: Call: mapSet
-  Variable: cgStructsByName
-  Call: mapGet
-    Variable: stmt
-    Literal: Name
-
-  Variable: stmt
-
+            mapSet(cgStructsByName, mapGet(stmt, "Name"), stmt)
         }
     }
-Expression: Call: cgValidateInheritanceChains
+    cgValidateInheritanceChains()
 
-Expression: Call: cgRegisterFunctions
-  Variable: statements
-
-Expression: Call: cgRegisterExterns
-  Variable: statements
+    cgRegisterFunctions(statements)
+    cgRegisterExterns(statements)
 
     for stmt in statements {
         if (mapGet(stmt, "kind") == "VariableDeclaration") {
-Expression: Call: mapSet
-  Variable: cgGlobalNames
-  Call: mapGet
-    Variable: stmt
-    Literal: Name
-
-  Literal: True
-
+            mapSet(cgGlobalNames, mapGet(stmt, "Name"), true)
         }
     }
+
+    // Фаза E9: номер файлу кожного статементу верхнього рівня (0 - вхідний)
     var fileIdx = []
     var fileNames = [mapGet(program, "EntryName")]
     if (fileNames[0] == null) {
-Expression: Binary: =
-  Index: Variable: fileNames [Literal: 0]
-  Literal: 
+        fileNames[0] = ""
     }
     var stFiles = null
     if (mapHas(program, "StatementFiles")) {
-Expression: Binary: =
-  Variable: stFiles
-  Call: mapGet
-    Variable: program
-    Literal: StatementFiles
-
+        stFiles = mapGet(program, "StatementFiles")
     }
     var si = 0
     while (si < len(statements)) {
         var idx = 0
         if (stFiles != null && stFiles[si] != null) {
-Expression: Binary: =
-  Variable: idx
-  Call: indexOf
-    Variable: fileNames
-    Index: Variable: stFiles [Variable: si]
-
+            idx = indexOf(fileNames, stFiles[si])
             if (idx < 0) {
-Expression: Call: append
-  Variable: fileNames
-  Index: Variable: stFiles [Variable: si]
-
-Expression: Binary: =
-  Variable: idx
-  Binary: -
-    Call: len
-      Variable: fileNames
-
-    Literal: 1
+                append(fileNames, stFiles[si])
+                idx = len(fileNames) - 1
             }
         }
-Expression: Call: append
-  Variable: fileIdx
-  Variable: idx
-
-Expression: Binary: =
-  Variable: si
-  Binary: +
-    Variable: si
-    Literal: 1
+        append(fileIdx, idx)
+        si = si + 1
     }
     if (len(fileNames) > 1) {
-Expression: Binary: =
-  Variable: cgFiles
-  Variable: fileNames
+        cgFiles = fileNames
     }
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
 
+    cgEmit1(cgOP_JUMP, 0)
     var skipJump = len(cgCode) - cgARG_SIZE
-Expression: Binary: =
-  Variable: si
-  Literal: 0
-    while (si < len(statements)) {
-Expression: Call: cgMarkFile
-  Index: Variable: fileIdx [Variable: si]
 
+    si = 0
+    while (si < len(statements)) {
+        cgMarkFile(fileIdx[si])
         if (fileIdx[si] > 0) {
             try {
-Expression: Call: cgCompileFunctions
-  Array: [
-    Index: Variable: statements [Variable: si],
-  ]
-
+                cgCompileFunctions([statements[si]])
             } catch (e) {
                 throw fileNames[fileIdx[si]] + ": " + e
             }
         } else {
-Expression: Call: cgCompileFunctions
-  Array: [
-    Index: Variable: statements [Variable: si],
-  ]
-
+            cgCompileFunctions([statements[si]])
         }
-Expression: Binary: =
-  Variable: si
-  Binary: +
-    Variable: si
-    Literal: 1
+        si = si + 1
     }
-Expression: Call: cgResolveInheritance
 
-Expression: Call: cgPatchJump
-  Variable: skipJump
+    cgResolveInheritance()
 
-Expression: Binary: =
-  Variable: cgAtTopLevel
-  Literal: True
-Expression: Binary: =
-  Variable: si
-  Literal: 0
+    cgPatchJump(skipJump)
+
+    cgAtTopLevel = true
+    si = 0
     while (si < len(statements)) {
         var stmt = statements[si]
         if (mapGet(stmt, "kind") != "FunctionDeclaration") {
-Expression: Call: cgMarkFile
-  Index: Variable: fileIdx [Variable: si]
-
+            cgMarkFile(fileIdx[si])
             if (fileIdx[si] > 0) {
                 try {
-Expression: Call: cgCompileStatement
-  Variable: stmt
-
+                    cgCompileStatement(stmt)
                 } catch (e) {
                     throw fileNames[fileIdx[si]] + ": " + e
                 }
             } else {
-Expression: Call: cgCompileStatement
-  Variable: stmt
-
+                cgCompileStatement(stmt)
             }
         }
-Expression: Binary: =
-  Variable: si
-  Binary: +
-    Variable: si
-    Literal: 1
+        si = si + 1
     }
-Expression: Binary: =
-  Variable: cgAtTopLevel
-  Literal: False
-Expression: Call: cgMarkFile
-  Literal: 0
+    cgAtTopLevel = false
+    cgMarkFile(0)
 
     for pc in cgPendingCalls {
-Expression: Call: cgPatchArg
-  Index: Variable: pc [Literal: 0]
-  Call: mapGet
-    Variable: cgFunctions
-    Index: Variable: pc [Literal: 1]
-
-
+        cgPatchArg(pc[0], mapGet(cgFunctions, pc[1]))
     }
     for pr in cgPendingFunctionRefs {
         var fref = pr[0]
-Expression: Binary: =
-  Index: Variable: fref [Literal: 3]
-  Call: mapGet
-    Variable: cgFunctions
-    Index: Variable: pr [Literal: 1]
-
+        fref[3] = mapGet(cgFunctions, pr[1])
     }
-    if (mapHas(cgFunctions, "main") && Unary: !
-  Call: cgHasGlobalExecution
-    Variable: statements
-) {
-Expression: Call: cgMarkLine
-  Literal: 0
 
-Expression: Call: cgEmit1
-  Variable: cgOP_CALL
-  Call: mapGet
-    Variable: cgFunctions
-    Literal: main
-
-
+    if (mapHas(cgFunctions, "main") && !cgHasGlobalExecution(statements)) {
+        cgMarkLine(0)   // синтетичний виклик - без рядка джерела (traceback його пропускає)
+        cgEmit1(cgOP_CALL, mapGet(cgFunctions, "main"))
     }
-Expression: Call: cgEmit
-  Variable: cgOP_HALT
+
+    cgEmit(cgOP_HALT)
 
     var bc = newMap()
-Expression: Call: mapSet
-  Variable: bc
-  Literal: code
-  Variable: cgCode
-
-Expression: Call: mapSet
-  Variable: bc
-  Literal: consts
-  Variable: cgConsts
-
-Expression: Call: mapSet
-  Variable: bc
-  Literal: funcs
-  Variable: cgFuncAddrs
-
-Expression: Call: mapSet
-  Variable: bc
-  Literal: lines
-  Variable: cgLineMap
-
-Expression: Call: mapSet
-  Variable: bc
-  Literal: vars
-  Variable: cgVarDecls
-
-Expression: Call: mapSet
-  Variable: bc
-  Literal: externs
-  Variable: cgExternList
-
-Expression: Call: mapSet
-  Variable: bc
-  Literal: files
-  Variable: cgFiles
-
-Expression: Call: mapSet
-  Variable: bc
-  Literal: filemap
-  Variable: cgFileMap
-
+    mapSet(bc, "code", cgCode)
+    mapSet(bc, "consts", cgConsts)
+    mapSet(bc, "funcs", cgFuncAddrs)
+    mapSet(bc, "lines", cgLineMap)
+    mapSet(bc, "vars", cgVarDecls)
+    mapSet(bc, "externs", cgExternList)
+    mapSet(bc, "files", cgFiles)
+    mapSet(bc, "filemap", cgFileMap)
     return bc
 }
-func cgRegisterFunctions(statements: any) {
+
+func cgRegisterFunctions(statements) {
     for stmt in statements {
         var kind = mapGet(stmt, "kind")
         if (kind == "FunctionDeclaration") {
-Expression: Call: mapSet
-  Variable: cgFunctions
-  Call: cgQualifyFunctionName
-    Call: mapGet
-      Variable: stmt
-      Literal: Name
-
-
-  Unary: -
-    Literal: 1
-
-Expression: Call: append
-  Variable: cgFuncNestingStack
-  Call: mapGet
-    Variable: stmt
-    Literal: Name
-
-
-Expression: Call: cgRegisterFunctions
-  Call: mapGet
-    Call: mapGet
-      Variable: stmt
-      Literal: Body
-
-    Literal: Statements
-
-
-Expression: Call: pop
-  Variable: cgFuncNestingStack
-
-        } else {
-            if (kind == "StructDeclaration") {
-Expression: Call: cgRegisterFunctions
-  Call: mapGet
-    Variable: stmt
-    Literal: Methods
-
-
-            } else {
-                if (kind == "IfStatement") {
-Expression: Call: cgRegisterFunctions
-  Call: mapGet
-    Call: mapGet
-      Variable: stmt
-      Literal: ThenBlock
-
-    Literal: Statements
-
-
-                    var eb = mapGet(stmt, "ElseBlock")
-                    if (eb != null) {
-Expression: Call: cgRegisterFunctions
-  Call: mapGet
-    Variable: eb
-    Literal: Statements
-
-
-                    }
-                } else {
-                    if (kind == "WhileStatement" || kind == "ForStatement") {
-Expression: Call: cgRegisterFunctions
-  Call: mapGet
-    Call: mapGet
-      Variable: stmt
-      Literal: Body
-
-    Literal: Statements
-
-
-                    } else {
-                        if (kind == "BlockStatement") {
-Expression: Call: cgRegisterFunctions
-  Call: mapGet
-    Variable: stmt
-    Literal: Statements
-
-
-                        }
-                    }
-                }
+            mapSet(cgFunctions, cgQualifyFunctionName(mapGet(stmt, "Name")), -1)
+            append(cgFuncNestingStack, mapGet(stmt, "Name"))
+            cgRegisterFunctions(mapGet(mapGet(stmt, "Body"), "Statements"))
+            pop(cgFuncNestingStack)
+        } else if (kind == "StructDeclaration") {
+            cgRegisterFunctions(mapGet(stmt, "Methods"))
+        } else if (kind == "IfStatement") {
+            cgRegisterFunctions(mapGet(mapGet(stmt, "ThenBlock"), "Statements"))
+            var eb = mapGet(stmt, "ElseBlock")
+            if (eb != null) {
+                cgRegisterFunctions(mapGet(eb, "Statements"))
             }
+        } else if (kind == "WhileStatement" || kind == "ForStatement") {
+            cgRegisterFunctions(mapGet(mapGet(stmt, "Body"), "Statements"))
+        } else if (kind == "BlockStatement") {
+            cgRegisterFunctions(mapGet(stmt, "Statements"))
         }
     }
 }
-func cgCompileFunctions(statements: any) {
+
+func cgCompileFunctions(statements) {
     for stmt in statements {
         var kind = mapGet(stmt, "kind")
         if (kind == "FunctionDeclaration") {
@@ -1016,708 +563,283 @@ func cgCompileFunctions(statements: any) {
             if (mapHas(cgCompiledFunctionNames, qualifiedName)) {
                 throw "рядок " + mapGet(stmt, "Line") + ": Функція '" + fname + "' оголошена двічі - перейменуй одну з них (друга перекрила б першу)"
             }
-Expression: Call: mapSet
-  Variable: cgCompiledFunctionNames
-  Variable: qualifiedName
-  Literal: True
-
-Expression: Call: mapSet
-  Variable: cgFunctions
-  Variable: qualifiedName
-  Call: len
-    Variable: cgCode
-
-
-Expression: Call: mapSet
-  Variable: cgFuncAddrs
-  Variable: qualifiedName
-  Call: len
-    Variable: cgCode
-
-
-Expression: Call: append
-  Variable: cgFuncNestingStack
-  Variable: fname
+            mapSet(cgCompiledFunctionNames, qualifiedName, true)
+            mapSet(cgFunctions, qualifiedName, len(cgCode))
+            mapSet(cgFuncAddrs, qualifiedName, len(cgCode))
+            append(cgFuncNestingStack, fname)
 
             var oldCurrentStructParent = cgCurrentStructParent
             var dotIdx = indexOf(fname, ".")
-Expression: Binary: =
-  Variable: cgCurrentStructParent
-  Literal: 
+            cgCurrentStructParent = null
             if (dotIdx >= 0) {
                 var ownerName = substring(fname, 0, dotIdx)
                 if (mapHas(cgStructsByName, ownerName)) {
-Expression: Binary: =
-  Variable: cgCurrentStructParent
-  Call: mapGet
-    Call: mapGet
-      Variable: cgStructsByName
-      Variable: ownerName
-
-    Literal: ParentName
-
+                    cgCurrentStructParent = mapGet(mapGet(cgStructsByName, ownerName), "ParentName")
                 }
             }
+
             var oldVars = cgCopyMap(cgVars)
             var oldVarCounter = cgVarCounter
-Expression: Binary: =
-  Variable: cgVarCounter
-  Literal: 0
+            cgVarCounter = 0
+
             var params = mapGet(stmt, "Parameters")
             var j = len(params) - 1
             while (j >= 0) {
                 var pName = mapGet(params[j], "Name")
-Expression: Call: mapSet
-  Variable: cgVars
-  Variable: pName
-  Variable: cgVarCounter
-
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
-Expression: Call: cgDeclareVar
-  Call: mapGet
-    Variable: cgVars
-    Variable: pName
-
-  Variable: pName
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: pName
-
-
-Expression: Binary: =
-  Variable: j
-  Binary: -
-    Variable: j
-    Literal: 1
+                mapSet(cgVars, pName, cgVarCounter)
+                cgVarCounter = cgVarCounter + 1
+                cgDeclareVar(mapGet(cgVars, pName), pName)
+                cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, pName))
+                j = j - 1
             }
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: stmt
-    Literal: Body
 
+            cgCompileStatement(mapGet(stmt, "Body"))
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstNull()))
+            cgEmit(cgOP_RETURN)
 
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstNull
+            cgVars = oldVars
+            cgVarCounter = oldVarCounter
+            cgCurrentStructParent = oldCurrentStructParent
 
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_RETURN
-
-Expression: Binary: =
-  Variable: cgVars
-  Variable: oldVars
-Expression: Binary: =
-  Variable: cgVarCounter
-  Variable: oldVarCounter
-Expression: Binary: =
-  Variable: cgCurrentStructParent
-  Variable: oldCurrentStructParent
-Expression: Call: cgCompileFunctions
-  Call: mapGet
-    Call: mapGet
-      Variable: stmt
-      Literal: Body
-
-    Literal: Statements
-
-
-Expression: Call: pop
-  Variable: cgFuncNestingStack
-
+            cgCompileFunctions(mapGet(mapGet(stmt, "Body"), "Statements"))
+            pop(cgFuncNestingStack)
         }
+
         if (kind == "StructDeclaration") {
-Expression: Call: cgCompileFunctions
-  Call: mapGet
-    Variable: stmt
-    Literal: Methods
-
-
-        } else {
-            if (kind == "IfStatement") {
-Expression: Call: cgCompileFunctions
-  Call: mapGet
-    Call: mapGet
-      Variable: stmt
-      Literal: ThenBlock
-
-    Literal: Statements
-
-
-                var eb = mapGet(stmt, "ElseBlock")
-                if (eb != null) {
-Expression: Call: cgCompileFunctions
-  Call: mapGet
-    Variable: eb
-    Literal: Statements
-
-
-                }
-            } else {
-                if (kind == "WhileStatement" || kind == "ForStatement") {
-Expression: Call: cgCompileFunctions
-  Call: mapGet
-    Call: mapGet
-      Variable: stmt
-      Literal: Body
-
-    Literal: Statements
-
-
-                } else {
-                    if (kind == "BlockStatement") {
-Expression: Call: cgCompileFunctions
-  Call: mapGet
-    Variable: stmt
-    Literal: Statements
-
-
-                    }
-                }
+            cgCompileFunctions(mapGet(stmt, "Methods"))
+        } else if (kind == "IfStatement") {
+            cgCompileFunctions(mapGet(mapGet(stmt, "ThenBlock"), "Statements"))
+            var eb = mapGet(stmt, "ElseBlock")
+            if (eb != null) {
+                cgCompileFunctions(mapGet(eb, "Statements"))
             }
+        } else if (kind == "WhileStatement" || kind == "ForStatement") {
+            cgCompileFunctions(mapGet(mapGet(stmt, "Body"), "Statements"))
+        } else if (kind == "BlockStatement") {
+            cgCompileFunctions(mapGet(stmt, "Statements"))
         }
     }
 }
-func cgHasGlobalExecution(statements: any) {
+
+func cgHasGlobalExecution(statements) {
     for stmt in statements {
         var kind = mapGet(stmt, "kind")
         if (kind != "FunctionDeclaration" && kind != "StructDeclaration" && kind != "VariableDeclaration" && kind != "ExternFuncDeclaration") {
-            return True
+            return true
         }
     }
-    return False
+    return false
 }
-func cgCompileStatement(stmt: any) {
-    try {
-Expression: Call: cgCompileStatementCore
-  Variable: stmt
 
+func cgCompileStatement(stmt) {
+    try {
+        cgCompileStatementCore(stmt)
     } catch (e) {
         var line = mapGet(stmt, "Line")
-        if (line > 0 && Unary: !
-  Call: startsWith
-    Call: toString
-      Variable: e
-
-    Literal: рядок 
-) {
+        if (line > 0 && !startsWith(toString(e), "рядок ")) {
             throw "рядок " + line + ": " + e
         }
         throw e
     }
 }
+
 func cgNewLoop() {
     return [[], [], cgTryDepth]
 }
-func cgCompileStatementCore(stmt: any) {
+
+func cgCompileStatementCore(stmt) {
     var line = mapGet(stmt, "Line")
     if (line > 0) {
-Expression: Call: cgMarkLine
-  Variable: line
-
+        cgMarkLine(line)
     }
+
     var kind = mapGet(stmt, "kind")
     if (kind == "FunctionDeclaration") {
         return
     }
     if (kind == "ExternFuncDeclaration") {
-        if (Unary: !
-  Variable: cgAtTopLevel) {
+        if (!cgAtTopLevel) {
             throw "extern func - лише на верхньому рівні файлу"
         }
         return
     }
     if (kind == "PrintStatement") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: stmt
-    Literal: Expression
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_PRINT
-
+        cgCompileExpression(mapGet(stmt, "Expression"))
+        cgEmit(cgOP_PRINT)
         return
     }
     if (kind == "ExpressionStatement") {
         var ex = mapGet(stmt, "Expression")
-Expression: Call: cgCompileExpression
-  Variable: ex
-
-        if (Unary: !
-  Binary: &&
-    Binary: ==
-      Call: mapGet
-        Variable: ex
-        Literal: kind
-
-      Literal: BinaryExpression
-    Binary: ==
-      Call: mapGet
-        Variable: ex
-        Literal: Operator
-
-      Literal: =) {
-Expression: Call: cgEmit
-  Variable: cgOP_POP
-
+        cgCompileExpression(ex)
+        if (!(mapGet(ex, "kind") == "BinaryExpression" && mapGet(ex, "Operator") == "=")) {
+            cgEmit(cgOP_POP)
         }
         return
     }
     if (kind == "VariableDeclaration") {
         var vName = mapGet(stmt, "Name")
-        var stateSkip = Unary: -
-  Literal: 1
-        if (mapGet(stmt, "IsState") == True) {
-            if (Unary: !
-  Variable: cgAtTopLevel) {
+        var stateSkip = -1
+        if (mapGet(stmt, "IsState") == true) {
+            if (!cgAtTopLevel) {
                 throw "var state - лише на верхньому рівні файлу (змінна '" + vName + "')"
             }
-Expression: Call: cgEmit2
-  Variable: cgOP_STATE_SKIP
-  Call: cgAddConstant
-    Call: cgConstStr
-      Variable: vName
-
-
-  Literal: 0
-
-Expression: Binary: =
-  Variable: stateSkip
-  Binary: -
-    Call: len
-      Variable: cgCode
-
-    Variable: cgARG_SIZE
+            cgEmit2(cgOP_STATE_SKIP, cgAddConstant(cgConstStr(vName)), 0)
+            stateSkip = len(cgCode) - cgARG_SIZE
         }
         var init = mapGet(stmt, "Initializer")
         if (init != null) {
-Expression: Call: cgCompileExpression
-  Variable: init
-
+            cgCompileExpression(init)
         } else {
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstInt
-      Literal: 0
-
-
-
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstInt(0)))
         }
         if (cgAtTopLevel) {
-Expression: Call: cgEmit1
-  Variable: cgOP_SET_GLOBAL
-  Call: cgAddConstant
-    Call: cgConstStr
-      Variable: vName
-
-
-
+            cgEmit1(cgOP_SET_GLOBAL, cgAddConstant(cgConstStr(vName)))
             if (stateSkip >= 0) {
-Expression: Call: cgPatchJump
-  Variable: stateSkip
-
+                cgPatchJump(stateSkip)
             }
         } else {
-Expression: Call: mapSet
-  Variable: cgVars
-  Variable: vName
-  Variable: cgVarCounter
-
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
-Expression: Call: cgDeclareVar
-  Call: mapGet
-    Variable: cgVars
-    Variable: vName
-
-  Variable: vName
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: vName
-
-
+            mapSet(cgVars, vName, cgVarCounter)
+            cgVarCounter = cgVarCounter + 1
+            cgDeclareVar(mapGet(cgVars, vName), vName)
+            cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, vName))
         }
         return
     }
     if (kind == "IfStatement") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: stmt
-    Literal: Condition
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP_IF_FALSE
-  Literal: 0
-
+        cgCompileExpression(mapGet(stmt, "Condition"))
+        cgEmit1(cgOP_JUMP_IF_FALSE, 0)
         var jumpPos = len(cgCode) - cgARG_SIZE
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: stmt
-    Literal: ThenBlock
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
-
+        cgCompileStatement(mapGet(stmt, "ThenBlock"))
+        cgEmit1(cgOP_JUMP, 0)
         var jumpEndPos = len(cgCode) - cgARG_SIZE
-Expression: Call: cgPatchJump
-  Variable: jumpPos
-
+        cgPatchJump(jumpPos)
         var eb = mapGet(stmt, "ElseBlock")
         if (eb != null) {
-Expression: Call: cgCompileStatement
-  Variable: eb
-
+            cgCompileStatement(eb)
         }
-Expression: Call: cgPatchJump
-  Variable: jumpEndPos
-
+        cgPatchJump(jumpEndPos)
         return
     }
     if (kind == "WhileStatement") {
         var startPos = len(cgCode)
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: stmt
-    Literal: Condition
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP_IF_FALSE
-  Literal: 0
-
+        cgCompileExpression(mapGet(stmt, "Condition"))
+        cgEmit1(cgOP_JUMP_IF_FALSE, 0)
         var jumpPos2 = len(cgCode) - cgARG_SIZE
-Expression: Call: append
-  Variable: cgLoops
-  Call: cgNewLoop
 
-
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: stmt
-    Literal: Body
-
-
+        append(cgLoops, cgNewLoop())
+        cgCompileStatement(mapGet(stmt, "Body"))
         var whileLoop = pop(cgLoops)
+
         for pos in whileLoop[1] {
-Expression: Call: cgPatchJumpTo
-  Variable: pos
-  Variable: startPos
-
+            cgPatchJumpTo(pos, startPos)
         }
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Variable: startPos
-
-Expression: Call: cgPatchJump
-  Variable: jumpPos2
-
+        cgEmit1(cgOP_JUMP, startPos)
+        cgPatchJump(jumpPos2)
         for pos in whileLoop[0] {
-Expression: Call: cgPatchJump
-  Variable: pos
-
+            cgPatchJump(pos)
         }
         return
     }
     if (kind == "ForStatement") {
         var varName = mapGet(stmt, "VariableName")
         if (mapGet(stmt, "End") == null) {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: stmt
-    Literal: Start
-
-
+            cgCompileExpression(mapGet(stmt, "Start"))
             var arrSlot = cgVarCounter
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Variable: arrSlot
+            cgVarCounter = cgVarCounter + 1
+            cgEmit1(cgOP_STORE_VAR, arrSlot)
 
             var idxSlot = cgVarCounter
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstDouble
-      Literal: 0
+            cgVarCounter = cgVarCounter + 1
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(0)))
+            cgEmit1(cgOP_STORE_VAR, idxSlot)
 
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Variable: idxSlot
-
-Expression: Call: mapSet
-  Variable: cgVars
-  Variable: varName
-  Variable: cgVarCounter
-
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
-Expression: Call: cgDeclareVar
-  Call: mapGet
-    Variable: cgVars
-    Variable: varName
-
-  Variable: varName
+            mapSet(cgVars, varName, cgVarCounter)
+            cgVarCounter = cgVarCounter + 1
+            cgDeclareVar(mapGet(cgVars, varName), varName)
 
             var arrLoopStart = len(cgCode)
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Variable: idxSlot
-
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Variable: arrSlot
-
-Expression: Call: cgEmit
-  Variable: cgOP_LEN
-
-Expression: Call: cgEmit
-  Variable: cgOP_LT
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP_IF_FALSE
-  Literal: 0
-
+            cgEmit1(cgOP_LOAD_VAR, idxSlot)
+            cgEmit1(cgOP_LOAD_VAR, arrSlot)
+            cgEmit(cgOP_LEN)
+            cgEmit(cgOP_LT)
+            cgEmit1(cgOP_JUMP_IF_FALSE, 0)
             var arrEndJump = len(cgCode) - cgARG_SIZE
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Variable: arrSlot
 
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Variable: idxSlot
+            cgEmit1(cgOP_LOAD_VAR, arrSlot)
+            cgEmit1(cgOP_LOAD_VAR, idxSlot)
+            cgEmit(cgOP_ARRAY_GET)
+            cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, varName))
 
-Expression: Call: cgEmit
-  Variable: cgOP_ARRAY_GET
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: varName
-
-
-Expression: Call: append
-  Variable: cgLoops
-  Call: cgNewLoop
-
-
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: stmt
-    Literal: Body
-
-
+            append(cgLoops, cgNewLoop())
+            cgCompileStatement(mapGet(stmt, "Body"))
             var forEachLoop = pop(cgLoops)
+
             var incrPos = len(cgCode)
             for pos in forEachLoop[1] {
-Expression: Call: cgPatchJumpTo
-  Variable: pos
-  Variable: incrPos
-
+                cgPatchJumpTo(pos, incrPos)
             }
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Variable: idxSlot
 
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstDouble
-      Literal: 1
+            cgEmit1(cgOP_LOAD_VAR, idxSlot)
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(1)))
+            cgEmit(cgOP_ADD)
+            cgEmit1(cgOP_STORE_VAR, idxSlot)
+            cgEmit1(cgOP_JUMP, arrLoopStart)
 
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_ADD
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Variable: idxSlot
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Variable: arrLoopStart
-
-Expression: Call: cgPatchJump
-  Variable: arrEndJump
-
+            cgPatchJump(arrEndJump)
             for pos in forEachLoop[0] {
-Expression: Call: cgPatchJump
-  Variable: pos
-
+                cgPatchJump(pos)
             }
             return
         }
-Expression: Call: mapSet
-  Variable: cgVars
-  Variable: varName
-  Variable: cgVarCounter
 
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
-Expression: Call: cgDeclareVar
-  Call: mapGet
-    Variable: cgVars
-    Variable: varName
-
-  Variable: varName
-
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: stmt
-    Literal: Start
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: varName
-
+        mapSet(cgVars, varName, cgVarCounter)
+        cgVarCounter = cgVarCounter + 1
+        cgDeclareVar(mapGet(cgVars, varName), varName)
+        cgCompileExpression(mapGet(stmt, "Start"))
+        cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, varName))
 
         var forStart = len(cgCode)
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: varName
-
-
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: stmt
-    Literal: End
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_LT
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP_IF_FALSE
-  Literal: 0
-
+        cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, varName))
+        cgCompileExpression(mapGet(stmt, "End"))
+        cgEmit(cgOP_LT)
+        cgEmit1(cgOP_JUMP_IF_FALSE, 0)
         var forJump = len(cgCode) - cgARG_SIZE
-Expression: Call: append
-  Variable: cgLoops
-  Call: cgNewLoop
 
-
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: stmt
-    Literal: Body
-
-
+        append(cgLoops, cgNewLoop())
+        cgCompileStatement(mapGet(stmt, "Body"))
         var forLoop = pop(cgLoops)
+
         var forIncrPos = len(cgCode)
         for pos in forLoop[1] {
-Expression: Call: cgPatchJumpTo
-  Variable: pos
-  Variable: forIncrPos
-
+            cgPatchJumpTo(pos, forIncrPos)
         }
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: varName
 
+        cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, varName))
+        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(1)))
+        cgEmit(cgOP_ADD)
+        cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, varName))
+        cgEmit1(cgOP_JUMP, forStart)
 
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstDouble
-      Literal: 1
-
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_ADD
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: varName
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Variable: forStart
-
-Expression: Call: cgPatchJump
-  Variable: forJump
-
+        cgPatchJump(forJump)
         for pos in forLoop[0] {
-Expression: Call: cgPatchJump
-  Variable: pos
-
+            cgPatchJump(pos)
         }
         return
     }
     if (kind == "BlockStatement") {
         for s in mapGet(stmt, "Statements") {
-Expression: Call: cgCompileStatement
-  Variable: s
-
+            cgCompileStatement(s)
         }
         return
     }
     if (kind == "ReturnStatement") {
         var rv = mapGet(stmt, "Value")
         if (rv != null) {
-Expression: Call: cgCompileExpression
-  Variable: rv
-
+            cgCompileExpression(rv)
         } else {
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstNull
-
-
-
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstNull()))
         }
-Expression: Call: cgEmit
-  Variable: cgOP_RETURN
-
+        cgEmit(cgOP_RETURN)
         return
     }
     if (kind == "StructDeclaration") {
@@ -1725,159 +847,70 @@ Expression: Call: cgEmit
     }
     if (kind == "TryStatement") {
         var catchName = mapGet(stmt, "CatchVariableName")
-Expression: Call: mapSet
-  Variable: cgVars
-  Variable: catchName
-  Variable: cgVarCounter
-
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
+        mapSet(cgVars, catchName, cgVarCounter)
+        cgVarCounter = cgVarCounter + 1
         var catchVarSlot = mapGet(cgVars, catchName)
-Expression: Call: cgDeclareVar
-  Variable: catchVarSlot
-  Variable: catchName
+        cgDeclareVar(catchVarSlot, catchName)
 
-Expression: Call: cgEmit2
-  Variable: cgOP_TRY_BEGIN
-  Literal: 0
-  Variable: catchVarSlot
-
+        cgEmit2(cgOP_TRY_BEGIN, 0, catchVarSlot)
         var catchAddrPatchPos = len(cgCode) - 2 * cgARG_SIZE
-Expression: Binary: =
-  Variable: cgTryDepth
-  Binary: +
-    Variable: cgTryDepth
-    Literal: 1
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: stmt
-    Literal: TryBlock
 
-
-Expression: Binary: =
-  Variable: cgTryDepth
-  Binary: -
-    Variable: cgTryDepth
-    Literal: 1
-Expression: Call: cgEmit
-  Variable: cgOP_TRY_END
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
-
+        cgTryDepth = cgTryDepth + 1
+        cgCompileStatement(mapGet(stmt, "TryBlock"))
+        cgTryDepth = cgTryDepth - 1
+        cgEmit(cgOP_TRY_END)
+        cgEmit1(cgOP_JUMP, 0)
         var jumpOverCatchPos = len(cgCode) - cgARG_SIZE
-Expression: Call: cgPatchJump
-  Variable: catchAddrPatchPos
 
-Expression: Call: mapSet
-  Variable: cgVars
-  Variable: catchName
-  Variable: catchVarSlot
-
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: stmt
-    Literal: CatchBlock
-
-
-Expression: Call: cgPatchJump
-  Variable: jumpOverCatchPos
-
+        cgPatchJump(catchAddrPatchPos)
+        mapSet(cgVars, catchName, catchVarSlot)
+        cgCompileStatement(mapGet(stmt, "CatchBlock"))
+        cgPatchJump(jumpOverCatchPos)
         return
     }
     if (kind == "BreakStatement") {
         if (len(cgLoops) == 0) {
             throw "'break' можна використовувати лише всередині циклу"
         }
-Expression: Call: cgEmitTryEndsForLoopExit
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
-
-Expression: Call: append
-  Index: Index: Variable: cgLoops [Binary: -
-  Call: len
-    Variable: cgLoops
-
-  Literal: 1] [Literal: 0]
-  Binary: -
-    Call: len
-      Variable: cgCode
-
-    Variable: cgARG_SIZE
-
+        cgEmitTryEndsForLoopExit()
+        cgEmit1(cgOP_JUMP, 0)
+        append(cgLoops[len(cgLoops) - 1][0], len(cgCode) - cgARG_SIZE)
         return
     }
     if (kind == "ContinueStatement") {
         if (len(cgLoops) == 0) {
             throw "'continue' можна використовувати лише всередині циклу"
         }
-Expression: Call: cgEmitTryEndsForLoopExit
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
-
-Expression: Call: append
-  Index: Index: Variable: cgLoops [Binary: -
-  Call: len
-    Variable: cgLoops
-
-  Literal: 1] [Literal: 1]
-  Binary: -
-    Call: len
-      Variable: cgCode
-
-    Variable: cgARG_SIZE
-
+        cgEmitTryEndsForLoopExit()
+        cgEmit1(cgOP_JUMP, 0)
+        append(cgLoops[len(cgLoops) - 1][1], len(cgCode) - cgARG_SIZE)
         return
     }
     if (kind == "ThrowStatement") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: stmt
-    Literal: Value
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_THROW
-
+        cgCompileExpression(mapGet(stmt, "Value"))
+        cgEmit(cgOP_THROW)
         return
     }
+    // ImportStatement та інше - як у C#: нічого (лише MarkLine вище)
 }
+
 func cgEmitTryEndsForLoopExit() {
     var i = cgLoops[len(cgLoops) - 1][2]
     while (i < cgTryDepth) {
-Expression: Call: cgEmit
-  Variable: cgOP_TRY_END
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        cgEmit(cgOP_TRY_END)
+        i = i + 1
     }
 }
-func cgPatchJump(pos: any) {
-Expression: Call: cgPatchJumpTo
-  Variable: pos
-  Call: len
-    Variable: cgCode
 
-
+func cgPatchJump(pos) {
+    cgPatchJumpTo(pos, len(cgCode))
 }
-func cgPatchJumpTo(pos: any, target: any) {
-Expression: Call: cgPatchArg
-  Variable: pos
-  Variable: target
 
+func cgPatchJumpTo(pos, target) {
+    cgPatchArg(pos, target)
 }
-func cgLiteralConst(l: any) {
+
+func cgLiteralConst(l) {
     var vt = mapGet(l, "ValueType")
     var v = mapGet(l, "Value")
     if (vt == null || v == null) {
@@ -1897,74 +930,40 @@ func cgLiteralConst(l: any) {
     }
     throw "константу типу " + vt + " не можна записати в .nxb"
 }
-func cgCompileArgs(args: any) {
-    for a in args {
-Expression: Call: cgCompileExpression
-  Variable: a
 
+func cgCompileArgs(args) {
+    for a in args {
+        cgCompileExpression(a)
     }
 }
-func cgCompileExpression(expr: any) {
+
+func cgCompileExpression(expr) {
     var kind = mapGet(expr, "kind")
     if (kind == "LiteralExpression") {
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgLiteralConst
-      Variable: expr
-
-
-
+        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgLiteralConst(expr)))
         return
     }
     if (kind == "VariableExpression") {
         var name = mapGet(expr, "Name")
         if (mapHas(cgVars, name)) {
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: name
-
-
+            cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, name))
             return
         }
         if (mapHas(cgGlobalNames, name)) {
-Expression: Call: cgEmit1
-  Variable: cgOP_GET_GLOBAL
-  Call: cgAddConstant
-    Call: cgConstStr
-      Variable: name
-
-
-
+            cgEmit1(cgOP_GET_GLOBAL, cgAddConstant(cgConstStr(name)))
             return
         }
         var resolvedRefName = cgResolveFunctionName(name)
         if (resolvedRefName != null) {
             var funcRef = [5, name, null, 0]
             var constIdx = cgAddConstant(funcRef)
-Expression: Call: append
-  Variable: cgPendingFunctionRefs
-  Array: [
-    Variable: funcRef,
-    Variable: resolvedRefName,
-  ]
-
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Variable: constIdx
-
+            append(cgPendingFunctionRefs, [funcRef, resolvedRefName])
+            cgEmit1(cgOP_LOAD_CONST, constIdx)
             return
         }
         if (mapHas(cgBuiltins, name) || mapHas(cgExterns, name)) {
             var nativeRef = [5, null, name, 0]
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Variable: nativeRef
-
-
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(nativeRef))
             return
         }
         throw "Змінна '" + name + "' не оголошена"
@@ -1977,226 +976,77 @@ Expression: Call: cgEmit1
             var lk = mapGet(left, "kind")
             if (lk == "VariableExpression") {
                 var vn = mapGet(left, "Name")
-Expression: Call: cgCompileExpression
-  Variable: right
-
+                cgCompileExpression(right)
                 if (mapHas(cgVars, vn)) {
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: vn
-
-
+                    cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, vn))
+                } else if (mapHas(cgGlobalNames, vn)) {
+                    cgEmit1(cgOP_SET_GLOBAL, cgAddConstant(cgConstStr(vn)))
                 } else {
-                    if (mapHas(cgGlobalNames, vn)) {
-Expression: Call: cgEmit1
-  Variable: cgOP_SET_GLOBAL
-  Call: cgAddConstant
-    Call: cgConstStr
-      Variable: vn
-
-
-
-                    } else {
-                        throw "Змінна '" + vn + "' не оголошена"
-                    }
+                    throw "Змінна '" + vn + "' не оголошена"
                 }
+            } else if (lk == "IndexExpression") {
+                cgCompileExpression(mapGet(left, "Array"))
+                cgCompileExpression(mapGet(left, "Index"))
+                cgCompileExpression(right)
+                cgEmit(cgOP_ARRAY_SET)
+            } else if (lk == "MemberAccessExpression") {
+                cgCompileExpression(mapGet(left, "Object"))
+                cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(left, "Member"))))
+                cgCompileExpression(right)
+                cgEmit(cgOP_STRUCT_SET)
             } else {
-                if (lk == "IndexExpression") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: left
-    Literal: Array
-
-
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: left
-    Literal: Index
-
-
-Expression: Call: cgCompileExpression
-  Variable: right
-
-Expression: Call: cgEmit
-  Variable: cgOP_ARRAY_SET
-
-                } else {
-                    if (lk == "MemberAccessExpression") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: left
-    Literal: Object
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstStr
-      Call: mapGet
-        Variable: left
-        Literal: Member
-
-
-
-
-Expression: Call: cgCompileExpression
-  Variable: right
-
-Expression: Call: cgEmit
-  Variable: cgOP_STRUCT_SET
-
-                    } else {
-                        throw "Ліва частина присвоєння повинна бути змінною, елементом масиву або полем структури"
-                    }
-                }
+                throw "Ліва частина присвоєння повинна бути змінною, елементом масиву або полем структури"
             }
             return
         }
         if (op == "&&") {
-Expression: Call: cgCompileExpression
-  Variable: left
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP_IF_FALSE
-  Literal: 0
-
+            cgCompileExpression(left)
+            cgEmit1(cgOP_JUMP_IF_FALSE, 0)
             var falseJump = len(cgCode) - cgARG_SIZE
-Expression: Call: cgCompileExpression
-  Variable: right
-
-Expression: Call: cgEmit
-  Variable: cgOP_NOT
-
-Expression: Call: cgEmit
-  Variable: cgOP_NOT
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
-
+            cgCompileExpression(right)
+            cgEmit(cgOP_NOT)
+            cgEmit(cgOP_NOT)
+            cgEmit1(cgOP_JUMP, 0)
             var endJump = len(cgCode) - cgARG_SIZE
-Expression: Call: cgPatchJump
-  Variable: falseJump
-
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstBool
-      Literal: False
-
-
-
-Expression: Call: cgPatchJump
-  Variable: endJump
-
+            cgPatchJump(falseJump)
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstBool(false)))
+            cgPatchJump(endJump)
             return
         }
         if (op == "||") {
-Expression: Call: cgCompileExpression
-  Variable: left
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP_IF_FALSE
-  Literal: 0
-
+            cgCompileExpression(left)
+            cgEmit1(cgOP_JUMP_IF_FALSE, 0)
             var falseJump2 = len(cgCode) - cgARG_SIZE
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstBool
-      Literal: True
-
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
-
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstBool(true)))
+            cgEmit1(cgOP_JUMP, 0)
             var endJump2 = len(cgCode) - cgARG_SIZE
-Expression: Call: cgPatchJump
-  Variable: falseJump2
-
-Expression: Call: cgCompileExpression
-  Variable: right
-
-Expression: Call: cgEmit
-  Variable: cgOP_NOT
-
-Expression: Call: cgEmit
-  Variable: cgOP_NOT
-
-Expression: Call: cgPatchJump
-  Variable: endJump2
-
+            cgPatchJump(falseJump2)
+            cgCompileExpression(right)
+            cgEmit(cgOP_NOT)
+            cgEmit(cgOP_NOT)
+            cgPatchJump(endJump2)
             return
         }
-Expression: Call: cgCompileExpression
-  Variable: left
-
-Expression: Call: cgCompileExpression
-  Variable: right
-
-        if (Unary: !
-  Call: mapHas
-    Variable: cgBinOps
-    Variable: op
-) {
+        cgCompileExpression(left)
+        cgCompileExpression(right)
+        if (!mapHas(cgBinOps, op)) {
             throw "Невідомий оператор: " + op
         }
-Expression: Call: cgEmit
-  Call: mapGet
-    Variable: cgBinOps
-    Variable: op
-
-
+        cgEmit(mapGet(cgBinOps, op))
         return
     }
     if (kind == "UnaryExpression") {
         var uop = mapGet(expr, "Operator")
         if (uop == "!") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: expr
-    Literal: Operand
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_NOT
-
-        } else {
-            if (uop == "-") {
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstDouble
-      Literal: 0
-
-
-
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: expr
-    Literal: Operand
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_SUB
-
-            } else {
-                if (uop == "~") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: expr
-    Literal: Operand
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_BIT_NOT
-
-                }
-            }
+            cgCompileExpression(mapGet(expr, "Operand"))
+            cgEmit(cgOP_NOT)
+        } else if (uop == "-") {
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(0)))
+            cgCompileExpression(mapGet(expr, "Operand"))
+            cgEmit(cgOP_SUB)
+        } else if (uop == "~") {
+            cgCompileExpression(mapGet(expr, "Operand"))
+            cgEmit(cgOP_BIT_NOT)
         }
         return
     }
@@ -2204,333 +1054,128 @@ Expression: Call: cgEmit
         var fn = mapGet(expr, "FunctionName")
         var args = mapGet(expr, "Arguments")
         if (fn == "print") {
-Expression: Call: cgCompileArgs
-  Variable: args
-
-Expression: Call: cgEmit
-  Variable: cgOP_PRINT
-
+            cgCompileArgs(args)
+            cgEmit(cgOP_PRINT)
             return
         }
         if (fn == "readLine") {
-Expression: Call: cgEmit
-  Variable: cgOP_READ_LINE
-
+            cgEmit(cgOP_READ_LINE)
             return
         }
         if (fn == "readInt") {
-Expression: Call: cgEmit
-  Variable: cgOP_READ_INT
-
+            cgEmit(cgOP_READ_INT)
             return
         }
         if (fn == "readDouble") {
-Expression: Call: cgEmit
-  Variable: cgOP_READ_DOUBLE
-
+            cgEmit(cgOP_READ_DOUBLE)
             return
         }
         var resolvedName = cgResolveFunctionName(fn)
         if (resolvedName != null) {
-Expression: Call: cgCompileArgs
-  Variable: args
-
-Expression: Call: cgEmit1
-  Variable: cgOP_CALL
-  Literal: 0
-
-Expression: Call: append
-  Variable: cgPendingCalls
-  Array: [
-    Binary: -
-      Call: len
-        Variable: cgCode
-
-      Variable: cgARG_SIZE,
-    Variable: resolvedName,
-  ]
-
-        } else {
-            if (mapHas(cgExterns, fn)) {
-                var externArity = mapGet(cgExterns, fn)
-                if (len(args) != externArity) {
-                    throw "extern-функція '" + fn + "' чекає " + externArity + " арг., а передано " + len(args)
-                }
-Expression: Call: cgCompileArgs
-  Variable: args
-
-                var externConst = cgAddConstant(cgConstStr(fn))
-Expression: Call: cgEmit2
-  Variable: cgOP_CALL_NATIVE
-  Variable: externConst
-  Call: len
-    Variable: args
-
-
-            } else {
-                if (mapHas(cgBuiltins, fn)) {
-Expression: Call: cgCompileArgs
-  Variable: args
-
-                    var nameConst = cgAddConstant(cgConstStr(fn))
-Expression: Call: cgEmit2
-  Variable: cgOP_CALL_NATIVE
-  Variable: nameConst
-  Call: len
-    Variable: args
-
-
-                } else {
-                    if (mapHas(cgVars, fn)) {
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: fn
-
-
-Expression: Call: cgCompileArgs
-  Variable: args
-
-Expression: Call: cgEmit1
-  Variable: cgOP_CALL_VALUE
-  Call: len
-    Variable: args
-
-
-                    } else {
-                        throw "Функція '" + fn + "' не оголошена"
-                    }
-                }
+            cgCompileArgs(args)
+            cgEmit1(cgOP_CALL, 0)
+            append(cgPendingCalls, [len(cgCode) - cgARG_SIZE, resolvedName])
+        } else if (mapHas(cgExterns, fn)) {
+            var externArity = mapGet(cgExterns, fn)
+            if (len(args) != externArity) {
+                throw "extern-функція '" + fn + "' чекає " + externArity + " арг., а передано " + len(args)
             }
+            cgCompileArgs(args)
+            var externConst = cgAddConstant(cgConstStr(fn))
+            cgEmit2(cgOP_CALL_NATIVE, externConst, len(args))
+        } else if (mapHas(cgBuiltins, fn)) {
+            cgCompileArgs(args)
+            var nameConst = cgAddConstant(cgConstStr(fn))
+            cgEmit2(cgOP_CALL_NATIVE, nameConst, len(args))
+        } else if (mapHas(cgVars, fn)) {
+            cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, fn))
+            cgCompileArgs(args)
+            cgEmit1(cgOP_CALL_VALUE, len(args))
+        } else {
+            throw "Функція '" + fn + "' не оголошена"
         }
         return
     }
     if (kind == "CallValueExpression") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: expr
-    Literal: Callee
-
-
+        cgCompileExpression(mapGet(expr, "Callee"))
         var cvArgs = mapGet(expr, "Arguments")
-Expression: Call: cgCompileArgs
-  Variable: cvArgs
-
-Expression: Call: cgEmit1
-  Variable: cgOP_CALL_VALUE
-  Call: len
-    Variable: cvArgs
-
-
+        cgCompileArgs(cvArgs)
+        cgEmit1(cgOP_CALL_VALUE, len(cvArgs))
         return
     }
     if (kind == "ArrayLiteralExpression") {
         var elems = mapGet(expr, "Elements")
-Expression: Call: cgCompileArgs
-  Variable: elems
-
-Expression: Call: cgEmit1
-  Variable: cgOP_ARRAY_NEW
-  Call: len
-    Variable: elems
-
-
+        cgCompileArgs(elems)
+        cgEmit1(cgOP_ARRAY_NEW, len(elems))
         return
     }
     if (kind == "IndexExpression") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: expr
-    Literal: Array
-
-
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: expr
-    Literal: Index
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_ARRAY_GET
-
+        cgCompileExpression(mapGet(expr, "Array"))
+        cgCompileExpression(mapGet(expr, "Index"))
+        cgEmit(cgOP_ARRAY_GET)
         return
     }
     if (kind == "StructInitExpression") {
         var fields = mapGet(expr, "Fields")
         for field in fields {
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstStr
-      Call: mapGet
-        Variable: field
-        Literal: Name
-
-
-
-
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: field
-    Literal: Value
-
-
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(field, "Name"))))
+            cgCompileExpression(mapGet(field, "Value"))
         }
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstStr
-      Literal: __type
-
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstStr
-      Call: mapGet
-        Variable: expr
-        Literal: StructName
-
-
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STRUCT_NEW
-  Binary: +
-    Call: len
-      Variable: fields
-
-    Literal: 1
-
+        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr("__type")))
+        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(expr, "StructName"))))
+        cgEmit1(cgOP_STRUCT_NEW, len(fields) + 1)
         return
     }
     if (kind == "MemberAccessExpression") {
-Expression: Call: cgCompileExpression
-  Call: mapGet
-    Variable: expr
-    Literal: Object
-
-
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstStr
-      Call: mapGet
-        Variable: expr
-        Literal: Member
-
-
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_STRUCT_GET
-
+        cgCompileExpression(mapGet(expr, "Object"))
+        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(expr, "Member"))))
+        cgEmit(cgOP_STRUCT_GET)
         return
     }
     if (kind == "FunctionExpression") {
+        // _vars.Values.Distinct() як double
         var capturedSlots = []
         var seenSlots = newMap()
         for slot in mapValues(cgVars) {
-            if (Unary: !
-  Call: mapHas
-    Variable: seenSlots
-    Variable: slot
-) {
-Expression: Call: mapSet
-  Variable: seenSlots
-  Variable: slot
-  Literal: True
-
-Expression: Call: append
-  Variable: capturedSlots
-  Call: cgConstDouble
-    Variable: slot
-
-
+            if (!mapHas(seenSlots, slot)) {
+                mapSet(seenSlots, slot, true)
+                append(capturedSlots, cgConstDouble(slot))
             }
         }
-Expression: Call: cgEmit1
-  Variable: cgOP_JUMP
-  Literal: 0
 
+        cgEmit1(cgOP_JUMP, 0)
         var skipPos = len(cgCode) - cgARG_SIZE
+
         var lambdaAddr = len(cgCode)
+
         var oldVars = cgCopyMap(cgVars)
         var oldVarCounter = cgVarCounter
         var oldAtTopLevel = cgAtTopLevel
-Expression: Binary: =
-  Variable: cgAtTopLevel
-  Literal: False
+        cgAtTopLevel = false
+
         var params = mapGet(expr, "Parameters")
         var j = len(params) - 1
         while (j >= 0) {
             var pName = mapGet(params[j], "Name")
-Expression: Call: mapSet
-  Variable: cgVars
-  Variable: pName
-  Variable: cgVarCounter
-
-Expression: Binary: =
-  Variable: cgVarCounter
-  Binary: +
-    Variable: cgVarCounter
-    Literal: 1
-Expression: Call: cgDeclareVar
-  Call: mapGet
-    Variable: cgVars
-    Variable: pName
-
-  Variable: pName
-
-Expression: Call: cgEmit1
-  Variable: cgOP_STORE_VAR
-  Call: mapGet
-    Variable: cgVars
-    Variable: pName
-
-
-Expression: Binary: =
-  Variable: j
-  Binary: -
-    Variable: j
-    Literal: 1
+            mapSet(cgVars, pName, cgVarCounter)
+            cgVarCounter = cgVarCounter + 1
+            cgDeclareVar(mapGet(cgVars, pName), pName)
+            cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, pName))
+            j = j - 1
         }
-Expression: Call: cgCompileStatement
-  Call: mapGet
-    Variable: expr
-    Literal: Body
 
+        cgCompileStatement(mapGet(expr, "Body"))
+        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstNull()))
+        cgEmit(cgOP_RETURN)
 
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_CONST
-  Call: cgAddConstant
-    Call: cgConstNull
+        cgVars = oldVars
+        cgVarCounter = oldVarCounter
+        cgAtTopLevel = oldAtTopLevel
 
-
-
-Expression: Call: cgEmit
-  Variable: cgOP_RETURN
-
-Expression: Binary: =
-  Variable: cgVars
-  Variable: oldVars
-Expression: Binary: =
-  Variable: cgVarCounter
-  Variable: oldVarCounter
-Expression: Binary: =
-  Variable: cgAtTopLevel
-  Variable: oldAtTopLevel
-Expression: Call: cgPatchJump
-  Variable: skipPos
+        cgPatchJump(skipPos)
 
         var slotsConstIdx = cgAddConstant([6, capturedSlots])
-Expression: Call: cgEmit2
-  Variable: cgOP_MAKE_CLOSURE
-  Variable: lambdaAddr
-  Variable: slotsConstIdx
-
+        cgEmit2(cgOP_MAKE_CLOSURE, lambdaAddr, slotsConstIdx)
         return
     }
     if (kind == "MethodCallExpression") {
@@ -2541,11 +1186,7 @@ Expression: Call: cgEmit2
             if (cgCurrentStructParent == null) {
                 throw "'super' можна використовувати лише в методі структури, яка оголошена з 'extends'"
             }
-            if (Unary: !
-  Call: mapHas
-    Variable: cgVars
-    Literal: self
-) {
+            if (!mapHas(cgVars, "self")) {
                 throw "'super' можна використовувати лише всередині методу структури"
             }
             var selfSlot = mapGet(cgVars, "self")
@@ -2553,53 +1194,24 @@ Expression: Call: cgEmit2
             if (owner == null) {
                 throw "Метод '" + methodName + "' не знайдено в батьківських структурах ('" + cgCurrentStructParent + "' і вище)"
             }
-Expression: Call: cgEmit1
-  Variable: cgOP_LOAD_VAR
-  Variable: selfSlot
-
-Expression: Call: cgCompileArgs
-  Variable: margs
-
-Expression: Call: cgEmit1
-  Variable: cgOP_CALL
-  Literal: 0
-
-Expression: Call: append
-  Variable: cgPendingCalls
-  Array: [
-    Binary: -
-      Call: len
-        Variable: cgCode
-
-      Variable: cgARG_SIZE,
-    Binary: +
-      Binary: +
-        Variable: owner
-        Literal: .
-      Variable: methodName,
-  ]
-
+            cgEmit1(cgOP_LOAD_VAR, selfSlot)
+            cgCompileArgs(margs)
+            cgEmit1(cgOP_CALL, 0)
+            append(cgPendingCalls, [len(cgCode) - cgARG_SIZE, owner + "." + methodName])
         } else {
-Expression: Call: cgCompileExpression
-  Variable: obj
-
-Expression: Call: cgCompileArgs
-  Variable: margs
-
+            cgCompileExpression(obj)
+            cgCompileArgs(margs)
             var methodConst = cgAddConstant(cgConstStr(methodName))
-Expression: Call: cgEmit2
-  Variable: cgOP_CALL_METHOD
-  Variable: methodConst
-  Call: len
-    Variable: margs
-
-
+            cgEmit2(cgOP_CALL_METHOD, methodConst, len(margs))
         }
         return
     }
     throw "Невідомий вираз: NyxilumLang.AST." + kind
 }
-func compileProgram(programAst: any) {
+
+// Публічна точка входу: AST програми (import уже розгорнуті) -> байти .nxb.
+func compileProgram(programAst) {
     return bcSerialize(cgCompile(programAst))
 }
+
 [код 0]

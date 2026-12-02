@@ -698,7 +698,7 @@ platform (Windows/Linux/Mac) — pass it a file path:
 Other commands:
 - `nx update-self [--check] [--force]` - update nx itself (and Nx IDE, `lib/`, docs next to it) to the latest NyxilumNode release
 - `nx ide [folder]` - Nx IDE: a blocks (Scratch-like) + code environment with lessons and examples (shipped in the NyxilumNode release; from a clone - `NX_IDE_HOME=/path/to/NyxilumIDE nx ide`)
-- `nx format program.nx` - print formatted code
+- `nx format program.nx` - print formatted code. Safe but limited for now: if the file has comments, or reformatting would change what the code means (the formatter does not yet keep parentheses, hex numbers, method calls...), the file is printed unchanged with a warning on stderr
 - `nx lint program.nx` - check the code for common mistakes (unused variables, overly long lines, empty blocks)
 - `nx check program.nx` - Lexer+Parser only (no Compiler/VM) - "is the syntax even valid", with no side effects; prints `OK` or `Parse Error: ...`
 - `nx ast program.nx` - the AST in the canonical JSON schema `{"type","line","attributes","children"}` (`AstJsonDumper.cs`) - the same format that `PhpProvider` in [anylint](https://github.com/Faneraiy14/anylint) emits from the `nikic/php-parser` tree, so the analyzer's structural rules (dead-code-after-return, empty-catch) work on `.nx` files with zero changes to their own code, via `NyxilumProvider`

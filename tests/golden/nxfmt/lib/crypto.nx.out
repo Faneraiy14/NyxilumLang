@@ -1,178 +1,133 @@
+// lib/crypto.nx — хеші й похідні ключів на ЧИСТІЙ NyxilumLang (жодного
+// нативного коду): SHA-1, SHA-256, MD5, HMAC-SHA256, PBKDF2-HMAC-SHA256, ChaCha20.
+// Потрібні драйверам БД для авторизації: MySQL mysql_native_password (SHA-1)
+// і caching_sha2_password (SHA-256), Postgres MD5 і SCRAM-SHA-256 (HMAC,
+// PBKDF2). Байти - масив чисел 0..255 (див. lib/bytes.nx).
+//
+// ⚠️ Для паролів/протоколів, не для масових даних: інтерпретована VM у
+// рази повільніша за нативну крипту.
+//
+// Модель чисел: побітові оператори VM працюють із 32-бітним int ЗІ ЗНАКОМ,
+// а число поза діапазоном int32 перед побітовою операцією НАСИЧУЄТЬСЯ
+// (4294967295 -> 2147483647), а не обгортається. Тому кожне 32-бітне слово
+// тут тримається в діапазоні int32 зі знаком через w32(), а логічного
+// зсуву >>> у мові нема - його замінює ushr().
 import "bytes.nx"
-func w32(x: any) {
+
+// Звести ціле (до 2^53) до 32-бітного int зі знаком - як переповнення uint32.
+func w32(x) {
     var r = x % 4294967296
-    if (r >= 2147483648) {
-Expression: Binary: =
-  Variable: r
-  Binary: -
-    Variable: r
-    Literal: 4294967296
+    if r >= 2147483648 {
+        r = r - 4294967296
     }
-    if (r < Unary: -
-  Literal: 2147483648) {
-Expression: Binary: =
-  Variable: r
-  Binary: +
-    Variable: r
-    Literal: 4294967296
+    if r < -2147483648 {
+        r = r + 4294967296
     }
     return r
 }
-func ushr(x: any, n: any) {
-    return x >> n & pow(2, 32 - n) - 1
+
+// Логічний (беззнаковий) зсув вправо, n = 1..31. Маска 2^(32-n)-1 завжди
+// <= 2^31-1, тож влазить у int32 без насичення.
+func ushr(x, n) {
+    return (x >> n) & (pow(2, 32 - n) - 1)
 }
-func rotr(x: any, n: any) {
-    return ushr(x, n) | x << 32 - n
+
+func rotr(x, n) {
+    return ushr(x, n) | (x << (32 - n))
 }
-func rotl(x: any, n: any) {
-    return x << n | ushr(x, 32 - n)
+
+func rotl(x, n) {
+    return (x << n) | ushr(x, 32 - n)
 }
-func wordBe(b: any, off: any) {
+
+// Байти -> 32-бітне слово (big-endian / little-endian)
+func wordBe(b, off) {
     return w32(b[off] * 16777216 + b[off + 1] * 65536 + b[off + 2] * 256 + b[off + 3])
 }
-func wordLe(b: any, off: any) {
+
+func wordLe(b, off) {
     return w32(b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216)
 }
-func wordsToBytesBe(words: any) {
+
+func wordsToBytesBe(words) {
     var out = []
     var i = 0
-    while (i < len(words)) {
-Expression: Call: bytesAppend
-  Variable: out
-  Call: u32be
-    Index: Variable: words [Variable: i]
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < len(words) {
+        bytesAppend(out, u32be(words[i]))
+        i = i + 1
     }
     return out
 }
-func wordsToBytesLe(words: any) {
+
+func wordsToBytesLe(words) {
     var out = []
     var i = 0
-    while (i < len(words)) {
-Expression: Call: bytesAppend
-  Variable: out
-  Call: u32le
-    Index: Variable: words [Variable: i]
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < len(words) {
+        bytesAppend(out, u32le(words[i]))
+        i = i + 1
     }
     return out
 }
-func mdPad(msg: any, totalLen: any, bigEndian: any) {
+
+// Доповнення Merkle–Damgård: 0x80, нулі, довжина в БІТАХ (64 біти).
+// totalLen - повна довжина повідомлення в байтах (разом із тим, що вже
+// оброблено до msg - потрібно для HMAC із попередньо обчисленим станом).
+func mdPad(msg, totalLen, bigEndian) {
     var out = slice(msg, 0, len(msg))
-Expression: Call: append
-  Variable: out
-  Literal: 128
-
-    while (len(out) % 64 != 56) {
-Expression: Call: append
-  Variable: out
-  Literal: 0
-
+    append(out, 128)
+    while len(out) % 64 != 56 {
+        append(out, 0)
     }
     var bits = totalLen * 8
     var hi = floor(bits / 4294967296)
     var lo = bits % 4294967296
-    if (bigEndian) {
-Expression: Call: bytesAppend
-  Variable: out
-  Call: u32be
-    Variable: hi
-
-
-Expression: Call: bytesAppend
-  Variable: out
-  Call: u32be
-    Variable: lo
-
-
+    if bigEndian {
+        bytesAppend(out, u32be(hi))
+        bytesAppend(out, u32be(lo))
     } else {
-Expression: Call: bytesAppend
-  Variable: out
-  Call: u32le
-    Variable: lo
-
-
-Expression: Call: bytesAppend
-  Variable: out
-  Call: u32le
-    Variable: hi
-
-
+        bytesAppend(out, u32le(lo))
+        bytesAppend(out, u32le(hi))
     }
     return out
 }
+
+// ================================ SHA-256 (FIPS 180-4)
+
 var SHA256_K = mapArr([1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298], w32)
+
 var SHA256_H0 = mapArr([1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225], w32)
-func sha256Compress(state: any, b: any, off: any) {
+
+// Один 64-байтовий блок b[off..off+63] -> оновлює state (8 слів) НА МІСЦІ.
+// Навмисно "розгорнутий" код: rotr/ushr/w32 вписані прямо у вирази (маски
+// 2^(32-n)-1 - готовими числами). Виклик функції у VM дорогий, а тут їх
+// було ~900 на блок - PBKDF2 на 4096 ітерацій (Postgres SCRAM) рахувався
+// 68 с; читабельні версії rotr/ushr/w32 вище лишаються для решти коду.
+func sha256Compress(state, b, off) {
     var w = []
     var i = 0
-    while (i < 16) {
+    while i < 16 {
         var p = off + i * 4
         var word = b[p] * 16777216 + b[p + 1] * 65536 + b[p + 2] * 256 + b[p + 3]
-        if (word >= 2147483648) {
-Expression: Binary: =
-  Variable: word
-  Binary: -
-    Variable: word
-    Literal: 4294967296
+        if word >= 2147483648 {
+            word = word - 4294967296
         }
-Expression: Call: append
-  Variable: w
-  Variable: word
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        append(w, word)
+        i = i + 1
     }
-    while (i < 64) {
+    while i < 64 {
         var x = w[i - 15]
         var y = w[i - 2]
-        var nw = w[i - 16] + x >> 7 & 33554431 | x << 25 ^ x >> 18 & 16383 | x << 14 ^ x >> 3 & 536870911 + w[i - 7] + y >> 17 & 32767 | y << 15 ^ y >> 19 & 8191 | y << 13 ^ y >> 10 & 4194303
-Expression: Binary: =
-  Variable: nw
-  Binary: %
-    Variable: nw
-    Literal: 4294967296
-        if (nw >= 2147483648) {
-Expression: Binary: =
-  Variable: nw
-  Binary: -
-    Variable: nw
-    Literal: 4294967296
-        } else {
-            if (nw < Unary: -
-  Literal: 2147483648) {
-Expression: Binary: =
-  Variable: nw
-  Binary: +
-    Variable: nw
-    Literal: 4294967296
-            }
+        var nw = w[i - 16] + (((((x) >> 7) & 33554431) | ((x) << 25)) ^ ((((x) >> 18) & 16383) | ((x) << 14)) ^ (((x) >> 3) & 536870911)) + w[i - 7] + (((((y) >> 17) & 32767) | ((y) << 15)) ^ ((((y) >> 19) & 8191) | ((y) << 13)) ^ (((y) >> 10) & 4194303))
+        nw = nw % 4294967296
+        if nw >= 2147483648 {
+            nw = nw - 4294967296
+        } else if nw < -2147483648 {
+            nw = nw + 4294967296
         }
-Expression: Call: append
-  Variable: w
-  Variable: nw
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        append(w, nw)
+        i = i + 1
     }
+
     var a = state[0]
     var bb = state[1]
     var c = state[2]
@@ -181,1016 +136,402 @@ Expression: Binary: =
     var f = state[5]
     var g = state[6]
     var h = state[7]
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < 64) {
-        var t1 = h + e >> 6 & 67108863 | e << 26 ^ e >> 11 & 2097151 | e << 21 ^ e >> 25 & 127 | e << 7 + e & f ^ Unary: ~
-  Variable: e & g + SHA256_K[i] + w[i]
-Expression: Binary: =
-  Variable: t1
-  Binary: %
-    Variable: t1
-    Literal: 4294967296
-        if (t1 >= 2147483648) {
-Expression: Binary: =
-  Variable: t1
-  Binary: -
-    Variable: t1
-    Literal: 4294967296
-        } else {
-            if (t1 < Unary: -
-  Literal: 2147483648) {
-Expression: Binary: =
-  Variable: t1
-  Binary: +
-    Variable: t1
-    Literal: 4294967296
-            }
+    i = 0
+    while i < 64 {
+        var t1 = h + (((((e) >> 6) & 67108863) | ((e) << 26)) ^ ((((e) >> 11) & 2097151) | ((e) << 21)) ^ ((((e) >> 25) & 127) | ((e) << 7))) + ((e & f) ^ (~e & g)) + SHA256_K[i] + w[i]
+        t1 = t1 % 4294967296
+        if t1 >= 2147483648 {
+            t1 = t1 - 4294967296
+        } else if t1 < -2147483648 {
+            t1 = t1 + 4294967296
         }
-        var t2 = a >> 2 & 1073741823 | a << 30 ^ a >> 13 & 524287 | a << 19 ^ a >> 22 & 1023 | a << 10 + a & bb ^ a & c ^ bb & c
-Expression: Binary: =
-  Variable: t2
-  Binary: %
-    Variable: t2
-    Literal: 4294967296
-        if (t2 >= 2147483648) {
-Expression: Binary: =
-  Variable: t2
-  Binary: -
-    Variable: t2
-    Literal: 4294967296
-        } else {
-            if (t2 < Unary: -
-  Literal: 2147483648) {
-Expression: Binary: =
-  Variable: t2
-  Binary: +
-    Variable: t2
-    Literal: 4294967296
-            }
+        var t2 = (((((a) >> 2) & 1073741823) | ((a) << 30)) ^ ((((a) >> 13) & 524287) | ((a) << 19)) ^ ((((a) >> 22) & 1023) | ((a) << 10))) + ((a & bb) ^ (a & c) ^ (bb & c))
+        t2 = t2 % 4294967296
+        if t2 >= 2147483648 {
+            t2 = t2 - 4294967296
+        } else if t2 < -2147483648 {
+            t2 = t2 + 4294967296
         }
-Expression: Binary: =
-  Variable: h
-  Variable: g
-Expression: Binary: =
-  Variable: g
-  Variable: f
-Expression: Binary: =
-  Variable: f
-  Variable: e
-Expression: Binary: =
-  Variable: e
-  Binary: +
-    Variable: d
-    Variable: t1
-Expression: Binary: =
-  Variable: e
-  Binary: %
-    Variable: e
-    Literal: 4294967296
-        if (e >= 2147483648) {
-Expression: Binary: =
-  Variable: e
-  Binary: -
-    Variable: e
-    Literal: 4294967296
-        } else {
-            if (e < Unary: -
-  Literal: 2147483648) {
-Expression: Binary: =
-  Variable: e
-  Binary: +
-    Variable: e
-    Literal: 4294967296
-            }
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        e = e % 4294967296
+        if e >= 2147483648 {
+            e = e - 4294967296
+        } else if e < -2147483648 {
+            e = e + 4294967296
         }
-Expression: Binary: =
-  Variable: d
-  Variable: c
-Expression: Binary: =
-  Variable: c
-  Variable: bb
-Expression: Binary: =
-  Variable: bb
-  Variable: a
-Expression: Binary: =
-  Variable: a
-  Binary: +
-    Variable: t1
-    Variable: t2
-Expression: Binary: =
-  Variable: a
-  Binary: %
-    Variable: a
-    Literal: 4294967296
-        if (a >= 2147483648) {
-Expression: Binary: =
-  Variable: a
-  Binary: -
-    Variable: a
-    Literal: 4294967296
-        } else {
-            if (a < Unary: -
-  Literal: 2147483648) {
-Expression: Binary: =
-  Variable: a
-  Binary: +
-    Variable: a
-    Literal: 4294967296
-            }
+        d = c
+        c = bb
+        bb = a
+        a = t1 + t2
+        a = a % 4294967296
+        if a >= 2147483648 {
+            a = a - 4294967296
+        } else if a < -2147483648 {
+            a = a + 4294967296
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-Expression: Binary: =
-  Index: Variable: state [Literal: 0]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 0]
-      Variable: a
-
-Expression: Binary: =
-  Index: Variable: state [Literal: 1]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 1]
-      Variable: bb
-
-Expression: Binary: =
-  Index: Variable: state [Literal: 2]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 2]
-      Variable: c
-
-Expression: Binary: =
-  Index: Variable: state [Literal: 3]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 3]
-      Variable: d
-
-Expression: Binary: =
-  Index: Variable: state [Literal: 4]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 4]
-      Variable: e
-
-Expression: Binary: =
-  Index: Variable: state [Literal: 5]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 5]
-      Variable: f
-
-Expression: Binary: =
-  Index: Variable: state [Literal: 6]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 6]
-      Variable: g
-
-Expression: Binary: =
-  Index: Variable: state [Literal: 7]
-  Call: w32
-    Binary: +
-      Index: Variable: state [Literal: 7]
-      Variable: h
-
+    state[0] = w32(state[0] + a)
+    state[1] = w32(state[1] + bb)
+    state[2] = w32(state[2] + c)
+    state[3] = w32(state[3] + d)
+    state[4] = w32(state[4] + e)
+    state[5] = w32(state[5] + f)
+    state[6] = w32(state[6] + g)
+    state[7] = w32(state[7] + h)
 }
-func sha256Finish(state: any, prefixLen: any, msg: any) {
-    var st = slice(state, 0, 8)
-    var padded = mdPad(msg, prefixLen + len(msg), True)
-    var off = 0
-    while (off < len(padded)) {
-Expression: Call: sha256Compress
-  Variable: st
-  Variable: padded
-  Variable: off
 
-Expression: Binary: =
-  Variable: off
-  Binary: +
-    Variable: off
-    Literal: 64
+// Доробити хеш від стану state, коли prefixLen байтів уже оброблено.
+func sha256Finish(state, prefixLen, msg) {
+    var st = slice(state, 0, 8)
+    var padded = mdPad(msg, prefixLen + len(msg), true)
+    var off = 0
+    while off < len(padded) {
+        sha256Compress(st, padded, off)
+        off = off + 64
     }
     return wordsToBytesBe(st)
 }
-func sha256(msg: any) {
+
+func sha256(msg) {
     return sha256Finish(SHA256_H0, 0, msg)
 }
-func hmacSha256Prepare(key: any) {
-    var k = key
-    if (len(k) > 64) {
-Expression: Binary: =
-  Variable: k
-  Call: sha256
-    Variable: k
 
+// ================================ HMAC-SHA256 (RFC 2104) + PBKDF2 (RFC 8018)
+
+// Попередньо стиснуті блоки key^ipad і key^opad - HMAC від одного ключа з
+// різними повідомленнями (PBKDF2: тисячі разів) коштує 2 стиснення замість 4.
+func hmacSha256Prepare(key) {
+    var k = key
+    if len(k) > 64 {
+        k = sha256(k)
     }
     var ipad = []
     var opad = []
     var i = 0
-    while (i < 64) {
+    while i < 64 {
         var kb = 0
-        if (i < len(k)) {
-Expression: Binary: =
-  Variable: kb
-  Index: Variable: k [Variable: i]
+        if i < len(k) {
+            kb = k[i]
         }
-Expression: Call: append
-  Variable: ipad
-  Binary: ^
-    Variable: kb
-    Literal: 54
-
-Expression: Call: append
-  Variable: opad
-  Binary: ^
-    Variable: kb
-    Literal: 92
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        append(ipad, kb ^ 54)
+        append(opad, kb ^ 92)
+        i = i + 1
     }
     var inner = slice(SHA256_H0, 0, 8)
-Expression: Call: sha256Compress
-  Variable: inner
-  Variable: ipad
-  Literal: 0
-
+    sha256Compress(inner, ipad, 0)
     var outer = slice(SHA256_H0, 0, 8)
-Expression: Call: sha256Compress
-  Variable: outer
-  Variable: opad
-  Literal: 0
-
+    sha256Compress(outer, opad, 0)
     return [inner, outer]
 }
-func hmacSha256With(prep: any, msg: any) {
+
+func hmacSha256With(prep, msg) {
     var innerHash = sha256Finish(prep[0], 64, msg)
     return sha256Finish(prep[1], 64, innerHash)
 }
-func hmacSha256(key: any, msg: any) {
+
+func hmacSha256(key, msg) {
     return hmacSha256With(hmacSha256Prepare(key), msg)
 }
-func pbkdf2Sha256(password: any, salt: any, iterations: any, dkLen: any) {
+
+func pbkdf2Sha256(password, salt, iterations, dkLen) {
     var prep = hmacSha256Prepare(password)
     var out = []
     var block = 1
-    while (len(out) < dkLen) {
+    while len(out) < dkLen {
         var u = hmacSha256With(prep, bytesConcat(salt, u32be(block)))
         var t = slice(u, 0, len(u))
         var i = 1
-        while (i < iterations) {
-Expression: Binary: =
-  Variable: u
-  Call: hmacSha256With
-    Variable: prep
-    Variable: u
-
+        while i < iterations {
+            u = hmacSha256With(prep, u)
             var j = 0
-            while (j < 32) {
-Expression: Binary: =
-  Index: Variable: t [Variable: j]
-  Binary: ^
-    Index: Variable: t [Variable: j]
-    Index: Variable: u [Variable: j]
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+            while j < 32 {
+                t[j] = t[j] ^ u[j]
+                j = j + 1
             }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+            i = i + 1
         }
-Expression: Call: bytesAppend
-  Variable: out
-  Variable: t
-
-Expression: Binary: =
-  Variable: block
-  Binary: +
-    Variable: block
-    Literal: 1
+        bytesAppend(out, t)
+        block = block + 1
     }
     return slice(out, 0, dkLen)
 }
+
+// ================================ SHA-1 (FIPS 180-4)
+
 var SHA1_H0 = mapArr([1732584193, 4023233417, 2562383102, 271733878, 3285377520], w32)
 var SHA1_K = mapArr([1518500249, 1859775393, 2400959708, 3395469782], w32)
-func sha1(msg: any) {
+
+func sha1(msg) {
     var st = slice(SHA1_H0, 0, 5)
-    var padded = mdPad(msg, len(msg), True)
+    var padded = mdPad(msg, len(msg), true)
     var off = 0
-    while (off < len(padded)) {
+    while off < len(padded) {
         var w = []
         var i = 0
-        while (i < 16) {
-Expression: Call: append
-  Variable: w
-  Call: wordBe
-    Variable: padded
-    Binary: +
-      Variable: off
-      Binary: *
-        Variable: i
-        Literal: 4
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while i < 16 {
+            append(w, wordBe(padded, off + i * 4))
+            i = i + 1
         }
-        while (i < 80) {
-Expression: Call: append
-  Variable: w
-  Call: rotl
-    Binary: ^
-      Binary: ^
-        Binary: ^
-          Index: Variable: w [Binary: -
-  Variable: i
-  Literal: 3]
-          Index: Variable: w [Binary: -
-  Variable: i
-  Literal: 8]
-        Index: Variable: w [Binary: -
-  Variable: i
-  Literal: 14]
-      Index: Variable: w [Binary: -
-  Variable: i
-  Literal: 16]
-    Literal: 1
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while i < 80 {
+            append(w, rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1))
+            i = i + 1
         }
         var a = st[0]
         var b = st[1]
         var c = st[2]
         var d = st[3]
         var e = st[4]
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-        while (i < 80) {
+        i = 0
+        while i < 80 {
             var f = 0
             var k = 0
-            if (i < 20) {
-Expression: Binary: =
-  Variable: f
-  Binary: |
-    Binary: &
-      Variable: b
-      Variable: c
-    Binary: &
-      Unary: ~
-        Variable: b
-      Variable: d
-Expression: Binary: =
-  Variable: k
-  Index: Variable: SHA1_K [Literal: 0]
+            if i < 20 {
+                f = (b & c) | (~b & d)
+                k = SHA1_K[0]
+            } else if i < 40 {
+                f = b ^ c ^ d
+                k = SHA1_K[1]
+            } else if i < 60 {
+                f = (b & c) | (b & d) | (c & d)
+                k = SHA1_K[2]
             } else {
-                if (i < 40) {
-Expression: Binary: =
-  Variable: f
-  Binary: ^
-    Binary: ^
-      Variable: b
-      Variable: c
-    Variable: d
-Expression: Binary: =
-  Variable: k
-  Index: Variable: SHA1_K [Literal: 1]
-                } else {
-                    if (i < 60) {
-Expression: Binary: =
-  Variable: f
-  Binary: |
-    Binary: |
-      Binary: &
-        Variable: b
-        Variable: c
-      Binary: &
-        Variable: b
-        Variable: d
-    Binary: &
-      Variable: c
-      Variable: d
-Expression: Binary: =
-  Variable: k
-  Index: Variable: SHA1_K [Literal: 2]
-                    } else {
-Expression: Binary: =
-  Variable: f
-  Binary: ^
-    Binary: ^
-      Variable: b
-      Variable: c
-    Variable: d
-Expression: Binary: =
-  Variable: k
-  Index: Variable: SHA1_K [Literal: 3]
-                    }
-                }
+                f = b ^ c ^ d
+                k = SHA1_K[3]
             }
             var temp = w32(rotl(a, 5) + f + e + k + w[i])
-Expression: Binary: =
-  Variable: e
-  Variable: d
-Expression: Binary: =
-  Variable: d
-  Variable: c
-Expression: Binary: =
-  Variable: c
-  Call: rotl
-    Variable: b
-    Literal: 30
-
-Expression: Binary: =
-  Variable: b
-  Variable: a
-Expression: Binary: =
-  Variable: a
-  Variable: temp
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+            e = d
+            d = c
+            c = rotl(b, 30)
+            b = a
+            a = temp
+            i = i + 1
         }
-Expression: Binary: =
-  Index: Variable: st [Literal: 0]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 0]
-      Variable: a
-
-Expression: Binary: =
-  Index: Variable: st [Literal: 1]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 1]
-      Variable: b
-
-Expression: Binary: =
-  Index: Variable: st [Literal: 2]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 2]
-      Variable: c
-
-Expression: Binary: =
-  Index: Variable: st [Literal: 3]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 3]
-      Variable: d
-
-Expression: Binary: =
-  Index: Variable: st [Literal: 4]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 4]
-      Variable: e
-
-Expression: Binary: =
-  Variable: off
-  Binary: +
-    Variable: off
-    Literal: 64
+        st[0] = w32(st[0] + a)
+        st[1] = w32(st[1] + b)
+        st[2] = w32(st[2] + c)
+        st[3] = w32(st[3] + d)
+        st[4] = w32(st[4] + e)
+        off = off + 64
     }
     return wordsToBytesBe(st)
 }
+
+// ================================ MD5 (RFC 1321) - лише для старої Postgres-авторизації
+
 var MD5_S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21]
+
+// T[i] = floor(|sin(i+1)| * 2^32) - саме так константи визначені в RFC 1321
 func md5Table() {
     var t = []
     var i = 0
-    while (i < 64) {
-Expression: Call: append
-  Variable: t
-  Call: w32
-    Call: floor
-      Binary: *
-        Call: abs
-          Call: sin
-            Binary: +
-              Variable: i
-              Literal: 1
-
-
-        Literal: 4294967296
-
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < 64 {
+        append(t, w32(floor(abs(sin(i + 1)) * 4294967296)))
+        i = i + 1
     }
     return t
 }
+
 var MD5_T = md5Table()
-func md5(msg: any) {
+
+func md5(msg) {
     var st = mapArr([1732584193, 4023233417, 2562383102, 271733878], w32)
-    var padded = mdPad(msg, len(msg), False)
+    var padded = mdPad(msg, len(msg), false)
     var off = 0
-    while (off < len(padded)) {
+    while off < len(padded) {
         var m = []
         var i = 0
-        while (i < 16) {
-Expression: Call: append
-  Variable: m
-  Call: wordLe
-    Variable: padded
-    Binary: +
-      Variable: off
-      Binary: *
-        Variable: i
-        Literal: 4
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while i < 16 {
+            append(m, wordLe(padded, off + i * 4))
+            i = i + 1
         }
         var a = st[0]
         var b = st[1]
         var c = st[2]
         var d = st[3]
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-        while (i < 64) {
+        i = 0
+        while i < 64 {
             var f = 0
             var g = 0
-            if (i < 16) {
-Expression: Binary: =
-  Variable: f
-  Binary: |
-    Binary: &
-      Variable: b
-      Variable: c
-    Binary: &
-      Unary: ~
-        Variable: b
-      Variable: d
-Expression: Binary: =
-  Variable: g
-  Variable: i
+            if i < 16 {
+                f = (b & c) | (~b & d)
+                g = i
+            } else if i < 32 {
+                f = (b & d) | (c & ~d)
+                g = (5 * i + 1) % 16
+            } else if i < 48 {
+                f = b ^ c ^ d
+                g = (3 * i + 5) % 16
             } else {
-                if (i < 32) {
-Expression: Binary: =
-  Variable: f
-  Binary: |
-    Binary: &
-      Variable: b
-      Variable: d
-    Binary: &
-      Variable: c
-      Unary: ~
-        Variable: d
-Expression: Binary: =
-  Variable: g
-  Binary: %
-    Binary: +
-      Binary: *
-        Literal: 5
-        Variable: i
-      Literal: 1
-    Literal: 16
-                } else {
-                    if (i < 48) {
-Expression: Binary: =
-  Variable: f
-  Binary: ^
-    Binary: ^
-      Variable: b
-      Variable: c
-    Variable: d
-Expression: Binary: =
-  Variable: g
-  Binary: %
-    Binary: +
-      Binary: *
-        Literal: 3
-        Variable: i
-      Literal: 5
-    Literal: 16
-                    } else {
-Expression: Binary: =
-  Variable: f
-  Binary: ^
-    Variable: c
-    Binary: |
-      Variable: b
-      Unary: ~
-        Variable: d
-Expression: Binary: =
-  Variable: g
-  Binary: %
-    Binary: *
-      Literal: 7
-      Variable: i
-    Literal: 16
-                    }
-                }
+                f = c ^ (b | ~d)
+                g = (7 * i) % 16
             }
             var sum = w32(f + a + MD5_T[i] + m[g])
-Expression: Binary: =
-  Variable: a
-  Variable: d
-Expression: Binary: =
-  Variable: d
-  Variable: c
-Expression: Binary: =
-  Variable: c
-  Variable: b
-Expression: Binary: =
-  Variable: b
-  Call: w32
-    Binary: +
-      Variable: b
-      Call: rotl
-        Variable: sum
-        Index: Variable: MD5_S [Variable: i]
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+            a = d
+            d = c
+            c = b
+            b = w32(b + rotl(sum, MD5_S[i]))
+            i = i + 1
         }
-Expression: Binary: =
-  Index: Variable: st [Literal: 0]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 0]
-      Variable: a
-
-Expression: Binary: =
-  Index: Variable: st [Literal: 1]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 1]
-      Variable: b
-
-Expression: Binary: =
-  Index: Variable: st [Literal: 2]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 2]
-      Variable: c
-
-Expression: Binary: =
-  Index: Variable: st [Literal: 3]
-  Call: w32
-    Binary: +
-      Index: Variable: st [Literal: 3]
-      Variable: d
-
-Expression: Binary: =
-  Variable: off
-  Binary: +
-    Variable: off
-    Literal: 64
+        st[0] = w32(st[0] + a)
+        st[1] = w32(st[1] + b)
+        st[2] = w32(st[2] + c)
+        st[3] = w32(st[3] + d)
+        off = off + 64
     }
     return wordsToBytesLe(st)
 }
-func randomBytes(n: any) {
+
+// Випадкові байти для nonce (SCRAM). ⚠️ randomInt - НЕ криптографічний
+// генератор; для nonce клієнта в SCRAM це прийнятно (пароль він не
+// розкриває), але не використовуй для ключів чи токенів.
+func randomBytes(n) {
     var out = []
     var i = 0
-    while (i < n) {
-Expression: Call: append
-  Variable: out
-  Call: randomInt
-    Literal: 0
-    Literal: 255
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < n {
+        append(out, randomInt(0, 255))
+        i = i + 1
     }
     return out
 }
+
+// ================================ ChaCha20 (RFC 8439) + шифрування з перевіркою
+//
+// cryptoSeal/cryptoOpen - шифрування з автентифікацією (encrypt-then-MAC):
+//   nonce (12 Б, secureRandomBytes) ‖ ChaCha20(encKey, nonce, лічильник 1) ‖
+//   HMAC-SHA256(macKey, nonce ‖ шифр) (32 Б).
+// Змінений хоч один байт або чужий ключ -> cryptoOpen повертає null.
+// Ключі - по 32 байти (напр. дві половини pbkdf2Sha256(..., 64)).
+// ⚠️ secureRandomBytes є лише у VM (у нативних збірках - ні).
+
 var CHACHA_CONST = mapArr([1634760805, 857760878, 2036477234, 1797285236], w32)
-func __chachaQr(s: any, a: any, b: any, c: any, d: any) {
-Expression: Binary: =
-  Index: Variable: s [Variable: a]
-  Call: w32
-    Binary: +
-      Index: Variable: s [Variable: a]
-      Index: Variable: s [Variable: b]
 
-Expression: Binary: =
-  Index: Variable: s [Variable: d]
-  Call: rotl
-    Binary: ^
-      Index: Variable: s [Variable: d]
-      Index: Variable: s [Variable: a]
-    Literal: 16
-
-Expression: Binary: =
-  Index: Variable: s [Variable: c]
-  Call: w32
-    Binary: +
-      Index: Variable: s [Variable: c]
-      Index: Variable: s [Variable: d]
-
-Expression: Binary: =
-  Index: Variable: s [Variable: b]
-  Call: rotl
-    Binary: ^
-      Index: Variable: s [Variable: b]
-      Index: Variable: s [Variable: c]
-    Literal: 12
-
-Expression: Binary: =
-  Index: Variable: s [Variable: a]
-  Call: w32
-    Binary: +
-      Index: Variable: s [Variable: a]
-      Index: Variable: s [Variable: b]
-
-Expression: Binary: =
-  Index: Variable: s [Variable: d]
-  Call: rotl
-    Binary: ^
-      Index: Variable: s [Variable: d]
-      Index: Variable: s [Variable: a]
-    Literal: 8
-
-Expression: Binary: =
-  Index: Variable: s [Variable: c]
-  Call: w32
-    Binary: +
-      Index: Variable: s [Variable: c]
-      Index: Variable: s [Variable: d]
-
-Expression: Binary: =
-  Index: Variable: s [Variable: b]
-  Call: rotl
-    Binary: ^
-      Index: Variable: s [Variable: b]
-      Index: Variable: s [Variable: c]
-    Literal: 7
-
+func __chachaQr(s, a, b, c, d) {
+    s[a] = w32(s[a] + s[b])
+    s[d] = rotl(s[d] ^ s[a], 16)
+    s[c] = w32(s[c] + s[d])
+    s[b] = rotl(s[b] ^ s[c], 12)
+    s[a] = w32(s[a] + s[b])
+    s[d] = rotl(s[d] ^ s[a], 8)
+    s[c] = w32(s[c] + s[d])
+    s[b] = rotl(s[b] ^ s[c], 7)
 }
-func chacha20Block(keyWords: any, counter: any, nonceWords: any) {
+
+// Один блок ключового потоку (64 байти)
+func chacha20Block(keyWords, counter, nonceWords) {
     var init = [CHACHA_CONST[0], CHACHA_CONST[1], CHACHA_CONST[2], CHACHA_CONST[3]]
     var i = 0
-    while (i < 8) {
-Expression: Call: append
-  Variable: init
-  Index: Variable: keyWords [Variable: i]
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < 8 {
+        append(init, keyWords[i])
+        i = i + 1
     }
-Expression: Call: append
-  Variable: init
-  Call: w32
-    Variable: counter
-
-
-Expression: Call: append
-  Variable: init
-  Index: Variable: nonceWords [Literal: 0]
-
-Expression: Call: append
-  Variable: init
-  Index: Variable: nonceWords [Literal: 1]
-
-Expression: Call: append
-  Variable: init
-  Index: Variable: nonceWords [Literal: 2]
-
+    append(init, w32(counter))
+    append(init, nonceWords[0])
+    append(init, nonceWords[1])
+    append(init, nonceWords[2])
     var s = slice(init, 0, 16)
     var r = 0
-    while (r < 10) {
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 0
-  Literal: 4
-  Literal: 8
-  Literal: 12
-
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 1
-  Literal: 5
-  Literal: 9
-  Literal: 13
-
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 2
-  Literal: 6
-  Literal: 10
-  Literal: 14
-
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 3
-  Literal: 7
-  Literal: 11
-  Literal: 15
-
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 0
-  Literal: 5
-  Literal: 10
-  Literal: 15
-
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 1
-  Literal: 6
-  Literal: 11
-  Literal: 12
-
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 2
-  Literal: 7
-  Literal: 8
-  Literal: 13
-
-Expression: Call: __chachaQr
-  Variable: s
-  Literal: 3
-  Literal: 4
-  Literal: 9
-  Literal: 14
-
-Expression: Binary: =
-  Variable: r
-  Binary: +
-    Variable: r
-    Literal: 1
+    while r < 10 {
+        __chachaQr(s, 0, 4, 8, 12)
+        __chachaQr(s, 1, 5, 9, 13)
+        __chachaQr(s, 2, 6, 10, 14)
+        __chachaQr(s, 3, 7, 11, 15)
+        __chachaQr(s, 0, 5, 10, 15)
+        __chachaQr(s, 1, 6, 11, 12)
+        __chachaQr(s, 2, 7, 8, 13)
+        __chachaQr(s, 3, 4, 9, 14)
+        r = r + 1
     }
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < 16) {
-Expression: Binary: =
-  Index: Variable: s [Variable: i]
-  Call: w32
-    Binary: +
-      Index: Variable: s [Variable: i]
-      Index: Variable: init [Variable: i]
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    i = 0
+    while i < 16 {
+        s[i] = w32(s[i] + init[i])
+        i = i + 1
     }
     return wordsToBytesLe(s)
 }
-func chacha20(key: any, nonce: any, counter: any, data: any) {
+
+// Зашифрувати/розшифрувати (те саме: XOR з ключовим потоком).
+// key - 32 Б, nonce - 12 Б, counter - номер першого блоку (зазвичай 1)
+func chacha20(key, nonce, counter, data) {
     var kw = []
     var i = 0
-    while (i < 8) {
-Expression: Call: append
-  Variable: kw
-  Call: wordLe
-    Variable: key
-    Binary: *
-      Variable: i
-      Literal: 4
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < 8 {
+        append(kw, wordLe(key, i * 4))
+        i = i + 1
     }
     var nw = [wordLe(nonce, 0), wordLe(nonce, 4), wordLe(nonce, 8)]
     var out = []
     var block = 0
-    while (block * 64 < len(data)) {
+    while block * 64 < len(data) {
         var ks = chacha20Block(kw, counter + block, nw)
         var start = block * 64
         var j = 0
-        while (j < 64 && start + j < len(data)) {
-Expression: Call: append
-  Variable: out
-  Binary: ^
-    Index: Variable: data [Binary: +
-  Variable: start
-  Variable: j]
-    Index: Variable: ks [Variable: j]
-
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+        while j < 64 && start + j < len(data) {
+            append(out, data[start + j] ^ ks[j])
+            j = j + 1
         }
-Expression: Binary: =
-  Variable: block
-  Binary: +
-    Variable: block
-    Literal: 1
+        block = block + 1
     }
     return out
 }
-func bytesEqualConst(a: any, b: any) {
-    if (len(a) != len(b)) {
-        return False
+
+// Порівняння без раннього виходу (час не залежить від того, де відмінність)
+func bytesEqualConst(a, b) {
+    if len(a) != len(b) {
+        return false
     }
     var diff = 0
     var i = 0
-    while (i < len(a)) {
-Expression: Binary: =
-  Variable: diff
-  Binary: |
-    Variable: diff
-    Binary: ^
-      Index: Variable: a [Variable: i]
-      Index: Variable: b [Variable: i]
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < len(a) {
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
     }
     return diff == 0
 }
-func cryptoSealWithNonce(encKey: any, macKey: any, nonce: any, plain: any) {
+
+// nonce - лише для тестів з еталонними векторами; у житті - cryptoSeal
+func cryptoSealWithNonce(encKey, macKey, nonce, plain) {
     var body = bytesConcat(nonce, chacha20(encKey, nonce, 1, plain))
     return bytesConcat(body, hmacSha256(macKey, body))
 }
-func cryptoSeal(encKey: any, macKey: any, plain: any) {
+
+func cryptoSeal(encKey, macKey, plain) {
     return cryptoSealWithNonce(encKey, macKey, secureRandomBytes(12), plain)
 }
-func cryptoOpen(encKey: any, macKey: any, sealed: any) {
-    if (isNull(sealed) || len(sealed) < 44) {
+
+// Байти -> відкритий текст-байти, або null (підробка / чужий ключ / сміття)
+func cryptoOpen(encKey, macKey, sealed) {
+    if isNull(sealed) || len(sealed) < 44 {
         return null
     }
     var body = slice(sealed, 0, len(sealed) - 32)
     var tag = slice(sealed, len(sealed) - 32, len(sealed))
-    if (Unary: !
-  Call: bytesEqualConst
-    Call: hmacSha256
-      Variable: macKey
-      Variable: body
-
-    Variable: tag
-) {
+    if !bytesEqualConst(hmacSha256(macKey, body), tag) {
         return null
     }
     return chacha20(encKey, slice(body, 0, 12), 1, slice(body, 12, len(body)))
 }
-func cryptoSealText(encKey: any, macKey: any, text: any) {
+
+// Те саме для рядків: текст -> base64, base64 -> текст або null
+func cryptoSealText(encKey, macKey, text) {
     return base64Encode(cryptoSeal(encKey, macKey, utf8Encode(text)))
 }
-func cryptoOpenText(encKey: any, macKey: any, b64: any) {
+
+func cryptoOpenText(encKey, macKey, b64) {
     var raw = null
     try {
-Expression: Binary: =
-  Variable: raw
-  Call: base64Decode
-    Variable: b64
-
+        raw = base64Decode(b64)
     } catch (e) {
         return null
     }
     var plain = cryptoOpen(encKey, macKey, raw)
-    if (isNull(plain)) {
+    if isNull(plain) {
         return null
     }
     return utf8Decode(plain)
 }
+
 [код 0]

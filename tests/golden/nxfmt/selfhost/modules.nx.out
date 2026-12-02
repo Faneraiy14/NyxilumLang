@@ -1,674 +1,368 @@
+// import для компілятора на Nx (S8 крок 5) - порт Runtime/ModuleResolver.cs:
+// import "файл.nx" [{ імена }] розгортається на місці (рекурсивно), кожен файл розбирається раз,
+// однакове оголошення входить один раз (за вузлом), цикли розриваються. Вибірковий import бере
+// перелічені імена з усім, від чого вони залежать (виклики, змінні, S { }, extends, методи структур,
+// імена з "_" на початку - завжди).
+// import "ім'я" без .nx (H4) - як у C#: nx_modules/ з підйомом до кореня, далі NX_PATH, далі
+// стандартна бібліотека bmStdLib (nxc ставить її з --lib, $NX_LIB, lib/ поруч із nxc або lib/ у
+// поточній теці): import "sys/proc" -> <lib>/sys/proc.nx. Пошук - спільний з bcmodules.nx.
 import "parser.nx"
 import "bcmodules.nx"
-Struct: ModCtx
-  cache: ptr<Map>
-  inProgress: ptr<Map>
 
-func cwdPath() -> ptr<uint8> {
-    return cwd()
+struct ModCtx {
+    cache: ptr<Map>       // повний шлях -> ptr<Vec> (розгорнуті оператори модуля)
+    inProgress: ptr<Map>  // повний шлях -> 1, поки модуль розгортається
 }
+
+// ---------- шляхи ----------
+func cwdPath() -> ptr<uint8> {
+    return cwd()   // прелюдія: Linux - getcwd, Windows - /X:/... (H5)
+}
+
+// абсолютний нормалізований шлях (без . і ..), як Path.GetFullPath(Path.Combine(dir, p))
 func fullPath(dir: ptr<uint8>, p: ptr<uint8>) -> ptr<uint8> {
     var raw = strBufNew()
-    if (bmIsDrive(p)) {
-Expression: Binary: =
-  Variable: p
-  Call: bmDriveNorm
-    Variable: p
-
+    // абсолютні шляхи Windows "D:/x", "D:\x" (nxc.exe) -> "/D:/x" (bcmodules.nx)
+    if bmIsDrive(p) {
+        p = bmDriveNorm(p)
     }
-    if (bmIsDrive(dir)) {
-Expression: Binary: =
-  Variable: dir
-  Call: bmDriveNorm
-    Variable: dir
-
+    if bmIsDrive(dir) {
+        dir = bmDriveNorm(dir)
     }
-    if (p[0] != 47) {
-        if (dir[0] != 47) {
-Expression: MethodCall: Variable: raw -> add
-  Call: cwdPath
-
-
-Expression: MethodCall: Variable: raw -> byte
-  Literal: 47
-
+    if p[0] != 47 {
+        if dir[0] != 47 {
+            raw.add(cwdPath())
+            raw.byte(47)
         }
-Expression: MethodCall: Variable: raw -> add
-  Variable: dir
-
-Expression: MethodCall: Variable: raw -> byte
-  Literal: 47
-
+        raw.add(dir)
+        raw.byte(47)
     }
-Expression: MethodCall: Variable: raw -> add
-  Variable: p
-
+    raw.add(p)
+    // розкласти на частини й зібрати
     var parts = vecNew()
-    var s = Member: Variable: raw -> data
+    var s = raw.data
     var i: int64 = 0
-    while (s[i] != 0) {
-        while (s[i] == 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while s[i] != 0 {
+        while s[i] == 47 {
+            i = i + 1
         }
-        if (s[i] == 0) {
-Break
+        if s[i] == 0 {
+            break
         }
         var st = i
-        while (s[i] != 0 && s[i] != 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while s[i] != 0 && s[i] != 47 {
+            i = i + 1
         }
         var n = i - st
-        if (n == 1 && s[st] == 46) {
-Continue
+        if n == 1 && s[st] == 46 {
+            continue
         }
-        if (n == 2 && s[st] == 46 && s[st + 1] == 46) {
-            if (Member: Variable: parts -> len > 0) {
-Expression: MethodCall: Variable: parts -> pop
-
+        if n == 2 && s[st] == 46 && s[st + 1] == 46 {
+            if parts.len > 0 {
+                parts.pop()
             }
-Continue
+            continue
         }
-Expression: MethodCall: Variable: parts -> pushPtr
-  Call: strNDup
-    Binary: +
-      Variable: s
-      Variable: st
-    Variable: n
-
-
+        parts.pushPtr(strNDup(s + st, n))
     }
     var out = strBufNew()
-    if (Member: Variable: parts -> len == 0) {
-Expression: MethodCall: Variable: out -> byte
-  Literal: 47
-
+    if parts.len == 0 {
+        out.byte(47)
     }
     var k: int64 = 0
-    while (k < Member: Variable: parts -> len) {
-Expression: MethodCall: Variable: out -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: out -> add
-  Call: asptr
-    MethodCall: Variable: parts -> get
-      Variable: k
-
-
-
-Expression: Binary: =
-  Variable: k
-  Binary: +
-    Variable: k
-    Literal: 1
+    while k < parts.len {
+        out.byte(47)
+        out.add(asptr(parts.get(k)))
+        k = k + 1
     }
-    return MethodCall: Variable: out -> cstr
+    return out.cstr()
 }
+
 func dirName(p: ptr<uint8>) -> ptr<uint8> {
     var n = strLen(p)
     var i = n - 1
-    while (i > 0 && p[i] != 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: -
-    Variable: i
-    Literal: 1
+    while i > 0 && p[i] != 47 {
+        i = i - 1
     }
-    if (i <= 0) {
+    if i <= 0 {
         return "/"
     }
     return strNDup(p, i)
 }
+
 func baseName(p: ptr<uint8>) -> ptr<uint8> {
     var n = strLen(p)
     var i = n - 1
-    while (i >= 0 && p[i] != 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: -
-    Variable: i
-    Literal: 1
+    while i >= 0 && p[i] != 47 {
+        i = i - 1
     }
     return p + i + 1
 }
+
 func endsWithNx(p: ptr<uint8>) -> bool {
     var n = strLen(p)
-    if (n < 3) {
-        return False
+    if n < 3 {
+        return false
     }
     var a = int64(p[n - 3])
     var b = int64(p[n - 2]) | 32
     var c = int64(p[n - 1]) | 32
     return a == 46 && b == 110 && c == 120
 }
+
+// ключ кешу: як StringComparer.OrdinalIgnoreCase (ASCII)
 func pathKey(p: ptr<uint8>) -> ptr<uint8> {
     var n = strLen(p)
     var k = strNDup(p, n)
     var i: int64 = 0
-    while (i < n) {
-        if (k[i] >= 65 && k[i] <= 90) {
-Expression: Binary: =
-  Index: Variable: k [Variable: i]
-  Binary: +
-    Index: Variable: k [Variable: i]
-    Literal: 32
+    while i < n {
+        if k[i] >= 65 && k[i] <= 90 {
+            k[i] = k[i] + 32
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return k
 }
+
+// ---------- розгортання ----------
 func modLoad(ctx: ptr<ModCtx>, full: ptr<uint8>, importPath: ptr<uint8>) -> ptr<Vec> {
     var key = pathKey(full)
-    var cached = MethodCall: Member: Variable: ctx -> cache -> get
-  Variable: key
-  Literal: 0
-
-    if (cached != 0) {
+    var cached = ctx.cache.get(key, 0)
+    if cached != 0 {
         return asptr(cached)
     }
-    if (MethodCall: Member: Variable: ctx -> inProgress -> get
-  Variable: key
-  Literal: 0
- != 0) {
+    if ctx.inProgress.get(key, 0) != 0 {
         return asptr(0)
     }
     var n: int64 = 0
     var src = fileReadAll(full, addr(n))
-    if (src == null) {
+    if src == null {
         var e = strBufNew()
-        if (endsWithNx(importPath)) {
-Expression: MethodCall: Variable: e -> add
-  Literal: Файл модуля не знайдено: 
-
-Expression: MethodCall: Variable: e -> add
-  Variable: full
-
+        if endsWithNx(importPath) {
+            e.add("Файл модуля не знайдено: ")
+            e.add(full)
         } else {
-Expression: MethodCall: Variable: e -> add
-  Literal: Пакет '
-
-Expression: MethodCall: Variable: e -> add
-  Variable: importPath
-
-Expression: MethodCall: Variable: e -> add
-  Literal: ' не знайдено в nx_modules/ (шукано від 
-
-Expression: MethodCall: Variable: e -> add
-  Call: dirName
-    Variable: full
-
-
-Expression: MethodCall: Variable: e -> add
-  Literal:  до кореня диска). Встанови його: nx install <owner/repo> або додай теку з ним у NX_PATH
-
+            e.add("Пакет '")
+            e.add(importPath)
+            e.add("' не знайдено в nx_modules/ (шукано від ")
+            e.add(dirName(full))
+            e.add(" до кореня диска). Встанови його: nx install <owner/repo> або додай теку з ним у NX_PATH")
         }
-Expression: Call: diagFail
-  Literal: 
-  Variable: e
-
+        diagFail("", e)
     }
-Expression: MethodCall: Member: Variable: ctx -> inProgress -> put
-  Variable: key
-  Literal: 1
-
+    ctx.inProgress.put(key, 1)
     var savedFile = __diag_file
     var fb = strBufNew()
-Expression: MethodCall: Variable: fb -> add
-  Call: baseName
-    Variable: full
-
-
-Expression: MethodCall: Variable: fb -> add
-  Literal: : 
-
-Expression: Binary: =
-  Variable: __diag_file
-  MethodCall: Variable: fb -> cstr
-
+    fb.add(baseName(full))
+    fb.add(": ")
+    __diag_file = fb.cstr()
     var parsed = parseBytes(src, n)
-Expression: Binary: =
-  Variable: __diag_file
-  Variable: savedFile
+    __diag_file = savedFile
     var expanded = modExpand(ctx, parsed, dirName(full))
-Expression: MethodCall: Member: Variable: ctx -> inProgress -> put
-  Variable: key
-  Literal: 0
-
-Expression: MethodCall: Member: Variable: ctx -> cache -> put
-  Variable: key
-  Call: int64
-    Variable: expanded
-
-
+    ctx.inProgress.put(key, 0)
+    ctx.cache.put(key, int64(expanded))
     return expanded
 }
+
 func modExpand(ctx: ptr<ModCtx>, prog: ptr<Vec>, dir: ptr<uint8>) -> ptr<Vec> {
     var out = vecNew()
     var i: int64 = 0
-    while (i < Member: Variable: prog -> len) {
+    while i < prog.len {
         var s = nodeAt(prog, i)
-        if (Member: Variable: s -> kind != N_IMPORT) {
-Expression: MethodCall: Variable: out -> pushPtr
-  Variable: s
-
+        if s.kind != N_IMPORT {
+            out.pushPtr(s)
         } else {
-            var full = fullPath(dir, Member: Variable: s -> s1)
-            if (Unary: !
-  Call: endsWithNx
-    Member: Variable: s -> s1
-) {
-Expression: Binary: =
-  Variable: full
-  Call: bmResolvePath
-    Member: Variable: s -> s1
-    Variable: dir
-
+            var full = fullPath(dir, s.s1)
+            if !endsWithNx(s.s1) {
+                full = bmResolvePath(s.s1, dir)
             }
-            var mod = modLoad(ctx, full, Member: Variable: s -> s1)
-            if (mod != null) {
+            var mod = modLoad(ctx, full, s.s1)
+            if mod != null {
                 var part = mod
-                if (Member: Variable: s -> list2 != null) {
-Expression: Binary: =
-  Variable: part
-  Call: modFilter
-    Variable: mod
-    Member: Variable: s -> list2
-    Member: Variable: s -> s1
-
+                if s.list2 != null {
+                    part = modFilter(mod, s.list2, s.s1)
                 }
                 var j: int64 = 0
-                while (j < Member: Variable: part -> len) {
-Expression: MethodCall: Variable: out -> push
-  MethodCall: Variable: part -> get
-    Variable: j
-
-
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+                while j < part.len {
+                    out.push(part.get(j))
+                    j = j + 1
                 }
             }
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return out
 }
+
+// оператори програми з розгорнутими import; кожен вузол - один раз (перша поява)
 func resolveImports(prog: ptr<Vec>, entryPath: ptr<uint8>) -> ptr<Vec> {
     var ctx = new(ModCtx)
-Expression: Binary: =
-  Member: Variable: ctx -> cache
-  Call: mapNew
-
-Expression: Binary: =
-  Member: Variable: ctx -> inProgress
-  Call: mapNew
-
+    ctx.cache = mapNew()
+    ctx.inProgress = mapNew()
     var entry = fullPath(".", entryPath)
-Expression: MethodCall: Member: Variable: ctx -> inProgress -> put
-  Call: pathKey
-    Variable: entry
-
-  Literal: 1
-
+    ctx.inProgress.put(pathKey(entry), 1)
     var flat = modExpand(ctx, prog, dirName(entry))
     var seen = mapNew()
     var out = vecNew()
     var buf = stackbuf(32)
     var i: int64 = 0
-    while (i < Member: Variable: flat -> len) {
-        var n = fmtInt(buf, MethodCall: Variable: flat -> get
-  Variable: i
-)
-        if (Unary: !
-  MethodCall: Variable: seen -> hasN
-    Variable: buf
-    Variable: n
-) {
-Expression: MethodCall: Variable: seen -> putN
-  Variable: buf
-  Variable: n
-  Literal: 1
-
-Expression: MethodCall: Variable: out -> push
-  MethodCall: Variable: flat -> get
-    Variable: i
-
-
+    while i < flat.len {
+        var n = fmtInt(buf, flat.get(i))
+        if !seen.hasN(buf, n) {
+            seen.putN(buf, n, 1)
+            out.push(flat.get(i))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return out
 }
+
+// ---------- вибірковий import ----------
 func declName(s: ptr<Node>) -> ptr<uint8> {
-    if (Member: Variable: s -> kind == N_FUNC || Member: Variable: s -> kind == N_STRUCT || Member: Variable: s -> kind == N_VAR) {
-        return Member: Variable: s -> s1
+    if s.kind == N_FUNC || s.kind == N_STRUCT || s.kind == N_VAR {
+        return s.s1
     }
     return asptr(0)
 }
+
+// імена, на які посилається вузол (як CollectReferences у C#)
 func collectRefs(n: ptr<Node>, refs: ptr<Vec>) {
-    if (n == null) {
+    if n == null {
         return
     }
-    var k = Member: Variable: n -> kind
-    if (k == N_CALL || k == N_NAME || k == N_NEW) {
-Expression: MethodCall: Variable: refs -> pushPtr
-  Member: Variable: n -> s1
-
+    var k = n.kind
+    if k == N_CALL || k == N_NAME || k == N_NEW {
+        refs.pushPtr(n.s1)
     }
-    if (k == N_STRUCT && Member: Variable: n -> s2 != null) {
-Expression: MethodCall: Variable: refs -> pushPtr
-  Member: Variable: n -> s2
-
+    if k == N_STRUCT && n.s2 != null {
+        refs.pushPtr(n.s2)
     }
-Expression: Call: collectRefs
-  Member: Variable: n -> a
-  Variable: refs
-
-Expression: Call: collectRefs
-  Member: Variable: n -> b
-  Variable: refs
-
-Expression: Call: collectRefs
-  Member: Variable: n -> c
-  Variable: refs
-
-    if (Member: Variable: n -> list != null && k != N_IMPORT) {
+    collectRefs(n.a, refs)
+    collectRefs(n.b, refs)
+    collectRefs(n.c, refs)
+    if n.list != null && k != N_IMPORT {
         var i: int64 = 0
-        while (i < Member: Member: Variable: n -> list -> len) {
-Expression: Call: collectRefs
-  Call: nodeAt
-    Member: Variable: n -> list
-    Variable: i
-
-  Variable: refs
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while i < n.list.len {
+            collectRefs(nodeAt(n.list, i), refs)
+            i = i + 1
         }
     }
-    if (Member: Variable: n -> list2 != null && k != N_IMPORT) {
+    if n.list2 != null && k != N_IMPORT {
         var j: int64 = 0
-        while (j < Member: Member: Variable: n -> list2 -> len) {
-Expression: Call: collectRefs
-  Call: nodeAt
-    Member: Variable: n -> list2
-    Variable: j
-
-  Variable: refs
-
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+        while j < n.list2.len {
+            collectRefs(nodeAt(n.list2, j), refs)
+            j = j + 1
         }
     }
 }
+
 func modFilter(stmts: ptr<Vec>, names: ptr<Vec>, importPath: ptr<uint8>) -> ptr<Vec> {
+    // ім'я -> перше входження в byNameKeys (порядок), вузли з цим ім'ям шукаємо проходом
     var byName = mapNew()
     var keys = vecNew()
     var i: int64 = 0
-    while (i < Member: Variable: stmts -> len) {
+    while i < stmts.len {
         var nm = declName(nodeAt(stmts, i))
-        if (nm != null && Unary: !
-  MethodCall: Variable: byName -> has
-    Variable: nm
-) {
-Expression: MethodCall: Variable: byName -> put
-  Variable: nm
-  Literal: 1
-
-Expression: MethodCall: Variable: keys -> pushPtr
-  Variable: nm
-
+        if nm != null && !byName.has(nm) {
+            byName.put(nm, 1)
+            keys.pushPtr(nm)
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     var missing = strBufNew()
     var mc: int64 = 0
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: names -> len) {
-        var want = Member: Call: nodeAt
-  Variable: names
-  Variable: i
- -> s1
-        if (Unary: !
-  MethodCall: Variable: byName -> has
-    Variable: want
-) {
-            if (mc > 0) {
-Expression: MethodCall: Variable: missing -> add
-  Literal: , 
-
+    i = 0
+    while i < names.len {
+        var want = nodeAt(names, i).s1
+        if !byName.has(want) {
+            if mc > 0 {
+                missing.add(", ")
             }
-Expression: MethodCall: Variable: missing -> add
-  Variable: want
-
-Expression: Binary: =
-  Variable: mc
-  Binary: +
-    Variable: mc
-    Literal: 1
+            missing.add(want)
+            mc = mc + 1
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-    if (mc > 0) {
+    if mc > 0 {
         var e = strBufNew()
-Expression: MethodCall: Variable: e -> add
-  Literal: Вибірковий import з "
-
-Expression: MethodCall: Variable: e -> add
-  Variable: importPath
-
-Expression: MethodCall: Variable: e -> add
-  Literal: " не знайшов: 
-
-Expression: MethodCall: Variable: e -> addBuf
-  Variable: missing
-
-Expression: Call: diagFail
-  Literal: 
-  Variable: e
-
+        e.add("Вибірковий import з \"")
+        e.add(importPath)
+        e.add("\" не знайшов: ")
+        e.addBuf(missing)
+        diagFail("", e)
     }
-    var included = mapNew()
+    var included = mapNew()   // адреса вузла (текстом) -> 1
     var visited = mapNew()
     var queue = vecNew()
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: names -> len) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Member: Call: nodeAt
-  Variable: names
-  Variable: i
- -> s1
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    i = 0
+    while i < names.len {
+        queue.pushPtr(nodeAt(names, i).s1)
+        i = i + 1
     }
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: keys -> len) {
-        var kn: ptr<uint8> = asptr(MethodCall: Variable: keys -> get
-  Variable: i
-)
-        if (kn[0] == 95) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Variable: kn
-
+    i = 0
+    while i < keys.len {
+        var kn: ptr<uint8> = asptr(keys.get(i))
+        if kn[0] == 95 {
+            queue.pushPtr(kn)
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     var buf = stackbuf(32)
     var qh: int64 = 0
-    while (qh < Member: Variable: queue -> len) {
-        var name: ptr<uint8> = asptr(MethodCall: Variable: queue -> get
-  Variable: qh
-)
-Expression: Binary: =
-  Variable: qh
-  Binary: +
-    Variable: qh
-    Literal: 1
-        if (MethodCall: Variable: visited -> has
-  Variable: name
- || Unary: !
-  MethodCall: Variable: byName -> has
-    Variable: name
-) {
-Expression: MethodCall: Variable: visited -> put
-  Variable: name
-  Literal: 1
-
-Continue
+    while qh < queue.len {
+        var name: ptr<uint8> = asptr(queue.get(qh))
+        qh = qh + 1
+        if visited.has(name) || !byName.has(name) {
+            visited.put(name, 1)
+            continue
         }
-Expression: MethodCall: Variable: visited -> put
-  Variable: name
-  Literal: 1
-
+        visited.put(name, 1)
         var j: int64 = 0
-        while (j < Member: Variable: stmts -> len) {
+        while j < stmts.len {
             var d = nodeAt(stmts, j)
             var dn = declName(d)
-            if (dn != null && strEq(dn, name)) {
+            if dn != null && strEq(dn, name) {
                 var bl = fmtInt(buf, int64(d))
-                if (Unary: !
-  MethodCall: Variable: included -> hasN
-    Variable: buf
-    Variable: bl
-) {
-Expression: MethodCall: Variable: included -> putN
-  Variable: buf
-  Variable: bl
-  Literal: 1
-
+                if !included.hasN(buf, bl) {
+                    included.putN(buf, bl, 1)
                     var refs = vecNew()
-Expression: Call: collectRefs
-  Variable: d
-  Variable: refs
-
+                    collectRefs(d, refs)
                     var r: int64 = 0
-                    while (r < Member: Variable: refs -> len) {
-                        var rn: ptr<uint8> = asptr(MethodCall: Variable: refs -> get
-  Variable: r
-)
-                        if (Unary: !
-  Call: strEq
-    Variable: rn
-    Literal: main
-) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Variable: rn
-
+                    while r < refs.len {
+                        var rn: ptr<uint8> = asptr(refs.get(r))
+                        if !strEq(rn, "main") {
+                            queue.pushPtr(rn)
                         }
-Expression: Binary: =
-  Variable: r
-  Binary: +
-    Variable: r
-    Literal: 1
+                        r = r + 1
                     }
-                    if (Member: Variable: d -> kind == N_STRUCT) {
+                    if d.kind == N_STRUCT {
                         var pre = strBufNew()
-Expression: MethodCall: Variable: pre -> add
-  Variable: name
-
-Expression: MethodCall: Variable: pre -> byte
-  Literal: 46
-
+                        pre.add(name)
+                        pre.byte(46)
                         var m: int64 = 0
-                        while (m < Member: Variable: keys -> len) {
-                            var mk: ptr<uint8> = asptr(MethodCall: Variable: keys -> get
-  Variable: m
-)
-                            if (strStarts(mk, MethodCall: Variable: pre -> cstr
-)) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Variable: mk
-
+                        while m < keys.len {
+                            var mk: ptr<uint8> = asptr(keys.get(m))
+                            if strStarts(mk, pre.cstr()) {
+                                queue.pushPtr(mk)
                             }
-Expression: Binary: =
-  Variable: m
-  Binary: +
-    Variable: m
-    Literal: 1
+                            m = m + 1
                         }
                     }
                 }
             }
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+            j = j + 1
         }
     }
     var out = vecNew()
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: stmts -> len) {
-        var bl2 = fmtInt(buf, MethodCall: Variable: stmts -> get
-  Variable: i
-)
-        if (MethodCall: Variable: included -> hasN
-  Variable: buf
-  Variable: bl2
-) {
-Expression: MethodCall: Variable: out -> push
-  MethodCall: Variable: stmts -> get
-    Variable: i
-
-
+    i = 0
+    while i < stmts.len {
+        var bl2 = fmtInt(buf, stmts.get(i))
+        if included.hasN(buf, bl2) {
+            out.push(stmts.get(i))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return out
 }
+
 [код 0]

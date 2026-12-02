@@ -1,960 +1,578 @@
+// import для `nxc --bytecode` (H2) - порт compiler/modules.nx (= Runtime/ModuleResolver.cs):
+// import "файл.nx" - відносно файлу, що імпортує; import "пакет" - nx_modules/ з підйомом до
+// кореня, далі NX_PATH, далі стандартна бібліотека (тека lib/). Кожен файл розбирається раз,
+// однакове оголошення входить один раз (за вузлом), цикли розриваються; для кожного оператора
+// запам'ятовується файл модуля (таблиця файлів .nxb, версія 1.2).
+// Від selfhost/modules.nx (системний режим) відрізняється пошуком пакетів, extern у вибірковому
+// import, текстами помилок і "Помилка збірки: " - тож окремим файлом.
 import "parser.nx"
-var bmStdLib: ptr<uint8> = null
-var bmNxPath: ptr<uint8> = null
+
+var bmStdLib: ptr<uint8> = null     // тека стандартної бібліотеки або null
+var bmNxPath: ptr<uint8> = null     // значення NX_PATH або null
 var bmEntryDir: ptr<uint8> = null
-var bmEntryName: ptr<uint8> = null
-var bmStmtFiles: ptr<Vec> = null
-var bmCache: ptr<Map> = null
-var bmInProgress: ptr<Map> = null
-var bmFileOf: ptr<Map> = null
+var bmEntryName: ptr<uint8> = null  // ім'я вхідного файлу (EntryName)
+var bmStmtFiles: ptr<Vec> = null    // для кожного оператора результату - ім'я файлу модуля або 0
+var bmCache: ptr<Map> = null        // ключ шляху -> ptr<Vec> (розгорнуті оператори модуля)
+var bmInProgress: ptr<Map> = null   // ключ шляху -> 1, поки модуль розгортається
+var bmFileOf: ptr<Map> = null       // адреса вузла (текстом) -> ім'я файлу для повідомлень
+
 func bmFail(msg: ptr<uint8>) {
     var e = strBufNew()
-Expression: MethodCall: Variable: e -> add
-  Literal: Помилка збірки: 
-
-Expression: MethodCall: Variable: e -> add
-  Variable: msg
-
-Expression: MethodCall: Variable: e -> byte
-  Literal: 10
-
-Expression: Call: fdWrite
-  Literal: 1
-  Member: Variable: e -> data
-  Member: Variable: e -> len
-
-Expression: Call: exit
-  Literal: 1
-
+    e.add("Помилка збірки: ")
+    e.add(msg)
+    e.byte(10)
+    fdWrite(1, e.data, e.len)
+    exit(1)
 }
+
+// ---------- шляхи (POSIX, як Path.* у .NET на Linux) ----------
 func bmCat(a: ptr<uint8>, b: ptr<uint8>) -> ptr<uint8> {
     var s = strBufNew()
-Expression: MethodCall: Variable: s -> add
-  Variable: a
-
-Expression: MethodCall: Variable: s -> add
-  Variable: b
-
-    return MethodCall: Variable: s -> cstr
+    s.add(a)
+    s.add(b)
+    return s.cstr()
 }
+
 func bmEndsWith(s: ptr<uint8>, suf: ptr<uint8>) -> bool {
     var n = strLen(s)
     var m = strLen(suf)
-    if (m > n) {
-        return False
+    if m > n {
+        return false
     }
     return memEq(s + n - m, suf, m)
 }
-var bm_win: int64 = Unary: -
-  Literal: 1
+
+// "D:/x" або "D:\x" - абсолютний шлях Windows (лише в nxc.exe; на Linux він відносний, як у C#);
+// усередині шляхи мають вигляд "/D:/..." (так їх дає cwd() прелюдії Windows і E8 - compiler/modules.nx)
+// Windows - за cwd() прелюдії ("/D:/..."), а не isWindows(): насіння nxc-seed-1 ще не знає isWindows()
+var bm_win: int64 = -1
+
 func bmLetter(c: int64) -> bool {
-    return c >= 65 && c <= 90 || c >= 97 && c <= 122
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
 }
+
 func bmOnWindows() -> bool {
-    if (bm_win < 0) {
+    if bm_win < 0 {
         var c = cwd()
-Expression: Binary: =
-  Variable: bm_win
-  Literal: 0
-        if (c[0] == 47 && bmLetter(int64(c[1])) && c[2] == 58) {
-Expression: Binary: =
-  Variable: bm_win
-  Literal: 1
+        bm_win = 0
+        if c[0] == 47 && bmLetter(int64(c[1])) && c[2] == 58 {
+            bm_win = 1
         }
     }
     return bm_win == 1
 }
+
 func bmIsDrive(p: ptr<uint8>) -> bool {
-    if (p[0] == 0 || p[1] == 0) {
-        return False
+    if p[0] == 0 || p[1] == 0 {
+        return false
     }
-    return bmLetter(int64(p[0])) && p[1] == 58 && p[2] == 47 || p[2] == 92 && bmOnWindows()
+    return bmLetter(int64(p[0])) && p[1] == 58 && (p[2] == 47 || p[2] == 92) && bmOnWindows()
 }
+
+// "D:\a\b" -> "/D:/a/b"
 func bmDriveNorm(p: ptr<uint8>) -> ptr<uint8> {
     var s = strBufNew()
-Expression: MethodCall: Variable: s -> byte
-  Literal: 47
-
+    s.byte(47)
     var i: int64 = 0
-    while (p[i] != 0) {
-        if (p[i] == 92) {
-Expression: MethodCall: Variable: s -> byte
-  Literal: 47
-
+    while p[i] != 0 {
+        if p[i] == 92 {
+            s.byte(47)
         } else {
-Expression: MethodCall: Variable: s -> byte
-  Call: int64
-    Index: Variable: p [Variable: i]
-
-
+            s.byte(int64(p[i]))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-    return MethodCall: Variable: s -> cstr
+    return s.cstr()
 }
+
 func bmIsRooted(p: ptr<uint8>) -> bool {
     return p[0] == 47 || bmIsDrive(p)
 }
+
 func bmCombine(a: ptr<uint8>, b: ptr<uint8>) -> ptr<uint8> {
-    if (bmIsDrive(b)) {
+    if bmIsDrive(b) {
         return bmDriveNorm(b)
     }
-    if (bmIsRooted(b) || a[0] == 0) {
+    if bmIsRooted(b) || a[0] == 0 {
         return b
     }
-    if (bmEndsWith(a, "/")) {
+    if bmEndsWith(a, "/") {
         return bmCat(a, b)
     }
     var s = strBufNew()
-Expression: MethodCall: Variable: s -> add
-  Variable: a
-
-Expression: MethodCall: Variable: s -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: s -> add
-  Variable: b
-
-    return MethodCall: Variable: s -> cstr
+    s.add(a)
+    s.byte(47)
+    s.add(b)
+    return s.cstr()
 }
+
 func bmCwd() -> ptr<uint8> {
     return cwd()
 }
+
+// Path.GetFullPath: абсолютний шлях без "." / ".." / подвійних '/'
 func bmFullPath(p: ptr<uint8>) -> ptr<uint8> {
     var path = p
-    if (bmIsDrive(path)) {
-Expression: Binary: =
-  Variable: path
-  Call: bmDriveNorm
-    Variable: path
-
+    if bmIsDrive(path) {
+        path = bmDriveNorm(path)
     }
-    if (Unary: !
-  Call: bmIsRooted
-    Variable: path
-) {
-Expression: Binary: =
-  Variable: path
-  Call: bmCombine
-    Call: bmCwd
-
-    Variable: path
-
+    if !bmIsRooted(path) {
+        path = bmCombine(bmCwd(), path)
     }
     var parts = vecNew()
     var i: int64 = 0
-    while (path[i] != 0) {
-        while (path[i] == 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while path[i] != 0 {
+        while path[i] == 47 {
+            i = i + 1
         }
-        if (path[i] == 0) {
-Break
+        if path[i] == 0 {
+            break
         }
         var st = i
-        while (path[i] != 0 && path[i] != 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while path[i] != 0 && path[i] != 47 {
+            i = i + 1
         }
         var n = i - st
-        if (n == 1 && path[st] == 46) {
-Continue
+        if n == 1 && path[st] == 46 {
+            continue
         }
-        if (n == 2 && path[st] == 46 && path[st + 1] == 46) {
-            if (Member: Variable: parts -> len > 0) {
-Expression: MethodCall: Variable: parts -> pop
-
+        if n == 2 && path[st] == 46 && path[st + 1] == 46 {
+            if parts.len > 0 {
+                parts.pop()
             }
-Continue
+            continue
         }
-Expression: MethodCall: Variable: parts -> pushPtr
-  Call: strNDup
-    Binary: +
-      Variable: path
-      Variable: st
-    Variable: n
-
-
+        parts.pushPtr(strNDup(path + st, n))
     }
     var out = strBufNew()
-    if (Member: Variable: parts -> len == 0) {
-Expression: MethodCall: Variable: out -> byte
-  Literal: 47
-
+    if parts.len == 0 {
+        out.byte(47)
     }
     var k: int64 = 0
-    while (k < Member: Variable: parts -> len) {
-Expression: MethodCall: Variable: out -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: out -> add
-  Call: asptr
-    MethodCall: Variable: parts -> get
-      Variable: k
-
-
-
-Expression: Binary: =
-  Variable: k
-  Binary: +
-    Variable: k
-    Literal: 1
+    while k < parts.len {
+        out.byte(47)
+        out.add(asptr(parts.get(k)))
+        k = k + 1
     }
-    if (bmEndsWith(path, "/") && Member: Variable: out -> len > 1) {
-Expression: MethodCall: Variable: out -> byte
-  Literal: 47
-
+    if bmEndsWith(path, "/") && out.len > 1 {
+        out.byte(47)
     }
-    return MethodCall: Variable: out -> cstr
+    return out.cstr()
 }
+
+// Path.GetDirectoryName: null для кореня, "" - якщо немає '/'
 func bmDirName(p: ptr<uint8>) -> ptr<uint8> {
-    if (strEq(p, "/")) {
+    if strEq(p, "/") {
         return asptr(0)
     }
     var i = strLen(p) - 1
-    while (i >= 0 && p[i] != 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: -
-    Variable: i
-    Literal: 1
+    while i >= 0 && p[i] != 47 {
+        i = i - 1
     }
-    if (i < 0) {
+    if i < 0 {
         return ""
     }
-    if (i == 0) {
+    if i == 0 {
         return "/"
     }
     return strNDup(p, i)
 }
+
 func bmFileName(p: ptr<uint8>) -> ptr<uint8> {
     var i = strLen(p) - 1
-    while (i >= 0 && p[i] != 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: -
-    Variable: i
-    Literal: 1
+    while i >= 0 && p[i] != 47 {
+        i = i - 1
     }
     return p + i + 1
 }
+
+// Directory.GetParent для повного шляху теки
 func bmParent(dir: ptr<uint8>) -> ptr<uint8> {
     var d = dir
     var n = strLen(d)
-    if (n > 1 && d[n - 1] == 47) {
-Expression: Binary: =
-  Variable: d
-  Call: strNDup
-    Variable: d
-    Binary: -
-      Variable: n
-      Literal: 1
-
+    if n > 1 && d[n - 1] == 47 {
+        d = strNDup(d, n - 1)
     }
     return bmDirName(d)
 }
+
+// ключ кешу: StringComparer.OrdinalIgnoreCase (ASCII)
 func bmKey(p: ptr<uint8>) -> ptr<uint8> {
     var n = strLen(p)
     var k = strNDup(p, n)
     var i: int64 = 0
-    while (i < n) {
-        if (k[i] >= 97 && k[i] <= 122) {
-Expression: Binary: =
-  Index: Variable: k [Variable: i]
-  Binary: -
-    Index: Variable: k [Variable: i]
-    Literal: 32
+    while i < n {
+        if k[i] >= 97 && k[i] <= 122 {
+            k[i] = k[i] - 32
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return k
 }
+
+// File.Exists: є і це не тека
 func bmExists(p: ptr<uint8>) -> bool {
-    return pathExists(p) && Unary: !
-  Call: isDir
-    Variable: p
+    return pathExists(p) && !isDir(p)
 }
+
+// ім'я файлу для повідомлень: шлях відносно теки вхідного файлу або лише ім'я
 func bmDisplayName(full: ptr<uint8>) -> ptr<uint8> {
     var dir = bmEntryDir
-    if (Unary: !
-  Call: bmEndsWith
-    Variable: dir
-    Literal: /
-) {
-Expression: Binary: =
-  Variable: dir
-  Call: bmCat
-    Variable: dir
-    Literal: /
-
+    if !bmEndsWith(dir, "/") {
+        dir = bmCat(dir, "/")
     }
-    if (strStarts(full, dir)) {
+    if strStarts(full, dir) {
         return full + strLen(dir)
     }
     return bmFileName(full)
 }
+
 func bmPtrKey(buf: ptr<uint8>, p: int64) -> int64 {
     return fmtInt(buf, p)
 }
+
+// ---------- ResolveImports ----------
+// оператори програми з розгорнутими import; заповнює bmEntryName і bmStmtFiles
 func bmResolveImports(prog: ptr<Vec>, entryPath: ptr<uint8>) -> ptr<Vec> {
-Expression: Binary: =
-  Variable: bmCache
-  Call: mapNew
-
-Expression: Binary: =
-  Variable: bmInProgress
-  Call: mapNew
-
-Expression: Binary: =
-  Variable: bmFileOf
-  Call: mapNew
-
+    bmCache = mapNew()
+    bmInProgress = mapNew()
+    bmFileOf = mapNew()
     var entry = bmFullPath(entryPath)
-Expression: MethodCall: Variable: bmInProgress -> put
-  Call: bmKey
-    Variable: entry
-
-  Literal: 1
-
+    bmInProgress.put(bmKey(entry), 1)
     var baseDir = bmDirName(entry)
-    if (baseDir == null) {
-Expression: Binary: =
-  Variable: baseDir
-  Literal: .
+    if baseDir == null {
+        baseDir = "."
     }
-Expression: Binary: =
-  Variable: bmEntryDir
-  Variable: baseDir
+    bmEntryDir = baseDir
     var flat = bmExpand(prog, baseDir)
+
     var out = vecNew()
-Expression: Binary: =
-  Variable: bmStmtFiles
-  Call: vecNew
-
-Expression: Binary: =
-  Variable: bmEntryName
-  Call: bmFileName
-    Variable: entry
-
+    bmStmtFiles = vecNew()
+    bmEntryName = bmFileName(entry)
     var seen = mapNew()
     var buf = stackbuf(32)
     var i: int64 = 0
-    while (i < Member: Variable: flat -> len) {
-        var n = bmPtrKey(buf, MethodCall: Variable: flat -> get
-  Variable: i
-)
-        if (Unary: !
-  MethodCall: Variable: seen -> hasN
-    Variable: buf
-    Variable: n
-) {
-Expression: MethodCall: Variable: seen -> putN
-  Variable: buf
-  Variable: n
-  Literal: 1
-
-Expression: MethodCall: Variable: out -> push
-  MethodCall: Variable: flat -> get
-    Variable: i
-
-
-Expression: MethodCall: Variable: bmStmtFiles -> push
-  MethodCall: Variable: bmFileOf -> getN
-    Variable: buf
-    Variable: n
-    Literal: 0
-
-
+    while i < flat.len {
+        var n = bmPtrKey(buf, flat.get(i))
+        if !seen.hasN(buf, n) {
+            seen.putN(buf, n, 1)
+            out.push(flat.get(i))
+            bmStmtFiles.push(bmFileOf.getN(buf, n, 0))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return out
 }
+
 func bmExpand(prog: ptr<Vec>, dir: ptr<uint8>) -> ptr<Vec> {
     var out = vecNew()
     var i: int64 = 0
-    while (i < Member: Variable: prog -> len) {
+    while i < prog.len {
         var s = nodeAt(prog, i)
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
-        if (Member: Variable: s -> kind != N_IMPORT) {
-Expression: MethodCall: Variable: out -> pushPtr
-  Variable: s
-
-Continue
+        i = i + 1
+        if s.kind != N_IMPORT {
+            out.pushPtr(s)
+            continue
         }
-        var full = bmResolvePath(Member: Variable: s -> s1, dir)
-        var mod = bmLoadModule(full, Member: Variable: s -> s1)
-        if (mod == null) {
-Continue
+        var full = bmResolvePath(s.s1, dir)
+        var mod = bmLoadModule(full, s.s1)
+        if mod == null {
+            continue
         }
         var part = mod
-        if (Member: Variable: s -> list2 != null) {
-Expression: Binary: =
-  Variable: part
-  Call: bmFilter
-    Variable: mod
-    Member: Variable: s -> list2
-    Member: Variable: s -> s1
-
+        if s.list2 != null {
+            part = bmFilter(mod, s.list2, s.s1)
         }
         var j: int64 = 0
-        while (j < Member: Variable: part -> len) {
-Expression: MethodCall: Variable: out -> push
-  MethodCall: Variable: part -> get
-    Variable: j
-
-
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+        while j < part.len {
+            out.push(part.get(j))
+            j = j + 1
         }
     }
     return out
 }
+
 func bmLoadModule(full: ptr<uint8>, importPath: ptr<uint8>) -> ptr<Vec> {
     var key = bmKey(full)
-    var cached = MethodCall: Variable: bmCache -> get
-  Variable: key
-  Literal: 0
-
-    if (cached != 0) {
+    var cached = bmCache.get(key, 0)
+    if cached != 0 {
         return asptr(cached)
     }
-    if (MethodCall: Variable: bmInProgress -> get
-  Variable: key
-  Literal: 0
- != 0) {
+    if bmInProgress.get(key, 0) != 0 {
         return asptr(0)
     }
-    if (Unary: !
-  Call: bmExists
-    Variable: full
-) {
+    if !bmExists(full) {
         var e = strBufNew()
-        if (bmEndsWith(importPath, ".nx")) {
-Expression: MethodCall: Variable: e -> add
-  Literal: Файл модуля не знайдено: 
-
-Expression: MethodCall: Variable: e -> add
-  Variable: full
-
+        if bmEndsWith(importPath, ".nx") {
+            e.add("Файл модуля не знайдено: ")
+            e.add(full)
         } else {
-Expression: MethodCall: Variable: e -> add
-  Literal: Пакет '
-
-Expression: MethodCall: Variable: e -> add
-  Variable: importPath
-
-Expression: MethodCall: Variable: e -> add
-  Literal: ' не знайдено в nx_modules/ (шукано від 
-
-Expression: MethodCall: Variable: e -> add
-  Call: bmDirName
-    Variable: full
-
-
-Expression: MethodCall: Variable: e -> add
-  Literal:  до кореня диска). Встанови його: nx install <owner/repo> або додай теку з ним у NX_PATH
-
+            e.add("Пакет '")
+            e.add(importPath)
+            e.add("' не знайдено в nx_modules/ (шукано від ")
+            e.add(bmDirName(full))
+            e.add(" до кореня диска). Встанови його: nx install <owner/repo> або додай теку з ним у NX_PATH")
         }
-Expression: Call: bmFail
-  MethodCall: Variable: e -> cstr
-
-
+        bmFail(e.cstr())
     }
-Expression: MethodCall: Variable: bmInProgress -> put
-  Variable: key
-  Literal: 1
-
+    bmInProgress.put(key, 1)
     var n: int64 = 0
     var src = fileReadAll(full, addr(n))
-    if (src == null) {
-Expression: Call: bmFail
-  Call: bmCat
-    Literal: Could not read file 
-    Variable: full
-
-
+    if src == null {
+        bmFail(bmCat("Could not read file ", full))
     }
+    // помилка розбору - з ім'ям файлу модуля
     var savedFile = __diag_file
-Expression: Binary: =
-  Variable: __diag_file
-  Call: bmCat
-    Call: bmFileName
-      Variable: full
-
-    Literal: : 
-
+    __diag_file = bmCat(bmFileName(full), ": ")
     var parsed = parseBytes(src, n)
-Expression: Binary: =
-  Variable: __diag_file
-  Variable: savedFile
+    __diag_file = savedFile
     var display = bmDisplayName(full)
     var buf = stackbuf(32)
     var i: int64 = 0
-    while (i < Member: Variable: parsed -> len) {
-        var bl = bmPtrKey(buf, MethodCall: Variable: parsed -> get
-  Variable: i
-)
-Expression: MethodCall: Variable: bmFileOf -> putN
-  Variable: buf
-  Variable: bl
-  Call: int64
-    Variable: display
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < parsed.len {
+        var bl = bmPtrKey(buf, parsed.get(i))
+        bmFileOf.putN(buf, bl, int64(display))
+        i = i + 1
     }
     var dir = bmDirName(full)
-    if (dir == null) {
-Expression: Binary: =
-  Variable: dir
-  Literal: .
+    if dir == null {
+        dir = "."
     }
     var expanded = bmExpand(parsed, dir)
-Expression: MethodCall: Variable: bmInProgress -> put
-  Variable: key
-  Literal: 0
-
-Expression: MethodCall: Variable: bmCache -> put
-  Variable: key
-  Call: int64
-    Variable: expanded
-
-
+    bmInProgress.put(key, 0)
+    bmCache.put(key, int64(expanded))
     return expanded
 }
+
+// ---------- вибірковий import ----------
 func bmDeclName(s: ptr<Node>) -> ptr<uint8> {
-    var k = Member: Variable: s -> kind
-    if (k == N_FUNC || k == N_EXTERN || k == N_STRUCT || k == N_VAR) {
-        return Member: Variable: s -> s1
+    var k = s.kind
+    if k == N_FUNC || k == N_EXTERN || k == N_STRUCT || k == N_VAR {
+        return s.s1
     }
     return asptr(0)
 }
+
+// імена, на які посилається вузол (як CollectReferences у C#)
 func bmCollectRefs(n: ptr<Node>, refs: ptr<Vec>) {
-    if (n == null) {
+    if n == null {
         return
     }
-    var k = Member: Variable: n -> kind
-    if (k == N_CALL || k == N_NAME || k == N_NEW) {
-Expression: MethodCall: Variable: refs -> pushPtr
-  Member: Variable: n -> s1
-
+    var k = n.kind
+    if k == N_CALL || k == N_NAME || k == N_NEW {
+        refs.pushPtr(n.s1)
     }
-    if (k == N_STRUCT && Member: Variable: n -> s2 != null) {
-Expression: MethodCall: Variable: refs -> pushPtr
-  Member: Variable: n -> s2
-
+    if k == N_STRUCT && n.s2 != null {
+        refs.pushPtr(n.s2)
     }
-Expression: Call: bmCollectRefs
-  Member: Variable: n -> a
-  Variable: refs
-
-Expression: Call: bmCollectRefs
-  Member: Variable: n -> b
-  Variable: refs
-
-Expression: Call: bmCollectRefs
-  Member: Variable: n -> c
-  Variable: refs
-
-    if (Member: Variable: n -> list != null && k != N_IMPORT) {
+    bmCollectRefs(n.a, refs)
+    bmCollectRefs(n.b, refs)
+    bmCollectRefs(n.c, refs)
+    if n.list != null && k != N_IMPORT {
         var i: int64 = 0
-        while (i < Member: Member: Variable: n -> list -> len) {
-Expression: Call: bmCollectRefs
-  Call: nodeAt
-    Member: Variable: n -> list
-    Variable: i
-
-  Variable: refs
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while i < n.list.len {
+            bmCollectRefs(nodeAt(n.list, i), refs)
+            i = i + 1
         }
     }
-    if (Member: Variable: n -> list2 != null && k != N_IMPORT) {
+    if n.list2 != null && k != N_IMPORT {
         var j: int64 = 0
-        while (j < Member: Member: Variable: n -> list2 -> len) {
-Expression: Call: bmCollectRefs
-  Call: nodeAt
-    Member: Variable: n -> list2
-    Variable: j
-
-  Variable: refs
-
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+        while j < n.list2.len {
+            bmCollectRefs(nodeAt(n.list2, j), refs)
+            j = j + 1
         }
     }
 }
+
 func bmFilter(stmts: ptr<Vec>, names: ptr<Vec>, importPath: ptr<uint8>) -> ptr<Vec> {
     var byName = mapNew()
     var keys = vecNew()
     var i: int64 = 0
-    while (i < Member: Variable: stmts -> len) {
+    while i < stmts.len {
         var nm = bmDeclName(nodeAt(stmts, i))
-        if (nm != null && Unary: !
-  MethodCall: Variable: byName -> has
-    Variable: nm
-) {
-Expression: MethodCall: Variable: byName -> put
-  Variable: nm
-  Literal: 1
-
-Expression: MethodCall: Variable: keys -> pushPtr
-  Variable: nm
-
+        if nm != null && !byName.has(nm) {
+            byName.put(nm, 1)
+            keys.pushPtr(nm)
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     var missing = strBufNew()
     var mc: int64 = 0
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: names -> len) {
-        var want = Member: Call: nodeAt
-  Variable: names
-  Variable: i
- -> s1
-        if (Unary: !
-  MethodCall: Variable: byName -> has
-    Variable: want
-) {
-            if (mc > 0) {
-Expression: MethodCall: Variable: missing -> add
-  Literal: , 
-
+    i = 0
+    while i < names.len {
+        var want = nodeAt(names, i).s1
+        if !byName.has(want) {
+            if mc > 0 {
+                missing.add(", ")
             }
-Expression: MethodCall: Variable: missing -> add
-  Variable: want
-
-Expression: Binary: =
-  Variable: mc
-  Binary: +
-    Variable: mc
-    Literal: 1
+            missing.add(want)
+            mc = mc + 1
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-    if (mc > 0) {
+    if mc > 0 {
         var e = strBufNew()
-Expression: MethodCall: Variable: e -> add
-  Literal: Вибірковий import з "
-
-Expression: MethodCall: Variable: e -> add
-  Variable: importPath
-
-Expression: MethodCall: Variable: e -> add
-  Literal: " не знайшов: 
-
-Expression: MethodCall: Variable: e -> addBuf
-  Variable: missing
-
-Expression: Call: bmFail
-  MethodCall: Variable: e -> cstr
-
-
+        e.add("Вибірковий import з \"")
+        e.add(importPath)
+        e.add("\" не знайшов: ")
+        e.addBuf(missing)
+        bmFail(e.cstr())
     }
     var included = mapNew()
     var visited = mapNew()
     var queue = vecNew()
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: names -> len) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Member: Call: nodeAt
-  Variable: names
-  Variable: i
- -> s1
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    i = 0
+    while i < names.len {
+        queue.pushPtr(nodeAt(names, i).s1)
+        i = i + 1
     }
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: keys -> len) {
-        var kn: ptr<uint8> = asptr(MethodCall: Variable: keys -> get
-  Variable: i
-)
-        if (kn[0] == 95) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Variable: kn
-
+    i = 0
+    while i < keys.len {
+        var kn: ptr<uint8> = asptr(keys.get(i))
+        if kn[0] == 95 {
+            queue.pushPtr(kn)
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     var buf = stackbuf(32)
     var qh: int64 = 0
-    while (qh < Member: Variable: queue -> len) {
-        var name: ptr<uint8> = asptr(MethodCall: Variable: queue -> get
-  Variable: qh
-)
-Expression: Binary: =
-  Variable: qh
-  Binary: +
-    Variable: qh
-    Literal: 1
-        if (MethodCall: Variable: visited -> has
-  Variable: name
- || Unary: !
-  MethodCall: Variable: byName -> has
-    Variable: name
-) {
-Expression: MethodCall: Variable: visited -> put
-  Variable: name
-  Literal: 1
-
-Continue
+    while qh < queue.len {
+        var name: ptr<uint8> = asptr(queue.get(qh))
+        qh = qh + 1
+        if visited.has(name) || !byName.has(name) {
+            visited.put(name, 1)
+            continue
         }
-Expression: MethodCall: Variable: visited -> put
-  Variable: name
-  Literal: 1
-
+        visited.put(name, 1)
         var j: int64 = 0
-        while (j < Member: Variable: stmts -> len) {
+        while j < stmts.len {
             var d = nodeAt(stmts, j)
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
+            j = j + 1
             var dn = bmDeclName(d)
-            if (dn == null || Unary: !
-  Call: strEq
-    Variable: dn
-    Variable: name
-) {
-Continue
+            if dn == null || !strEq(dn, name) {
+                continue
             }
             var bl = bmPtrKey(buf, int64(d))
-            if (MethodCall: Variable: included -> hasN
-  Variable: buf
-  Variable: bl
-) {
-Continue
+            if included.hasN(buf, bl) {
+                continue
             }
-Expression: MethodCall: Variable: included -> putN
-  Variable: buf
-  Variable: bl
-  Literal: 1
-
+            included.putN(buf, bl, 1)
             var refs = vecNew()
-Expression: Call: bmCollectRefs
-  Variable: d
-  Variable: refs
-
+            bmCollectRefs(d, refs)
             var r: int64 = 0
-            while (r < Member: Variable: refs -> len) {
-                var rn: ptr<uint8> = asptr(MethodCall: Variable: refs -> get
-  Variable: r
-)
-                if (Unary: !
-  Call: strEq
-    Variable: rn
-    Literal: main
-) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Variable: rn
-
+            while r < refs.len {
+                var rn: ptr<uint8> = asptr(refs.get(r))
+                if !strEq(rn, "main") {
+                    queue.pushPtr(rn)
                 }
-Expression: Binary: =
-  Variable: r
-  Binary: +
-    Variable: r
-    Literal: 1
+                r = r + 1
             }
-            if (Member: Variable: d -> kind == N_STRUCT) {
+            if d.kind == N_STRUCT {
                 var pre = bmCat(name, ".")
                 var m: int64 = 0
-                while (m < Member: Variable: keys -> len) {
-                    var mk: ptr<uint8> = asptr(MethodCall: Variable: keys -> get
-  Variable: m
-)
-                    if (strStarts(mk, pre)) {
-Expression: MethodCall: Variable: queue -> pushPtr
-  Variable: mk
-
+                while m < keys.len {
+                    var mk: ptr<uint8> = asptr(keys.get(m))
+                    if strStarts(mk, pre) {
+                        queue.pushPtr(mk)
                     }
-Expression: Binary: =
-  Variable: m
-  Binary: +
-    Variable: m
-    Literal: 1
+                    m = m + 1
                 }
             }
         }
     }
     var out = vecNew()
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: stmts -> len) {
-        var bl2 = bmPtrKey(buf, MethodCall: Variable: stmts -> get
-  Variable: i
-)
-        if (MethodCall: Variable: included -> hasN
-  Variable: buf
-  Variable: bl2
-) {
-Expression: MethodCall: Variable: out -> push
-  MethodCall: Variable: stmts -> get
-    Variable: i
-
-
+    i = 0
+    while i < stmts.len {
+        var bl2 = bmPtrKey(buf, stmts.get(i))
+        if included.hasN(buf, bl2) {
+            out.push(stmts.get(i))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return out
 }
+
+// ---------- пошук модуля ----------
 func bmLowerEndsNx(p: ptr<uint8>) -> bool {
     var n = strLen(p)
-    if (n < 3) {
-        return False
+    if n < 3 {
+        return false
     }
-    return p[n - 3] == 46 && int64(p[n - 2]) | 32 == 110 && int64(p[n - 1]) | 32 == 120
+    return p[n - 3] == 46 && (int64(p[n - 2]) | 32) == 110 && (int64(p[n - 1]) | 32) == 120
 }
+
 func bmResolvePath(importPath: ptr<uint8>, dir: ptr<uint8>) -> ptr<uint8> {
-    if (bmLowerEndsNx(importPath)) {
+    if bmLowerEndsNx(importPath) {
         return bmFullPath(bmCombine(dir, importPath))
     }
     var found = bmFindPackageEntry(dir, importPath)
-    if (found == null) {
-Expression: Binary: =
-  Variable: found
-  Call: bmFindInNxPath
-    Variable: importPath
-
+    if found == null {
+        found = bmFindInNxPath(importPath)
     }
-    if (found == null) {
-Expression: Binary: =
-  Variable: found
-  Call: bmFindInStdLib
-    Variable: importPath
-
+    if found == null {
+        found = bmFindInStdLib(importPath)
     }
-    if (found != null) {
+    if found != null {
         return bmFullPath(found)
     }
     return bmFullPath(bmCombine(dir, importPath))
 }
+
 func bmFindPackageEntry(startDir: ptr<uint8>, pkg: ptr<uint8>) -> ptr<uint8> {
     var dir = startDir
-    while (True) {
+    while true {
         var cand = bmCombine(bmCombine(bmCombine(dir, "nx_modules"), pkg), "main.nx")
-        if (bmExists(cand)) {
+        if bmExists(cand) {
             return cand
         }
         var parent = bmParent(bmFullPath(dir))
-        if (parent == null) {
+        if parent == null {
             return asptr(0)
         }
-Expression: Binary: =
-  Variable: dir
-  Variable: parent
+        dir = parent
     }
     return asptr(0)
 }
+
 func bmFindInStdLib(name: ptr<uint8>) -> ptr<uint8> {
-    if (bmStdLib == null) {
+    if bmStdLib == null {
         return asptr(0)
     }
     var file = bmCombine(bmStdLib, bmCat(name, ".nx"))
-    if (bmExists(file)) {
+    if bmExists(file) {
         return file
     }
     return asptr(0)
 }
+
 func bmFindInNxPath(name: ptr<uint8>) -> ptr<uint8> {
-    if (bmNxPath == null || bmNxPath[0] == 0) {
+    if bmNxPath == null || bmNxPath[0] == 0 {
         return asptr(0)
     }
     var env = bmNxPath
     var i: int64 = 0
-    while (True) {
+    while true {
         var st = i
-        while (env[i] != 0 && env[i] != 58) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while env[i] != 0 && env[i] != 58 {
+            i = i + 1
         }
-        if (i > st) {
+        if i > st {
             var d = strNDup(env + st, i - st)
             var file = bmCombine(d, bmCat(name, ".nx"))
-            if (bmExists(file)) {
+            if bmExists(file) {
                 return file
             }
             var pk = bmCombine(bmCombine(d, name), "main.nx")
-            if (bmExists(pk)) {
+            if bmExists(pk) {
                 return pk
             }
         }
-        if (env[i] == 0) {
-Break
+        if env[i] == 0 {
+            break
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return asptr(0)
 }
+
 [код 0]

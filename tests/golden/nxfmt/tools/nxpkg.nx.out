@@ -1,2376 +1,1118 @@
+// nxpkg - менеджер пакетів, те саме, що `nx install / uninstall / update` (Packages/PackageManager.cs),
+// побайтово за виводом і файлами на диску (H7). Системний діалект: HTTPS - свій TLS 1.3 (sys/tls),
+// архів - sys/zip (поведінка ZipArchive з .NET), nx.json - sys/json на читання і свій запис як
+// System.Text.Json (WriteIndented, JavaScriptEncoder.Default).
+//   nxpkg install [owner/repo[@ref]]   nxpkg uninstall <name>   nxpkg update [name]
+// Пакет - публічний репозиторій GitHub: api.github.com (гілка за замовчуванням, SHA коміта),
+// архів github.com/<owner>/<repo>/archive/<sha>.zip (переспрямування - як HttpClient).
+// Як HttpClient на Linux: проксі з https_proxy / HTTPS_PROXY / all_proxy / ALL_PROXY (тунель
+// CONNECT; no_proxy / NO_PROXY), кореневі CA - SSL_CERT_FILE (як OpenSSL у .NET) або системні.
 import "util.nx"
 import "../lib/sys/json.nx"
 import "../lib/sys/http.nx"
 import "../lib/sys/zip.nx"
-var g_prefix: ptr<uint8> = null
-var g_tmpZip: ptr<uint8> = null
+
+var g_prefix: ptr<uint8> = null     // "Помилка встановлення: " тощо
+var g_tmpZip: ptr<uint8> = null     // тимчасовий архів (прибрати й на помилці)
+
 func say(s: ptr<uint8>) {
-Expression: Call: fdWriteStr
-  Literal: 1
-  Variable: s
-
-Expression: Call: fdWriteStr
-  Literal: 1
-  Literal: 
-
-
+    fdWriteStr(1, s)
+    fdWriteStr(1, "\n")
 }
+
 func sayBuf(b: ptr<StrBuf>) {
-Expression: MethodCall: Variable: b -> byte
-  Literal: 10
-
-Expression: Call: fdWrite
-  Literal: 1
-  Member: Variable: b -> data
-  Member: Variable: b -> len
-
-Expression: MethodCall: Variable: b -> release
-
+    b.byte(10)
+    fdWrite(1, b.data, b.len)
+    b.release()
 }
-func die(msg: ptr<uint8>) {
-    if (g_tmpZip != null) {
-Expression: Call: removeFile
-  Variable: g_tmpZip
 
+// виняток у C#: Nx.cs друкує "<префікс><Message>" і виходить з кодом 1
+func die(msg: ptr<uint8>) {
+    if g_tmpZip != null {
+        removeFile(g_tmpZip)
     }
     var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Variable: g_prefix
-
-Expression: MethodCall: Variable: b -> add
-  Variable: msg
-
-Expression: Call: sayBuf
-  Variable: b
-
-Expression: Call: exit
-  Literal: 1
-
+    b.add(g_prefix)
+    b.add(msg)
+    sayBuf(b)
+    exit(1)
 }
+
 func dieBuf(b: ptr<StrBuf>) {
-Expression: Call: die
-  MethodCall: Variable: b -> cstr
-
-
+    die(b.cstr())
 }
+
 func cat3(a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) -> ptr<uint8> {
     var s = strBufNew()
-Expression: MethodCall: Variable: s -> add
-  Variable: a
-
-Expression: MethodCall: Variable: s -> add
-  Variable: b
-
-Expression: MethodCall: Variable: s -> add
-  Variable: c
-
-    return MethodCall: Variable: s -> cstr
+    s.add(a)
+    s.add(b)
+    s.add(c)
+    return s.cstr()
 }
+
 func strIndexOf(s: ptr<uint8>, c: int64) -> int64 {
     var i: int64 = 0
-    while (s[i] != 0) {
-        if (int64(s[i]) == c) {
+    while s[i] != 0 {
+        if int64(s[i]) == c {
             return i
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-    return Unary: -
-  Literal: 1
+    return -1
 }
+
 func strLastIndexOf(s: ptr<uint8>, c: int64) -> int64 {
-    var r: int64 = Unary: -
-  Literal: 1
+    var r: int64 = -1
     var i: int64 = 0
-    while (s[i] != 0) {
-        if (int64(s[i]) == c) {
-Expression: Binary: =
-  Variable: r
-  Variable: i
+    while s[i] != 0 {
+        if int64(s[i]) == c {
+            r = i
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return r
 }
+
 func strContains(s: ptr<uint8>, sub: ptr<uint8>) -> bool {
     var n = strLen(s)
     var m = strLen(sub)
     var i: int64 = 0
-    while (i + m <= n) {
-        if (memEq(s + i, sub, m)) {
-            return True
+    while i + m <= n {
+        if memEq(s + i, sub, m) {
+            return true
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-    return False
+    return false
 }
+
 func dup(s: ptr<uint8>) -> ptr<uint8> {
     return strNDup(s, strLen(s))
 }
-func sha7(s: ptr<uint8>) -> ptr<uint8> {
-    if (strLen(s) < 7) {
-Expression: Call: die
-  Literal: Index and length must refer to a location within the string. (Parameter 'length')
 
+// s[..7]; коротший SHA - ArgumentOutOfRangeException, як у C#
+func sha7(s: ptr<uint8>) -> ptr<uint8> {
+    if strLen(s) < 7 {
+        die("Index and length must refer to a location within the string. (Parameter 'length')")
     }
     return strNDup(s, 7)
 }
+
 func isAsciiIEq(a: ptr<uint8>, b: ptr<uint8>) -> bool {
     var i: int64 = 0
-    while (True) {
+    while true {
         var x = int64(a[i])
         var y = int64(b[i])
-        if (x >= 65 && x <= 90) {
-Expression: Binary: =
-  Variable: x
-  Binary: +
-    Variable: x
-    Literal: 32
+        if x >= 65 && x <= 90 {
+            x = x + 32
         }
-        if (y >= 65 && y <= 90) {
-Expression: Binary: =
-  Variable: y
-  Binary: +
-    Variable: y
-    Literal: 32
+        if y >= 65 && y <= 90 {
+            y = y + 32
         }
-        if (x != y) {
-            return False
+        if x != y {
+            return false
         }
-        if (x == 0) {
-            return True
+        if x == 0 {
+            return true
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-    return False
+    return false
 }
-Struct: Manifest
-  name: ptr<uint8>
-  keys: ptr<Vec>
-  vals: ptr<Vec>
-  Func: Manifest.find -> int64
-    Params: self: Manifest, k: ptr<uint8>
-    Block:
-      If:
-        Binary: ==
-          Member: Variable: self -> keys
-          Literal: 
-        Block:
-          Expression: Call: die
-  Literal: Object reference not set to an instance of an object.
 
+// ---------- маніфест nx.json ----------
+struct Manifest {
+    name: ptr<uint8>        // null - "Name": null
+    keys: ptr<Vec>          // null - "Dependencies": null
+    vals: ptr<Vec>
 
-      Var: i: int64
-        Literal: 0
-      While:
-        Binary: <
-          Variable: i
-          Member: Member: Variable: self -> keys -> len
-        Block:
-          If:
-            Call: strEq
-              Call: asptr
-                MethodCall: Member: Variable: self -> keys -> get
-                  Variable: i
+    func Manifest.find(k: ptr<uint8>) -> int64 {
+        if self.keys == null {
+            die("Object reference not set to an instance of an object.")
+        }
+        var i: int64 = 0
+        while i < self.keys.len {
+            if strEq(asptr(self.keys.get(i)), k) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
 
+    func Manifest.count() -> int64 {
+        if self.keys == null {
+            die("Object reference not set to an instance of an object.")
+        }
+        return self.keys.len
+    }
 
-              Variable: k
+    // Dictionary[k] = v: наявний ключ - на тому ж місці, новий - у кінець
+    func Manifest.set(k: ptr<uint8>, v: ptr<uint8>) {
+        var i = self.find(k)
+        if i >= 0 {
+            self.vals.set(i, int64(dup(v)))
+        } else {
+            self.keys.pushPtr(dup(k))
+            self.vals.pushPtr(dup(v))
+        }
+    }
 
-            Block:
-              Return: Variable: i
+    func Manifest.remove(k: ptr<uint8>) {
+        var i = self.find(k)
+        if i < 0 {
+            return
+        }
+        var nk = vecNew()
+        var nv = vecNew()
+        var j: int64 = 0
+        while j < self.keys.len {
+            if j != i {
+                nk.push(self.keys.get(j))
+                nv.push(self.vals.get(j))
+            }
+            j = j + 1
+        }
+        self.keys = nk
+        self.vals = nv
+    }
 
-          Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
-
-      Return: Unary: -
-  Literal: 1
-
-  Func: Manifest.count -> int64
-    Params: self: Manifest
-    Block:
-      If:
-        Binary: ==
-          Member: Variable: self -> keys
-          Literal: 
-        Block:
-          Expression: Call: die
-  Literal: Object reference not set to an instance of an object.
-
-
-      Return: Member: Member: Variable: self -> keys -> len
-
-  Func: Manifest.set
-    Params: self: Manifest, k: ptr<uint8>, v: ptr<uint8>
-    Block:
-      Var: i
-        MethodCall: Variable: self -> find
-          Variable: k
-
-      If:
-        Binary: >=
-          Variable: i
-          Literal: 0
-        Block:
-          Expression: MethodCall: Member: Variable: self -> vals -> set
-  Variable: i
-  Call: int64
-    Call: dup
-      Variable: v
-
-
-
-
-      Else:
-        Block:
-          Expression: MethodCall: Member: Variable: self -> keys -> pushPtr
-  Call: dup
-    Variable: k
-
-
-          Expression: MethodCall: Member: Variable: self -> vals -> pushPtr
-  Call: dup
-    Variable: v
-
-
-
-
-  Func: Manifest.remove
-    Params: self: Manifest, k: ptr<uint8>
-    Block:
-      Var: i
-        MethodCall: Variable: self -> find
-          Variable: k
-
-      If:
-        Binary: <
-          Variable: i
-          Literal: 0
-        Block:
-          Return: void
-
-      Var: nk
-        Call: vecNew
-
-      Var: nv
-        Call: vecNew
-
-      Var: j: int64
-        Literal: 0
-      While:
-        Binary: <
-          Variable: j
-          Member: Member: Variable: self -> keys -> len
-        Block:
-          If:
-            Binary: !=
-              Variable: j
-              Variable: i
-            Block:
-              Expression: MethodCall: Variable: nk -> push
-  MethodCall: Member: Variable: self -> keys -> get
-    Variable: j
-
-
-              Expression: MethodCall: Variable: nv -> push
-  MethodCall: Member: Variable: self -> vals -> get
-    Variable: j
-
-
-
-          Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
-
-      Expression: Binary: =
-  Member: Variable: self -> keys
-  Variable: nk
-      Expression: Binary: =
-  Member: Variable: self -> vals
-  Variable: nv
-
-  Func: Manifest.val -> ptr<uint8>
-    Params: self: Manifest, i: int64
-    Block:
-      Return: Call: asptr
-  MethodCall: Member: Variable: self -> vals -> get
-    Variable: i
-
-
-
+    func Manifest.val(i: int64) -> ptr<uint8> {
+        return asptr(self.vals.get(i))
+    }
+}
 
 func manifestNew() -> ptr<Manifest> {
     var m = new(Manifest)
-Expression: Binary: =
-  Member: Variable: m -> name
-  Call: dup
-    Literal: 
-
-Expression: Binary: =
-  Member: Variable: m -> keys
-  Call: vecNew
-
-Expression: Binary: =
-  Member: Variable: m -> vals
-  Call: vecNew
-
+    m.name = dup("")
+    m.keys = vecNew()
+    m.vals = vecNew()
     return m
 }
+
 func manifestPath(dir: ptr<uint8>) -> ptr<uint8> {
     return pathJoin(dir, "nx.json")
 }
+
 func loadManifest(dir: ptr<uint8>) -> ptr<Manifest> {
     var path = manifestPath(dir)
     var n: int64 = 0
     var text = toolReadFile(path, addr(n))
-    if (text == null) {
+    if text == null {
         return manifestNew()
     }
     var err = new(JsonError)
     var v = jsonParseN(text, n, err)
-    if (v == null) {
-Expression: Call: die
-  Call: jsonErrorText
-    Variable: err
-
-
+    if v == null {
+        // текст помилки System.Text.Json не відтворюється (див. tools/README у звіті)
+        die(jsonErrorText(err))
     }
     var m = manifestNew()
-    if (MethodCall: Variable: v -> isNull
-) {
+    if v.isNull() {
         return m
     }
-    if (Unary: !
-  MethodCall: Variable: v -> isObj
-) {
-Expression: Call: die
-  Literal: The JSON value could not be converted to NyxilumLang.Packages.PackageManager+Manifest. Path: $ | LineNumber: 0 | BytePositionInLine: 1.
-
+    if !v.isObj() {
+        die("The JSON value could not be converted to NyxilumLang.Packages.PackageManager+Manifest. Path: $ | LineNumber: 0 | BytePositionInLine: 1.")
     }
     var i: int64 = 0
-    while (i < MethodCall: Variable: v -> size
-) {
-        var k = MethodCall: Variable: v -> keyAt
-  Variable: i
-
-        var x = MethodCall: Variable: v -> at
-  Variable: i
-
-        if (isAsciiIEq(k, "name")) {
-            if (MethodCall: Variable: x -> isNull
-) {
-Expression: Binary: =
-  Member: Variable: m -> name
-  Literal: 
+    while i < v.size() {
+        var k = v.keyAt(i)
+        var x = v.at(i)
+        if isAsciiIEq(k, "name") {
+            if x.isNull() {
+                m.name = null
+            } else if x.isStr() {
+                m.name = dup(x.asStr())
             } else {
-                if (MethodCall: Variable: x -> isStr
-) {
-Expression: Binary: =
-  Member: Variable: m -> name
-  Call: dup
-    MethodCall: Variable: x -> asStr
-
-
-                } else {
-Expression: Call: die
-  Literal: The JSON value could not be converted to System.String. Path: $.Name
-
-                }
+                die("The JSON value could not be converted to System.String. Path: $.Name")
             }
-        } else {
-            if (isAsciiIEq(k, "dependencies")) {
-                if (MethodCall: Variable: x -> isNull
-) {
-Expression: Binary: =
-  Member: Variable: m -> keys
-  Literal: 
-Expression: Binary: =
-  Member: Variable: m -> vals
-  Literal: 
-                } else {
-                    if (MethodCall: Variable: x -> isObj
-) {
-Expression: Binary: =
-  Member: Variable: m -> keys
-  Call: vecNew
-
-Expression: Binary: =
-  Member: Variable: m -> vals
-  Call: vecNew
-
-                        var j: int64 = 0
-                        while (j < MethodCall: Variable: x -> size
-) {
-                            var dv = MethodCall: Variable: x -> at
-  Variable: j
-
-                            if (Unary: !
-  MethodCall: Variable: dv -> isStr
-) {
-Expression: Call: die
-  Literal: The JSON value could not be converted to System.String. Path: $.Dependencies
-
-                            }
-Expression: MethodCall: Variable: m -> set
-  MethodCall: Variable: x -> keyAt
-    Variable: j
-
-  MethodCall: Variable: dv -> asStr
-
-
-Expression: Binary: =
-  Variable: j
-  Binary: +
-    Variable: j
-    Literal: 1
-                        }
-                    } else {
-Expression: Call: die
-  Literal: The JSON value could not be converted to System.Collections.Generic.Dictionary`2[System.String,System.String]. Path: $.Dependencies
-
+        } else if isAsciiIEq(k, "dependencies") {
+            if x.isNull() {
+                m.keys = null
+                m.vals = null
+            } else if x.isObj() {
+                m.keys = vecNew()
+                m.vals = vecNew()
+                var j: int64 = 0
+                while j < x.size() {
+                    var dv = x.at(j)
+                    if !dv.isStr() {
+                        die("The JSON value could not be converted to System.String. Path: $.Dependencies")
                     }
+                    m.set(x.keyAt(j), dv.asStr())
+                    j = j + 1
                 }
+            } else {
+                die("The JSON value could not be converted to System.Collections.Generic.Dictionary`2[System.String,System.String]. Path: $.Dependencies")
             }
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     return m
 }
+
+// рядок JSON як System.Text.Json з JavaScriptEncoder.Default: ASCII без "&'+<>`\ і керівних - як є,
+// \b \t \n \f \r \\ - коротко, решта (і весь не-ASCII) - \uXXXX (UTF-16, великі літери)
 func jsonHex4(sb: ptr<StrBuf>, u: int64) {
     var hex = "0123456789ABCDEF"
-Expression: MethodCall: Variable: sb -> add
-  Literal: \u
-
-Expression: MethodCall: Variable: sb -> byte
-  Call: int64
-    Index: Variable: hex [Binary: &
-  Binary: >>
-    Variable: u
-    Literal: 12
-  Literal: 15]
-
-
-Expression: MethodCall: Variable: sb -> byte
-  Call: int64
-    Index: Variable: hex [Binary: &
-  Binary: >>
-    Variable: u
-    Literal: 8
-  Literal: 15]
-
-
-Expression: MethodCall: Variable: sb -> byte
-  Call: int64
-    Index: Variable: hex [Binary: &
-  Binary: >>
-    Variable: u
-    Literal: 4
-  Literal: 15]
-
-
-Expression: MethodCall: Variable: sb -> byte
-  Call: int64
-    Index: Variable: hex [Binary: &
-  Variable: u
-  Literal: 15]
-
-
+    sb.add("\\u")
+    sb.byte(int64(hex[(u >> 12) & 15]))
+    sb.byte(int64(hex[(u >> 8) & 15]))
+    sb.byte(int64(hex[(u >> 4) & 15]))
+    sb.byte(int64(hex[u & 15]))
 }
-func jsonStrOut(sb: ptr<StrBuf>, s: ptr<uint8>) {
-Expression: MethodCall: Variable: sb -> byte
-  Literal: 34
 
+func jsonStrOut(sb: ptr<StrBuf>, s: ptr<uint8>) {
+    sb.byte(34)
     var n = strLen(s)
     var i: int64 = 0
-    while (i < n) {
+    while i < n {
         var b = int64(s[i])
         var cp = b
         var len: int64 = 1
-        if (b >= 240) {
-Expression: Binary: =
-  Variable: cp
-  Binary: |
-    Binary: |
-      Binary: |
-        Binary: <<
-          Binary: &
-            Variable: b
-            Literal: 7
-          Literal: 18
-        Binary: <<
-          Binary: &
-            Call: int64
-              Index: Variable: s [Binary: +
-  Variable: i
-  Literal: 1]
-
-            Literal: 63
-          Literal: 12
-      Binary: <<
-        Binary: &
-          Call: int64
-            Index: Variable: s [Binary: +
-  Variable: i
-  Literal: 2]
-
-          Literal: 63
-        Literal: 6
-    Binary: &
-      Call: int64
-        Index: Variable: s [Binary: +
-  Variable: i
-  Literal: 3]
-
-      Literal: 63
-Expression: Binary: =
-  Variable: len
-  Literal: 4
-        } else {
-            if (b >= 224) {
-Expression: Binary: =
-  Variable: cp
-  Binary: |
-    Binary: |
-      Binary: <<
-        Binary: &
-          Variable: b
-          Literal: 15
-        Literal: 12
-      Binary: <<
-        Binary: &
-          Call: int64
-            Index: Variable: s [Binary: +
-  Variable: i
-  Literal: 1]
-
-          Literal: 63
-        Literal: 6
-    Binary: &
-      Call: int64
-        Index: Variable: s [Binary: +
-  Variable: i
-  Literal: 2]
-
-      Literal: 63
-Expression: Binary: =
-  Variable: len
-  Literal: 3
-            } else {
-                if (b >= 192) {
-Expression: Binary: =
-  Variable: cp
-  Binary: |
-    Binary: <<
-      Binary: &
-        Variable: b
-        Literal: 31
-      Literal: 6
-    Binary: &
-      Call: int64
-        Index: Variable: s [Binary: +
-  Variable: i
-  Literal: 1]
-
-      Literal: 63
-Expression: Binary: =
-  Variable: len
-  Literal: 2
-                } else {
-                    if (b >= 128) {
-Expression: Binary: =
-  Variable: cp
-  Literal: 65533
-                    }
-                }
-            }
+        if b >= 240 {
+            cp = ((b & 7) << 18) | ((int64(s[i + 1]) & 63) << 12) | ((int64(s[i + 2]) & 63) << 6) | (int64(s[i + 3]) & 63)
+            len = 4
+        } else if b >= 224 {
+            cp = ((b & 15) << 12) | ((int64(s[i + 1]) & 63) << 6) | (int64(s[i + 2]) & 63)
+            len = 3
+        } else if b >= 192 {
+            cp = ((b & 31) << 6) | (int64(s[i + 1]) & 63)
+            len = 2
+        } else if b >= 128 {
+            cp = 65533
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Variable: len
-        if (cp == 8) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: \b
-
+        i = i + len
+        if cp == 8 {
+            sb.add("\\b")
+        } else if cp == 9 {
+            sb.add("\\t")
+        } else if cp == 10 {
+            sb.add("\\n")
+        } else if cp == 12 {
+            sb.add("\\f")
+        } else if cp == 13 {
+            sb.add("\\r")
+        } else if cp == 92 {
+            sb.add("\\\\")
+        } else if cp >= 32 && cp < 127 && cp != 34 && cp != 38 && cp != 39 && cp != 43 && cp != 60 && cp != 62 && cp != 96 {
+            sb.byte(cp)
+        } else if cp >= 65536 {
+            var v = cp - 65536
+            jsonHex4(sb, 55296 + (v >> 10))
+            jsonHex4(sb, 56320 + (v & 1023))
         } else {
-            if (cp == 9) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: \t
-
-            } else {
-                if (cp == 10) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: \n
-
-                } else {
-                    if (cp == 12) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: \f
-
-                    } else {
-                        if (cp == 13) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: \r
-
-                        } else {
-                            if (cp == 92) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: \\
-
-                            } else {
-                                if (cp >= 32 && cp < 127 && cp != 34 && cp != 38 && cp != 39 && cp != 43 && cp != 60 && cp != 62 && cp != 96) {
-Expression: MethodCall: Variable: sb -> byte
-  Variable: cp
-
-                                } else {
-                                    if (cp >= 65536) {
-                                        var v = cp - 65536
-Expression: Call: jsonHex4
-  Variable: sb
-  Binary: +
-    Literal: 55296
-    Binary: >>
-      Variable: v
-      Literal: 10
-
-Expression: Call: jsonHex4
-  Variable: sb
-  Binary: +
-    Literal: 56320
-    Binary: &
-      Variable: v
-      Literal: 1023
-
-                                    } else {
-Expression: Call: jsonHex4
-  Variable: sb
-  Variable: cp
-
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            jsonHex4(sb, cp)
         }
     }
-Expression: MethodCall: Variable: sb -> byte
-  Literal: 34
-
+    sb.byte(34)
 }
+
 func saveManifest(dir: ptr<uint8>, m: ptr<Manifest>) {
     var sb = strBufNew()
-Expression: MethodCall: Variable: sb -> add
-  Literal: {
-  "Name": 
-
-    if (Member: Variable: m -> name == null) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: null
-
+    sb.add("{\n  \"Name\": ")
+    if m.name == null {
+        sb.add("null")
     } else {
-Expression: Call: jsonStrOut
-  Variable: sb
-  Member: Variable: m -> name
-
+        jsonStrOut(sb, m.name)
     }
-Expression: MethodCall: Variable: sb -> add
-  Literal: ,
-  "Dependencies": 
-
-    if (Member: Variable: m -> keys == null) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: null
-
+    sb.add(",\n  \"Dependencies\": ")
+    if m.keys == null {
+        sb.add("null")
+    } else if m.keys.len == 0 {
+        sb.add("{}")
     } else {
-        if (Member: Member: Variable: m -> keys -> len == 0) {
-Expression: MethodCall: Variable: sb -> add
-  Literal: {}
-
-        } else {
-Expression: MethodCall: Variable: sb -> add
-  Literal: {
-
-
-            var i: int64 = 0
-            while (i < Member: Member: Variable: m -> keys -> len) {
-Expression: MethodCall: Variable: sb -> add
-  Literal:     
-
-Expression: Call: jsonStrOut
-  Variable: sb
-  Call: asptr
-    MethodCall: Member: Variable: m -> keys -> get
-      Variable: i
-
-
-
-Expression: MethodCall: Variable: sb -> add
-  Literal: : 
-
-Expression: Call: jsonStrOut
-  Variable: sb
-  MethodCall: Variable: m -> val
-    Variable: i
-
-
-                if (i + 1 < Member: Member: Variable: m -> keys -> len) {
-Expression: MethodCall: Variable: sb -> byte
-  Literal: 44
-
-                }
-Expression: MethodCall: Variable: sb -> byte
-  Literal: 10
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        sb.add("{\n")
+        var i: int64 = 0
+        while i < m.keys.len {
+            sb.add("    ")
+            jsonStrOut(sb, asptr(m.keys.get(i)))
+            sb.add(": ")
+            jsonStrOut(sb, m.val(i))
+            if i + 1 < m.keys.len {
+                sb.byte(44)
             }
-Expression: MethodCall: Variable: sb -> add
-  Literal:   }
-
+            sb.byte(10)
+            i = i + 1
         }
+        sb.add("  }")
     }
-Expression: MethodCall: Variable: sb -> add
-  Literal: 
-}
-
+    sb.add("\n}")
     var err: ptr<uint8> = null
     var f = _zipOpen(manifestPath(dir), _ZF_WRITE, _ZF_CREATE, _ZF_SHARE_NONE, 0, addr(err))
-    if (f == null) {
-Expression: Call: die
-  Variable: err
-
+    if f == null {
+        die(err)
     }
-Expression: Binary: =
-  Variable: err
-  MethodCall: Variable: f -> write
-    Member: Variable: sb -> data
-    Member: Variable: sb -> len
-
-Expression: MethodCall: Variable: f -> close
-
-    if (err != null) {
-Expression: Call: die
-  Variable: err
-
+    err = f.write(sb.data, sb.len)
+    f.close()
+    if err != null {
+        die(err)
     }
 }
+
+// ---------- ім'я пакета ----------
 func validatePackageName(name: ptr<uint8>) {
     var n = strLen(name)
     var k = n
-    while (k > 0) {
+    while k > 0 {
         var w = wsBefore(name, 0, k)
-        if (w == 0) {
-Break
+        if w == 0 {
+            break
         }
-Expression: Binary: =
-  Variable: k
-  Binary: -
-    Variable: k
-    Variable: w
+        k = k - w
     }
-    if (k == 0) {
-Expression: Call: die
-  Literal: Порожнє ім'я пакета неприпустиме.
-
+    if k == 0 {
+        die("Порожнє ім'я пакета неприпустиме.")
     }
-    if (strContains(name, "..") || strIndexOf(name, 47) >= 0 || strIndexOf(name, 92) >= 0) {
+    if strContains(name, "..") || strIndexOf(name, 47) >= 0 || strIndexOf(name, 92) >= 0 {
         var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: Неприпустиме ім'я пакета '
-
-Expression: MethodCall: Variable: b -> add
-  Variable: name
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ' - імена не можуть містити '..', '/', '\' чи інакше вказувати на шлях поза nx_modules/.
-
-Expression: Call: dieBuf
-  Variable: b
-
+        b.add("Неприпустиме ім'я пакета '")
+        b.add(name)
+        b.add("' - імена не можуть містити '..', '/', '\\' чи інакше вказувати на шлях поза nx_modules/.")
+        dieBuf(b)
     }
 }
+
+// "owner/repo@ref" -> "repo"
 func packageNameFrom(source: ptr<uint8>) -> ptr<uint8> {
     var at = strIndexOf(source, 64)
     var w = dup(source)
-    if (at >= 0) {
-Expression: Binary: =
-  Index: Variable: w [Variable: at]
-  Literal: 0
+    if at >= 0 {
+        w[at] = 0
     }
     var slash = strLastIndexOf(w, 47)
-    if (slash >= 0) {
+    if slash >= 0 {
         return dup(w + slash + 1)
     }
     return w
 }
+
+// SplitRef: частина до першого '@' і після (null - нема)
 func splitOwnerRepo(source: ptr<uint8>) -> ptr<uint8> {
     var at = strIndexOf(source, 64)
-    if (at < 0) {
+    if at < 0 {
         return dup(source)
     }
     return strNDup(source, at)
 }
+
 func splitRef(source: ptr<uint8>) -> ptr<uint8> {
     var at = strIndexOf(source, 64)
-    if (at < 0) {
+    if at < 0 {
         return null
     }
     return dup(source + at + 1)
 }
+
+// ---------- HTTPS (як HttpClient: проксі з оточення, переспрямування) ----------
 func envProxy() -> ptr<uint8> {
     var p = envGet("https_proxy")
-    if (p == null || p[0] == 0) {
-Expression: Binary: =
-  Variable: p
-  Call: envGet
-    Literal: HTTPS_PROXY
-
+    if p == null || p[0] == 0 {
+        p = envGet("HTTPS_PROXY")
     }
-    if (p == null || p[0] == 0) {
-Expression: Binary: =
-  Variable: p
-  Call: envGet
-    Literal: all_proxy
-
+    if p == null || p[0] == 0 {
+        p = envGet("all_proxy")
     }
-    if (p == null || p[0] == 0) {
-Expression: Binary: =
-  Variable: p
-  Call: envGet
-    Literal: ALL_PROXY
-
+    if p == null || p[0] == 0 {
+        p = envGet("ALL_PROXY")
     }
-    if (p == null || p[0] == 0) {
+    if p == null || p[0] == 0 {
         return null
     }
     return p
 }
+
+// чи host у списку no_proxy (через кому: точне ім'я, ".суфікс" / суфікс домену, "*")
 func noProxy(host: ptr<uint8>) -> bool {
     var l = envGet("no_proxy")
-    if (l == null || l[0] == 0) {
-Expression: Binary: =
-  Variable: l
-  Call: envGet
-    Literal: NO_PROXY
-
+    if l == null || l[0] == 0 {
+        l = envGet("NO_PROXY")
     }
-    if (l == null) {
-        return False
+    if l == null {
+        return false
     }
     var hl = strLen(host)
     var i: int64 = 0
-    while (True) {
-        while (l[i] == 32 || l[i] == 44) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while true {
+        while l[i] == 32 || l[i] == 44 {
+            i = i + 1
         }
-        if (l[i] == 0) {
-Break
+        if l[i] == 0 {
+            break
         }
         var st = i
-        while (l[i] != 0 && l[i] != 44 && l[i] != 32) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while l[i] != 0 && l[i] != 44 && l[i] != 32 {
+            i = i + 1
         }
         var e = l + st
         var n = i - st
-        if (n == 1 && e[0] == 42) {
-            return True
+        if n == 1 && e[0] == 42 {
+            return true
         }
-        if (e[0] == 46) {
-Expression: Binary: =
-  Variable: e
-  Binary: +
-    Variable: e
-    Literal: 1
-Expression: Binary: =
-  Variable: n
-  Binary: -
-    Variable: n
-    Literal: 1
+        if e[0] == 46 {
+            e = e + 1
+            n = n - 1
         }
-        if (n == hl && memEq(e, host, n)) {
-            return True
+        if n == hl && memEq(e, host, n) {
+            return true
         }
-        if (n < hl && memEq(host + hl - n, e, n) && host[hl - n - 1] == 46) {
-            return True
+        if n < hl && memEq(host + hl - n, e, n) && host[hl - n - 1] == 46 {
+            return true
         }
     }
-    return False
+    return false
 }
+
 func netErr(code: int64, host: ptr<uint8>, port: int64) {
     var b = strBufNew()
-    if (code <= Unary: -
-  Literal: 1000) {
-Expression: MethodCall: Variable: b -> add
-  Literal: Name or service not known (
-
+    if code <= -1000 {
+        b.add("Name or service not known (")
+    } else if code == -111 {
+        b.add("Connection refused (")
+    } else if code == -110 {
+        b.add("Connection timed out (")
     } else {
-        if (code == Unary: -
-  Literal: 111) {
-Expression: MethodCall: Variable: b -> add
-  Literal: Connection refused (
-
-        } else {
-            if (code == Unary: -
-  Literal: 110) {
-Expression: MethodCall: Variable: b -> add
-  Literal: Connection timed out (
-
-            } else {
-Expression: MethodCall: Variable: b -> add
-  Literal: Network error (
-
-            }
-        }
+        b.add("Network error (")
     }
-Expression: MethodCall: Variable: b -> add
-  Variable: host
-
-Expression: MethodCall: Variable: b -> byte
-  Literal: 58
-
-Expression: MethodCall: Variable: b -> addInt
-  Variable: port
-
-Expression: MethodCall: Variable: b -> byte
-  Literal: 41
-
-Expression: Call: dieBuf
-  Variable: b
-
+    b.add(host)
+    b.byte(58)
+    b.addInt(port)
+    b.byte(41)
+    dieBuf(b)
 }
-Struct: Resp
-  status: int64
-  reason: ptr<uint8>
-  headers: ptr<HttpHeaders>
-  body: ptr<StrBuf>
 
+struct Resp {
+    status: int64
+    reason: ptr<uint8>
+    headers: ptr<HttpHeaders>
+    body: ptr<StrBuf>
+}
+
+// один обмін GET (нове з'єднання; через проксі - тунель CONNECT)
 func exchange(u: ptr<HttpUrl>, r: ptr<Resp>) {
     var proxy = envProxy()
-    if (proxy != null && noProxy(Member: Variable: u -> host)) {
-Expression: Binary: =
-  Variable: proxy
-  Literal: 
+    if proxy != null && noProxy(u.host) {
+        proxy = null
     }
     var fd: int64 = 0
     var c: ptr<HttpConn> = null
     var line = strBufNew()
-    if (proxy != null) {
+    if proxy != null {
         var purl = proxy
-        if (Unary: !
-  Call: strContains
-    Variable: proxy
-    Literal: ://
-) {
-Expression: Binary: =
-  Variable: purl
-  Call: cat3
-    Literal: http://
-    Variable: proxy
-    Literal: 
-
+        if !strContains(proxy, "://") {
+            purl = cat3("http://", proxy, "")
         }
         var pu: HttpUrl
         var perr = httpUrlParse(purl, pu)
-        if (perr != null) {
-Expression: Call: die
-  Variable: perr
-
+        if perr != null {
+            die(perr)
         }
-Expression: Binary: =
-  Variable: fd
-  Call: httpDial
-    Member: Variable: pu -> host
-    Member: Variable: pu -> port
-    Literal: 100000
-
-        if (fd < 0) {
-Expression: Call: netErr
-  Variable: fd
-  Member: Variable: pu -> host
-  Member: Variable: pu -> port
-
+        fd = httpDial(pu.host, pu.port, 100000)
+        if fd < 0 {
+            netErr(fd, pu.host, pu.port)
         }
-Expression: Binary: =
-  Variable: c
-  Call: httpConnNew
-    Variable: fd
-    Literal: 100000
-
+        c = httpConnNew(fd, 100000)
         var req = strBufNew()
-Expression: MethodCall: Variable: req -> add
-  Literal: CONNECT 
-
-Expression: MethodCall: Variable: req -> add
-  Member: Variable: u -> host
-
-Expression: MethodCall: Variable: req -> byte
-  Literal: 58
-
-Expression: MethodCall: Variable: req -> addInt
-  Member: Variable: u -> port
-
-Expression: MethodCall: Variable: req -> add
-  Literal:  HTTP/1.1
-Host: 
-
-Expression: MethodCall: Variable: req -> add
-  Member: Variable: u -> host
-
-Expression: MethodCall: Variable: req -> byte
-  Literal: 58
-
-Expression: MethodCall: Variable: req -> addInt
-  Member: Variable: u -> port
-
-Expression: MethodCall: Variable: req -> add
-  Literal: 
-
-
-
-        if (Unary: !
-  MethodCall: Variable: c -> writeBuf
-    Variable: req
- || MethodCall: Variable: c -> getLine
-  Variable: line
-  Literal: 8192
- != 1 || Member: Variable: line -> len < 12) {
-Expression: Call: die
-  Literal: An error occurred while sending the request.
-
+        req.add("CONNECT ")
+        req.add(u.host)
+        req.byte(58)
+        req.addInt(u.port)
+        req.add(" HTTP/1.1\r\nHost: ")
+        req.add(u.host)
+        req.byte(58)
+        req.addInt(u.port)
+        req.add("\r\n\r\n")
+        if !c.writeBuf(req) || c.getLine(line, 8192) != 1 || line.len < 12 {
+            die("An error occurred while sending the request.")
         }
-        var code = int64(Member: Variable: line -> data[9]) - 48 * 100 + int64(Member: Variable: line -> data[10]) - 48 * 10 + int64(Member: Variable: line -> data[11]) - 48
+        var code = (int64(line.data[9]) - 48) * 100 + (int64(line.data[10]) - 48) * 10 + int64(line.data[11]) - 48
         var ph = httpHeadersNew()
-Expression: Call: _httpReadHeaders
-  Variable: c
-  Variable: ph
-  Variable: line
-  Literal: 65536
-
-        if (code != 200) {
+        _httpReadHeaders(c, ph, line, 65536)
+        if code != 200 {
             var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: The proxy tunnel request to proxy '
-
-Expression: MethodCall: Variable: b -> add
-  Literal: http://
-
-Expression: MethodCall: Variable: b -> add
-  Member: Variable: pu -> hostHeader
-
-Expression: MethodCall: Variable: b -> add
-  Literal: /' failed with status code '
-
-Expression: MethodCall: Variable: b -> addInt
-  Variable: code
-
-Expression: MethodCall: Variable: b -> add
-  Literal: '.
-
-Expression: Call: dieBuf
-  Variable: b
-
+            b.add("The proxy tunnel request to proxy '")
+            b.add("http://")
+            b.add(pu.hostHeader)
+            b.add("/' failed with status code '")
+            b.addInt(code)
+            b.add("'.")
+            dieBuf(b)
         }
     } else {
-Expression: Binary: =
-  Variable: fd
-  Call: httpDial
-    Member: Variable: u -> host
-    Member: Variable: u -> port
-    Literal: 100000
-
-        if (fd < 0) {
-Expression: Call: netErr
-  Variable: fd
-  Member: Variable: u -> host
-  Member: Variable: u -> port
-
+        fd = httpDial(u.host, u.port, 100000)
+        if fd < 0 {
+            netErr(fd, u.host, u.port)
         }
-Expression: Binary: =
-  Variable: c
-  Call: httpConnNew
-    Variable: fd
-    Literal: 100000
-
+        c = httpConnNew(fd, 100000)
     }
-    if (Member: Variable: u -> scheme == 2) {
+    if u.scheme == 2 {
         var cfg = new(TlsConfig)
-Expression: Binary: =
-  Member: Variable: cfg -> caFile
-  Literal: 
-Expression: Binary: =
-  Member: Variable: cfg -> now
-  Literal: 0
+        cfg.caFile = null
+        cfg.now = 0
         var cf = envGet("SSL_CERT_FILE")
-        if (cf != null && cf[0] != 0) {
-Expression: Binary: =
-  Member: Variable: cfg -> caFile
-  Variable: cf
+        if cf != null && cf[0] != 0 {
+            cfg.caFile = cf
         }
-        var t = tlsConnectCfg(Member: Variable: c -> fd, Member: Variable: u -> host, 100000, cfg)
-        if (Member: Variable: t -> err != null) {
-Expression: Call: die
-  Literal: The SSL connection could not be established, see inner exception.
-
+        var t = tlsConnectCfg(c.fd, u.host, 100000, cfg)
+        if t.err != null {
+            die("The SSL connection could not be established, see inner exception.")
         }
-Expression: Binary: =
-  Member: Variable: c -> tls
-  Variable: t
+        c.tls = t
     }
     var out = strBufNew()
-Expression: MethodCall: Variable: out -> add
-  Literal: GET 
-
-Expression: MethodCall: Variable: out -> add
-  Member: Variable: u -> target
-
-Expression: MethodCall: Variable: out -> add
-  Literal:  HTTP/1.1
-Host: 
-
-Expression: MethodCall: Variable: out -> add
-  Member: Variable: u -> hostHeader
-
-Expression: MethodCall: Variable: out -> add
-  Literal: 
-User-Agent: NyxilumLang-PackageManager
-Connection: close
-
-
-
-    if (Unary: !
-  MethodCall: Variable: c -> writeBuf
-    Variable: out
-) {
-Expression: Call: die
-  Literal: An error occurred while sending the request.
-
+    out.add("GET ")
+    out.add(u.target)
+    out.add(" HTTP/1.1\r\nHost: ")
+    out.add(u.hostHeader)
+    out.add("\r\nUser-Agent: NyxilumLang-PackageManager\r\nConnection: close\r\n\r\n")
+    if !c.writeBuf(out) {
+        die("An error occurred while sending the request.")
     }
-    while (True) {
-        if (MethodCall: Variable: c -> getLine
-  Variable: line
-  Literal: 8192
- != 1) {
-Expression: Call: die
-  Literal: An error occurred while sending the request.
-
+    while true {
+        if c.getLine(line, 8192) != 1 {
+            die("An error occurred while sending the request.")
         }
-        var p = Member: Variable: line -> data
-        if (Member: Variable: line -> len < 12 || Unary: !
-  Call: strStarts
-    Variable: p
-    Literal: HTTP/1.
- || p[9] < 48 || p[9] > 57 || p[10] < 48 || p[10] > 57 || p[11] < 48 || p[11] > 57) {
-Expression: Call: die
-  Literal: Received an invalid status line: '
-
+        var p = line.data
+        if line.len < 12 || !strStarts(p, "HTTP/1.") || p[9] < 48 || p[9] > 57 || p[10] < 48 || p[10] > 57 || p[11] < 48 || p[11] > 57 {
+            die("Received an invalid status line: '" )
         }
-Expression: Binary: =
-  Member: Variable: r -> status
-  Binary: -
-    Binary: +
-      Binary: +
-        Binary: *
-          Binary: -
-            Call: int64
-              Index: Variable: p [Literal: 9]
-
-            Literal: 48
-          Literal: 100
-        Binary: *
-          Binary: -
-            Call: int64
-              Index: Variable: p [Literal: 10]
-
-            Literal: 48
-          Literal: 10
-      Call: int64
-        Index: Variable: p [Literal: 11]
-
-    Literal: 48
-        if (Member: Variable: line -> len > 13) {
-Expression: Binary: =
-  Member: Variable: r -> reason
-  Call: strNDup
-    Binary: +
-      Variable: p
-      Literal: 13
-    Binary: -
-      Member: Variable: line -> len
-      Literal: 13
-
+        r.status = (int64(p[9]) - 48) * 100 + (int64(p[10]) - 48) * 10 + int64(p[11]) - 48
+        if line.len > 13 {
+            r.reason = strNDup(p + 13, line.len - 13)
         } else {
-Expression: Binary: =
-  Member: Variable: r -> reason
-  Call: dup
-    Call: httpReason
-      Member: Variable: r -> status
-
-
+            r.reason = dup(httpReason(r.status))
         }
-Expression: Binary: =
-  Member: Variable: r -> headers
-  Call: httpHeadersNew
-
-        if (_httpReadHeaders(c, Member: Variable: r -> headers, line, 65536) != 0) {
-Expression: Call: die
-  Literal: Received an invalid header line.
-
+        r.headers = httpHeadersNew()
+        if _httpReadHeaders(c, r.headers, line, 65536) != 0 {
+            die("Received an invalid header line.")
         }
-        if (Member: Variable: r -> status >= 100 && Member: Variable: r -> status < 200) {
-Continue
+        if r.status >= 100 && r.status < 200 {
+            continue
         }
-Break
+        break
     }
-Expression: Binary: =
-  Member: Variable: r -> body
-  Call: strBufNew
-
-    if (Member: Variable: r -> status == 204 || Member: Variable: r -> status == 304) {
-Expression: MethodCall: Variable: c -> close
-
+    r.body = strBufNew()
+    if r.status == 204 || r.status == 304 {
+        c.close()
         return
     }
-    var te = _httpTransferEncoding(Member: Variable: r -> headers)
-    var cl = _httpContentLength(Member: Variable: r -> headers)
-    var ok = True
-    if (te == 1) {
-Expression: Binary: =
-  Variable: ok
-  Binary: ==
-    Call: _httpReadChunked
-      Variable: c
-      Member: Variable: r -> body
-      Variable: line
-      Literal: 1073741824
-
-    Literal: 0
+    var te = _httpTransferEncoding(r.headers)
+    var cl = _httpContentLength(r.headers)
+    var ok = true
+    if te == 1 {
+        ok = _httpReadChunked(c, r.body, line, 1073741824) == 0
+    } else if cl >= 0 {
+        ok = c.readInto(r.body, cl)
     } else {
-        if (cl >= 0) {
-Expression: Binary: =
-  Variable: ok
-  MethodCall: Variable: c -> readInto
-    Member: Variable: r -> body
-    Variable: cl
-
-        } else {
-Expression: Binary: =
-  Variable: ok
-  MethodCall: Variable: c -> readRest
-    Member: Variable: r -> body
-    Literal: 1073741824
-
-        }
+        ok = c.readRest(r.body, 1073741824)
     }
-Expression: MethodCall: Variable: c -> close
-
-    if (Unary: !
-  Variable: ok) {
-Expression: Call: die
-  Literal: The response ended prematurely.
-
+    c.close()
+    if !ok {
+        die("The response ended prematurely.")
     }
 }
+
+// шлях без сегментів "." і ".." (RFC 3986 5.2.4) - так нормалізує адресу System.Uri
 func removeDotSegments(t: ptr<uint8>) -> ptr<uint8> {
     var q = strIndexOf(t, 63)
     var plen = strLen(t)
-    if (q >= 0) {
-Expression: Binary: =
-  Variable: plen
-  Variable: q
+    if q >= 0 {
+        plen = q
     }
     var segs = vecNew()
     var i: int64 = 1
-    var trailing = False
-    while (i <= plen) {
+    var trailing = false
+    while i <= plen {
         var st = i
-        while (i < plen && t[i] != 47) {
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        while i < plen && t[i] != 47 {
+            i = i + 1
         }
         var n = i - st
-Expression: Binary: =
-  Variable: trailing
-  Literal: False
-        if (n == 1 && t[st] == 46) {
-Expression: Binary: =
-  Variable: trailing
-  Literal: True
-        } else {
-            if (n == 2 && t[st] == 46 && t[st + 1] == 46) {
-                if (Member: Variable: segs -> len > 0) {
-Expression: MethodCall: Variable: segs -> pop
-
-                }
-Expression: Binary: =
-  Variable: trailing
-  Literal: True
-            } else {
-Expression: MethodCall: Variable: segs -> pushPtr
-  Call: strNDup
-    Binary: +
-      Variable: t
-      Variable: st
-    Variable: n
-
-
+        trailing = false
+        if n == 1 && t[st] == 46 {
+            trailing = true
+        } else if n == 2 && t[st] == 46 && t[st + 1] == 46 {
+            if segs.len > 0 {
+                segs.pop()
             }
+            trailing = true
+        } else {
+            segs.pushPtr(strNDup(t + st, n))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
     var sb = strBufNew()
     var k: int64 = 0
-    while (k < Member: Variable: segs -> len) {
-Expression: MethodCall: Variable: sb -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: sb -> add
-  Call: asptr
-    MethodCall: Variable: segs -> get
-      Variable: k
-
-
-
-Expression: Binary: =
-  Variable: k
-  Binary: +
-    Variable: k
-    Literal: 1
+    while k < segs.len {
+        sb.byte(47)
+        sb.add(asptr(segs.get(k)))
+        k = k + 1
     }
-    if (trailing || Member: Variable: sb -> len == 0) {
-Expression: MethodCall: Variable: sb -> byte
-  Literal: 47
-
+    if trailing || sb.len == 0 {
+        sb.byte(47)
     }
-    if (q >= 0) {
-Expression: MethodCall: Variable: sb -> add
-  Binary: +
-    Variable: t
-    Variable: q
-
+    if q >= 0 {
+        sb.add(t + q)
     }
-    return MethodCall: Variable: sb -> cstr
+    return sb.cstr()
 }
+
+// GET з переспрямуваннями (до 50; з https на http - не йти, як HttpClient); тіло або die
 func httpsGet(url: ptr<uint8>) -> ptr<StrBuf> {
     var cur = dup(url)
     var hops: int64 = 0
-    while (True) {
+    while true {
         var u: HttpUrl
         var perr = httpUrlParse(cur, u)
-        if (perr != null) {
-Expression: Call: die
-  Variable: perr
-
+        if perr != null {
+            die(perr)
         }
-Expression: Binary: =
-  Member: Variable: u -> target
-  Call: removeDotSegments
-    Member: Variable: u -> target
-
+        u.target = removeDotSegments(u.target)
         var r = new(Resp)
-Expression: Call: exchange
-  Variable: u
-  Variable: r
-
-        var st = Member: Variable: r -> status
-        var loc = MethodCall: Member: Variable: r -> headers -> get
-  Literal: Location
-
-        if (loc != null && st == 301 || st == 302 || st == 303 || st == 307 || st == 308 && hops < 50) {
+        exchange(u, r)
+        var st = r.status
+        var loc = r.headers.get("Location")
+        if loc != null && (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) && hops < 50 {
             var next = _httpResolve(u, loc)
-            if (Unary: !
-  Binary: &&
-    Binary: ==
-      Member: Variable: u -> scheme
-      Literal: 2
-    Call: httpStrIEqN
-      Variable: next
-      Literal: http://
-      Literal: 7
-) {
-Expression: Binary: =
-  Variable: hops
-  Binary: +
-    Variable: hops
-    Literal: 1
-Expression: Binary: =
-  Variable: cur
-  Variable: next
-Continue
+            if !(u.scheme == 2 && httpStrIEqN(next, "http://", 7)) {
+                hops = hops + 1
+                cur = next
+                continue
             }
         }
-        if (st < 200 || st > 299) {
+        if st < 200 || st > 299 {
             var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: Response status code does not indicate success: 
-
-Expression: MethodCall: Variable: b -> addInt
-  Variable: st
-
-Expression: MethodCall: Variable: b -> add
-  Literal:  (
-
-Expression: MethodCall: Variable: b -> add
-  Member: Variable: r -> reason
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ).
-
-Expression: Call: dieBuf
-  Variable: b
-
+            b.add("Response status code does not indicate success: ")
+            b.addInt(st)
+            b.add(" (")
+            b.add(r.reason)
+            b.add(").")
+            dieBuf(b)
         }
-        return Member: Variable: r -> body
+        return r.body
     }
     return null
 }
+
 func jsonOf(body: ptr<StrBuf>) -> ptr<Json> {
     var err = new(JsonError)
-    var v = jsonParseN(Member: Variable: body -> data, Member: Variable: body -> len, err)
-    if (v == null) {
-Expression: Call: die
-  Call: jsonErrorText
-    Variable: err
-
-
+    var v = jsonParseN(body.data, body.len, err)
+    if v == null {
+        die(jsonErrorText(err))
     }
     return v
 }
+
+// Uri.EscapeDataString: усе, крім A-Z a-z 0-9 - . _ ~, як %XX (UTF-8, великі літери)
 func escapeData(sb: ptr<StrBuf>, s: ptr<uint8>) {
     var hex = "0123456789ABCDEF"
     var i: int64 = 0
-    while (s[i] != 0) {
+    while s[i] != 0 {
         var c = int64(s[i])
-        if (c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 46 || c == 95 || c == 126) {
-Expression: MethodCall: Variable: sb -> byte
-  Variable: c
-
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            sb.byte(c)
         } else {
-Expression: MethodCall: Variable: sb -> byte
-  Literal: 37
-
-Expression: MethodCall: Variable: sb -> byte
-  Call: int64
-    Index: Variable: hex [Binary: >>
-  Variable: c
-  Literal: 4]
-
-
-Expression: MethodCall: Variable: sb -> byte
-  Call: int64
-    Index: Variable: hex [Binary: &
-  Variable: c
-  Literal: 15]
-
-
+            sb.byte(37)
+            sb.byte(int64(hex[c >> 4]))
+            sb.byte(int64(hex[c & 15]))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
 }
+
 func getDefaultBranch(owner: ptr<uint8>, repo: ptr<uint8>) -> ptr<uint8> {
     var u = strBufNew()
-Expression: MethodCall: Variable: u -> add
-  Literal: https://api.github.com/repos/
-
-Expression: MethodCall: Variable: u -> add
-  Variable: owner
-
-Expression: MethodCall: Variable: u -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: u -> add
-  Variable: repo
-
-    var v = jsonOf(httpsGet(MethodCall: Variable: u -> cstr
-))
-    if (Unary: !
-  MethodCall: Variable: v -> isObj
-) {
-Expression: Call: die
-  Literal: The requested operation requires an element of type 'Object', but the target element has type 'Array'.
-
+    u.add("https://api.github.com/repos/")
+    u.add(owner)
+    u.byte(47)
+    u.add(repo)
+    var v = jsonOf(httpsGet(u.cstr()))
+    if !v.isObj() {
+        die("The requested operation requires an element of type 'Object', but the target element has type 'Array'.")
     }
-    var i = MethodCall: Variable: v -> findN
-  Literal: default_branch
-  Literal: 14
-
-    if (i < 0) {
-Expression: Call: die
-  Literal: The given key was not present in the dictionary.
-
+    var i = v.findN("default_branch", 14)
+    if i < 0 {
+        die("The given key was not present in the dictionary.")
     }
-    var x = MethodCall: Variable: v -> at
-  Variable: i
-
-    if (MethodCall: Variable: x -> isNull
-) {
+    var x = v.at(i)
+    if x.isNull() {
         return "main"
     }
-    if (Unary: !
-  MethodCall: Variable: x -> isStr
-) {
-Expression: Call: die
-  Literal: The requested operation requires an element of type 'String', but the target element has type 'Number'.
-
+    if !x.isStr() {
+        die("The requested operation requires an element of type 'String', but the target element has type 'Number'.")
     }
-    return dup(MethodCall: Variable: x -> asStr
-)
+    return dup(x.asStr())
 }
+
 func resolveSha(owner: ptr<uint8>, repo: ptr<uint8>, gitRef: ptr<uint8>) -> ptr<uint8> {
     var u = strBufNew()
-Expression: MethodCall: Variable: u -> add
-  Literal: https://api.github.com/repos/
-
-Expression: MethodCall: Variable: u -> add
-  Variable: owner
-
-Expression: MethodCall: Variable: u -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: u -> add
-  Variable: repo
-
-Expression: MethodCall: Variable: u -> add
-  Literal: /commits/
-
-Expression: Call: escapeData
-  Variable: u
-  Variable: gitRef
-
-    var v = jsonOf(httpsGet(MethodCall: Variable: u -> cstr
-))
-    if (Unary: !
-  MethodCall: Variable: v -> isObj
-) {
-Expression: Call: die
-  Literal: The requested operation requires an element of type 'Object', but the target element has type 'Array'.
-
+    u.add("https://api.github.com/repos/")
+    u.add(owner)
+    u.byte(47)
+    u.add(repo)
+    u.add("/commits/")
+    escapeData(u, gitRef)
+    var v = jsonOf(httpsGet(u.cstr()))
+    if !v.isObj() {
+        die("The requested operation requires an element of type 'Object', but the target element has type 'Array'.")
     }
-    var i = MethodCall: Variable: v -> findN
-  Literal: sha
-  Literal: 3
-
-    if (i < 0) {
-Expression: Call: die
-  Literal: The given key was not present in the dictionary.
-
+    var i = v.findN("sha", 3)
+    if i < 0 {
+        die("The given key was not present in the dictionary.")
     }
-    var x = MethodCall: Variable: v -> at
-  Variable: i
-
-    if (MethodCall: Variable: x -> isNull
-) {
+    var x = v.at(i)
+    if x.isNull() {
         var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: Не вдалося визначити SHA коміта для 
-
-Expression: MethodCall: Variable: b -> add
-  Variable: owner
-
-Expression: MethodCall: Variable: b -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: b -> add
-  Variable: repo
-
-Expression: MethodCall: Variable: b -> byte
-  Literal: 64
-
-Expression: MethodCall: Variable: b -> add
-  Variable: gitRef
-
-Expression: Call: dieBuf
-  Variable: b
-
+        b.add("Не вдалося визначити SHA коміта для ")
+        b.add(owner)
+        b.byte(47)
+        b.add(repo)
+        b.byte(64)
+        b.add(gitRef)
+        dieBuf(b)
     }
-    if (Unary: !
-  MethodCall: Variable: x -> isStr
-) {
-Expression: Call: die
-  Literal: The requested operation requires an element of type 'String', but the target element has type 'Number'.
-
+    if !x.isStr() {
+        die("The requested operation requires an element of type 'String', but the target element has type 'Number'.")
     }
-    return dup(MethodCall: Variable: x -> asStr
-)
+    return dup(x.asStr())
 }
+
+// ---------- файли ----------
+// Directory.Delete(тека, true): спершу імена, потім видалення (getdents під час видалення - ненадійно)
 func rmTree(path: ptr<uint8>) {
     var d = dirOpen(path)
-    if (d == null) {
-Expression: Call: removeFile
-  Variable: path
-
+    if d == null {
+        removeFile(path)
         return
     }
     var names = vecNew()
     var dirs = vecNew()
-    var nm = MethodCall: Variable: d -> next
-
-    while (nm != null) {
+    var nm = d.next()
+    while nm != null {
         var full = pathJoin(path, nm)
-Expression: MethodCall: Variable: names -> pushPtr
-  Variable: full
-
-        var isD = MethodCall: Variable: d -> lastIsDir
-
-        if (Member: Variable: d -> lastType == 0) {
-Expression: Binary: =
-  Variable: isD
-  Call: isDir
-    Variable: full
-
+        names.pushPtr(full)
+        var isD = d.lastIsDir()
+        if d.lastType == 0 {
+            isD = isDir(full)
         }
-        if (isD) {
-Expression: MethodCall: Variable: dirs -> push
-  Literal: 1
-
+        if isD {
+            dirs.push(1)
         } else {
-Expression: MethodCall: Variable: dirs -> push
-  Literal: 0
-
+            dirs.push(0)
         }
-Expression: Binary: =
-  Variable: nm
-  MethodCall: Variable: d -> next
-
+        nm = d.next()
     }
-Expression: MethodCall: Variable: d -> close
-
+    d.close()
     var i: int64 = 0
-    while (i < Member: Variable: names -> len) {
-        if (MethodCall: Variable: dirs -> get
-  Variable: i
- == 1) {
-Expression: Call: rmTree
-  Call: asptr
-    MethodCall: Variable: names -> get
-      Variable: i
-
-
-
+    while i < names.len {
+        if dirs.get(i) == 1 {
+            rmTree(asptr(names.get(i)))
         } else {
-Expression: Call: removeFile
-  Call: asptr
-    MethodCall: Variable: names -> get
-      Variable: i
-
-
-
+            removeFile(asptr(names.get(i)))
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-Expression: Call: removeDir
-  Variable: path
-
+    removeDir(path)
 }
+
 func tmpZipPath() -> ptr<uint8> {
     var t = envGet("TMPDIR")
-    if (t == null || t[0] == 0) {
-Expression: Binary: =
-  Variable: t
-  Literal: /tmp
+    if t == null || t[0] == 0 {
+        t = "/tmp"
     }
     var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Variable: t
-
-Expression: MethodCall: Variable: b -> add
-  Literal: /nxpkg-
-
-Expression: MethodCall: Variable: b -> addInt
-  Call: pid
-
-
-Expression: MethodCall: Variable: b -> add
-  Literal: .zip
-
-    return MethodCall: Variable: b -> cstr
+    b.add(t)
+    b.add("/nxpkg-")
+    b.addInt(pid())
+    b.add(".zip")
+    return b.cstr()
 }
+
+// ім'я файлу запису (ZipArchiveEntry.Name): після останнього '/' (архіви DOS/Windows - і '\', ':')
 func entryHasName(en: ptr<ZEnt>) -> bool {
-    if (Member: Variable: en -> nlen == 0) {
-        return False
+    if en.nlen == 0 {
+        return false
     }
-    var c = Member: Variable: en -> name[Member: Variable: en -> nlen - 1]
-    return Unary: !
-  Binary: ||
-    Binary: ==
-      Variable: c
-      Literal: 47
-    Binary: &&
-      Binary: ==
-        Member: Variable: en -> platform
-        Literal: 0
-      Binary: ||
-        Binary: ==
-          Variable: c
-          Literal: 92
-        Binary: ==
-          Variable: c
-          Literal: 58
+    var c = en.name[en.nlen - 1]
+    return !(c == 47 || (en.platform == 0 && (c == 92 || c == 58)))
 }
+
 func extractPackage(zipBytes: ptr<StrBuf>, targetDir: ptr<uint8>, name: ptr<uint8>) {
-Expression: Binary: =
-  Variable: g_tmpZip
-  Call: tmpZipPath
-
-    if (fileWriteAll(g_tmpZip, Member: Variable: zipBytes -> data, Member: Variable: zipBytes -> len) != Member: Variable: zipBytes -> len) {
-Expression: Call: die
-  Literal: Не вдалося записати тимчасовий архів
-
+    g_tmpZip = tmpZipPath()
+    if fileWriteAll(g_tmpZip, zipBytes.data, zipBytes.len) != zipBytes.len {
+        die("Не вдалося записати тимчасовий архів")
     }
     var err: ptr<uint8> = null
     var a = _zipOpenRead(g_tmpZip, addr(err))
-    if (a == null) {
-Expression: Call: die
-  Variable: err
-
+    if a == null {
+        die(err)
     }
     var baseB = strBufNew()
     var tfull = _zipFullPath(targetDir)
-Expression: MethodCall: Variable: baseB -> add
-  Variable: tfull
-
-Expression: MethodCall: Variable: baseB -> byte
-  Literal: 47
-
-    var base = MethodCall: Variable: baseB -> cstr
-
+    baseB.add(tfull)
+    baseB.byte(47)
+    var base = baseB.cstr()
     var prefix: ptr<uint8> = null
     var i: int64 = 0
-    while (i < Member: Variable: a -> n) {
-        var en = Member: Variable: a -> e + i
-        var full = strNDup(Member: Variable: en -> name, Member: Variable: en -> nlen)
-        if (prefix == null) {
+    while i < a.n {
+        var en = a.e + i
+        var full = strNDup(en.name, en.nlen)
+        if prefix == null {
             var fs = strIndexOf(full, 47)
-            if (fs > 0) {
-Expression: Binary: =
-  Variable: prefix
-  Call: strNDup
-    Variable: full
-    Binary: +
-      Variable: fs
-      Literal: 1
-
+            if fs > 0 {
+                prefix = strNDup(full, fs + 1)
             }
         }
-        if (entryHasName(en)) {
+        if entryHasName(en) {
             var rel = full
-            if (prefix != null && strStarts(full, prefix)) {
-Expression: Binary: =
-  Variable: rel
-  Binary: +
-    Variable: full
-    Call: strLen
-      Variable: prefix
-
+            if prefix != null && strStarts(full, prefix) {
+                rel = full + strLen(prefix)
             }
             var dest = _zipFullPath(_zipCombine(targetDir, rel))
-            if (Unary: !
-  Call: strStarts
-    Variable: dest
-    Variable: base
-) {
+            if !strStarts(dest, base) {
                 var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: Підозрілий шлях у архіві пакета '
-
-Expression: MethodCall: Variable: b -> add
-  Variable: name
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ' ('
-
-Expression: MethodCall: Variable: b -> add
-  Variable: full
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ' веде за межі nx_modules/
-
-Expression: MethodCall: Variable: b -> add
-  Variable: name
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ) - можлива Zip Slip атака, встановлення скасовано
-
-Expression: MethodCall: Variable: a -> free
-
-Expression: Call: dieBuf
-  Variable: b
-
+                b.add("Підозрілий шлях у архіві пакета '")
+                b.add(name)
+                b.add("' ('")
+                b.add(full)
+                b.add("' веде за межі nx_modules/")
+                b.add(name)
+                b.add(") - можлива Zip Slip атака, встановлення скасовано")
+                a.free()
+                dieBuf(b)
             }
             var dd = _zipDirname(dest)
-Expression: Binary: =
-  Variable: err
-  Call: _zipMkdirs
-    Variable: dd
-
-            if (err == null) {
-Expression: Binary: =
-  Variable: err
-  Call: _zipExtractTo
-    Variable: a
-    Variable: en
-    Variable: dest
-
+            err = _zipMkdirs(dd)
+            if err == null {
+                err = _zipExtractTo(a, en, dest)
             }
-            if (err != null) {
-Expression: MethodCall: Variable: a -> free
-
-Expression: Call: die
-  Variable: err
-
+            if err != null {
+                a.free()
+                die(err)
             }
         }
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+        i = i + 1
     }
-Expression: MethodCall: Variable: a -> free
-
-Expression: Call: removeFile
-  Variable: g_tmpZip
-
-Expression: Binary: =
-  Variable: g_tmpZip
-  Literal: 
+    a.free()
+    removeFile(g_tmpZip)
+    g_tmpZip = null
 }
-func installOne(name: ptr<uint8>, source: ptr<uint8>, projectDir: ptr<uint8>) -> ptr<uint8> {
-Expression: Call: validatePackageName
-  Variable: name
 
+// InstallOne: SHA коміта, з якого встановлено пакет
+func installOne(name: ptr<uint8>, source: ptr<uint8>, projectDir: ptr<uint8>) -> ptr<uint8> {
+    validatePackageName(name)
     var ownerRepo = splitOwnerRepo(source)
     var explicitRef = splitRef(source)
     var slash = strIndexOf(ownerRepo, 47)
-    if (slash < 0 || strIndexOf(ownerRepo + slash + 1, 47) >= 0) {
+    if slash < 0 || strIndexOf(ownerRepo + slash + 1, 47) >= 0 {
         var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: Неправильний формат залежності '
-
-Expression: MethodCall: Variable: b -> add
-  Variable: source
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ' — очікується owner/repo або owner/repo@ref
-
-Expression: Call: dieBuf
-  Variable: b
-
+        b.add("Неправильний формат залежності '")
+        b.add(source)
+        b.add("' — очікується owner/repo або owner/repo@ref")
+        dieBuf(b)
     }
     var owner = strNDup(ownerRepo, slash)
     var repo = dup(ownerRepo + slash + 1)
     var m = strBufNew()
-Expression: MethodCall: Variable: m -> add
-  Literal: Завантаження 
-
-Expression: MethodCall: Variable: m -> add
-  Variable: owner
-
-Expression: MethodCall: Variable: m -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: m -> add
-  Variable: repo
-
-Expression: MethodCall: Variable: m -> add
-  Literal: ...
-
-Expression: Call: sayBuf
-  Variable: m
-
+    m.add("Завантаження ")
+    m.add(owner)
+    m.byte(47)
+    m.add(repo)
+    m.add("...")
+    sayBuf(m)
     var ghRef = explicitRef
-    if (ghRef == null) {
-Expression: Binary: =
-  Variable: ghRef
-  Call: getDefaultBranch
-    Variable: owner
-    Variable: repo
-
+    if ghRef == null {
+        ghRef = getDefaultBranch(owner, repo)
     }
     var sha = resolveSha(owner, repo, ghRef)
     var zu = strBufNew()
-Expression: MethodCall: Variable: zu -> add
-  Literal: https://github.com/
-
-Expression: MethodCall: Variable: zu -> add
-  Variable: owner
-
-Expression: MethodCall: Variable: zu -> byte
-  Literal: 47
-
-Expression: MethodCall: Variable: zu -> add
-  Variable: repo
-
-Expression: MethodCall: Variable: zu -> add
-  Literal: /archive/
-
-Expression: MethodCall: Variable: zu -> add
-  Variable: sha
-
-Expression: MethodCall: Variable: zu -> add
-  Literal: .zip
-
-    var zipBytes = httpsGet(MethodCall: Variable: zu -> cstr
-)
+    zu.add("https://github.com/")
+    zu.add(owner)
+    zu.byte(47)
+    zu.add(repo)
+    zu.add("/archive/")
+    zu.add(sha)
+    zu.add(".zip")
+    var zipBytes = httpsGet(zu.cstr())
     var mods = pathJoin(projectDir, "nx_modules")
     var targetDir = pathJoin(mods, name)
-    if (isDir(targetDir)) {
-Expression: Call: rmTree
-  Variable: targetDir
-
+    if isDir(targetDir) {
+        rmTree(targetDir)
     }
     var merr = _zipMkdirs(targetDir)
-    if (merr != null) {
-Expression: Call: die
-  Variable: merr
-
+    if merr != null {
+        die(merr)
     }
-Expression: Call: extractPackage
-  Variable: zipBytes
-  Variable: targetDir
-  Variable: name
-
+    extractPackage(zipBytes, targetDir, name)
     var entry = pathJoin(targetDir, "main.nx")
-    if (Unary: !
-  Call: pathExists
-    Variable: entry
- || isDir(entry)) {
+    if !pathExists(entry) || isDir(entry) {
         var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal:   Увага: у '
-
-Expression: MethodCall: Variable: b -> add
-  Variable: name
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ' немає main.nx у корені — import "
-
-Expression: MethodCall: Variable: b -> add
-  Variable: name
-
-Expression: MethodCall: Variable: b -> add
-  Literal: " не спрацює, доки він не з'явиться.
-
-Expression: Call: sayBuf
-  Variable: b
-
+        b.add("  Увага: у '")
+        b.add(name)
+        b.add("' немає main.nx у корені — import \"")
+        b.add(name)
+        b.add("\" не спрацює, доки він не з'явиться.")
+        sayBuf(b)
     }
     var b2 = strBufNew()
-Expression: MethodCall: Variable: b2 -> add
-  Literal:   
-
-Expression: MethodCall: Variable: b2 -> add
-  Variable: name
-
-Expression: MethodCall: Variable: b2 -> add
-  Literal:  -> 
-
-Expression: MethodCall: Variable: b2 -> add
-  Variable: targetDir
-
-Expression: MethodCall: Variable: b2 -> add
-  Literal:  (коміт 
-
-Expression: MethodCall: Variable: b2 -> add
-  Call: sha7
-    Variable: sha
-
-
-Expression: MethodCall: Variable: b2 -> add
-  Literal: )
-
-Expression: Call: sayBuf
-  Variable: b2
-
+    b2.add("  ")
+    b2.add(name)
+    b2.add(" -> ")
+    b2.add(targetDir)
+    b2.add(" (коміт ")
+    b2.add(sha7(sha))
+    b2.add(")")
+    sayBuf(b2)
     return sha
 }
+
 func installAll(dir: ptr<uint8>) {
     var m = loadManifest(dir)
-    if (MethodCall: Variable: m -> count
- == 0) {
-Expression: Call: say
-  Literal: nx.json не знайдено або в ньому немає залежностей — нічого встановлювати.
-
+    if m.count() == 0 {
+        say("nx.json не знайдено або в ньому немає залежностей — нічого встановлювати.")
         return
     }
     var i: int64 = 0
-    while (i < Member: Member: Variable: m -> keys -> len) {
-Expression: Call: installOne
-  Call: asptr
-    MethodCall: Member: Variable: m -> keys -> get
-      Variable: i
-
-
-  MethodCall: Variable: m -> val
-    Variable: i
-
-  Variable: dir
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < m.keys.len {
+        installOne(asptr(m.keys.get(i)), m.val(i), dir)
+        i = i + 1
     }
     var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: Готово: 
-
-Expression: MethodCall: Variable: b -> addInt
-  Member: Member: Variable: m -> keys -> len
-
-Expression: MethodCall: Variable: b -> add
-  Literal:  пакет(ів).
-
-Expression: Call: sayBuf
-  Variable: b
-
+    b.add("Готово: ")
+    b.addInt(m.keys.len)
+    b.add(" пакет(ів).")
+    sayBuf(b)
 }
+
 func installSingle(source: ptr<uint8>, dir: ptr<uint8>) {
     var name = packageNameFrom(source)
     var ownerRepo = splitOwnerRepo(source)
     var sha = installOne(name, source, dir)
     var m = loadManifest(dir)
-Expression: MethodCall: Variable: m -> set
-  Variable: name
-  Call: cat3
-    Variable: ownerRepo
-    Literal: @
-    Variable: sha
-
-
-Expression: Call: saveManifest
-  Variable: dir
-  Variable: m
-
+    m.set(name, cat3(ownerRepo, "@", sha))
+    saveManifest(dir, m)
     var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal: Встановлено '
-
-Expression: MethodCall: Variable: b -> add
-  Variable: name
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ' (
-
-Expression: MethodCall: Variable: b -> add
-  Variable: ownerRepo
-
-Expression: MethodCall: Variable: b -> byte
-  Literal: 64
-
-Expression: MethodCall: Variable: b -> add
-  Call: sha7
-    Variable: sha
-
-
-Expression: MethodCall: Variable: b -> add
-  Literal: ), додано в nx.json.
-
-Expression: Call: sayBuf
-  Variable: b
-
+    b.add("Встановлено '")
+    b.add(name)
+    b.add("' (")
+    b.add(ownerRepo)
+    b.byte(64)
+    b.add(sha7(sha))
+    b.add("), додано в nx.json.")
+    sayBuf(b)
 }
+
 func uninstall(name: ptr<uint8>, dir: ptr<uint8>) {
-Expression: Call: validatePackageName
-  Variable: name
-
+    validatePackageName(name)
     var m = loadManifest(dir)
-    if (MethodCall: Variable: m -> find
-  Variable: name
- < 0) {
-Expression: Call: say
-  Call: cat3
-    Literal: '
-    Variable: name
-    Literal: ' немає серед залежностей у nx.json — нічого видаляти.
-
-
+    if m.find(name) < 0 {
+        say(cat3("'", name, "' немає серед залежностей у nx.json — нічого видаляти."))
         return
     }
-Expression: MethodCall: Variable: m -> remove
-  Variable: name
-
-Expression: Call: saveManifest
-  Variable: dir
-  Variable: m
-
+    m.remove(name)
+    saveManifest(dir, m)
     var target = pathJoin(pathJoin(dir, "nx_modules"), name)
-    if (isDir(target)) {
-Expression: Call: rmTree
-  Variable: target
-
+    if isDir(target) {
+        rmTree(target)
     }
-Expression: Call: say
-  Call: cat3
-    Literal: Видалено '
-    Variable: name
-    Literal: ' з nx.json і nx_modules/.
-
-
+    say(cat3("Видалено '", name, "' з nx.json і nx_modules/."))
 }
+
 func updateOne(name: ptr<uint8>, m: ptr<Manifest>, dir: ptr<uint8>) {
-Expression: Call: validatePackageName
-  Variable: name
-
-    var i = MethodCall: Variable: m -> find
-  Variable: name
-
-    var dep = MethodCall: Variable: m -> val
-  Variable: i
-
+    validatePackageName(name)
+    var i = m.find(name)
+    var dep = m.val(i)
     var ownerRepo = splitOwnerRepo(dep)
     var oldSha = splitRef(dep)
-    if (oldSha == null) {
-Expression: Binary: =
-  Variable: oldSha
-  Literal: 
+    if oldSha == null {
+        oldSha = ""
     }
     var newSha = installOne(name, ownerRepo, dir)
-Expression: MethodCall: Variable: m -> set
-  Variable: name
-  Call: cat3
-    Variable: ownerRepo
-    Literal: @
-    Variable: newSha
-
-
+    m.set(name, cat3(ownerRepo, "@", newSha))
     var n7 = sha7(newSha)
     var b = strBufNew()
-Expression: MethodCall: Variable: b -> add
-  Literal:   
-
-Expression: MethodCall: Variable: b -> add
-  Variable: name
-
-    if (strLen(oldSha) >= 7 && memEq(oldSha, n7, 7)) {
-Expression: MethodCall: Variable: b -> add
-  Literal: : вже найновіше (
-
-Expression: MethodCall: Variable: b -> add
-  Variable: n7
-
-Expression: MethodCall: Variable: b -> add
-  Literal: )
-
+    b.add("  ")
+    b.add(name)
+    if strLen(oldSha) >= 7 && memEq(oldSha, n7, 7) {
+        b.add(": вже найновіше (")
+        b.add(n7)
+        b.add(")")
     } else {
-Expression: MethodCall: Variable: b -> add
-  Literal: : 
-
-        if (strLen(oldSha) >= 7) {
-Expression: MethodCall: Variable: b -> addN
-  Variable: oldSha
-  Literal: 7
-
+        b.add(": ")
+        if strLen(oldSha) >= 7 {
+            b.addN(oldSha, 7)
         } else {
-Expression: MethodCall: Variable: b -> add
-  Literal: ?
-
+            b.add("?")
         }
-Expression: MethodCall: Variable: b -> add
-  Literal:  -> 
-
-Expression: MethodCall: Variable: b -> add
-  Variable: n7
-
+        b.add(" -> ")
+        b.add(n7)
     }
-Expression: Call: sayBuf
-  Variable: b
-
+    sayBuf(b)
 }
+
 func updateAll(dir: ptr<uint8>) {
     var m = loadManifest(dir)
-    if (MethodCall: Variable: m -> count
- == 0) {
-Expression: Call: say
-  Literal: nx.json не знайдено або в ньому немає залежностей — нічого оновлювати.
-
+    if m.count() == 0 {
+        say("nx.json не знайдено або в ньому немає залежностей — нічого оновлювати.")
         return
     }
     var names = vecNew()
     var i: int64 = 0
-    while (i < Member: Member: Variable: m -> keys -> len) {
-Expression: MethodCall: Variable: names -> push
-  MethodCall: Member: Variable: m -> keys -> get
-    Variable: i
-
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    while i < m.keys.len {
+        names.push(m.keys.get(i))
+        i = i + 1
     }
-Expression: Binary: =
-  Variable: i
-  Literal: 0
-    while (i < Member: Variable: names -> len) {
-Expression: Call: updateOne
-  Call: asptr
-    MethodCall: Variable: names -> get
-      Variable: i
-
-
-  Variable: m
-  Variable: dir
-
-Expression: Binary: =
-  Variable: i
-  Binary: +
-    Variable: i
-    Literal: 1
+    i = 0
+    while i < names.len {
+        updateOne(asptr(names.get(i)), m, dir)
+        i = i + 1
     }
-Expression: Call: saveManifest
-  Variable: dir
-  Variable: m
-
+    saveManifest(dir, m)
 }
+
 func updateSingle(name: ptr<uint8>, dir: ptr<uint8>) {
     var m = loadManifest(dir)
-    if (MethodCall: Variable: m -> find
-  Variable: name
- < 0) {
-Expression: Call: say
-  Call: cat3
-    Literal: '
-    Variable: name
-    Literal: ' немає серед залежностей у nx.json. Спочатку встанови: nx install owner/repo
-
-
+    if m.find(name) < 0 {
+        say(cat3("'", name, "' немає серед залежностей у nx.json. Спочатку встанови: nx install owner/repo"))
         return
     }
-Expression: Call: updateOne
-  Variable: name
-  Variable: m
-  Variable: dir
-
-Expression: Call: saveManifest
-  Variable: dir
-  Variable: m
-
+    updateOne(name, m, dir)
+    saveManifest(dir, m)
 }
+
 func main() -> int32 {
-    if (argCount() < 2) {
-Expression: Call: fdWriteStr
-  Literal: 2
-  Literal: використання: nxpkg install [owner/repo[@ref]] | uninstall <name> | update [name]
-
-
+    if argCount() < 2 {
+        fdWriteStr(2, "використання: nxpkg install [owner/repo[@ref]] | uninstall <name> | update [name]\n")
         return 2
     }
     var cmd = arg(1)
     var dir = cwd()
-    if (strEq(cmd, "install")) {
-Expression: Binary: =
-  Variable: g_prefix
-  Literal: Помилка встановлення: 
-        if (argCount() > 2) {
-Expression: Call: installSingle
-  Call: arg
-    Literal: 2
-
-  Variable: dir
-
+    if strEq(cmd, "install") {
+        g_prefix = "Помилка встановлення: "
+        if argCount() > 2 {
+            installSingle(arg(2), dir)
         } else {
-Expression: Call: installAll
-  Variable: dir
-
+            installAll(dir)
+        }
+    } else if strEq(cmd, "uninstall") {
+        if argCount() < 3 {
+            say("Використання: nx uninstall <name>")
+            return 1
+        }
+        g_prefix = "Помилка видалення: "
+        uninstall(arg(2), dir)
+    } else if strEq(cmd, "update") {
+        g_prefix = "Помилка оновлення: "
+        if argCount() > 2 {
+            updateSingle(arg(2), dir)
+        } else {
+            updateAll(dir)
         }
     } else {
-        if (strEq(cmd, "uninstall")) {
-            if (argCount() < 3) {
-Expression: Call: say
-  Literal: Використання: nx uninstall <name>
-
-                return 1
-            }
-Expression: Binary: =
-  Variable: g_prefix
-  Literal: Помилка видалення: 
-Expression: Call: uninstall
-  Call: arg
-    Literal: 2
-
-  Variable: dir
-
-        } else {
-            if (strEq(cmd, "update")) {
-Expression: Binary: =
-  Variable: g_prefix
-  Literal: Помилка оновлення: 
-                if (argCount() > 2) {
-Expression: Call: updateSingle
-  Call: arg
-    Literal: 2
-
-  Variable: dir
-
-                } else {
-Expression: Call: updateAll
-  Variable: dir
-
-                }
-            } else {
-Expression: Call: fdWriteStr
-  Literal: 2
-  Literal: nxpkg: невідома команда
-
-
-                return 2
-            }
-        }
+        fdWriteStr(2, "nxpkg: невідома команда\n")
+        return 2
     }
     return 0
 }
+
 [код 0]

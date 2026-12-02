@@ -680,7 +680,7 @@ func main() {
 Інші команди:
 - `nx update-self [--check] [--force]` - оновити сам nx (і Nx IDE, `lib/`, документацію поруч) до останнього релізу NyxilumNode
 - `nx ide [тека]` - Nx IDE: середовище з блоками (як Scratch) і кодом, уроками й прикладами (входить у реліз NyxilumNode; з клону - `NX_IDE_HOME=/шлях/до/NyxilumIDE nx ide`)
-- `nx format program.nx` - вивести відформатований код
+- `nx format program.nx` - вивести відформатований код. Поки безпечний, але обмежений: якщо у файлі є коментарі або переформатування змінило б зміст коду (форматер ще не зберігає дужки, шістнадцяткові числа, виклики методів...), файл виводиться без змін, у stderr — попередження
 - `nx lint program.nx` - перевірити код на типові помилки (невикористані змінні, задовгі рядки, порожні блоки)
 - `nx check program.nx` - лише Lexer+Parser (без Compiler/VM) - "чи взагалі валідний синтаксис", без побічних ефектів; виводить `OK` або `Parse Error: ...`
 - `nx ast program.nx` - AST у канонічній JSON-схемі `{"type","line","attributes","children"}` (`AstJsonDumper.cs`) - той самий формат, що видає `PhpProvider` в [anylint](https://github.com/Faneraiy14/anylint) із дерева `nikic/php-parser`, тож структурні правила аналізатора (dead-code-after-return, empty-catch) працюють на `.nx`-файлах без жодної зміни свого коду через `NyxilumProvider`

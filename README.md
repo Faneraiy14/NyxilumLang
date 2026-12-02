@@ -324,7 +324,7 @@ exit codes; CI runs it on every push.
 | `nx uninstall name` | remove a package from `nx.json` and delete it from `nx_modules/` |
 | `nx update` | update all packages to each one's current default branch |
 | `nx update name` | update only one package |
-| `nx format file.nx` | format a file (prints to the console) |
+| `nx format file.nx` | format a file (prints to the console; files with comments or constructs it cannot keep yet are printed unchanged with a warning) |
 | `nx lint file.nx` | check a file for common mistakes |
 | `nx check file.nx` | check syntax only (without running the code) |
 | `nx compile-native file.nx -o out --target nyxos-kernel` | compile to a native x86 ELF `.o` — see ["Native x86 Compilation"](#native-x86-compilation) |

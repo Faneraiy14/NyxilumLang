@@ -1,46 +1,66 @@
+// compiler/modules.nx - розгортання import (Фаза E8, EMBED_ROADMAP.md).
+// Порт ModuleResolver.ResolveImports (src/NyxilumLang/Runtime/ModuleResolver.cs),
+// але без власного вводу-виводу: усередині nyxvm файли читає й код парсить
+// програма-господар / парсер на мові, тож усе це - параметри.
+//
+// mdResolveImports(program, entryFilePath, opts) -> новий ProgramNode
+//   opts - мапа:
+//     "readFile"   func(path) -> текст файлу
+//     "fileExists" func(path) -> bool
+//     "parse"      func(code, path) -> ProgramNode (мапа AST); помилка - throw рядка
+//     "stdLibDir"  тека стандартної бібліотеки (у C#: lib/ поруч із nx) або null
+//     "nxPath"     значення NX_PATH або null
+//     "pathSeparator" розділювач NX_PATH (типово ":")
+//     "cwd"        поточна тека для відносних шляхів (типово "/")
+//
+// Шляхи - у стилі POSIX ('/'), як Path.* у .NET на Linux/macOS.
+//
+// Дедуплікація оголошень у C# - за посиланням на вузол AST; тут кожен
+// статемент щойно завантаженого файлу дістає номер (пара [номер, вузол]),
+// а кеш модулів зберігає ці пари - той самий вузол = той самий номер.
+// Внутрішні імена - з префіксом md.
+
 var mdOpts = null
 var mdCache = newMap()
 var mdInProgress = newMap()
 var mdNextId = 0
 var mdLastFiles = []
-var mdFileOf = newMap()
+var mdFileOf = newMap()        // номер статементу модуля -> ім'я файлу (Фаза E9)
 var mdEntryDir = ""
-func mdDisplayName(fullPath: any) {
+
+// Ім'я файлу для повідомлень: шлях відносно теки вхідного файлу, якщо
+// модуль у ній, інакше лише ім'я файлу (як DisplayName у C#)
+func mdDisplayName(fullPath) {
     var dir = mdEntryDir
-    if (Unary: !
-  Call: endsWith
-    Variable: dir
-    Literal: /
-) {
-Expression: Binary: =
-  Variable: dir
-  Binary: +
-    Variable: dir
-    Literal: /
+    if (!endsWith(dir, "/")) {
+        dir = dir + "/"
     }
     if (startsWith(fullPath, dir)) {
         return substring(fullPath, len(dir), len(fullPath) - len(dir))
     }
     return mdFileName(fullPath)
 }
-func mdIsRooted(p: any) {
+
+// ---------------- шляхи ----------------
+func mdIsRooted(p) {
     return startsWith(p, "/") || mdIsDrivePath(p)
 }
-func mdIsDrivePath(p: any) {
-    if (mdOpts == null || Unary: !
-  Call: mapHas
-    Variable: mdOpts
-    Literal: pathSeparator
- || mapGet(mdOpts, "pathSeparator") != ";" || len(p) < 3) {
-        return False
+
+// "D:/x" або "D:\x" - абсолютний шлях Windows; лише в режимі господаря
+// з Windows (nyxEmbedCompileFs, розділювач NX_PATH ";"), бо в C# на Linux
+// такий шлях - відносний. Справжні шляхи тут мають вигляд "/D:/...".
+func mdIsDrivePath(p) {
+    if (mdOpts == null || !mapHas(mdOpts, "pathSeparator") || mapGet(mdOpts, "pathSeparator") != ";" || len(p) < 3) {
+        return false
     }
     var c = toLower(substring(p, 0, 1))
     var s = substring(p, 2, 1)
-    return c >= "a" && c <= "z" && substring(p, 1, 1) == ":" && s == "/" || s == "\"
+    return c >= "a" && c <= "z" && substring(p, 1, 1) == ":" && (s == "/" || s == "\\")
 }
-func mdCombine(a: any, b: any) {
+
+func mdCombine(a, b) {
     if (mdIsDrivePath(b)) {
-        return "/" + replace(b, "\", "/")
+        return "/" + replace(b, "\\", "/")
     }
     if (mdIsRooted(b) || a == "") {
         return b
@@ -50,65 +70,48 @@ func mdCombine(a: any, b: any) {
     }
     return a + "/" + b
 }
+
 func mdCwd() {
     if (mdOpts != null && mapHas(mdOpts, "cwd") && mapGet(mdOpts, "cwd") != null) {
         return mapGet(mdOpts, "cwd")
     }
     return "/"
 }
-func mdFullPath(p: any) {
+
+// Path.GetFullPath: абсолютний шлях без "." / ".." / подвійних '/'
+func mdFullPath(p) {
     var path = p
-    if (Unary: !
-  Call: mdIsRooted
-    Variable: path
-) {
-Expression: Binary: =
-  Variable: path
-  Call: mdCombine
-    Call: mdCwd
-
-    Variable: path
-
+    if (!mdIsRooted(path)) {
+        path = mdCombine(mdCwd(), path)
     }
     var parts = []
     for seg in split(path, "/") {
         if (seg == "" || seg == ".") {
-Continue
+            continue
         }
         if (seg == "..") {
             if (len(parts) > 0) {
-Expression: Call: pop
-  Variable: parts
-
+                pop(parts)
             }
-Continue
+            continue
         }
-Expression: Call: append
-  Variable: parts
-  Variable: seg
-
+        append(parts, seg)
     }
     var r = "/" + join(parts, "/")
     if (endsWith(path, "/") && r != "/") {
-Expression: Binary: =
-  Variable: r
-  Binary: +
-    Variable: r
-    Literal: /
+        r = r + "/"
     }
     return r
 }
-func mdDirName(p: any) {
+
+// Path.GetDirectoryName: null для кореня, "" - якщо немає '/'
+func mdDirName(p) {
     if (p == "/") {
         return null
     }
     var i = len(p) - 1
     while (i >= 0 && p[i] != "/") {
-Expression: Binary: =
-  Variable: i
-  Binary: -
-    Variable: i
-    Literal: 1
+        i = i - 1
     }
     if (i < 0) {
         return ""
@@ -118,194 +121,108 @@ Expression: Binary: =
     }
     return substring(p, 0, i)
 }
-func mdFileName(p: any) {
+
+func mdFileName(p) {
     var i = len(p) - 1
     while (i >= 0 && p[i] != "/") {
-Expression: Binary: =
-  Variable: i
-  Binary: -
-    Variable: i
-    Literal: 1
+        i = i - 1
     }
     return substring(p, i + 1, len(p) - i - 1)
 }
-func mdParent(dir: any) {
+
+// Directory.GetParent для повного шляху теки
+func mdParent(dir) {
     var d = dir
     if (len(d) > 1 && endsWith(d, "/")) {
-Expression: Binary: =
-  Variable: d
-  Call: substring
-    Variable: d
-    Literal: 0
-    Binary: -
-      Call: len
-        Variable: d
-
-      Literal: 1
-
+        d = substring(d, 0, len(d) - 1)
     }
     return mdDirName(d)
 }
-func mdKey(p: any) {
+
+// ключ кешу: StringComparer.OrdinalIgnoreCase
+func mdKey(p) {
     return toUpper(p)
 }
-func mdExists(path: any) {
+
+func mdExists(path) {
     var f = mapGet(mdOpts, "fileExists")
     return f(path)
 }
-func mdWrap(statements: any) {
+
+// ---------------- ResolveImports ----------------
+func mdWrap(statements) {
     var r = []
     for s in statements {
-Expression: Call: append
-  Variable: r
-  Array: [
-    Variable: mdNextId,
-    Variable: s,
-  ]
-
-Expression: Binary: =
-  Variable: mdNextId
-  Binary: +
-    Variable: mdNextId
-    Literal: 1
+        append(r, [mdNextId, s])
+        mdNextId = mdNextId + 1
     }
     return r
 }
-func mdResolveImports(program: any, entryFilePath: any, opts: any) {
-Expression: Binary: =
-  Variable: mdOpts
-  Variable: opts
-Expression: Binary: =
-  Variable: mdCache
-  Call: newMap
 
-Expression: Binary: =
-  Variable: mdInProgress
-  Call: newMap
-
-Expression: Binary: =
-  Variable: mdLastFiles
-  Array: [
-  ]
-Expression: Binary: =
-  Variable: mdFileOf
-  Call: newMap
-
+func mdResolveImports(program, entryFilePath, opts) {
+    mdOpts = opts
+    mdCache = newMap()
+    mdInProgress = newMap()
+    mdLastFiles = []
+    mdFileOf = newMap()
     var entry = mdFullPath(entryFilePath)
-Expression: Call: mapSet
-  Variable: mdInProgress
-  Call: mdKey
-    Variable: entry
-
-  Literal: True
-
+    mapSet(mdInProgress, mdKey(entry), true)
     var baseDir = mdDirName(entry)
     if (baseDir == null) {
-Expression: Binary: =
-  Variable: baseDir
-  Literal: .
+        baseDir = "."
     }
-Expression: Binary: =
-  Variable: mdEntryDir
-  Variable: baseDir
+    mdEntryDir = baseDir
     var flat = mdExpand(mdWrap(mapGet(program, "Statements")), baseDir)
+
     var stmts = []
     var files = []
     var seen = newMap()
     for p in flat {
-        if (Unary: !
-  Call: mapHas
-    Variable: seen
-    Index: Variable: p [Literal: 0]
-) {
-Expression: Call: mapSet
-  Variable: seen
-  Index: Variable: p [Literal: 0]
-  Literal: True
-
-Expression: Call: append
-  Variable: stmts
-  Index: Variable: p [Literal: 1]
-
+        if (!mapHas(seen, p[0])) {
+            mapSet(seen, p[0], true)
+            append(stmts, p[1])
             if (mapHas(mdFileOf, p[0])) {
-Expression: Call: append
-  Variable: files
-  Call: mapGet
-    Variable: mdFileOf
-    Index: Variable: p [Literal: 0]
-
-
+                append(files, mapGet(mdFileOf, p[0]))
             } else {
-Expression: Call: append
-  Variable: files
-  Literal: 
-
+                append(files, null)
             }
         }
     }
     var merged = newMap()
-Expression: Call: mapSet
-  Variable: merged
-  Literal: kind
-  Literal: ProgramNode
-
-Expression: Call: mapSet
-  Variable: merged
-  Literal: Statements
-  Variable: stmts
-
-Expression: Call: mapSet
-  Variable: merged
-  Literal: EntryName
-  Call: mdFileName
-    Variable: entry
-
-
-Expression: Call: mapSet
-  Variable: merged
-  Literal: StatementFiles
-  Variable: files
-
+    mapSet(merged, "kind", "ProgramNode")
+    mapSet(merged, "Statements", stmts)
+    mapSet(merged, "EntryName", mdFileName(entry))
+    mapSet(merged, "StatementFiles", files)
     return merged
 }
-func mdExpand(pairs: any, currentDir: any) {
+
+func mdExpand(pairs, currentDir) {
     var result = []
     for p in pairs {
         var stmt = p[1]
         if (mapGet(stmt, "kind") != "ImportStatement") {
-Expression: Call: append
-  Variable: result
-  Variable: p
-
-Continue
+            append(result, p)
+            continue
         }
         var importPath = mapGet(stmt, "Path")
         var fullPath = mdResolvePath(importPath, currentDir)
         var module = mdLoadModule(fullPath, importPath)
         if (module == null) {
-Continue
+            continue
         }
         var names = mapGet(stmt, "Names")
         var items = module
         if (names != null) {
-Expression: Binary: =
-  Variable: items
-  Call: mdFilterByNames
-    Variable: module
-    Variable: names
-    Variable: importPath
-
+            items = mdFilterByNames(module, names, importPath)
         }
         for it in items {
-Expression: Call: append
-  Variable: result
-  Variable: it
-
+            append(result, it)
         }
     }
     return result
 }
-func mdLoadModule(fullPath: any, importPath: any) {
+
+func mdLoadModule(fullPath, importPath) {
     var key = mdKey(fullPath)
     if (mapHas(mdCache, key)) {
         return mapGet(mdCache, key)
@@ -313,212 +230,138 @@ func mdLoadModule(fullPath: any, importPath: any) {
     if (mapHas(mdInProgress, key)) {
         return null
     }
-    if (Unary: !
-  Call: mdExists
-    Variable: fullPath
-) {
+
+    if (!mdExists(fullPath)) {
         if (endsWith(importPath, ".nx")) {
             throw "Файл модуля не знайдено: " + fullPath
         }
         throw "Пакет '" + importPath + "' не знайдено в nx_modules/ (шукано від " + mdDirName(fullPath) + " до кореня диска). Встанови його: nx install <owner/repo> або додай теку з ним у NX_PATH"
     }
-Expression: Call: mapSet
-  Variable: mdInProgress
-  Variable: key
-  Literal: True
 
+    mapSet(mdInProgress, key, true)
     var reader = mapGet(mdOpts, "readFile")
     var code = reader(fullPath)
     var parser = mapGet(mdOpts, "parse")
     var parsed = null
     try {
-Expression: Binary: =
-  Variable: parsed
-  Call: parser
-    Variable: code
-    Variable: fullPath
-
+        parsed = parser(code, fullPath)
     } catch (e) {
         throw mdFileName(fullPath) + ": " + e
     }
     var dir = mdDirName(fullPath)
     if (dir == null) {
-Expression: Binary: =
-  Variable: dir
-  Literal: .
+        dir = "."
     }
     var wrapped = mdWrap(mapGet(parsed, "Statements"))
     var display = mdDisplayName(fullPath)
     for w in wrapped {
-Expression: Call: mapSet
-  Variable: mdFileOf
-  Index: Variable: w [Literal: 0]
-  Variable: display
-
+        mapSet(mdFileOf, w[0], display)
     }
     var expanded = mdExpand(wrapped, dir)
-Expression: Call: mapRemove
-  Variable: mdInProgress
-  Variable: key
-
-Expression: Call: mapSet
-  Variable: mdCache
-  Variable: key
-  Variable: expanded
-
-Expression: Call: append
-  Variable: mdLastFiles
-  Variable: fullPath
-
+    mapRemove(mdInProgress, key)
+    mapSet(mdCache, key, expanded)
+    append(mdLastFiles, fullPath)
     return expanded
 }
-func mdDeclName(stmt: any) {
+
+func mdDeclName(stmt) {
     var kind = mapGet(stmt, "kind")
     if (kind == "FunctionDeclaration" || kind == "ExternFuncDeclaration" || kind == "StructDeclaration" || kind == "VariableDeclaration") {
         return mapGet(stmt, "Name")
     }
     return null
 }
-func mdFilterByNames(pairs: any, names: any, importPath: any) {
+
+func mdFilterByNames(pairs, names, importPath) {
     var byName = newMap()
     for p in pairs {
         var name = mdDeclName(p[1])
         if (name == null) {
-Continue
+            continue
         }
-        if (Unary: !
-  Call: mapHas
-    Variable: byName
-    Variable: name
-) {
-Expression: Call: mapSet
-  Variable: byName
-  Variable: name
-  Array: [
-  ]
-
+        if (!mapHas(byName, name)) {
+            mapSet(byName, name, [])
         }
-Expression: Call: append
-  Call: mapGet
-    Variable: byName
-    Variable: name
-
-  Variable: p
-
+        append(mapGet(byName, name), p)
     }
+
     var missing = []
     for n in names {
-        if (Unary: !
-  Call: mapHas
-    Variable: byName
-    Variable: n
-) {
-Expression: Call: append
-  Variable: missing
-  Variable: n
-
+        if (!mapHas(byName, n)) {
+            append(missing, n)
         }
     }
     if (len(missing) > 0) {
-        throw "Вибірковий import з "" + importPath + "" не знайшов: " + join(missing, ", ")
+        throw "Вибірковий import з \"" + importPath + "\" не знайшов: " + join(missing, ", ")
     }
+
     var included = newMap()
     var visitedNames = newMap()
     var queue = []
     for n in names {
-Expression: Call: append
-  Variable: queue
-  Variable: n
-
+        append(queue, n)
     }
     for k in mapKeys(byName) {
         if (startsWith(k, "_")) {
-Expression: Call: append
-  Variable: queue
-  Variable: k
-
+            append(queue, k)
         }
     }
+
     var head = 0
     while (head < len(queue)) {
         var qn = queue[head]
-Expression: Binary: =
-  Variable: head
-  Binary: +
-    Variable: head
-    Literal: 1
+        head = head + 1
         if (mapHas(visitedNames, qn)) {
-Continue
+            continue
         }
-Expression: Call: mapSet
-  Variable: visitedNames
-  Variable: qn
-  Literal: True
-
-        if (Unary: !
-  Call: mapHas
-    Variable: byName
-    Variable: qn
-) {
-Continue
+        mapSet(visitedNames, qn, true)
+        if (!mapHas(byName, qn)) {
+            continue
         }
         for decl in mapGet(byName, qn) {
             if (mapHas(included, decl[0])) {
-Continue
+                continue
             }
-Expression: Call: mapSet
-  Variable: included
-  Index: Variable: decl [Literal: 0]
-  Literal: True
+            mapSet(included, decl[0], true)
 
             var refs = newMap()
-Expression: Call: mdCollectReferences
-  Index: Variable: decl [Literal: 1]
-  Variable: refs
-
+            mdCollectReferences(decl[1], refs)
             for r in mapKeys(refs) {
                 if (r != "main") {
-Expression: Call: append
-  Variable: queue
-  Variable: r
-
+                    append(queue, r)
                 }
             }
+
             if (mapGet(decl[1], "kind") == "StructDeclaration") {
                 var prefix = qn + "."
                 for k in mapKeys(byName) {
                     if (startsWith(k, prefix)) {
-Expression: Call: append
-  Variable: queue
-  Variable: k
-
+                        append(queue, k)
                     }
                 }
             }
         }
     }
+
     var result = []
     for p in pairs {
         if (mapHas(included, p[0])) {
-Expression: Call: append
-  Variable: result
-  Variable: p
-
+            append(result, p)
         }
     }
     return result
 }
-func mdCollectReferences(node: any, refs: any) {
+
+// Усі імена, на які посилається вузол AST (обхід усіх ключів вузла, як
+// рефлексія в C#).
+func mdCollectReferences(node, refs) {
     if (node == null) {
         return
     }
     var t = typeOf(node)
     if (t == "array") {
         for item in node {
-Expression: Call: mdCollectReferences
-  Variable: item
-  Variable: refs
-
+            mdCollectReferences(item, refs)
         }
         return
     }
@@ -527,86 +370,44 @@ Expression: Call: mdCollectReferences
     }
     var kind = mapGet(node, "kind")
     if (kind == "CallExpression") {
-Expression: Call: mapSet
-  Variable: refs
-  Call: mapGet
-    Variable: node
-    Literal: FunctionName
-
-  Literal: True
-
-    } else {
-        if (kind == "VariableExpression") {
-Expression: Call: mapSet
-  Variable: refs
-  Call: mapGet
-    Variable: node
-    Literal: Name
-
-  Literal: True
-
-        } else {
-            if (kind == "StructInitExpression") {
-Expression: Call: mapSet
-  Variable: refs
-  Call: mapGet
-    Variable: node
-    Literal: StructName
-
-  Literal: True
-
-            } else {
-                if (kind == "StructDeclaration" && mapGet(node, "ParentName") != null) {
-Expression: Call: mapSet
-  Variable: refs
-  Call: mapGet
-    Variable: node
-    Literal: ParentName
-
-  Literal: True
-
-                }
-            }
-        }
+        mapSet(refs, mapGet(node, "FunctionName"), true)
+    } else if (kind == "VariableExpression") {
+        mapSet(refs, mapGet(node, "Name"), true)
+    } else if (kind == "StructInitExpression") {
+        mapSet(refs, mapGet(node, "StructName"), true)
+    } else if (kind == "StructDeclaration" && mapGet(node, "ParentName") != null) {
+        mapSet(refs, mapGet(node, "ParentName"), true)
     }
     for k in mapKeys(node) {
         var v = mapGet(node, k)
         var vt = typeOf(v)
         if (vt == "map" || vt == "array") {
-Expression: Call: mdCollectReferences
-  Variable: v
-  Variable: refs
-
+            mdCollectReferences(v, refs)
         }
     }
 }
-func mdResolvePath(importPath: any, currentDir: any) {
+
+// ---------------- пошук модуля ----------------
+func mdResolvePath(importPath, currentDir) {
     if (endsWith(toLower(importPath), ".nx")) {
         return mdFullPath(mdCombine(currentDir, importPath))
     }
     var found = mdFindPackageEntry(currentDir, importPath)
     if (found == null) {
-Expression: Binary: =
-  Variable: found
-  Call: mdFindInNxPath
-    Variable: importPath
-
+        found = mdFindInNxPath(importPath)
     }
     if (found == null) {
-Expression: Binary: =
-  Variable: found
-  Call: mdFindInStdLib
-    Variable: importPath
-
+        found = mdFindInStdLib(importPath)
     }
     if (found != null) {
         return mdFullPath(found)
     }
     return mdFullPath(mdCombine(currentDir, importPath))
 }
-func mdFindPackageEntry(startDir: any, packageName: any) {
+
+func mdFindPackageEntry(startDir, packageName) {
     var dir = startDir
-    while (True) {
+    while (true) {
         var candidate = mdCombine(mdCombine(mdCombine(dir, "nx_modules"), packageName), "main.nx")
         if (mdExists(candidate)) {
             return candidate
@@ -615,18 +416,13 @@ func mdFindPackageEntry(startDir: any, packageName: any) {
         if (parent == null) {
             return null
         }
-Expression: Binary: =
-  Variable: dir
-  Variable: parent
+        dir = parent
     }
     return null
 }
-func mdFindInStdLib(name: any) {
-    if (Unary: !
-  Call: mapHas
-    Variable: mdOpts
-    Literal: stdLibDir
-) {
+
+func mdFindInStdLib(name) {
+    if (!mapHas(mdOpts, "stdLibDir")) {
         return null
     }
     var libDir = mapGet(mdOpts, "stdLibDir")
@@ -639,12 +435,9 @@ func mdFindInStdLib(name: any) {
     }
     return null
 }
-func mdFindInNxPath(name: any) {
-    if (Unary: !
-  Call: mapHas
-    Variable: mdOpts
-    Literal: nxPath
-) {
+
+func mdFindInNxPath(name) {
+    if (!mapHas(mdOpts, "nxPath")) {
         return null
     }
     var env = mapGet(mdOpts, "nxPath")
@@ -653,16 +446,11 @@ func mdFindInNxPath(name: any) {
     }
     var sep = ":"
     if (mapHas(mdOpts, "pathSeparator") && mapGet(mdOpts, "pathSeparator") != null) {
-Expression: Binary: =
-  Variable: sep
-  Call: mapGet
-    Variable: mdOpts
-    Literal: pathSeparator
-
+        sep = mapGet(mdOpts, "pathSeparator")
     }
     for dir in split(env, sep) {
         if (dir == "") {
-Continue
+            continue
         }
         var file = mdCombine(dir, name + ".nx")
         if (mdExists(file)) {
@@ -675,4 +463,5 @@ Continue
     }
     return null
 }
+
 [код 0]

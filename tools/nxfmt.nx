@@ -32,6 +32,133 @@ func litValue(sb: ptr<StrBuf>, e: ptr<Node>) {
     }
 }
 
+// рядковий літерал назад у текст з екрануванням (Formatter.EscapeString): \\ \" \n \t \r \0 і "${"
+func fmtEscStr(sb: ptr<StrBuf>, p: ptr<uint8>, n: int64) {
+    var i: int64 = 0
+    while i < n {
+        var c = int64(p[i])
+        if c == 92 || c == 34 {
+            sb.byte(92)
+            sb.byte(c)
+        } else if c == 10 {
+            sb.byte(92)
+            sb.byte(110)
+        } else if c == 9 {
+            sb.byte(92)
+            sb.byte(116)
+        } else if c == 13 {
+            sb.byte(92)
+            sb.byte(114)
+        } else if c == 0 {
+            sb.byte(92)
+            sb.byte(48)
+        } else if c == 36 && i + 1 < n && int64(p[i + 1]) == 123 {
+            sb.byte(92)
+            sb.byte(36)
+        } else {
+            sb.byte(c)
+        }
+        i = i + 1
+    }
+}
+
+// чи є // або /* поза рядками в лапках (Formatter.HasComment)
+func fmtHasComment(p: ptr<uint8>, n: int64) -> bool {
+    // стан: 0 - код, 1 - рядок, 2 - вираз ${...} усередині рядка (там лексер теж викидає коментарі)
+    var st: int64 = 0
+    var depth: int64 = 0
+    var inner = false
+    var i: int64 = 0
+    while i < n {
+        var c = int64(p[i])
+        var slashPair = c == 47 && i + 1 < n && (int64(p[i + 1]) == 47 || int64(p[i + 1]) == 42)
+        if st == 1 {
+            if c == 92 {
+                i = i + 1
+            } else if c == 34 {
+                st = 0
+            } else if c == 36 && i + 1 < n && int64(p[i + 1]) == 123 {
+                st = 2
+                depth = 0
+                i = i + 1
+            }
+        } else if st == 2 {
+            if inner {
+                if c == 92 {
+                    i = i + 1
+                } else if c == 34 {
+                    inner = false
+                }
+            } else if c == 34 {
+                inner = true
+            } else if slashPair {
+                return true
+            } else if c == 123 {
+                depth = depth + 1
+            } else if c == 125 {
+                if depth == 0 {
+                    st = 1
+                } else {
+                    depth = depth - 1
+                }
+            }
+        } else if c == 34 {
+            st = 1
+        } else if slashPair {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// дамп дерева без номерів рядків: "@цифри" поза рядками в лапках (Formatter.StripLines)
+func fmtStripLines(p: ptr<uint8>, n: int64) -> ptr<StrBuf> {
+    var sb = strBufNew()
+    var inStr = false
+    var i: int64 = 0
+    while i < n {
+        var c = int64(p[i])
+        if inStr {
+            sb.byte(c)
+            if c == 92 && i + 1 < n {
+                sb.byte(int64(p[i + 1]))
+                i = i + 1
+            } else if c == 34 {
+                inStr = false
+            }
+        } else if c == 34 {
+            inStr = true
+            sb.byte(c)
+        } else if c == 64 && i + 1 < n && int64(p[i + 1]) >= 48 && int64(p[i + 1]) <= 57 {
+            i = i + 1
+            while i + 1 < n && int64(p[i + 1]) >= 48 && int64(p[i + 1]) <= 57 {
+                i = i + 1
+            }
+        } else {
+            sb.byte(c)
+        }
+        i = i + 1
+    }
+    return sb
+}
+
+func fmtSameDump(a: ptr<uint8>, an: int64, b: ptr<uint8>, bn: int64) -> bool {
+    var x = fmtStripLines(a, an)
+    var y = fmtStripLines(b, bn)
+    if x.len != y.len {
+        return false
+    }
+    var i: int64 = 0
+    while i < x.len {
+        if x.data[i] != y.data[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
 // object.ToString() вузла-виразу - повне ім'я класу
 func objStr(sb: ptr<StrBuf>, e: ptr<Node>) {
     sb.add("NyxilumLang.AST.")
@@ -456,7 +583,7 @@ func fmt(sb: ptr<StrBuf>, n: ptr<Node>, ind: int64) {
         fmt(sb, n.b, 0)
     } else if k == N_STR {
         sb.byte(34)
-        sb.addN(n.s1, n.len)
+        fmtEscStr(sb, n.s1, n.len)
         sb.byte(34)
     } else if k == N_NULL {
         sb.add("null")
@@ -536,12 +663,38 @@ func main() -> int32 {
         }
         trimEndFrom(sb, 0)
         sb.byte(10)
+        if fmtHasComment(src, n) {
+            exit(4)
+        }
+        // запобіжник: результат має розбиратися в те саме дерево (без номерів рядків), інакше
+        // форматування змінило б зміст - тоді вихідний текст як є (код 3 - з попередженням)
+        // (повторний розбір - в онука: помилка розбору там виходить з процесу, теж = «змінило б»)
+        var g = toolFork()
+        if g == 0 {
+            var d1 = astDump(prog)
+            var prog2 = parseBytes(sb.data, sb.len)
+            var d2 = astDump(prog2)
+            if !fmtSameDump(d1.data, d1.len, d2.data, d2.len) {
+                exit(3)
+            }
+            exit(0)
+        }
+        if toolWait(g) != 0 {
+            exit(3)
+        }
         fdWrite(1, sb.data, sb.len)
         exit(0)
     }
-    if toolWait(child) != 0 {
+    var rc = toolWait(child)
+    if rc != 0 {
         fdWrite(1, src, n)
         fdWriteStr(1, "\n")
+        if rc == 4 {
+            fdWriteStr(2, "nx format: форматер поки не зберігає коментарі - файл виведено без змін\n")
+        }
+        if rc == 3 {
+            fdWriteStr(2, "nx format: форматування змінило б зміст коду - файл виведено без змін\n")
+        }
     }
     return 0
 }

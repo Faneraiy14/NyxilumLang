@@ -1,190 +1,113 @@
-func dSendMessage(token: any, channelId: any, text: any) {
+// lib/discord.nx — мінімальний Discord Gateway-клієнт чистою NyxilumLang.
+// На відміну від lib/telegram.nx (де досить HTTPS+JSON), Discord вимагає
+// постійне WebSocket-з'єднання (Gateway) для отримання подій у реальному
+// часі - тому цей модуль з'явився лише ПІСЛЯ додавання нативних
+// wsConnect/wsSend/wsReceive/wsClose у VirtualMachine. Надсилання
+// повідомлень - звичайний httpRequest з заголовком Authorization (REST),
+// саме тому httpRequest отримав 4-й опційний параметр headers.
+//
+// intents - бітова маска (https://discord.com/developers/docs/topics/gateway#gateway-intents),
+// напр. 37377 = GUILDS (1) + GUILD_MESSAGES (512) + DIRECT_MESSAGES (4096)
+// + MESSAGE_CONTENT (32768) - остання потрібна для DM-повідомлень боту.
+// Не забудь увімкнути "Message Content Intent" у Discord Developer Portal -
+// без нього d.content у MESSAGE_CREATE завжди порожній.
+
+func dSendMessage(token, channelId, text) {
     var data = newMap()
-Expression: Call: mapSet
-  Variable: data
-  Literal: content
-  Variable: text
+    mapSet(data, "content", text)
 
     var headers = newMap()
-Expression: Call: mapSet
-  Variable: headers
-  Literal: Authorization
-  Binary: +
-    Literal: Bot 
-    Variable: token
+    mapSet(headers, "Authorization", "Bot " + token)
 
     var url = "https://discord.com/api/v10/channels/" + toString(channelId) + "/messages"
     var res = httpRequest(url, "POST", toJson(data), headers)
     return fromJson(mapGet(res, "body"))
 }
-func _dIdentify(ws: any, token: any, intents: any) {
+
+func _dIdentify(ws, token, intents) {
     var properties = newMap()
-Expression: Call: mapSet
-  Variable: properties
-  Literal: os
-  Literal: linux
-
-Expression: Call: mapSet
-  Variable: properties
-  Literal: browser
-  Literal: nyxilum
-
-Expression: Call: mapSet
-  Variable: properties
-  Literal: device
-  Literal: nyxilum
+    mapSet(properties, "os", "linux")
+    mapSet(properties, "browser", "nyxilum")
+    mapSet(properties, "device", "nyxilum")
 
     var d = newMap()
-Expression: Call: mapSet
-  Variable: d
-  Literal: token
-  Variable: token
-
-Expression: Call: mapSet
-  Variable: d
-  Literal: intents
-  Variable: intents
-
-Expression: Call: mapSet
-  Variable: d
-  Literal: properties
-  Variable: properties
+    mapSet(d, "token", token)
+    mapSet(d, "intents", intents)
+    mapSet(d, "properties", properties)
 
     var payload = newMap()
-Expression: Call: mapSet
-  Variable: payload
-  Literal: op
-  Literal: 2
-
-Expression: Call: mapSet
-  Variable: payload
-  Literal: d
-  Variable: d
-
-Expression: Call: wsSend
-  Variable: ws
-  Call: toJson
-    Variable: payload
-
-
+    mapSet(payload, "op", 2)
+    mapSet(payload, "d", d)
+    wsSend(ws, toJson(payload))
 }
-func _dHeartbeat(ws: any, sequence: any) {
+
+func _dHeartbeat(ws, sequence) {
     var payload = newMap()
-Expression: Call: mapSet
-  Variable: payload
-  Literal: op
-  Literal: 1
-
-Expression: Call: mapSet
-  Variable: payload
-  Literal: d
-  Variable: sequence
-
-Expression: Call: wsSend
-  Variable: ws
-  Call: toJson
-    Variable: payload
-
-
+    mapSet(payload, "op", 1)
+    mapSet(payload, "d", sequence)
+    wsSend(ws, toJson(payload))
 }
-func dPollLoop(token: any, intents: any, handler: any) {
+
+// handler(eventName, data) викликається на кожну Dispatch-подію (op:0),
+// наприклад handler("MESSAGE_CREATE", d) - d.content, d.channel_id тощо.
+// Блокує назавжди (як httpServer/tgPollLoop). Heartbeat надсилається сам,
+// за розкладом, який Discord повідомляє у Hello (op:10) - викликачу
+// думати про це не треба.
+func dPollLoop(token, intents, handler) {
     var ws = wsConnect("wss://gateway.discord.gg/?v=10&encoding=json")
     var heartbeatInterval = 0
     var lastHeartbeat = timestamp()
     var sequence = null
-    var closed = False
-    while (Unary: !
-  Variable: closed) {
+    var closed = false
+
+    // wsReceive кидає (не повертає null), коли з'єднання РОЗІРВАНЕ сервером
+    // (напр. 4004 - невірний токен, побачив це вживу при перевірці) - на
+    // відміну від тайм-ауту (null), який означає лише "поки нічого нового".
+    // Без try/catch тут ця помилка вилетіла б з dPollLoop і впала процесом,
+    // замість чіткого повідомлення й акуратного виходу з циклу.
+    while !closed {
         try {
             var raw = wsReceive(ws, 5000)
-            if (Unary: !
-  Call: isNull
-    Variable: raw
-) {
+
+            if !isNull(raw) {
                 var msg = fromJson(raw)
                 var op = mapGet(msg, "op")
                 var s = mapGet(msg, "s")
-                if (Unary: !
-  Call: isNull
-    Variable: s
-) {
-Expression: Binary: =
-  Variable: sequence
-  Variable: s
+                if !isNull(s) {
+                    sequence = s
                 }
-                if (op == 10) {
+
+                if op == 10 {
                     var d = mapGet(msg, "d")
-Expression: Binary: =
-  Variable: heartbeatInterval
-  Call: mapGet
-    Variable: d
-    Literal: heartbeat_interval
-
-Expression: Binary: =
-  Variable: lastHeartbeat
-  Call: timestamp
-
-Expression: Call: _dIdentify
-  Variable: ws
-  Variable: token
-  Variable: intents
-
-                } else {
-                    if (op == 1) {
-Expression: Call: _dHeartbeat
-  Variable: ws
-  Variable: sequence
-
-Expression: Binary: =
-  Variable: lastHeartbeat
-  Call: timestamp
-
-                    } else {
-                        if (op == 7) {
-                            print("[discord] сервер попросив reconnect - dPollLoop поки не вміє resume, перезапусти бота")
-                        } else {
-                            if (op == 9) {
-                                print("[discord] невалідна сесія - перевір токен і чи увімкнені потрібні intents у Developer Portal")
-                            } else {
-                                if (op == 0) {
-Expression: Call: handler
-  Call: mapGet
-    Variable: msg
-    Literal: t
-
-  Call: mapGet
-    Variable: msg
-    Literal: d
-
-
-                                }
-                            }
-                        }
-                    }
+                    heartbeatInterval = mapGet(d, "heartbeat_interval")
+                    lastHeartbeat = timestamp()
+                    _dIdentify(ws, token, intents)
+                } else if op == 1 {
+                    _dHeartbeat(ws, sequence)
+                    lastHeartbeat = timestamp()
+                } else if op == 7 {
+                    print("[discord] сервер попросив reconnect - dPollLoop поки не вміє resume, перезапусти бота")
+                } else if op == 9 {
+                    print("[discord] невалідна сесія - перевір токен і чи увімкнені потрібні intents у Developer Portal")
+                } else if op == 0 {
+                    handler(mapGet(msg, "t"), mapGet(msg, "d"))
                 }
             }
-            if (heartbeatInterval > 0) {
-                var elapsedMs = timestamp() - lastHeartbeat * 1000
-                if (elapsedMs >= heartbeatInterval) {
-Expression: Call: _dHeartbeat
-  Variable: ws
-  Variable: sequence
 
-Expression: Binary: =
-  Variable: lastHeartbeat
-  Call: timestamp
-
+            if heartbeatInterval > 0 {
+                var elapsedMs = (timestamp() - lastHeartbeat) * 1000
+                if elapsedMs >= heartbeatInterval {
+                    _dHeartbeat(ws, sequence)
+                    lastHeartbeat = timestamp()
                 }
             }
         } catch (e) {
             print("[discord] з'єднання закрито: " + e)
-Expression: Binary: =
-  Variable: closed
-  Literal: True
+            closed = true
         }
     }
-Expression: Call: wsClose
-  Variable: ws
 
+    wsClose(ws)
 }
+
 [код 0]
