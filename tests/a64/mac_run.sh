@@ -30,8 +30,10 @@ c=$(tmo 20 "$A/div0" > /dev/null 2>&1; echo $?) 2>/dev/null
 if [ "$c" = 136 ]; then echo "✅ div0: SIGFPE"; else echo "❌ div0: код $c"; fail=1; fi
 if tmo 20 "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; "$A/forms" 2>&1 | diff - "$A/forms.expected" | head; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx
-if tmo 300 "$A/nxc1" selfhost/nxc.nx -o "$W/nxc2" --macho --prelude $P && tmo 300 "$W/nxc2" selfhost/nxc.nx -o "$W/nxc3" --macho --prelude $P &&
-   tmo 300 "$W/nxc3" selfhost/nxc.nx -o "$W/nxc3.s" --prelude $P && cmp "$A/nxc1" "$W/nxc2" && cmp "$W/nxc2" "$W/nxc3" && cmp "$W/nxc3.s" "$A/nxc_ref.s"; then
+# ім'я файлу входить у підпис (ident) - кожна стадія пише nxc1 у свою теку
+mkdir -p "$W/s2" "$W/s3"
+if tmo 300 "$A/nxc1" selfhost/nxc.nx -o "$W/s2/nxc1" --macho --prelude $P && tmo 300 "$W/s2/nxc1" selfhost/nxc.nx -o "$W/s3/nxc1" --macho --prelude $P &&
+   tmo 300 "$W/s3/nxc1" selfhost/nxc.nx -o "$W/nxc3.s" --prelude $P && cmp "$A/nxc1" "$W/s2/nxc1" && cmp "$W/s2/nxc1" "$W/s3/nxc1" && cmp "$W/nxc3.s" "$A/nxc_ref.s"; then
     echo "✅ nxc на macOS ARM64: стадії 1 = 2 = 3, .s = x86-nxc"
 else
     echo "❌ nxc на macOS ARM64: самозбирання не зійшлося"; fail=1

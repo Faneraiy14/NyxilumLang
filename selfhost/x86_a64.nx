@@ -1157,9 +1157,8 @@ func xIns(mn: ptr<uint8>, ops: ptr<Vec>) {
                 xaFail("лише mov %fs:0, %r64")
             }
             if xa_mac {
-                // macOS: база TLS - змінна __nx_tlsbase (потоків на macOS поки нема)
-                xE("adrp x16, __nx_tlsbase")
-                xE("ldr x16, [x16, :lo12:__nx_tlsbase]")
+                // macOS: база TLS - регістр x27 (свій у кожного потоку; перекладений код x19-x27 не чіпає)
+                xE("mov x16, x27")
             } else {
                 xE("mrs x16, tpidr_el0")
             }
@@ -1638,6 +1637,9 @@ func xLineOf(s0: ptr<uint8>, n0: int64) {
                 // argv, 0, envp, 0 - та сама розкладка, що на стеку Linux
                 xE("sub x28, x1, #8")
                 xE("str x0, [x28]")
+                // x20 = 0 - головний потік (exit 60 завершує процес), x27 - TLS (arch_prctl)
+                xE("mov x20, #0")
+                xE("mov x27, #0")
             } else {
                 xE("mov x28, sp")
             }
@@ -2010,7 +2012,7 @@ func xMacSysTable() -> ptr<int64> {
     for i in 0..335 {
         t[i] = 65535
     }
-    var pairs = "0 3 1 4 3 6 7 230 8 199 10 74 11 73 13 46 21 33 33 90 39 20 44 133 50 106 59 59 61 7 62 37 73 131 74 95 77 201 80 12 82 128 83 136 84 137 87 10 89 58 90 15 95 60 102 24 104 47 110 39 112 147 186 286 231 1 60 1 "
+    var pairs = "0 3 1 4 3 6 7 230 8 199 10 74 11 73 13 46 21 33 33 90 39 20 44 133 50 106 59 59 61 7 62 37 73 131 74 95 77 201 80 12 82 128 83 136 84 137 87 10 89 58 90 15 95 60 102 24 104 47 110 39 112 147 186 286 231 1 "
     var p: int64 = 0
     while pairs[p] != 0 {
         var a: int64 = 0
@@ -2044,7 +2046,8 @@ func xMacCase(o: ptr<StrBuf>, n: int64, lab: ptr<uint8>) {
 // повертають друге значення в x1. Номери errno 35+ відрізняються - таблиця .Lm_errno.
 func xRuntimeMac() {
     var o = xa_out
-    o.add(".section .data\n.balign 8\n__nx_tlsbase:\n    .quad 0\n")
+    // імпорти з libSystem (прив'язує dyld: bind у macho.nx) і лічильник номерів потоків
+    o.add(".section .data\n.balign 8\n__nx_imp_pthread_create:\n    .quad 0\n__nx_imp_pthread_detach:\n    .quad 0\n.Lm_tidctr:\n    .quad 1\n")
     o.add(".section .text\n")
     // ділення на нуль: kill(getpid(), SIGFPE)
     o.add("__nx_div0:\n    mov x16, #20\n    svc #0x80\n    mov x1, #8\n    mov x16, #37\n    svc #0x80\n    b __nx_div0\n")
@@ -2088,6 +2091,8 @@ func xRuntimeMac() {
     xMacCase(o, 72, ".Lm_fcntl")
     xMacCase(o, 79, ".Lm_getcwd")
     xMacCase(o, 158, ".Lm_arch_prctl")
+    xMacCase(o, 56, ".Lm_clone")
+    xMacCase(o, 60, ".Lm_exit")
     xMacCase(o, 202, ".Lm_futex")
     xMacCase(o, 217, ".Lm_getdents")
     xMacCase(o, 228, ".Lm_clock")
@@ -2241,10 +2246,34 @@ func xRuntimeMac() {
     o.add("    add x28, x28, #1040\n    mov x0, x4\n    b .Lm_out\n")
     o.add(".Lm_cw_e:\n    add x28, x28, #1040\n    b .Lm_err\n")
     // arch_prctl(ARCH_SET_FS / ARCH_GET_FS, addr) -> __nx_tlsbase
-    o.add(".Lm_arch_prctl:\n    adrp x16, __nx_tlsbase\n    add x16, x16, :lo12:__nx_tlsbase\n    mov x17, #4098\n    cmp x0, x17\n    b.ne .Lm_ap2\n")
-    o.add("    str x1, [x16]\n    mov x0, #0\n    b .Lm_out\n")
-    o.add(".Lm_ap2:\n    mov x17, #4099\n    cmp x0, x17\n    b.ne .Lm_ap3\n    ldr x17, [x16]\n    str x17, [x1]\n    mov x0, #0\n    b .Lm_out\n")
+    o.add(".Lm_arch_prctl:\n    mov x17, #4098\n    cmp x0, x17\n    b.ne .Lm_ap2\n")
+    o.add("    mov x27, x1\n    mov x0, #0\n    b .Lm_out\n")
+    o.add(".Lm_ap2:\n    mov x17, #4099\n    cmp x0, x17\n    b.ne .Lm_ap3\n    str x27, [x1]\n    mov x0, #0\n    b .Lm_out\n")
     o.add(".Lm_ap3:\n    mov x0, #-22\n    b .Lm_out\n")
+    // clone(flags, stack, ptid, ctid, tls) -> pthread_create (прелюдія: CLONE_VM|SETTLS|PARENT_SETTID|
+    // CHILD_CLEARTID). Номер потоку - лічильник, пишеться в *ptid ДО запуску (інакше потік може
+    // скінчитись і обнулити ctid раніше). Дитині під її стеком: [-8] адреса повернення, [-16] tls, [-24] ctid.
+    o.add(".Lm_clone:\n    str x30, [x1, #-8]\n    str x4, [x1, #-16]\n    str x3, [x1, #-24]\n    mov x22, x1\n")
+    o.add("    adrp x16, .Lm_tidctr\n    add x16, x16, :lo12:.Lm_tidctr\n.Lm_cl1:\n    ldaxr x17, [x16]\n    add x17, x17, #1\n    stlxr w15, x17, [x16]\n    cbnz w15, .Lm_cl1\n")
+    o.add("    str w17, [x2]\n    mov x23, x17\n")
+    // виклик C: зберегти r8, r9, r12-r15 (x6, x7, x11-x14) на емульованому стеку; pthread_t - там же
+    o.add("    sub x28, x28, #64\n    stp x6, x7, [x28]\n    stp x11, x12, [x28, #16]\n    stp x13, x14, [x28, #32]\n")
+    o.add("    add x0, x28, #48\n    mov x1, #0\n    adrp x2, .Lm_thstart\n    add x2, x2, :lo12:.Lm_thstart\n    mov x3, x22\n")
+    o.add("    adrp x16, __nx_imp_pthread_create\n    ldr x16, [x16, :lo12:__nx_imp_pthread_create]\n    blr x16\n")
+    o.add("    cbnz x0, .Lm_cl2\n    ldr x0, [x28, #48]\n    adrp x16, __nx_imp_pthread_detach\n    ldr x16, [x16, :lo12:__nx_imp_pthread_detach]\n    blr x16\n    mov x0, x23\n    b .Lm_cl3\n")
+    o.add(".Lm_cl2:\n    neg x0, x0\n    cmn x0, #35\n    b.ne .Lm_cl3\n    mov x0, #-11\n")
+    o.add(".Lm_cl3:\n    ldp x6, x7, [x28]\n    ldp x11, x12, [x28, #16]\n    ldp x13, x14, [x28, #32]\n    add x28, x28, #64\n    b .Lm_out\n")
+    // точка входу потоку (C: x0 = стек дитини): зберегти callee-saved на справжньому стеку, x19 - кадр,
+    // x20 = 1 (не головний), x21 - ctid; далі - «повернення з clone» з x0 = 0
+    o.add(".Lm_thstart:\n    sub sp, sp, #160\n    stp x19, x20, [sp]\n    stp x21, x22, [sp, #16]\n    stp x23, x24, [sp, #32]\n    stp x25, x26, [sp, #48]\n")
+    o.add("    stp x27, x28, [sp, #64]\n    stp x29, x30, [sp, #80]\n    stp d8, d9, [sp, #96]\n    stp d10, d11, [sp, #112]\n    stp d12, d13, [sp, #128]\n    stp d14, d15, [sp, #144]\n")
+    o.add("    mov x19, sp\n    mov x20, #1\n    ldr x21, [x0, #-24]\n    ldr x27, [x0, #-16]\n    ldr x30, [x0, #-8]\n    mov x28, x0\n    mov x29, #0\n    mov x0, #0\n    ret\n")
+    // exit(60): у головному потоці - кінець процесу; у потоці - CHILD_CLEARTID (0 у ctid + розбудити
+    // join) і повернення в pthread зі збереженого кадру
+    o.add(".Lm_exit:\n    cbnz x20, .Lm_ex2\n    mov x16, #1\n    svc #0x80\n")
+    o.add(".Lm_ex2:\n    cbz x21, .Lm_ex3\n    stlr wzr, [x21]\n    mov x0, #257\n    mov x1, x21\n    mov x2, #0\n    mov x16, #516\n    svc #0x80\n")
+    o.add(".Lm_ex3:\n    mov sp, x19\n    ldp x21, x22, [sp, #16]\n    ldp x23, x24, [sp, #32]\n    ldp x25, x26, [sp, #48]\n    ldp x27, x28, [sp, #64]\n")
+    o.add("    ldp x29, x30, [sp, #80]\n    ldp d8, d9, [sp, #96]\n    ldp d10, d11, [sp, #112]\n    ldp d12, d13, [sp, #128]\n    ldp d14, d15, [sp, #144]\n    ldp x19, x20, [sp]\n    add sp, sp, #160\n    mov x0, #0\n    ret\n")
     // futex(addr, op, val, timeout): WAIT -> __ulock_wait(1, addr, val, мкс), WAKE -> __ulock_wake
     o.add(".Lm_futex:\n    and x1, x1, #127\n    cbnz x1, .Lm_fx2\n    mov x9, #0\n    cbz x3, .Lm_fx1\n")
     o.add("    ldr x9, [x3]\n    ldr x10, [x3, #8]\n    movz x17, #16960\n    movk x17, #15, lsl #16\n    mul x9, x9, x17\n    mov x17, #1000\n    udiv x10, x10, x17\n    add x9, x9, x10\n    cbnz x9, .Lm_fx1\n    mov x9, #1\n")
