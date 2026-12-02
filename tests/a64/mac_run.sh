@@ -55,10 +55,10 @@ grep -E "^(Успішно|  test|Проблемні)" "$T/ra.log" | head -30
 KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
 tail -12 "$T/cmp.log"
 # діагностика розбіжностей (вивід + код як у tests/golden/compare)
-for t in ${MAC_DIAG:-test_vec.nx test_throw_uncaught.nx test_trycatch.nx test_duplicate_function.nx}; do
+for t in ${MAC_DIAG:-test_process.nx test_bytecode_cache.nx test_os_process_disk.nx test_websocket_server.nx}; do
     echo "--- $t"
     c=0; (cd tests && tmo 60 "$A/nx/nx" "$t" < /dev/null > "$T/o.txt" 2>&1) || c=$?
-    { cat "$T/o.txt"; echo "[код $c]"; } | diff - "tests/golden/compare/$t.out" | head -12
+    { cat "$T/o.txt"; echo "[код $c]"; } | diff - "tests/golden/compare/$t.out" | head -25
 done
 rm -rf "$T"
 exit $fail
