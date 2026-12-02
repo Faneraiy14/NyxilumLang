@@ -39,4 +39,15 @@ else
     echo "❌ nxc на macOS ARM64: самозбирання не зійшлося"; fail=1
 fi
 rm -rf "$W"
+# nx (nxhost-nx) для macOS ARM64 - мовні тести; nxc для інструментів - Mach-O-обгортка
+chmod +x "$A/nx/nx"
+"$A/nx/nx" --version || fail=1
+T="$(mktemp -d)"
+printf '#!/bin/sh\nexec "%s" "$@" --macho\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
+export NXC="$T/nxc"
+NX_EXTRA_SKIP=test_chacha20.nx NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
+grep -E "^(Успішно|  test|Проблемні)" "$T/ra.log" | head -30
+KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
+tail -12 "$T/cmp.log"
+rm -rf "$T"
 exit $fail

@@ -24,4 +24,5 @@ W="$(mktemp -d)"
 "$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
 "$W/fx" > "$OUT/forms.expected"
 rm -rf "$W"
+NXC="$NXC" bash nxhost-nx/build.sh "$OUT/nx" --macho > /dev/null
 echo "mac_build: $(ls "$OUT" | wc -l) файлів у $OUT"
