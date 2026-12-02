@@ -44,6 +44,11 @@ chmod +x "$A/nx/nx"
 "$A/nx/nx" --version || fail=1
 T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --macho\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
+# у macOS нема timeout (GNU coreutils), а набори тестів запускають через нього - заміна на perl alarm
+command -v timeout > /dev/null || {
+    printf '#!/bin/sh\ns=${1%%s}; shift\nexec perl -e '"'"'alarm shift; exec @ARGV or die "timeout: $!\\n"'"'"' "$s" "$@"\n' > "$T/timeout"
+    chmod +x "$T/timeout"; export PATH="$T:$PATH"
+}
 export NXC="$T/nxc"
 NX_EXTRA_SKIP=test_chacha20.nx NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 grep -E "^(Успішно|  test|Проблемні)" "$T/ra.log" | head -30
