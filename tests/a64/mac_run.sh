@@ -52,21 +52,21 @@ command -v timeout > /dev/null || {
 export NXC="$T/nxc"
 # test_chacha20 - швидкість; test_os_process_disk - /proc (на macOS - sysctl, ще нема)
 NX_EXTRA_SKIP="test_chacha20.nx test_os_process_disk.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
-grep -E "^(Успішно|  test|Проблемні)" "$T/ra.log" | head -30
+grep -E "^(Успішно|  test|Проблемні)|❌" "$T/ra.log" | head -30
 grep -A8 "❌ test_websocket_server" "$T/ra.log" | head -12; echo "--- ws server log:"; head -12 /tmp/nx_ws_server.log 2>/dev/null
 # test_pty - псевдотермінал Linux (/dev/ptmx, TIOCSPTLCK) - на macOS ще нема
 KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx test_pty.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
 tail -12 "$T/cmp.log"
 # діагностика розбіжностей (вивід + код як у tests/golden/compare)
-for t in ${MAC_DIAG:-test_process.nx test_bytecode_cache.nx}; do
+for t in ${MAC_DIAG:-}; do
     echo "--- $t"
     c=0; (cd tests && tmo 60 "$A/nx/nx" "$t" < /dev/null > "$T/o.txt" 2>&1) || c=$?
     { cat "$T/o.txt"; echo "[код $c]"; } | diff - "tests/golden/compare/$t.out" | head -25
 done
 # lldb на падінні (MAC_LLDB - тест): потоки, регістри, верх емульованого стека x28
-if [ -n "${MAC_LLDB:-test_process.nx}" ]; then
+if [ -n "${MAC_LLDB:-}" ]; then
     (cd tests && tmo 120 lldb --batch -o "process handle SIGSEGV -s true -p false" -o "run" -o "thread list" -o "register read x0 x1 x2 x3 x5 x16 x17 x19 x20 x21 x22 x23 x27 x28 x29 x30 sp pc" \
-        -o "memory read -fx -s8 -c12 \$x28" -o "thread backtrace all" -- "$A/nx/nx" "${MAC_LLDB:-test_process.nx}" 2>&1 | grep -vE "^\s*$" | tail -60)
+        -o "memory read -fx -s8 -c12 \$x28" -o "thread backtrace all" -- "$A/nx/nx" "$MAC_LLDB" 2>&1 | grep -vE "^\s*$" | tail -60)
 fi
 # звіти macOS про збої (~/Library/Logs/DiagnosticReports): pc/lr/far відносно початку образу
 python3 - <<'PY'
