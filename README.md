@@ -51,7 +51,7 @@ nxhost/build/nx-next examples.nx     # in the tree the binary is still called nx
 
 The original C# implementation (`src/`) is **frozen** (tag `cs-final`): it is kept as the
 reference for tests (`tests/golden/`) and for what the new `nx` does not have yet —
-Nx IDE, `gui*` (all of `surface*` - X11 windows on Linux, Win32 windows on Windows, the IDE stage, the clipboard - is already in `nx`, and so is `pty*`), the debugger (`NX_DEBUG`), old native targets (i386, ARM64, NyxOS).
+Nx IDE, `gui*` (all of `surface*` - X11 windows on Linux, Win32 windows on Windows, the IDE stage, the clipboard - is already in `nx`, and so are `pty*` and the `NX_DEBUG` debugger), old native targets (i386, ARM64, NyxOS).
 Building it still needs the [.NET SDK 10](https://dotnet.microsoft.com/download):
 `dotnet build src/NyxilumLang -f net10.0 -p:EnableWindowsTargeting=true`.
 
