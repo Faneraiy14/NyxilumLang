@@ -152,7 +152,7 @@ fi
 # + Compiler.Compile(knownGlobals) в Nx.cs). print() при цьому не
 # повинен повторюватись на кожному наступному рядку.
 repl_out=$(printf 'var x = 5\nfunc double(n) { return n * 2 }\nprint(x)\nprint(double(x))\nexit()\n' | timeout "$TIMEOUT_SEC" "$REPL" 2>&1)
-repl_clean=$(echo "$repl_out" | sed 's/> //g' | sed '/^Nx REPL\|^Type /d' | grep -v '^[[:space:]]*$')
+repl_clean=$(echo "$repl_out" | sed 's/> //g' | grep -v -e '^Nx REPL' -e '^Type ' -e '^[[:space:]]*$')   # без \| - BSD sed (macOS) його не знає
 if [ "$repl_clean" = "$(printf '5\n10')" ]; then
     echo "✅ REPL — var і func зберігаються між рядками, print не дублюється"
     pass=$((pass+1))
