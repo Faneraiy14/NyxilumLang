@@ -264,7 +264,7 @@ selfhosted/   інтерпретатор NyxilumLang, написаний на Ny
 bootstrap/    ранній мінімальний самохост
 tests/        тести + run_all.sh
 programs/     приклади (nx_dashboard — системний дашборд, guess_the_number — гра "вгадай число")
-lib/          стандартна бібліотека .nx-модулів (strings, path, args, csv, ini, random, noise, mat4, set, pqueue, uuid, collections, datetime, testing, http_client, telegram, discord) — підключаються через import
+lib/          стандартна бібліотека .nx-модулів (strings, path, args, csv, ini, random, noise, mat4, set, pqueue, uuid, gzip, collections, datetime, testing, http_client, telegram, discord) — підключаються через import
 ```
 
 ## Команди

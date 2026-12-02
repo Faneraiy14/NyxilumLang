@@ -1,0 +1,1368 @@
+// lib/gzip.nx — стиснення deflate (RFC 1951), обгортки zlib (RFC 1950) і gzip (RFC 1952) у пам'яті
+// (Етап 3, SELFHOST_ROADMAP.md). Усе написано на самій мові, без вбудованих функцій стиснення.
+// Байти - масив чисел 0..255 (як у lib/bytes.nx; рядок -> байти: utf8Encode).
+//   gzipCompress(bytes)    -> .gz (один член, mtime 0, ОС «невідома»)
+//   gzipDecompress(bytes)  -> байти; кілька членів підряд склеюються (як gzip -d); CRC і довжина перевіряються
+//   zlibCompress(bytes), zlibDecompress(bytes)   -> потік zlib (його всередині має PNG); Adler-32 перевіряється
+//   deflateRaw(bytes), inflateRaw(bytes)         -> сирий deflate без обгортки
+//   crc32(bytes) -> 0..4294967295 (ZIP/gzip/PNG); crc32Update(crc, bytes, from, to) - частинами
+//   adler32(bytes) -> 0..4294967295
+//   gzipSetMaxOutput(n) - найбільший розмір розпакованого (типово 64 МБ = 67108864 байтів; кожен байт у
+//                         масиві займає ~11 байтів пам'яті). Більше - помилка, а не «бомба» на гігабайти.
+//                         Ліміт спільний для всього модуля (і для інших потоків spawn у тому ж процесі)
+// Зіпсовані чи обрізані дані - помилка (throw) з поясненням, ніколи не мовчазне сміття; так само
+// байт поза 0..255 на вході будь-якої функції (рядок спершу перетворюй utf8Encode, не asciiBytes) і
+// зайві байти після кінця потоку gzip/zlib.
+// Стиснення: LZ77 (ланцюжки хешів, лінивий пошук), для кожного блоку - найменший з трьох варіантів:
+// динамічні коди Хаффмана, фіксовані, без стиснення. Байти не збігаються з zlib, але це звичайний
+// deflate, який розпаковує будь-яка програма.
+
+var _GZ_P2 = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+    131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864,
+    134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296]
+
+// основи й додаткові біти довжин (коди 257..285) і відстаней (0..29)
+var _GZ_LBASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258]
+var _GZ_LEXT = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+var _GZ_DBASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+var _GZ_DEXT = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+// порядок довжин кодів для коду довжин
+var _GZ_CLORD = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+var _gzCrcTab = []
+
+func _gzCheckBytes(fn, b) {
+    if typeOf(b) != "array" {
+        throw fn + ": очікувався масив байтів (0..255), а не " + typeOf(b)
+    }
+}
+
+func _gzBadByte(fn, v) {
+    throw fn + ": байт має бути цілим 0..255, а не " + toString(v)
+}
+
+// уся перевірка входу наперед: хеші й таблиці далі можуть рахувати з байтами без перевірок
+func _gzValidate(fn, b) {
+    _gzCheckBytes(fn, b)
+    var i = 0
+    var n = len(b)
+    while i < n {
+        var x = b[i]
+        if !(isNumber(x) && x >= 0 && x <= 255 && x == floor(x)) {
+            _gzBadByte(fn, x)
+        }
+        i = i + 1
+    }
+}
+
+var _gzMaxOut = 67108864
+
+func gzipSetMaxOutput(n) {
+    if !isNumber(n) || n != floor(n) || n < 0 || n > 9007199254740992 {
+        throw "gzipSetMaxOutput: очікувалось ціле число від 0 до 2^53"
+    }
+    _gzMaxOut = n
+}
+
+func _gzTooBig() {
+    throw "inflate: розпаковане більше за ліміт " + toString(_gzMaxOut) + " байтів (gzipSetMaxOutput)"
+}
+
+// ---------- CRC-32 і Adler-32 ----------
+// CRC тримаємо як два 16-бітні половинки, щоб не залежати від знаку int32
+func _gzCrcInit() {
+    if len(_gzCrcTab) > 0 {
+        return
+    }
+    var n = 0
+    while n < 256 {
+        var c = n
+        var k = 0
+        while k < 8 {
+            if c % 2 == 1 {
+                c = _gzXor32(floor(c / 2), 3988292384)
+            } else {
+                c = floor(c / 2)
+            }
+            k = k + 1
+        }
+        append(_gzCrcTab, c)
+        n = n + 1
+    }
+}
+
+// xor двох чисел 0..2^32-1 без переповнення int32 (по 16 біт)
+func _gzXor32(a, b) {
+    var ah = floor(a / 65536)
+    var bh = floor(b / 65536)
+    return (ah ^ bh) * 65536 + ((a % 65536) ^ (b % 65536))
+}
+
+func crc32Update(crc, b, from, to) {
+    _gzCheckBytes("crc32Update", b)
+    if !isNumber(crc) || crc != floor(crc) || crc < 0 || crc > 4294967295 {
+        throw "crc32Update: crc має бути цілим 0..4294967295"
+    }
+    if !isNumber(from) || !isNumber(to) || from != floor(from) || to != floor(to) || from < 0 || from > to || to > len(b) {
+        throw "crc32Update: межі from/to мають бути цілими, 0 <= from <= to <= len(bytes)"
+    }
+    _gzCrcInit()
+    var t = _gzCrcTab
+    var c = _gzXor32(crc, 4294967295)
+    var hi = floor(c / 65536)
+    var lo = c % 65536
+    var i = from
+    while i < to {
+        var x = b[i]
+        if !(isNumber(x) && x >= 0 && x <= 255 && x == floor(x)) {
+            _gzBadByte("crc32", x)
+        }
+        var e = t[(lo ^ x) & 255]
+        // c = t[(c ^ x) & 255] ^ (c >> 8)
+        var nlo = ((lo >> 8) | ((hi & 255) << 8)) ^ (e % 65536)
+        hi = (hi >> 8) ^ floor(e / 65536)
+        lo = nlo
+        i = i + 1
+    }
+    return _gzXor32(hi * 65536 + lo, 4294967295)
+}
+
+func crc32(b) {
+    _gzCheckBytes("crc32", b)
+    return crc32Update(0, b, 0, len(b))
+}
+
+func adler32(b) {
+    _gzCheckBytes("adler32", b)
+    var a = 1
+    var s = 0
+    var i = 0
+    var n = len(b)
+    while i < n {
+        // 3800 байтів без остачі: a < 65521 + 3800*255, s < 65521 + 3800*a - далеко до 2^53
+        var e = i + 3800
+        if e > n {
+            e = n
+        }
+        while i < e {
+            var x = b[i]
+            if !(isNumber(x) && x >= 0 && x <= 255 && x == floor(x)) {
+                _gzBadByte("adler32", x)
+            }
+            a = a + x
+            s = s + a
+            i = i + 1
+        }
+        a = a % 65521
+        s = s % 65521
+    }
+    return s * 65536 + a
+}
+
+// ---------- розпакування ----------
+// Таблиця декодування: індекс - наступні maxLen бітів (молодший біт перший), значення -
+// символ * 16 + довжина коду; -1 - такого коду нема. Повертає [таблиця, maxLen].
+func _gzInfTable(lens, n, what) {
+    var count = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var maxLen = 0
+    var i = 0
+    while i < n {
+        var l = lens[i]
+        count[l] = count[l] + 1
+        if l > maxLen {
+            maxLen = l
+        }
+        i = i + 1
+    }
+    if maxLen == 0 {
+        return [[], 0]
+    }
+    // перевантажений код - помилка; неповний дозволено лише для одного коду довжини 1 (RFC)
+    var left = 1
+    var b = 1
+    while b <= 15 {
+        left = left * 2 - count[b]
+        if left < 0 {
+            throw "inflate: зіпсовані дані (перевантажений код Хаффмана, " + what + ")"
+        }
+        b = b + 1
+    }
+    var used = n - count[0]
+    // (як zlib: для коду довжин неповний код не дозволено зовсім)
+    if left > 0 && !(used == 1 && maxLen == 1 && what != "код довжин") {
+        throw "inflate: зіпсовані дані (неповний код Хаффмана, " + what + ")"
+    }
+    var next = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var code = 0
+    b = 1
+    while b <= 15 {
+        if b == 1 {
+            code = 0
+        } else {
+            code = (code + count[b - 1]) * 2
+        }
+        next[b] = code
+        b = b + 1
+    }
+    var size = _GZ_P2[maxLen]
+    var tab = []
+    i = 0
+    while i < size {
+        append(tab, -1)
+        i = i + 1
+    }
+    var s = 0
+    while s < n {
+        var l = lens[s]
+        if l > 0 {
+            var c = next[l]
+            next[l] = c + 1
+            // розвернути l бітів коду
+            var r = 0
+            var k = 0
+            while k < l {
+                r = r * 2 + (c % 2)
+                c = floor(c / 2)
+                k = k + 1
+            }
+            var step = _GZ_P2[l]
+            var e = s * 16 + l
+            while r < size {
+                tab[r] = e
+                r = r + step
+            }
+        }
+        s = s + 1
+    }
+    return [tab, maxLen]
+}
+
+func _gzFixedTables() {
+    var lens = []
+    var i = 0
+    while i < 288 {
+        if i < 144 {
+            append(lens, 8)
+        } else if i < 256 {
+            append(lens, 9)
+        } else if i < 280 {
+            append(lens, 7)
+        } else {
+            append(lens, 8)
+        }
+        i = i + 1
+    }
+    var d = []
+    i = 0
+    // 32 коди (30 і 31 є в коді, але як відстані зіпсовані - це перевіряється при декодуванні)
+    while i < 32 {
+        append(d, 5)
+        i = i + 1
+    }
+    return [_gzInfTable(lens, 288, "фіксовані"), _gzInfTable(d, 32, "фіксовані")]
+}
+
+var _gzFixed = []
+
+// Розпакувати сирий deflate з b, починаючи з байта start. Повертає [байти, позиція після потоку].
+func _gzInflate(b, start) {
+    var n = len(b)
+    var out = []
+    var pos = start
+    var bb = 0      // бітовий буфер (число, молодші біти - перші)
+    var bc = 0      // скільки в ньому бітів
+    var done = false
+    while !done {
+        // заголовок блоку: 3 біти
+        while bc < 3 {
+            if pos >= n {
+                throw "inflate: дані обірвались (заголовок блоку)"
+            }
+            bb = bb + b[pos] * _GZ_P2[bc]
+            pos = pos + 1
+            bc = bc + 8
+        }
+        var hdr = bb % 8
+        bb = floor(bb / 8)
+        bc = bc - 3
+        if pos > n && bc < (pos - n) * 8 {
+            throw "inflate: дані обірвались (заголовок блоку)"
+        }
+        if hdr % 2 == 1 {
+            done = true
+        }
+        var typ = floor(hdr / 2)
+        if typ == 0 {
+            // без стиснення: до межі байта, LEN, NLEN
+            var drop = bc % 8
+            bb = floor(bb / _GZ_P2[drop])
+            bc = bc - drop
+            // у буфері лишились цілі байти - повернути їх у потік
+            pos = pos - bc / 8
+            bb = 0
+            bc = 0
+            if pos + 4 > n {
+                throw "inflate: дані обірвались (довжина збереженого блоку)"
+            }
+            var ln = b[pos] + b[pos + 1] * 256
+            var nln = b[pos + 2] + b[pos + 3] * 256
+            if ln + nln != 65535 {
+                throw "inflate: зіпсовані дані (LEN і NLEN збереженого блоку не збігаються)"
+            }
+            pos = pos + 4
+            if pos + ln > n {
+                throw "inflate: дані обірвались (збережений блок)"
+            }
+            if len(out) + ln > _gzMaxOut {
+                _gzTooBig()
+            }
+            var e = pos + ln
+            while pos < e {
+                append(out, b[pos])
+                pos = pos + 1
+            }
+        } else if typ == 3 {
+            throw "inflate: зіпсовані дані (зарезервований тип блоку 3)"
+        } else {
+            var lt = []
+            var lmax = 0
+            var dt = []
+            var dmax = 0
+            if typ == 1 {
+                if len(_gzFixed) == 0 {
+                    _gzFixed = _gzFixedTables()
+                }
+                lt = _gzFixed[0][0]
+                lmax = _gzFixed[0][1]
+                dt = _gzFixed[1][0]
+                dmax = _gzFixed[1][1]
+            } else {
+                // динамічні коди: HLIT, HDIST, HCLEN
+                while bc < 14 {
+                    if pos >= n {
+                        throw "inflate: дані обірвались (заголовок динамічного блоку)"
+                    }
+                    bb = bb + b[pos] * _GZ_P2[bc]
+                    pos = pos + 1
+                    bc = bc + 8
+                }
+                var hlit = bb % 32 + 257
+                bb = floor(bb / 32)
+                var hdist = bb % 32 + 1
+                bb = floor(bb / 32)
+                var hclen = bb % 16 + 4
+                bb = floor(bb / 16)
+                bc = bc - 14
+                if hlit > 286 || hdist > 30 {
+                    throw "inflate: зіпсовані дані (забагато кодів довжин чи відстаней)"
+                }
+                var cl = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                var i = 0
+                while i < hclen {
+                    while bc < 3 {
+                        if pos >= n {
+                            throw "inflate: дані обірвались (довжини кодів)"
+                        }
+                        bb = bb + b[pos] * _GZ_P2[bc]
+                        pos = pos + 1
+                        bc = bc + 8
+                    }
+                    cl[_GZ_CLORD[i]] = bb % 8
+                    bb = floor(bb / 8)
+                    bc = bc - 3
+                    i = i + 1
+                }
+                if pos > n && bc < (pos - n) * 8 {
+                    throw "inflate: дані обірвались (довжини кодів)"
+                }
+                var ct = _gzInfTable(cl, 19, "код довжин")
+                var ctab = ct[0]
+                var cmax = ct[1]
+                if cmax == 0 {
+                    throw "inflate: зіпсовані дані (порожній код довжин)"
+                }
+                var lens = []
+                var total = hlit + hdist
+                while len(lens) < total {
+                    while bc < cmax {
+                        if pos < n {
+                            bb = bb + b[pos] * _GZ_P2[bc]
+                        } else if pos >= n + 4 {
+                            throw "inflate: дані обірвались (довжини кодів)"
+                        }
+                        pos = pos + 1
+                        bc = bc + 8
+                    }
+                    var ent = ctab[bb % _GZ_P2[cmax]]
+                    if ent < 0 {
+                        throw "inflate: зіпсовані дані (невідомий код довжини)"
+                    }
+                    var cln = ent % 16
+                    if pos > n && cln > bc - (pos - n) * 8 {
+                        throw "inflate: дані обірвались (довжини кодів)"
+                    }
+                    bb = floor(bb / _GZ_P2[cln])
+                    bc = bc - cln
+                    var sym = floor(ent / 16)
+                    if sym < 16 {
+                        append(lens, sym)
+                    } else {
+                        var rep = 0
+                        var val = 0
+                        var nb = 2
+                        var base = 3
+                        if sym == 16 {
+                            if len(lens) == 0 {
+                                throw "inflate: зіпсовані дані (повтор довжини без попередньої)"
+                            }
+                            val = lens[len(lens) - 1]
+                        } else if sym == 17 {
+                            nb = 3
+                        } else {
+                            nb = 7
+                            base = 11
+                        }
+                        while bc < nb {
+                            if pos < n {
+                                bb = bb + b[pos] * _GZ_P2[bc]
+                            } else if pos >= n + 4 {
+                                throw "inflate: дані обірвались (довжини кодів)"
+                            }
+                            pos = pos + 1
+                            bc = bc + 8
+                        }
+                        rep = base + bb % _GZ_P2[nb]
+                        bb = floor(bb / _GZ_P2[nb])
+                        bc = bc - nb
+                        if len(lens) + rep > total {
+                            throw "inflate: зіпсовані дані (повтор довжин за межі)"
+                        }
+                        var r = 0
+                        while r < rep {
+                            append(lens, val)
+                            r = r + 1
+                        }
+                    }
+                }
+                // байти, позичені наперед за кінцем входу, - лише нулі; якщо їх уже використали - обрив
+                if pos > n && bc < (pos - n) * 8 {
+                    throw "inflate: дані обірвались (довжини кодів)"
+                }
+                if lens[256] == 0 {
+                    throw "inflate: зіпсовані дані (нема коду кінця блоку)"
+                }
+                var ll = slice(lens, 0, hlit)
+                var dl = slice(lens, hlit, total)
+                var t1 = _gzInfTable(ll, hlit, "довжини/літерали")
+                var t2 = _gzInfTable(dl, hdist, "відстані")
+                lt = t1[0]
+                lmax = t1[1]
+                dt = t2[0]
+                dmax = t2[1]
+            }
+            var lmask = _GZ_P2[lmax]
+            var dmask = _GZ_P2[dmax]
+            // символи блоку
+            while true {
+                while bc < lmax {
+                    if pos < n {
+                        bb = bb + b[pos] * _GZ_P2[bc]
+                    } else if pos >= n + 4 {
+                        throw "inflate: дані обірвались"
+                    }
+                    pos = pos + 1
+                    bc = bc + 8
+                }
+                var ent = lt[bb % lmask]
+                if ent < 0 {
+                    throw "inflate: зіпсовані дані (невідомий код)"
+                }
+                var cl2 = ent % 16
+                bb = floor(bb / _GZ_P2[cl2])
+                bc = bc - cl2
+                if pos > n && bc < (pos - n) * 8 {
+                    throw "inflate: дані обірвались"
+                }
+                var sym = floor(ent / 16)
+                if sym < 256 {
+                    if len(out) >= _gzMaxOut {
+                        _gzTooBig()
+                    }
+                    append(out, sym)
+                } else if sym == 256 {
+                    break
+                } else {
+                    sym = sym - 257
+                    if sym >= 29 {
+                        throw "inflate: зіпсовані дані (код довжини " + toString(sym + 257) + ")"
+                    }
+                    var eb = _GZ_LEXT[sym]
+                    var ln = _GZ_LBASE[sym]
+                    if eb > 0 {
+                        while bc < eb {
+                            if pos < n {
+                                bb = bb + b[pos] * _GZ_P2[bc]
+                            } else if pos >= n + 4 {
+                                throw "inflate: дані обірвались"
+                            }
+                            pos = pos + 1
+                            bc = bc + 8
+                        }
+                        ln = ln + bb % _GZ_P2[eb]
+                        bb = floor(bb / _GZ_P2[eb])
+                        bc = bc - eb
+                    }
+                    if dmax == 0 {
+                        throw "inflate: зіпсовані дані (відстань без коду відстаней)"
+                    }
+                    while bc < dmax {
+                        if pos < n {
+                            bb = bb + b[pos] * _GZ_P2[bc]
+                        } else if pos >= n + 4 {
+                            throw "inflate: дані обірвались"
+                        }
+                        pos = pos + 1
+                        bc = bc + 8
+                    }
+                    var de = dt[bb % dmask]
+                    if de < 0 {
+                        throw "inflate: зіпсовані дані (невідомий код відстані)"
+                    }
+                    var dl2 = de % 16
+                    bb = floor(bb / _GZ_P2[dl2])
+                    bc = bc - dl2
+                    var ds = floor(de / 16)
+                    if ds >= 30 {
+                        throw "inflate: зіпсовані дані (код відстані " + toString(ds) + ")"
+                    }
+                    var deb = _GZ_DEXT[ds]
+                    var dist = _GZ_DBASE[ds]
+                    if deb > 0 {
+                        while bc < deb {
+                            if pos < n {
+                                bb = bb + b[pos] * _GZ_P2[bc]
+                            } else if pos >= n + 4 {
+                                throw "inflate: дані обірвались"
+                            }
+                            pos = pos + 1
+                            bc = bc + 8
+                        }
+                        dist = dist + bb % _GZ_P2[deb]
+                        bb = floor(bb / _GZ_P2[deb])
+                        bc = bc - deb
+                    }
+                    if pos > n && bc < (pos - n) * 8 {
+                        throw "inflate: дані обірвались"
+                    }
+                    var olen = len(out)
+                    if dist > olen {
+                        throw "inflate: зіпсовані дані (відстань далі за початок)"
+                    }
+                    if olen + ln > _gzMaxOut {
+                        _gzTooBig()
+                    }
+                    var from = olen - dist
+                    var k = 0
+                    while k < ln {
+                        append(out, out[from + k])
+                        k = k + 1
+                    }
+                }
+            }
+        }
+    }
+    // невикористані цілі байти буфера повертаємо (за потоком іде трейлер gzip/zlib)
+    pos = pos - floor(bc / 8)
+    if pos > n {
+        throw "inflate: дані обірвались"
+    }
+    return [out, pos]
+}
+
+func inflateRaw(b) {
+    _gzValidate("inflateRaw", b)
+    return _gzInflate(b, 0)[0]
+}
+
+// ---------- стиснення ----------
+// Довжини кодів Хаффмана з частот, не довші за limit. Якщо дерево вийшло глибшим - частоти
+// зменшуються вдвічі (ненульові лишаються ненульовими) і будується знову.
+func _gzLengths(freq, n, limit) {
+    var f = slice(freq, 0, n)
+    while true {
+        var lens = []
+        var i = 0
+        while i < n {
+            append(lens, 0)
+            i = i + 1
+        }
+        var keys = []
+        i = 0
+        while i < n {
+            if f[i] > 0 {
+                append(keys, f[i] * 1024 + i)
+            }
+            i = i + 1
+        }
+        if len(keys) == 0 {
+            return lens
+        }
+        if len(keys) == 1 {
+            lens[keys[0] % 1024] = 1
+            return lens
+        }
+        keys = sort(keys, func(a, b) { return a - b })
+        // два черги: листки (за зростанням) і внутрішні вузли (утворюються за зростанням)
+        var m = len(keys)
+        var w = []        // вага вузла
+        var parent = []   // батько вузла
+        i = 0
+        while i < m {
+            append(w, floor(keys[i] / 1024))
+            append(parent, -1)
+            i = i + 1
+        }
+        var li = 0
+        var qi = m
+        var k = 0
+        while k < m - 1 {
+            var pick = [0, 0]
+            var j = 0
+            while j < 2 {
+                if li < m && (qi >= len(w) || w[li] <= w[qi]) {
+                    pick[j] = li
+                    li = li + 1
+                } else {
+                    pick[j] = qi
+                    qi = qi + 1
+                }
+                j = j + 1
+            }
+            var id = len(w)
+            append(w, w[pick[0]] + w[pick[1]])
+            append(parent, -1)
+            parent[pick[0]] = id
+            parent[pick[1]] = id
+            k = k + 1
+        }
+        // глибина: від кореня (останній вузол) вниз
+        var depth = []
+        i = 0
+        while i < len(w) {
+            append(depth, 0)
+            i = i + 1
+        }
+        i = len(w) - 2
+        var maxd = 0
+        while i >= 0 {
+            depth[i] = depth[parent[i]] + 1
+            if i < m && depth[i] > maxd {
+                maxd = depth[i]
+            }
+            i = i - 1
+        }
+        if maxd <= limit {
+            i = 0
+            while i < m {
+                lens[keys[i] % 1024] = depth[i]
+                i = i + 1
+            }
+            return lens
+        }
+        i = 0
+        while i < n {
+            if f[i] > 0 {
+                f[i] = floor((f[i] + 1) / 2)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// канонічні коди, уже розвернуті (молодший біт іде першим, як пише бітовий потік)
+func _gzCodes(lens, n) {
+    var count = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var i = 0
+    while i < n {
+        count[lens[i]] = count[lens[i]] + 1
+        i = i + 1
+    }
+    count[0] = 0
+    var next = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var code = 0
+    var b = 1
+    while b <= 15 {
+        code = (code + count[b - 1]) * 2
+        next[b] = code
+        b = b + 1
+    }
+    var codes = []
+    i = 0
+    while i < n {
+        var l = lens[i]
+        var r = 0
+        if l > 0 {
+            var c = next[l]
+            next[l] = c + 1
+            var k = 0
+            while k < l {
+                r = r * 2 + (c % 2)
+                c = floor(c / 2)
+                k = k + 1
+            }
+        }
+        append(codes, r)
+        i = i + 1
+    }
+    return codes
+}
+
+// бітовий запис: struct, щоб функції могли дописувати
+struct GzBits {
+    out: array
+    bb: f64
+    bc: f64
+}
+
+func _gzPut(w, v, nb) {
+    w.bb = w.bb + v * _GZ_P2[w.bc]
+    w.bc = w.bc + nb
+    while w.bc >= 8 {
+        append(w.out, w.bb % 256)
+        w.bb = floor(w.bb / 256)
+        w.bc = w.bc - 8
+    }
+}
+
+func _gzAlign(w) {
+    if w.bc > 0 {
+        _gzPut(w, 0, 8 - w.bc)
+    }
+}
+
+// індекс коду довжини (0..28) для довжини 3..258 і коду відстані для 1..32768
+func _gzLenCode(ln) {
+    var lo = 0
+    var hi = 28
+    while lo < hi {
+        var mid = floor((lo + hi + 1) / 2)
+        if _GZ_LBASE[mid] <= ln {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return lo
+}
+
+func _gzDistCode(d) {
+    var lo = 0
+    var hi = 29
+    while lo < hi {
+        var mid = floor((lo + hi + 1) / 2)
+        if _GZ_DBASE[mid] <= d {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    return lo
+}
+
+// Кодування довжин кодів (RLE кодами 16/17/18): масив [символ, додаткові біти, к-сть бітів]
+func _gzRle(lens, n) {
+    var r = []
+    var i = 0
+    while i < n {
+        var l = lens[i]
+        var run = 1
+        while i + run < n && lens[i + run] == l {
+            run = run + 1
+        }
+        var left = run
+        if l == 0 {
+            while left >= 11 {
+                var c = left
+                if c > 138 {
+                    c = 138
+                }
+                append(r, [18, c - 11, 7])
+                left = left - c
+            }
+            if left >= 3 {
+                append(r, [17, left - 3, 3])
+                left = 0
+            }
+        } else {
+            append(r, [l, 0, 0])
+            left = left - 1
+            while left >= 3 {
+                var c = left
+                if c > 6 {
+                    c = 6
+                }
+                append(r, [16, c - 3, 2])
+                left = left - c
+            }
+        }
+        while left > 0 {
+            append(r, [l, 0, 0])
+            left = left - 1
+        }
+        i = i + run
+    }
+    return r
+}
+
+// Записати один блок. syms - літерали/довжини: < 256 літерал, інакше 256 + (довжина),
+// dists - відстань для кожного символу-довжини (паралельно, 0 для літералів).
+func _gzBlock(w, data, bstart, bend, syms, dists, final) {
+    var lf = []
+    var i = 0
+    while i < 286 {
+        append(lf, 0)
+        i = i + 1
+    }
+    var df = []
+    i = 0
+    while i < 30 {
+        append(df, 0)
+        i = i + 1
+    }
+    var ns = len(syms)
+    // заздалегідь: коди довжин/відстаней для кожного символу
+    var lcode = []
+    var dcode = []
+    i = 0
+    while i < ns {
+        var s = syms[i]
+        if s < 256 {
+            lf[s] = lf[s] + 1
+            append(lcode, -1)
+            append(dcode, -1)
+        } else {
+            var lc = _gzLenCode(s - 256)
+            var dc = _gzDistCode(dists[i])
+            lf[257 + lc] = lf[257 + lc] + 1
+            df[dc] = df[dc] + 1
+            append(lcode, lc)
+            append(dcode, dc)
+        }
+        i = i + 1
+    }
+    lf[256] = 1
+    // бітова ціна тіла (без заголовка) для заданих довжин
+    var extra = 0
+    i = 0
+    while i < 29 {
+        extra = extra + lf[257 + i] * _GZ_LEXT[i]
+        i = i + 1
+    }
+    i = 0
+    while i < 30 {
+        extra = extra + df[i] * _GZ_DEXT[i]
+        i = i + 1
+    }
+    // фіксовані
+    var fixedBits = 3 + extra
+    i = 0
+    while i < 286 {
+        var fl = 8
+        if i >= 144 && i < 256 {
+            fl = 9
+        } else if i >= 256 && i < 280 {
+            fl = 7
+        }
+        fixedBits = fixedBits + lf[i] * fl
+        i = i + 1
+    }
+    i = 0
+    while i < 30 {
+        fixedBits = fixedBits + df[i] * 5
+        i = i + 1
+    }
+    // динамічні
+    var ll = _gzLengths(lf, 286, 15)
+    // порожнього коду відстаней не всі декодери приймають: коли відстаней 0 чи 1, доставляємо
+    // ще одну, щоб код був повним (два коди довжини 1)
+    var dused = 0
+    i = 0
+    while i < 30 {
+        if df[i] > 0 {
+            dused = dused + 1
+        }
+        i = i + 1
+    }
+    var df2 = slice(df, 0, 30)
+    if dused < 2 {
+        if df2[0] == 0 {
+            df2[0] = 1
+        } else {
+            df2[1] = 1
+        }
+    }
+    var dl = _gzLengths(df2, 30, 15)
+    var hlit = 286
+    while hlit > 257 && ll[hlit - 1] == 0 {
+        hlit = hlit - 1
+    }
+    var hdist = 30
+    while hdist > 1 && dl[hdist - 1] == 0 {
+        hdist = hdist - 1
+    }
+    var all = []
+    i = 0
+    while i < hlit {
+        append(all, ll[i])
+        i = i + 1
+    }
+    i = 0
+    while i < hdist {
+        append(all, dl[i])
+        i = i + 1
+    }
+    var rle = _gzRle(all, len(all))
+    var cf = []
+    i = 0
+    while i < 19 {
+        append(cf, 0)
+        i = i + 1
+    }
+    i = 0
+    while i < len(rle) {
+        cf[rle[i][0]] = cf[rle[i][0]] + 1
+        i = i + 1
+    }
+    var cl = _gzLengths(cf, 19, 7)
+    var hclen = 19
+    while hclen > 4 && cl[_GZ_CLORD[hclen - 1]] == 0 {
+        hclen = hclen - 1
+    }
+    var dynBits = 3 + 14 + hclen * 3 + extra
+    i = 0
+    while i < len(rle) {
+        dynBits = dynBits + cl[rle[i][0]] + rle[i][2]
+        i = i + 1
+    }
+    i = 0
+    while i < 286 {
+        dynBits = dynBits + lf[i] * ll[i]
+        i = i + 1
+    }
+    i = 0
+    while i < 30 {
+        dynBits = dynBits + df[i] * dl[i]
+        i = i + 1
+    }
+    // без стиснення: вирівнювання + по 4 байти LEN/NLEN на кожні 65535 байтів
+    var raw = bend - bstart
+    var storedBits = (floor(raw / 65535) + 1) * 40 + raw * 8 + 7
+    var fin = 0
+    if final {
+        fin = 1
+    }
+    if storedBits <= fixedBits && storedBits <= dynBits {
+        var p = bstart
+        var first = true
+        while first || p < bend {
+            first = false
+            var c = bend - p
+            if c > 65535 {
+                c = 65535
+            }
+            var last = fin
+            if p + c < bend {
+                last = 0
+            }
+            _gzPut(w, last, 1)
+            _gzPut(w, 0, 2)
+            _gzAlign(w)
+            _gzPut(w, c % 256, 8)
+            _gzPut(w, floor(c / 256), 8)
+            _gzPut(w, (65535 - c) % 256, 8)
+            _gzPut(w, floor((65535 - c) / 256), 8)
+            var e = p + c
+            while p < e {
+                append(w.out, data[p])
+                p = p + 1
+            }
+        }
+        return
+    }
+    var lens2 = ll
+    var dlens2 = dl
+    if fixedBits <= dynBits {
+        _gzPut(w, fin, 1)
+        _gzPut(w, 1, 2)
+        lens2 = []
+        i = 0
+        while i < 288 {
+            var fl2 = 8
+            if i >= 144 && i < 256 {
+                fl2 = 9
+            } else if i >= 256 && i < 280 {
+                fl2 = 7
+            }
+            append(lens2, fl2)
+            i = i + 1
+        }
+        dlens2 = []
+        i = 0
+        while i < 30 {
+            append(dlens2, 5)
+            i = i + 1
+        }
+    } else {
+        _gzPut(w, fin, 1)
+        _gzPut(w, 2, 2)
+        _gzPut(w, hlit - 257, 5)
+        _gzPut(w, hdist - 1, 5)
+        _gzPut(w, hclen - 4, 4)
+        i = 0
+        while i < hclen {
+            _gzPut(w, cl[_GZ_CLORD[i]], 3)
+            i = i + 1
+        }
+        var ccodes = _gzCodes(cl, 19)
+        i = 0
+        while i < len(rle) {
+            var it = rle[i]
+            _gzPut(w, ccodes[it[0]], cl[it[0]])
+            if it[2] > 0 {
+                _gzPut(w, it[1], it[2])
+            }
+            i = i + 1
+        }
+    }
+    var lcodes = _gzCodes(lens2, len(lens2))
+    var dcodes = _gzCodes(dlens2, 30)
+    i = 0
+    while i < ns {
+        var s2 = syms[i]
+        if s2 < 256 {
+            _gzPut(w, lcodes[s2], lens2[s2])
+        } else {
+            var lc2 = lcode[i]
+            _gzPut(w, lcodes[257 + lc2], lens2[257 + lc2])
+            if _GZ_LEXT[lc2] > 0 {
+                _gzPut(w, s2 - 256 - _GZ_LBASE[lc2], _GZ_LEXT[lc2])
+            }
+            var dc2 = dcode[i]
+            _gzPut(w, dcodes[dc2], dlens2[dc2])
+            if _GZ_DEXT[dc2] > 0 {
+                _gzPut(w, dists[i] - _GZ_DBASE[dc2], _GZ_DEXT[dc2])
+            }
+        }
+        i = i + 1
+    }
+    _gzPut(w, lcodes[256], lens2[256])
+}
+
+// найдовший збіг для позиції p (ланцюжок хешів); повертає [довжина, відстань]
+func _gzMatch(data, n, p, cand, prev, chainMax, minLen) {
+    var best = minLen - 1
+    var bestDist = 0
+    var maxLen = n - p
+    if maxLen > 258 {
+        maxLen = 258
+    }
+    if maxLen < 3 || minLen > maxLen {
+        return [0, 0]
+    }
+    var chain = chainMax
+    var c = cand
+    while c >= 0 && chain > 0 && p - c <= 32768 {
+        // швидка перевірка байта, що мав би продовжити кращий збіг
+        if data[c + best] == data[p + best] && data[c] == data[p] {
+            var l = 1
+            while l < maxLen && data[c + l] == data[p + l] {
+                l = l + 1
+            }
+            if l > best {
+                best = l
+                bestDist = p - c
+                if l >= maxLen {
+                    break
+                }
+            }
+        }
+        c = prev[c % 32768]
+        chain = chain - 1
+    }
+    if best >= 3 && bestDist > 0 {
+        return [best, bestDist]
+    }
+    return [0, 0]
+}
+
+func _gzDeflate(data) {
+    var n = len(data)
+    var w = GzBits { out: [], bb: 0, bc: 0 }
+    var head = []
+    var i = 0
+    while i < 32768 {
+        append(head, -1)
+        i = i + 1
+    }
+    var prev = []
+    i = 0
+    while i < 32768 {
+        append(prev, -1)
+        i = i + 1
+    }
+    var syms = []
+    var dists = []
+    var bstart = 0
+    var p = 0
+    // лінивий пошук: відкладений збіг з попередньої позиції
+    var pendLen = 0
+    var pendDist = 0
+    var pendLit = 0
+    var hasPend = false
+    while p < n {
+        // хеш трьох байтів і вставка позиції p
+        var cand = -1
+        if p + 2 < n {
+            var h = ((data[p] * 1024) ^ (data[p + 1] * 32) ^ data[p + 2]) & 32767
+            cand = head[h]
+            prev[p % 32768] = cand
+            head[h] = p
+        }
+        var m = [0, 0]
+        if cand >= 0 {
+            var minLen = 3
+            if hasPend {
+                minLen = pendLen + 1
+            }
+            m = _gzMatch(data, n, p, cand, prev, 128, minLen)
+        }
+        if hasPend {
+            if m[0] > pendLen {
+                // кращий збіг на наступній позиції: попередній байт іде літералом
+                append(syms, pendLit)
+                append(dists, 0)
+                pendLen = m[0]
+                pendDist = m[1]
+                pendLit = data[p]
+                p = p + 1
+            } else {
+                // беремо відкладений збіг (почався на p - 1); решту його позицій вставляємо в хеш
+                append(syms, 256 + pendLen)
+                append(dists, pendDist)
+                var e = p - 1 + pendLen
+                p = p + 1
+                while p < e {
+                    if p + 2 < n {
+                        var h2 = ((data[p] * 1024) ^ (data[p + 1] * 32) ^ data[p + 2]) & 32767
+                        prev[p % 32768] = head[h2]
+                        head[h2] = p
+                    }
+                    p = p + 1
+                }
+                hasPend = false
+            }
+        } else if m[0] >= 3 {
+            hasPend = true
+            pendLen = m[0]
+            pendDist = m[1]
+            pendLit = data[p]
+            p = p + 1
+        } else {
+            append(syms, data[p])
+            append(dists, 0)
+            p = p + 1
+        }
+        if !hasPend && len(syms) >= 16384 {
+            _gzBlock(w, data, bstart, p, syms, dists, false)
+            bstart = p
+            syms = []
+            dists = []
+        }
+    }
+    if hasPend {
+        append(syms, 256 + pendLen)
+        append(dists, pendDist)
+    }
+    _gzBlock(w, data, bstart, n, syms, dists, true)
+    _gzAlign(w)
+    return w.out
+}
+
+func deflateRaw(b) {
+    _gzValidate("deflateRaw", b)
+    return _gzDeflate(b)
+}
+
+// ---------- zlib ----------
+func zlibCompress(b) {
+    _gzValidate("zlibCompress", b)
+    // CMF 0x78 (окно 32К), FLG 0x9C: рівень «типовий», (CMF*256 + FLG) % 31 == 0
+    var out = [120, 156]
+    var z = _gzDeflate(b)
+    var i = 0
+    while i < len(z) {
+        append(out, z[i])
+        i = i + 1
+    }
+    var a = adler32(b)
+    append(out, floor(a / 16777216))
+    append(out, floor(a / 65536) % 256)
+    append(out, floor(a / 256) % 256)
+    append(out, a % 256)
+    return out
+}
+
+func zlibDecompress(b) {
+    _gzValidate("zlibDecompress", b)
+    if len(b) < 2 {
+        throw "zlibDecompress: дані обірвались (нема заголовка)"
+    }
+    var cmf = b[0]
+    var flg = b[1]
+    if cmf % 16 != 8 || floor(cmf / 16) > 7 {
+        throw "zlibDecompress: це не потік zlib (метод " + toString(cmf % 16) + ", а треба 8)"
+    }
+    if (cmf * 256 + flg) % 31 != 0 {
+        throw "zlibDecompress: зіпсований заголовок zlib"
+    }
+    if (flg & 32) != 0 {
+        throw "zlibDecompress: попередній словник (FDICT) не підтримано"
+    }
+    var r = _gzInflate(b, 2)
+    var pos = r[1]
+    if pos + 4 > len(b) {
+        throw "zlibDecompress: дані обірвались (нема Adler-32)"
+    }
+    var want = b[pos] * 16777216 + b[pos + 1] * 65536 + b[pos + 2] * 256 + b[pos + 3]
+    if adler32(r[0]) != want {
+        throw "zlibDecompress: контрольна сума Adler-32 не збігається (дані зіпсовані)"
+    }
+    if pos + 4 != len(b) {
+        throw "zlibDecompress: сміття після кінця потоку zlib"
+    }
+    return r[0]
+}
+
+// ---------- gzip ----------
+func gzipCompress(b) {
+    _gzValidate("gzipCompress", b)
+    // ID1 ID2, CM=8, FLG=0, MTIME=0, XFL=0, OS=255 (невідома)
+    var out = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+    var z = _gzDeflate(b)
+    var i = 0
+    while i < len(z) {
+        append(out, z[i])
+        i = i + 1
+    }
+    var c = crc32(b)
+    var sz = len(b) % 4294967296
+    var k = 0
+    while k < 4 {
+        append(out, c % 256)
+        c = floor(c / 256)
+        k = k + 1
+    }
+    k = 0
+    while k < 4 {
+        append(out, sz % 256)
+        sz = floor(sz / 256)
+        k = k + 1
+    }
+    return out
+}
+
+func gzipDecompress(b) {
+    _gzValidate("gzipDecompress", b)
+    var n = len(b)
+    var out = []
+    var pos = 0
+    var member = 0
+    while pos < n {
+        if member > 0 && (pos + 1 >= n || b[pos] != 31 || b[pos + 1] != 139) {
+            throw "gzipDecompress: сміття після кінця gzip"
+        }
+        if pos + 10 > n {
+            throw "gzipDecompress: дані обірвались (заголовок gzip)"
+        }
+        if b[pos] != 31 || b[pos + 1] != 139 {
+            throw "gzipDecompress: це не gzip (нема підпису 1f 8b)"
+        }
+        if b[pos + 2] != 8 {
+            throw "gzipDecompress: невідомий метод стиснення " + toString(b[pos + 2])
+        }
+        var flg = b[pos + 3]
+        if flg >= 32 {
+            throw "gzipDecompress: зарезервовані прапорці в заголовку gzip"
+        }
+        var hstart = pos
+        pos = pos + 10
+        if (flg & 4) != 0 {
+            if pos + 2 > n {
+                throw "gzipDecompress: дані обірвались (FEXTRA)"
+            }
+            var xl = b[pos] + b[pos + 1] * 256
+            pos = pos + 2 + xl
+        }
+        if (flg & 8) != 0 {
+            while pos < n && b[pos] != 0 {
+                pos = pos + 1
+            }
+            if pos >= n {
+                throw "gzipDecompress: дані обірвались (FNAME)"
+            }
+            pos = pos + 1
+        }
+        if (flg & 16) != 0 {
+            while pos < n && b[pos] != 0 {
+                pos = pos + 1
+            }
+            if pos >= n {
+                throw "gzipDecompress: дані обірвались (FCOMMENT)"
+            }
+            pos = pos + 1
+        }
+        if (flg & 2) != 0 {
+            if pos + 2 > n {
+                throw "gzipDecompress: дані обірвались (FHCRC)"
+            }
+            var hc = crc32Update(0, b, hstart, pos) % 65536
+            if hc != b[pos] + b[pos + 1] * 256 {
+                throw "gzipDecompress: контрольна сума заголовка не збігається"
+            }
+            pos = pos + 2
+        }
+        if pos > n {
+            throw "gzipDecompress: дані обірвались (заголовок gzip)"
+        }
+        var r = _gzInflate(b, pos)
+        pos = r[1]
+        if pos + 8 > n {
+            throw "gzipDecompress: дані обірвались (нема CRC і довжини)"
+        }
+        var data = r[0]
+        var crc = b[pos] + b[pos + 1] * 256 + b[pos + 2] * 65536 + b[pos + 3] * 16777216
+        var isz = b[pos + 4] + b[pos + 5] * 256 + b[pos + 6] * 65536 + b[pos + 7] * 16777216
+        if crc32(data) != crc {
+            throw "gzipDecompress: CRC-32 не збігається (дані зіпсовані)"
+        }
+        if len(data) % 4294967296 != isz {
+            throw "gzipDecompress: довжина не збігається (дані зіпсовані)"
+        }
+        pos = pos + 8
+        if len(out) + len(data) > _gzMaxOut {
+            _gzTooBig()
+        }
+        var i = 0
+        while i < len(data) {
+            append(out, data[i])
+            i = i + 1
+        }
+        member = member + 1
+    }
+    if member == 0 {
+        throw "gzipDecompress: порожній вхід - це не gzip"
+    }
+    return out
+}
