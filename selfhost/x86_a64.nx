@@ -1,0 +1,1879 @@
+// x86_a64.nx - переклад асемблер-тексту x86-64 (AT&T), який видає кодогенератор nxc, в AArch64
+// (синтаксис GNU as, далі - asm_a64.nx). Етап 3, ARM64 крок 2: `nxc файл.nx -o програма --elf
+// --arch arm64`. Кодогенератор і прелюдія лишаються x86 - словник інструкцій замкнений (~90
+// мнемонік; невідома форма - голосна помилка, а не хибний код).
+//
+// Модель (SELFHOST_ROADMAP.md, ARM64 крок 2):
+//   регістри   rax x0, rcx x1, rdx x2, rbx x3, rsi x4, rdi x5, r8 x6, r9 x7, r10 x9, r11 x10,
+//              r12..r15 x11..x14, rbp x29, rsp x28 (емульований стек: слоти по 8 байт, як у x86,
+//              бо справжній sp на Linux мусить бути вирівняний на 16); xmmN - dN/sN;
+//              x15..x17 - тимчасові транслятора, x30 - лише для виклику helper-ів.
+//   call/ret   буквально: адреса повернення на емульованому стеку (код покладається на розмітку
+//              кадру x86: [rbp+8] - адреса повернення, [rbp+16] - аргументи в стеку).
+//   прапорці   їх ставлять лише cmp/test/ucomisd перед jcc/setcc; jb/jae = lo/hs; після ucomisd
+//              умови перекладаються окремо (unordered: x86 ZF=PF=CF=1, ARM V=1).
+//   переходи   b.cond має лише ±1 МБ - jcc завжди «b.!cond далі; b ціль».
+//   syscall    bl __nx_sys: номери x86-64 -> AArch64, open/stat/pipe/fork/clone/... - через
+//              *at-виклики, struct stat перекладається в розмітку x86-64.
+//   x87        лише fmod (fldl/fprem/fstp): __nx_fprem - точний залишок, як fprem.
+import "asm_a64.nx"
+
+var XK_REG: int64 = 1
+var XK_IMM: int64 = 2
+var XK_MEM: int64 = 3
+var XK_SYM: int64 = 4
+var XK_XMM: int64 = 5
+var XK_IND: int64 = 6
+var XK_FS: int64 = 7
+var XK_ST: int64 = 8
+
+struct XO {
+    kind: int64
+    reg: int64       // REG/IND: номер регістра AArch64; XMM: номер d-регістра
+    w: int64         // ширина регістра в байтах: 8, 4, 2, 1
+    imm: int64
+    sym: ptr<uint8>  // SYM; MEM: символ у зсуві (sym або sym+N); IMM: $символ
+    base: int64      // MEM: регістр бази (-1 - нема)
+    idx: int64       // MEM: індекс (-1 - нема)
+    scale: int64
+    disp: int64
+    rip: bool
+}
+
+var xa_out: ptr<StrBuf> = null
+var xa_ln: ptr<StrBuf> = null
+var xa_lab: int64 = 0
+var xa_fcmp = false      // останнє порівняння - ucomisd
+var xa_df = false        // прапорець напрямку (std/cld) для rep movsb
+var xa_x87: int64 = 0    // глибина віртуального стека x87 (d30, d31)
+var xa_src: ptr<uint8> = null
+var xa_line: int64 = 0
+
+func xaFail(msg: ptr<uint8>) {
+    var b = strBufNew()
+    b.add("x86->arm64: рядок ")
+    b.addInt(xa_line)
+    b.add(": ")
+    b.add(msg)
+    b.add(": ")
+    if xa_src != null {
+        b.add(xa_src)
+    }
+    b.byte(10)
+    fdWriteStr(2, b.cstr())
+    exit(1)
+}
+
+// ---------- вивід ----------
+func L0(s: ptr<uint8>) {
+    xa_ln.clear()
+    xa_ln.add("    ")
+    xa_ln.add(s)
+}
+
+func La(s: ptr<uint8>) {
+    xa_ln.add(s)
+}
+
+func Li(v: int64) {
+    xa_ln.addInt(v)
+}
+
+func Lr(n: int64, w: int64) {
+    if w == 8 {
+        xa_ln.byte(120)
+    } else {
+        xa_ln.byte(119)
+    }
+    if n == 31 {
+        xa_ln.add("zr")
+    } else {
+        xa_ln.addInt(n)
+    }
+}
+
+func Ld(n: int64, w: int64) {
+    if w == 8 {
+        xa_ln.byte(100)
+    } else {
+        xa_ln.byte(115)
+    }
+    xa_ln.addInt(n)
+}
+
+func Lend() {
+    xa_out.addBuf(xa_ln)
+    xa_out.byte(10)
+}
+
+func xE(s: ptr<uint8>) {
+    L0(s)
+    Lend()
+}
+
+func xLabel(n: int64) {
+    xa_out.add(".Lxa")
+    xa_out.addInt(n)
+    xa_out.add(":\n")
+}
+
+func xNewLab() -> int64 {
+    xa_lab = xa_lab + 1
+    return xa_lab
+}
+
+func LL(n: int64) {
+    xa_ln.add(".Lxa")
+    xa_ln.addInt(n)
+}
+
+// "mn d, n, m"
+func e3(mn: ptr<uint8>, d: int64, n: int64, m: int64, w: int64) {
+    L0(mn)
+    La(" ")
+    Lr(d, w)
+    La(", ")
+    Lr(n, w)
+    La(", ")
+    Lr(m, w)
+    Lend()
+}
+
+func e2(mn: ptr<uint8>, d: int64, n: int64, w: int64) {
+    L0(mn)
+    La(" ")
+    Lr(d, w)
+    La(", ")
+    Lr(n, w)
+    Lend()
+}
+
+// "mn d, n, #imm"
+func e3i(mn: ptr<uint8>, d: int64, n: int64, imm: int64, w: int64) {
+    L0(mn)
+    La(" ")
+    Lr(d, w)
+    La(", ")
+    Lr(n, w)
+    La(", #")
+    Li(imm)
+    Lend()
+}
+
+// ---------- безпосередні ----------
+func xImm(n: int64, w: int64, v0: int64) {
+    var v = v0
+    var halves: int64 = 4
+    if w != 8 {
+        v = v & 4294967295
+        halves = 2
+    }
+    var zeros: int64 = 0
+    var ones: int64 = 0
+    for h in 0..halves {
+        var hv = (v >> (h * 16)) & 65535
+        if hv == 0 {
+            zeros = zeros + 1
+        } else if hv == 65535 {
+            ones = ones + 1
+        }
+    }
+    var inv = ones > zeros
+    var first = true
+    for h2 in 0..halves {
+        var hv2 = (v >> (h2 * 16)) & 65535
+        var skip: int64 = 0
+        if inv {
+            skip = 65535
+        }
+        if hv2 != skip {
+            if first {
+                if inv {
+                    L0("movn ")
+                    Lr(n, w)
+                    La(", #")
+                    Li(hv2 ^ 65535)
+                } else {
+                    L0("movz ")
+                    Lr(n, w)
+                    La(", #")
+                    Li(hv2)
+                }
+                first = false
+            } else {
+                L0("movk ")
+                Lr(n, w)
+                La(", #")
+                Li(hv2)
+            }
+            if h2 > 0 {
+                La(", lsl #")
+                Li(h2 * 16)
+            }
+            Lend()
+        }
+    }
+    if first {
+        // усі половинки нульові (або всі 0xffff при inv)
+        L0("mov ")
+        Lr(n, w)
+        if inv {
+            La(", #-1")
+        } else {
+            La(", #0")
+        }
+        Lend()
+    }
+}
+
+// add/sub d, n, #v (або через x17)
+func xAddImm(isSub: bool, d: int64, n: int64, v0: int64, w: int64) {
+    var v = v0
+    var sub = isSub
+    if v < 0 && v > -16777216 {
+        v = 0 - v
+        sub = !sub
+    }
+    var mn = "add"
+    if sub {
+        mn = "sub"
+    }
+    if v >= 0 && (v < 4096 || (v % 4096 == 0 && v < 16777216)) {
+        e3i(mn, d, n, v, w)
+        return
+    }
+    xImm(17, w, v)
+    e3(mn, d, n, 17, w)
+}
+
+func xLogImm(mn: ptr<uint8>, d: int64, n: int64, v0: int64, w: int64) {
+    var v = v0
+    var sf: int64 = 1
+    if w != 8 {
+        v = v & 4294967295
+        sf = 0
+    }
+    if a64BitMask(v, sf) >= 0 {
+        e3i(mn, d, n, v, w)
+        return
+    }
+    xImm(17, w, v)
+    e3(mn, d, n, 17, w)
+}
+
+// ---------- операнди ----------
+func xRegName(s: ptr<uint8>, n: int64, o: ptr<XO>) -> bool {
+    var names = "rax rcx rdx rbx rsp rbp rsi rdi eax ecx edx ebx esp ebp esi edi ax cx dx bx sp bp si di al cl dl bl spl bpl sil dil "
+    var nums: ptr<int64> = asptr(stackbuf(64))
+    nums[0] = 0
+    nums[1] = 1
+    nums[2] = 2
+    nums[3] = 3
+    nums[4] = 28
+    nums[5] = 29
+    nums[6] = 4
+    nums[7] = 5
+    var k: int64 = 0
+    var p: int64 = 0
+    while names[p] != 0 {
+        var q = p
+        while names[q] != 32 {
+            q = q + 1
+        }
+        if q - p == n && memEq(names + p, s, n) {
+            o.reg = nums[k % 8]
+            var grp = k / 8
+            if grp == 0 {
+                o.w = 8
+            } else if grp == 1 {
+                o.w = 4
+            } else if grp == 2 {
+                o.w = 2
+            } else {
+                o.w = 1
+            }
+            return true
+        }
+        k = k + 1
+        p = q + 1
+    }
+    // r8..r15 {d,w,b}
+    if n >= 2 && s[0] == 114 && s[1] >= 48 && s[1] <= 57 {
+        var v: int64 = 0
+        var i: int64 = 1
+        while i < n && s[i] >= 48 && s[i] <= 57 {
+            v = v * 10 + int64(s[i]) - 48
+            i = i + 1
+        }
+        if v < 8 || v > 15 {
+            return false
+        }
+        if i == n {
+            o.w = 8
+        } else if i + 1 == n && s[i] == 100 {
+            o.w = 4
+        } else if i + 1 == n && s[i] == 119 {
+            o.w = 2
+        } else if i + 1 == n && s[i] == 98 {
+            o.w = 1
+        } else {
+            return false
+        }
+        if v == 8 {
+            o.reg = 6
+        } else if v == 9 {
+            o.reg = 7
+        } else {
+            o.reg = v - 1
+        }
+        return true
+    }
+    return false
+}
+
+func xNum(s: ptr<uint8>, n: int64) -> int64 {
+    var ok: int64 = 0
+    var neg = false
+    var p = s
+    var m = n
+    if m > 0 && p[0] == 45 {
+        neg = true
+        p = p + 1
+        m = m - 1
+    }
+    var v: int64 = 0
+    if m > 2 && p[0] == 48 && (p[1] == 120 || p[1] == 88) {
+        for i in 2..m {
+            var c = int64(p[i])
+            var d: int64 = 0
+            if c >= 48 && c <= 57 {
+                d = c - 48
+            } else if c >= 97 && c <= 102 {
+                d = c - 87
+            } else if c >= 65 && c <= 70 {
+                d = c - 55
+            } else {
+                xaFail("не число")
+            }
+            v = v * 16 + d
+        }
+    } else {
+        v = parseNum(p, m, addr(ok))
+        if ok == 0 {
+            xaFail("не число")
+        }
+    }
+    if neg {
+        return 0 - v
+    }
+    return v
+}
+
+func xIsNumStart(c: int64) -> bool {
+    return (c >= 48 && c <= 57) || c == 45
+}
+
+func xParseReg(s: ptr<uint8>, n: int64) -> int64 {
+    var o = new(XO)
+    if n < 2 || s[0] != 37 || !xRegName(s + 1, n - 1, o) || o.w != 8 {
+        xaFail("очікується 64-бітний регістр")
+    }
+    return o.reg
+}
+
+func xOperand(s0: ptr<uint8>, n0: int64) -> ptr<XO> {
+    var n: int64 = 0
+    var s = a64Trim(s0, n0, addr(n))
+    var o = new(XO)
+    o.base = -1
+    o.idx = -1
+    o.scale = 1
+    if n == 0 {
+        xaFail("порожній операнд")
+    }
+    if s[0] == 36 {
+        o.kind = XK_IMM
+        if n > 1 && xIsNumStart(int64(s[1])) {
+            o.imm = xNum(s + 1, n - 1)
+        } else {
+            o.sym = strNDup(s + 1, n - 1)
+        }
+        return o
+    }
+    if s[0] == 42 {
+        o.kind = XK_IND
+        o.reg = xParseReg(s + 1, n - 1)
+        return o
+    }
+    if s[0] == 37 {
+        if n > 4 && s[1] == 120 && s[2] == 109 && s[3] == 109 {
+            o.kind = XK_XMM
+            o.reg = xNum(s + 4, n - 4)
+            return o
+        }
+        if n >= 4 && s[1] == 102 && s[2] == 115 && s[3] == 58 {
+            o.kind = XK_FS
+            o.disp = xNum(s + 4, n - 4)
+            return o
+        }
+        if n >= 3 && s[1] == 115 && s[2] == 116 {
+            o.kind = XK_ST
+            return o
+        }
+        o.kind = XK_REG
+        if !xRegName(s + 1, n - 1, o) {
+            xaFail("невідомий регістр")
+        }
+        return o
+    }
+    // пам'ять: disp(base,idx,scale) / sym(%rip) / sym+N(%rip)
+    var lp: int64 = -1
+    for i in 0..n {
+        if s[i] == 40 && lp < 0 {
+            lp = i
+        }
+    }
+    if lp < 0 {
+        o.kind = XK_SYM
+        o.sym = strNDup(s, n)
+        return o
+    }
+    o.kind = XK_MEM
+    if s[n - 1] != 41 {
+        xaFail("очікується )")
+    }
+    if lp > 0 {
+        if xIsNumStart(int64(s[0])) {
+            o.disp = xNum(s, lp)
+        } else {
+            var plus: int64 = -1
+            for j in 0..lp {
+                if s[j] == 43 || (s[j] == 45 && j > 0) {
+                    plus = j
+                }
+            }
+            if plus > 0 {
+                o.sym = strNDup(s, plus)
+                o.disp = xNum(s + plus + 1, lp - plus - 1)
+                if s[plus] == 45 {
+                    o.disp = 0 - o.disp
+                }
+            } else {
+                o.sym = strNDup(s, lp)
+            }
+        }
+    }
+    var inner = s + lp + 1
+    var il = n - lp - 2
+    if il == 4 && memEq(inner, "%rip", 4) {
+        o.rip = true
+        return o
+    }
+    var parts: ptr<int64> = asptr(stackbuf(64))
+    var np: int64 = 0
+    var st: int64 = 0
+    for k in 0..(il + 1) {
+        if k == il || inner[k] == 44 {
+            if np < 3 {
+                parts[np * 2] = st
+                parts[np * 2 + 1] = k - st
+            }
+            np = np + 1
+            st = k + 1
+        }
+    }
+    if np > 3 {
+        xaFail("забагато частин адреси")
+    }
+    var bl: int64 = 0
+    var bs = a64Trim(inner + parts[0], parts[1], addr(bl))
+    if bl > 0 {
+        o.base = xParseReg(bs, bl)
+    }
+    if np >= 2 {
+        var il2: int64 = 0
+        var is2 = a64Trim(inner + parts[2], parts[3], addr(il2))
+        o.idx = xParseReg(is2, il2)
+    }
+    if np == 3 {
+        var sl: int64 = 0
+        var ss = a64Trim(inner + parts[4], parts[5], addr(sl))
+        o.scale = xNum(ss, sl)
+    }
+    if o.sym != null {
+        xaFail("символ у зсуві без %rip")
+    }
+    return o
+}
+
+func xLog2(v: int64) -> int64 {
+    if v == 1 {
+        return 0
+    }
+    if v == 2 {
+        return 1
+    }
+    if v == 4 {
+        return 2
+    }
+    if v == 8 {
+        return 3
+    }
+    xaFail("масштаб - 1/2/4/8")
+    return 0
+}
+
+// адреса операнда в регістр d (lea)
+func xAddrTo(o: ptr<XO>, d: int64) {
+    if o.rip {
+        L0("adrp ")
+        Lr(d, 8)
+        La(", ")
+        La(o.sym)
+        Lend()
+        L0("add ")
+        Lr(d, 8)
+        La(", ")
+        Lr(d, 8)
+        La(", :lo12:")
+        La(o.sym)
+        Lend()
+        if o.disp != 0 {
+            xAddImm(false, d, d, o.disp, 8)
+        }
+        return
+    }
+    if o.base < 0 {
+        xaFail("адреса без бази")
+    }
+    if o.idx >= 0 {
+        L0("add ")
+        Lr(d, 8)
+        La(", ")
+        Lr(o.base, 8)
+        La(", ")
+        Lr(o.idx, 8)
+        La(", lsl #")
+        Li(xLog2(o.scale))
+        Lend()
+        if o.disp != 0 {
+            xAddImm(false, d, d, o.disp, 8)
+        }
+        return
+    }
+    if o.disp == 0 {
+        if d != o.base {
+            e2("mov", d, o.base, 8)
+        }
+        return
+    }
+    xAddImm(false, d, o.base, o.disp, 8)
+}
+
+// операнд пам'яті для ldr/str розміру size: "[xB, #d]" або обчислена в x16 адреса "[x16]"
+func xMem(o: ptr<XO>, size: int64) -> ptr<uint8> {
+    if o.kind != XK_MEM {
+        xaFail("очікується пам'ять")
+    }
+    var b = strBufNew()
+    if !o.rip && o.idx < 0 && o.base >= 0 && ((o.disp >= -256 && o.disp <= 255) || (o.disp >= 0 && o.disp % size == 0 && o.disp / size < 4096)) {
+        b.add("[x")
+        b.addInt(o.base)
+        if o.disp != 0 {
+            b.add(", #")
+            b.addInt(o.disp)
+        }
+        b.add("]")
+        return b.cstr()
+    }
+    xAddrTo(o, 16)
+    b.add("[x16]")
+    return b.cstr()
+}
+
+// читання рівно з (%rax) - так кодогенератор робить atomicLoad: на x86 кожне читання - acquire, тут
+// ldar (4/8 байтів) або ldr + dmb ishld (1/2 байти, знакові)
+func xIsRaxMem(o: ptr<XO>) -> bool {
+    return o.kind == XK_MEM && !o.rip && o.base == 0 && o.idx < 0 && o.disp == 0
+}
+
+func eMem(mn: ptr<uint8>, rt: int64, w: int64, fp: bool, m: ptr<uint8>) {
+    L0(mn)
+    La(" ")
+    if fp {
+        Ld(rt, w)
+    } else {
+        Lr(rt, w)
+    }
+    La(", ")
+    La(m)
+    Lend()
+}
+
+// ---------- умови ----------
+func xCondName(cc: ptr<uint8>) -> ptr<uint8> {
+    if strEq(cc, "e") || strEq(cc, "z") {
+        return "eq"
+    }
+    if strEq(cc, "ne") || strEq(cc, "nz") {
+        return "ne"
+    }
+    if xa_fcmp {
+        if strEq(cc, "b") {
+            return "lt"
+        }
+        if strEq(cc, "ae") {
+            return "ge"
+        }
+        if strEq(cc, "a") {
+            return "gt"
+        }
+        if strEq(cc, "be") {
+            return "le"
+        }
+    }
+    if strEq(cc, "l") {
+        return "lt"
+    }
+    if strEq(cc, "ge") {
+        return "ge"
+    }
+    if strEq(cc, "le") {
+        return "le"
+    }
+    if strEq(cc, "g") {
+        return "gt"
+    }
+    if strEq(cc, "b") {
+        return "lo"
+    }
+    if strEq(cc, "ae") {
+        return "hs"
+    }
+    if strEq(cc, "be") {
+        return "ls"
+    }
+    if strEq(cc, "a") {
+        return "hi"
+    }
+    if strEq(cc, "s") {
+        return "mi"
+    }
+    if strEq(cc, "ns") {
+        return "pl"
+    }
+    if strEq(cc, "p") {
+        return "vs"
+    }
+    if strEq(cc, "np") {
+        return "vc"
+    }
+    xaFail("невідома умова")
+    return ""
+}
+
+func xInv(c: ptr<uint8>) -> ptr<uint8> {
+    var pairs = "eqne neeq ltge gelt legt gtle lohs hslo lshi hils mipl plmi vsvc vcvs "
+    var p: int64 = 0
+    while pairs[p] != 0 {
+        if pairs[p] == c[0] && pairs[p + 1] == c[1] {
+            return strNDup(pairs + p + 2, 2)
+        }
+        p = p + 5
+    }
+    xaFail("умова")
+    return ""
+}
+
+// умовний перехід: b.!c далі; b ціль (b.cond - лише ±1 МБ)
+func xJcc(cc: ptr<uint8>, target: ptr<uint8>) {
+    var skip = xNewLab()
+    if xa_fcmp && (strEq(cc, "e") || strEq(cc, "z")) {
+        // ZF після ucomisd: рівні або unordered
+        var hit = xNewLab()
+        L0("b.eq ")
+        LL(hit)
+        Lend()
+        L0("b.vs ")
+        LL(hit)
+        Lend()
+        L0("b ")
+        LL(skip)
+        Lend()
+        xLabel(hit)
+        L0("b ")
+        La(target)
+        Lend()
+        xLabel(skip)
+        return
+    }
+    if xa_fcmp && (strEq(cc, "ne") || strEq(cc, "nz")) {
+        L0("b.eq ")
+        LL(skip)
+        Lend()
+        L0("b.vs ")
+        LL(skip)
+        Lend()
+        L0("b ")
+        La(target)
+        Lend()
+        xLabel(skip)
+        return
+    }
+    var c = xCondName(cc)
+    L0("b.")
+    La(xInv(c))
+    La(" ")
+    LL(skip)
+    Lend()
+    L0("b ")
+    La(target)
+    Lend()
+    xLabel(skip)
+}
+
+// setcc у молодший байт регістра d (старші біти зберігаються, як у x86)
+func xSetcc(cc: ptr<uint8>, d: int64) {
+    if xa_fcmp && (strEq(cc, "e") || strEq(cc, "z")) {
+        xE("cset w16, eq")
+        xE("cset w15, vs")
+        xE("orr w16, w16, w15")
+    } else if xa_fcmp && (strEq(cc, "ne") || strEq(cc, "nz")) {
+        xE("cset w16, ne")
+        xE("cset w15, vc")
+        xE("and w16, w16, w15")
+    } else {
+        L0("cset w16, ")
+        La(xCondName(cc))
+        Lend()
+    }
+    e3i("and", d, d, -256, 8)
+    e3("orr", d, d, 16, 8)
+}
+
+// ---------- виклики ----------
+func xCallTo(target: ptr<uint8>, reg: int64) {
+    var r = xNewLab()
+    L0("adr x16, ")
+    LL(r)
+    Lend()
+    xE("str x16, [x28, #-8]!")
+    if reg >= 0 {
+        L0("br ")
+        Lr(reg, 8)
+        Lend()
+    } else {
+        L0("b ")
+        La(target)
+        Lend()
+    }
+    xLabel(r)
+}
+
+// ---------- атомарні ----------
+// lock xadd{l,q} %r, (%b): r = старе, [b] += r
+func xXadd(w: int64, r: int64, b: int64) {
+    var lp = xNewLab()
+    xLabel(lp)
+    L0("ldaxr ")
+    Lr(16, w)
+    La(", [x")
+    Li(b)
+    La("]")
+    Lend()
+    e3("add", 17, 16, r, w)
+    L0("stlxr w15, ")
+    Lr(17, w)
+    La(", [x")
+    Li(b)
+    La("]")
+    Lend()
+    L0("cbnz w15, ")
+    LL(lp)
+    Lend()
+    xE("dmb ish")
+    e2("mov", r, 16, w)
+}
+
+// xchg %r, (%b) (завжди атомарний)
+func xXchg(w: int64, r: int64, b: int64) {
+    var lp = xNewLab()
+    xLabel(lp)
+    L0("ldaxr ")
+    Lr(16, w)
+    La(", [x")
+    Li(b)
+    La("]")
+    Lend()
+    L0("stlxr w15, ")
+    Lr(r, w)
+    La(", [x")
+    Li(b)
+    La("]")
+    Lend()
+    L0("cbnz w15, ")
+    LL(lp)
+    Lend()
+    xE("dmb ish")
+    e2("mov", r, 16, w)
+}
+
+// lock cmpxchg{l} %r, (%b): якщо [b] == eax - [b] = r (ZF=1), інакше eax = [b] (ZF=0)
+func xCmpxchg(w: int64, r: int64, b: int64) {
+    var lp = xNewLab()
+    var done = xNewLab()
+    xLabel(lp)
+    L0("ldaxr ")
+    Lr(16, w)
+    La(", [x")
+    Li(b)
+    La("]")
+    Lend()
+    e2("cmp", 16, 0, w)
+    L0("b.ne ")
+    LL(done)
+    Lend()
+    L0("stlxr w15, ")
+    Lr(r, w)
+    La(", [x")
+    Li(b)
+    La("]")
+    Lend()
+    L0("cbnz w15, ")
+    LL(lp)
+    Lend()
+    xLabel(done)
+    xE("dmb ish")
+    e2("mov", 0, 16, w)
+    xa_fcmp = false
+}
+
+// rep movsb / rep stosb (rcx x1, rsi x4, rdi x5, al x0)
+func xRep(what: ptr<uint8>) {
+    var step: int64 = 1
+    if xa_df {
+        step = -1
+    }
+    var lp = xNewLab()
+    var done = xNewLab()
+    L0("cbz x1, ")
+    LL(done)
+    Lend()
+    xLabel(lp)
+    if strEq(what, "movsb") {
+        L0("ldrb w16, [x4], #")
+        Li(step)
+        Lend()
+        L0("strb w16, [x5], #")
+        Li(step)
+        Lend()
+    } else if strEq(what, "stosb") {
+        L0("strb w0, [x5], #")
+        Li(step)
+        Lend()
+    } else {
+        xaFail("rep - лише movsb/stosb")
+    }
+    xE("sub x1, x1, #1")
+    L0("cbnz x1, ")
+    LL(lp)
+    Lend()
+    xLabel(done)
+}
+
+// ---------- одна інструкція ----------
+func xOps(s0: ptr<uint8>, n0: int64) -> ptr<Vec> {
+    var ops = vecNew()
+    var n: int64 = 0
+    var s = a64Trim(s0, n0, addr(n))
+    var depth: int64 = 0
+    var st: int64 = 0
+    for i in 0..(n + 1) {
+        if i < n && s[i] == 40 {
+            depth = depth + 1
+        }
+        if i < n && s[i] == 41 {
+            depth = depth - 1
+        }
+        if i == n || (s[i] == 44 && depth == 0) {
+            if i > st || i < n {
+                ops.pushPtr(xOperand(s + st, i - st))
+            }
+            st = i + 1
+        }
+    }
+    return ops
+}
+
+func xO(ops: ptr<Vec>, i: int64) -> ptr<XO> {
+    if i >= ops.len {
+        xaFail("бракує операнда")
+    }
+    return asptr(ops.getPtr(i))
+}
+
+func xIs(o: ptr<XO>, kind: int64) -> bool {
+    return o.kind == kind
+}
+
+func xIsReg(o: ptr<XO>, w: int64) -> bool {
+    return o.kind == XK_REG && o.w == w
+}
+
+func xNeed(ops: ptr<Vec>, n: int64) {
+    if ops.len != n {
+        xaFail("не та кількість операндів")
+    }
+}
+
+func xIns(mn: ptr<uint8>, ops: ptr<Vec>) {
+    var nops = ops.len
+    // ---- без операндів ----
+    if nops == 0 {
+        if strEq(mn, "ret") {
+            xE("ldr x16, [x28], #8")
+            xE("br x16")
+        } else if strEq(mn, "leave") {
+            xE("mov x28, x29")
+            xE("ldr x29, [x28], #8")
+        } else if strEq(mn, "cqo") {
+            xE("asr x2, x0, #63")
+        } else if strEq(mn, "syscall") {
+            xE("bl __nx_sys")
+        } else if strEq(mn, "cld") {
+            xa_df = false
+        } else if strEq(mn, "std") {
+            xa_df = true
+        } else if strEq(mn, "pause") {
+            xE("nop")
+        } else if strEq(mn, "mfence") {
+            xE("dmb ish")
+        } else if strEq(mn, "fprem") {
+            if xa_x87 != 2 {
+                xaFail("fprem - потрібні st0 і st1")
+            }
+            xE("bl __nx_fprem")
+        } else {
+            xaFail("невідома інструкція")
+        }
+        return
+    }
+    var a = xO(ops, 0)
+    // ---- переходи й виклики ----
+    if mn[0] == 106 {
+        xNeed(ops, 1)
+        if strEq(mn, "jmp") {
+            if a.kind == XK_IND {
+                L0("br ")
+                Lr(a.reg, 8)
+                Lend()
+            } else {
+                L0("b ")
+                La(a.sym)
+                Lend()
+            }
+            return
+        }
+        if a.kind != XK_SYM {
+            xaFail("умовний перехід - лише на мітку")
+        }
+        xJcc(mn + 1, a.sym)
+        return
+    }
+    if strEq(mn, "call") {
+        xNeed(ops, 1)
+        if a.kind == XK_IND {
+            xCallTo(asptr(0), a.reg)
+        } else if a.kind == XK_SYM {
+            xCallTo(a.sym, -1)
+        } else {
+            xaFail("call - мітка або *регістр")
+        }
+        return
+    }
+    if mn[0] == 115 && mn[1] == 101 && mn[2] == 116 {
+        xNeed(ops, 1)
+        if !xIsReg(a, 1) {
+            xaFail("setcc - 8-бітний регістр")
+        }
+        xSetcc(mn + 3, a.reg)
+        return
+    }
+    if strEq(mn, "push") {
+        xNeed(ops, 1)
+        if !xIsReg(a, 8) {
+            xaFail("push - 64-бітний регістр")
+        }
+        L0("str ")
+        Lr(a.reg, 8)
+        La(", [x28, #-8]!")
+        Lend()
+        return
+    }
+    if strEq(mn, "pop") {
+        xNeed(ops, 1)
+        if !xIsReg(a, 8) {
+            xaFail("pop - 64-бітний регістр")
+        }
+        L0("ldr ")
+        Lr(a.reg, 8)
+        La(", [x28], #8")
+        Lend()
+        return
+    }
+    if strEq(mn, "neg") || strEq(mn, "not") || strEq(mn, "idiv") || strEq(mn, "div") {
+        xNeed(ops, 1)
+        if !xIsReg(a, 8) {
+            xaFail("очікується 64-бітний регістр")
+        }
+        if strEq(mn, "neg") {
+            e2("neg", a.reg, a.reg, 8)
+        } else if strEq(mn, "not") {
+            e2("mvn", a.reg, a.reg, 8)
+        } else {
+            // rdx:rax / r (rdx - розширення rax після cqo / xor edx); на нуль - SIGFPE, як у x86
+            var dz = xNewLab()
+            L0("cbnz ")
+            Lr(a.reg, 8)
+            La(", ")
+            LL(dz)
+            Lend()
+            xE("bl __nx_div0")
+            xLabel(dz)
+            if strEq(mn, "idiv") {
+                e3("sdiv", 16, 0, a.reg, 8)
+            } else {
+                e3("udiv", 16, 0, a.reg, 8)
+            }
+            e3("mul", 17, 16, a.reg, 8)
+            e3("sub", 2, 0, 17, 8)
+            e2("mov", 0, 16, 8)
+        }
+        return
+    }
+    if strEq(mn, "fldl") {
+        xNeed(ops, 1)
+        if xa_x87 >= 2 {
+            xaFail("x87: стек глибший за 2")
+        }
+        eMem("ldr", 30 + xa_x87, 8, true, xMem(a, 8))
+        xa_x87 = xa_x87 + 1
+        return
+    }
+    if strEq(mn, "flds") {
+        // float32 у віртуальний стек x87 - одразу як double (fprem рахує точно в будь-якій ширині)
+        xNeed(ops, 1)
+        if xa_x87 >= 2 {
+            xaFail("x87: стек глибший за 2")
+        }
+        eMem("ldr", 30 + xa_x87, 4, true, xMem(a, 4))
+        L0("fcvt ")
+        Ld(30 + xa_x87, 8)
+        La(", ")
+        Ld(30 + xa_x87, 4)
+        Lend()
+        xa_x87 = xa_x87 + 1
+        return
+    }
+    if strEq(mn, "fstps") {
+        xNeed(ops, 1)
+        if xa_x87 < 1 {
+            xaFail("x87: порожній стек")
+        }
+        L0("fcvt ")
+        Ld(29 + xa_x87, 4)
+        La(", ")
+        Ld(29 + xa_x87, 8)
+        Lend()
+        eMem("str", 29 + xa_x87, 4, true, xMem(a, 4))
+        xa_x87 = xa_x87 - 1
+        return
+    }
+    if strEq(mn, "fstpl") {
+        xNeed(ops, 1)
+        if xa_x87 < 1 {
+            xaFail("x87: порожній стек")
+        }
+        eMem("str", 29 + xa_x87, 8, true, xMem(a, 8))
+        xa_x87 = xa_x87 - 1
+        return
+    }
+    if strEq(mn, "fstp") {
+        // fstp %st(1): st1 = st0, вершину зняти
+        if xa_x87 != 2 || a.kind != XK_ST {
+            xaFail("fstp - лише %st(1) при двох значеннях")
+        }
+        xE("fmov d30, d31")
+        xa_x87 = 1
+        return
+    }
+    if strEq(mn, "fnstsw") {
+        // C2 = 0: fprem у __nx_fprem завжди дає остаточний залишок
+        if !xIsReg(a, 2) || a.reg != 0 {
+            xaFail("fnstsw - лише %ax")
+        }
+        xE("and x0, x0, #-65536")
+        return
+    }
+    if nops < 2 {
+        xaFail("невідома інструкція")
+    }
+    var b = xO(ops, 1)
+    var c: ptr<XO> = asptr(0)
+    if nops == 3 {
+        c = xO(ops, 2)
+    } else if nops > 3 {
+        xaFail("забагато операндів")
+    }
+    // ---- mov-сімейство ----
+    if strEq(mn, "mov") || strEq(mn, "movabs") || strEq(mn, "movq") || strEq(mn, "movl") || strEq(mn, "movb") || strEq(mn, "movw") || strEq(mn, "movd") {
+        if a.kind == XK_XMM || b.kind == XK_XMM {
+            if a.kind == XK_REG && b.kind == XK_XMM {
+                L0("fmov ")
+                Ld(b.reg, a.w)
+                La(", ")
+                Lr(a.reg, a.w)
+                Lend()
+            } else if a.kind == XK_XMM && b.kind == XK_REG {
+                L0("fmov ")
+                Lr(b.reg, b.w)
+                La(", ")
+                Ld(a.reg, b.w)
+                Lend()
+            } else {
+                xaFail("mov з xmm")
+            }
+            return
+        }
+        if a.kind == XK_FS {
+            if !xIsReg(b, 8) || a.disp != 0 {
+                xaFail("лише mov %fs:0, %r64")
+            }
+            xE("mrs x16, tpidr_el0")
+            L0("ldr ")
+            Lr(b.reg, 8)
+            La(", [x16]")
+            Lend()
+            return
+        }
+        if a.kind == XK_IMM {
+            if a.sym != null {
+                if !xIsReg(b, 8) {
+                    xaFail("mov $символ - у 64-бітний регістр")
+                }
+                var so = new(XO)
+                so.kind = XK_MEM
+                so.rip = true
+                so.sym = a.sym
+                so.base = -1
+                so.idx = -1
+                xAddrTo(so, b.reg)
+                return
+            }
+            if b.kind == XK_REG {
+                if b.w < 4 {
+                    xaFail("mov $imm у вузький регістр")
+                }
+                xImm(b.reg, b.w, a.imm)
+                return
+            }
+            if b.kind == XK_MEM {
+                var sz = 8
+                if strEq(mn, "movl") {
+                    sz = 4
+                } else if strEq(mn, "movb") {
+                    sz = 1
+                } else if strEq(mn, "movw") {
+                    sz = 2
+                }
+                var wd = 4
+                if sz == 8 {
+                    wd = 8
+                }
+                var m0 = xMem(b, sz)
+                xImm(17, wd, a.imm)
+                if sz == 8 {
+                    eMem("str", 17, 8, false, m0)
+                } else if sz == 4 {
+                    eMem("str", 17, 4, false, m0)
+                } else if sz == 2 {
+                    eMem("strh", 17, 4, false, m0)
+                } else {
+                    eMem("strb", 17, 4, false, m0)
+                }
+                return
+            }
+            xaFail("mov $imm")
+        }
+        if a.kind == XK_REG && b.kind == XK_REG {
+            if a.w != b.w || a.w < 4 {
+                xaFail("mov між регістрами різної ширини")
+            }
+            e2("mov", b.reg, a.reg, a.w)
+            return
+        }
+        if a.kind == XK_REG && b.kind == XK_MEM {
+            var m1 = xMem(b, a.w)
+            if a.w == 8 {
+                eMem("str", a.reg, 8, false, m1)
+            } else if a.w == 4 {
+                eMem("str", a.reg, 4, false, m1)
+            } else if a.w == 2 {
+                eMem("strh", a.reg, 4, false, m1)
+            } else {
+                eMem("strb", a.reg, 4, false, m1)
+            }
+            return
+        }
+        if a.kind == XK_MEM && b.kind == XK_REG {
+            if b.w < 4 {
+                xaFail("mov у вузький регістр з пам'яті")
+            }
+            if xIsRaxMem(a) {
+                L0("ldar ")
+                Lr(b.reg, b.w)
+                La(", [x0]")
+                Lend()
+                return
+            }
+            eMem("ldr", b.reg, b.w, false, xMem(a, b.w))
+            return
+        }
+        xaFail("невідома форма mov")
+    }
+    if strEq(mn, "movzbq") || strEq(mn, "movzwq") || strEq(mn, "movsbq") || strEq(mn, "movswq") || strEq(mn, "movslq") {
+        if !xIsReg(b, 8) {
+            xaFail("розширення - у 64-бітний регістр")
+        }
+        var sz2: int64 = 1
+        if mn[4] == 119 {
+            sz2 = 2
+        } else if mn[4] == 108 {
+            sz2 = 4
+        }
+        var signed = mn[3] == 115
+        if a.kind == XK_MEM {
+            var m2 = xMem(a, sz2)
+            if !signed && sz2 == 1 {
+                eMem("ldrb", b.reg, 4, false, m2)
+            } else if !signed && sz2 == 2 {
+                eMem("ldrh", b.reg, 4, false, m2)
+            } else if signed && sz2 == 1 {
+                eMem("ldrsb", b.reg, 8, false, m2)
+            } else if signed && sz2 == 2 {
+                eMem("ldrsh", b.reg, 8, false, m2)
+            } else if signed && sz2 == 4 {
+                eMem("ldrsw", b.reg, 8, false, m2)
+            } else {
+                xaFail("розширення")
+            }
+            if xIsRaxMem(a) {
+                xE("dmb ishld")
+            }
+            return
+        }
+        if a.kind != XK_REG || a.w != sz2 {
+            xaFail("розширення: не та ширина джерела")
+        }
+        if !signed && sz2 == 1 {
+            e3i("and", b.reg, a.reg, 255, 8)
+        } else if !signed && sz2 == 2 {
+            e3i("and", b.reg, a.reg, 65535, 8)
+        } else {
+            L0("sxt")
+            if sz2 == 1 {
+                La("b ")
+            } else if sz2 == 2 {
+                La("h ")
+            } else {
+                La("w ")
+            }
+            Lr(b.reg, 8)
+            La(", ")
+            Lr(a.reg, 4)
+            Lend()
+        }
+        return
+    }
+    if strEq(mn, "lea") {
+        if a.kind != XK_MEM || !xIsReg(b, 8) {
+            xaFail("lea пам'ять, %r64")
+        }
+        xAddrTo(a, b.reg)
+        return
+    }
+    // ---- арифметика й логіка ----
+    if strEq(mn, "add") || strEq(mn, "sub") || strEq(mn, "and") || strEq(mn, "or") || strEq(mn, "xor") {
+        if b.kind != XK_REG {
+            xaFail("арифметика - у регістр")
+        }
+        var lmn = "and"
+        if strEq(mn, "or") {
+            lmn = "orr"
+        } else if strEq(mn, "xor") {
+            lmn = "eor"
+        }
+        if b.w == 1 {
+            // 8-бітні and/or: старші біти dst зберігаються
+            if !xIsReg(a, 1) {
+                xaFail("8-бітна логіка - між регістрами")
+            }
+            if strEq(mn, "and") {
+                e3i("orr", 16, a.reg, -256, 8)
+                e3("and", b.reg, b.reg, 16, 8)
+            } else if strEq(mn, "or") {
+                e3i("and", 16, a.reg, 255, 8)
+                e3("orr", b.reg, b.reg, 16, 8)
+            } else {
+                xaFail("8-бітна арифметика")
+            }
+            return
+        }
+        if b.w < 4 {
+            xaFail("16-бітна арифметика")
+        }
+        if a.kind == XK_IMM {
+            if a.sym != null {
+                xaFail("арифметика з $символом")
+            }
+            if strEq(mn, "add") || strEq(mn, "sub") {
+                xAddImm(strEq(mn, "sub"), b.reg, b.reg, a.imm, b.w)
+            } else {
+                xLogImm(lmn, b.reg, b.reg, a.imm, b.w)
+            }
+            return
+        }
+        if a.kind != XK_REG || a.w != b.w {
+            xaFail("арифметика: операнди різної ширини")
+        }
+        if strEq(mn, "add") || strEq(mn, "sub") {
+            e3(mn, b.reg, b.reg, a.reg, b.w)
+        } else {
+            e3(lmn, b.reg, b.reg, a.reg, b.w)
+        }
+        return
+    }
+    if strEq(mn, "imul") {
+        if nops == 3 {
+            if a.kind != XK_IMM || !xIsReg(b, 8) || !xIsReg(c, 8) {
+                xaFail("imul $imm, %r, %r")
+            }
+            xImm(17, 8, a.imm)
+            e3("mul", c.reg, b.reg, 17, 8)
+            return
+        }
+        if !xIsReg(a, 8) || !xIsReg(b, 8) {
+            xaFail("imul %r, %r")
+        }
+        e3("mul", b.reg, b.reg, a.reg, 8)
+        return
+    }
+    if strEq(mn, "shl") || strEq(mn, "shr") || strEq(mn, "sar") {
+        if b.kind != XK_REG || b.w < 4 {
+            xaFail("зсув - регістр 32/64")
+        }
+        var smn = "lsl"
+        if strEq(mn, "shr") {
+            smn = "lsr"
+        } else if strEq(mn, "sar") {
+            smn = "asr"
+        }
+        if a.kind == XK_IMM {
+            e3i(smn, b.reg, b.reg, a.imm & (b.w * 8 - 1), b.w)
+            return
+        }
+        if !xIsReg(a, 1) || a.reg != 1 {
+            xaFail("зсув - на %cl")
+        }
+        e3(smn, b.reg, b.reg, 1, b.w)
+        return
+    }
+    if strEq(mn, "btc") {
+        if a.kind != XK_IMM || b.kind != XK_REG || b.w < 4 || a.imm < 0 || a.imm >= b.w * 8 {
+            xaFail("btc $n, %r32/64")
+        }
+        xLogImm("eor", b.reg, b.reg, 1 << a.imm, b.w)
+        return
+    }
+    if strEq(mn, "cmp") {
+        xa_fcmp = false
+        if !xIsReg(b, 8) {
+            xaFail("cmp - з 64-бітним регістром")
+        }
+        if a.kind == XK_IMM {
+            if a.imm >= 0 && a.imm < 4096 {
+                e3i("subs", 31, b.reg, a.imm, 8)
+            } else if a.imm < 0 && a.imm > -4096 {
+                e3i("adds", 31, b.reg, 0 - a.imm, 8)
+            } else {
+                xImm(17, 8, a.imm)
+                e2("cmp", b.reg, 17, 8)
+            }
+            return
+        }
+        if a.kind == XK_MEM {
+            eMem("ldr", 17, 8, false, xMem(a, 8))
+            e2("cmp", b.reg, 17, 8)
+            return
+        }
+        if !xIsReg(a, 8) {
+            xaFail("cmp")
+        }
+        e2("cmp", b.reg, a.reg, 8)
+        return
+    }
+    if strEq(mn, "test") {
+        xa_fcmp = false
+        if xIsReg(a, 8) && xIsReg(b, 8) {
+            e2("tst", b.reg, a.reg, 8)
+            return
+        }
+        if xIsReg(a, 1) && xIsReg(b, 1) {
+            e3("and", 16, b.reg, a.reg, 8)
+            xE("lsl x16, x16, #56")
+            xE("tst x16, x16")
+            return
+        }
+        if a.kind == XK_IMM && xIsReg(b, 2) {
+            xImm(17, 8, a.imm & 65535)
+            e3("and", 16, b.reg, 17, 8)
+            xE("lsl x16, x16, #48")
+            xE("tst x16, x16")
+            return
+        }
+        xaFail("невідома форма test")
+    }
+    // ---- рухома кома ----
+    if strEq(mn, "movsd") || strEq(mn, "movss") {
+        var fw: int64 = 8
+        if mn[4] == 115 {
+            fw = 4
+        }
+        if a.kind == XK_MEM && b.kind == XK_XMM {
+            eMem("ldr", b.reg, fw, true, xMem(a, fw))
+        } else if a.kind == XK_XMM && b.kind == XK_MEM {
+            eMem("str", a.reg, fw, true, xMem(b, fw))
+        } else if a.kind == XK_XMM && b.kind == XK_XMM {
+            L0("fmov ")
+            Ld(b.reg, 8)
+            La(", ")
+            Ld(a.reg, 8)
+            Lend()
+        } else {
+            xaFail("movsd")
+        }
+        return
+    }
+    if a.kind == XK_XMM && b.kind == XK_XMM {
+        var fw2: int64 = 8
+        var lc = mn[strLen(mn) - 1]
+        if lc == 115 && mn[strLen(mn) - 2] == 115 {
+            fw2 = 4
+        }
+        var fop = ""
+        if strEq(mn, "addsd") || strEq(mn, "addss") {
+            fop = "fadd"
+        } else if strEq(mn, "subsd") || strEq(mn, "subss") {
+            fop = "fsub"
+        } else if strEq(mn, "mulsd") || strEq(mn, "mulss") {
+            fop = "fmul"
+        } else if strEq(mn, "divsd") || strEq(mn, "divss") {
+            fop = "fdiv"
+        }
+        if fop[0] != 0 {
+            L0(fop)
+            La(" ")
+            Ld(b.reg, fw2)
+            La(", ")
+            Ld(b.reg, fw2)
+            La(", ")
+            Ld(a.reg, fw2)
+            Lend()
+            return
+        }
+        if strEq(mn, "sqrtsd") || strEq(mn, "sqrtss") {
+            L0("fsqrt ")
+            Ld(b.reg, fw2)
+            La(", ")
+            Ld(a.reg, fw2)
+            Lend()
+            return
+        }
+        if strEq(mn, "movapd") {
+            L0("fmov ")
+            Ld(b.reg, 8)
+            La(", ")
+            Ld(a.reg, 8)
+            Lend()
+            return
+        }
+        if strEq(mn, "pxor") {
+            if a.reg != b.reg {
+                xaFail("pxor - лише обнулення")
+            }
+            L0("fmov ")
+            Ld(b.reg, 8)
+            La(", xzr")
+            Lend()
+            return
+        }
+        if strEq(mn, "ucomisd") || strEq(mn, "ucomiss") {
+            L0("fcmp ")
+            Ld(b.reg, fw2)
+            La(", ")
+            Ld(a.reg, fw2)
+            Lend()
+            xa_fcmp = true
+            return
+        }
+        if strEq(mn, "cvtsd2ss") {
+            L0("fcvt ")
+            Ld(b.reg, 4)
+            La(", ")
+            Ld(a.reg, 8)
+            Lend()
+            return
+        }
+        if strEq(mn, "cvtss2sd") {
+            L0("fcvt ")
+            Ld(b.reg, 8)
+            La(", ")
+            Ld(a.reg, 4)
+            Lend()
+            return
+        }
+        xaFail("невідома fp-інструкція")
+    }
+    if strEq(mn, "cvtsi2sdq") || strEq(mn, "cvtsi2sd") || strEq(mn, "cvtsi2ssq") || strEq(mn, "cvtsi2ss") {
+        if !xIsReg(a, 8) || b.kind != XK_XMM {
+            xaFail("cvtsi2sd %r64, %xmm")
+        }
+        var cw: int64 = 8
+        if mn[7] == 115 {
+            cw = 4
+        }
+        L0("scvtf ")
+        Ld(b.reg, cw)
+        La(", ")
+        Lr(a.reg, 8)
+        Lend()
+        return
+    }
+    if strEq(mn, "cvttsd2si") {
+        if a.kind != XK_XMM || !xIsReg(b, 8) {
+            xaFail("cvttsd2si %xmm, %r64")
+        }
+        L0("fcvtzs ")
+        Lr(b.reg, 8)
+        La(", ")
+        Ld(a.reg, 8)
+        Lend()
+        return
+    }
+    if strEq(mn, "xchg") && a.kind == XK_REG && b.kind == XK_REG && a.w == 8 && b.w == 8 {
+        e2("mov", 16, a.reg, 8)
+        e2("mov", a.reg, b.reg, 8)
+        e2("mov", b.reg, 16, 8)
+        return
+    }
+    // ---- атомарні (lock ...) і xchg ----
+    if strEq(mn, "xchgl") || strEq(mn, "xchgq") || strEq(mn, "xaddl") || strEq(mn, "xaddq") || strEq(mn, "cmpxchgl") || strEq(mn, "cmpxchgq") {
+        if a.kind != XK_REG || b.kind != XK_MEM || b.idx >= 0 || b.rip || b.disp != 0 {
+            xaFail("атомарна: %r, (%b)")
+        }
+        var aw: int64 = 8
+        if mn[strLen(mn) - 1] == 108 {
+            aw = 4
+        }
+        if a.w != aw {
+            xaFail("атомарна: ширина регістра")
+        }
+        if mn[1] == 99 {
+            xXchg(aw, a.reg, b.base)
+        } else if mn[1] == 97 {
+            xXadd(aw, a.reg, b.base)
+        } else {
+            xCmpxchg(aw, a.reg, b.base)
+        }
+        return
+    }
+    xaFail("невідома інструкція")
+}
+
+// ---------- рядок ----------
+func xLineOf(s0: ptr<uint8>, n0: int64) {
+    var n: int64 = 0
+    var s = a64Trim(s0, n0, addr(n))
+    if n == 0 {
+        return
+    }
+    if s[0] == 35 {
+        return
+    }
+    // мітка на початку рядка
+    var i: int64 = 0
+    while i < n && isLabelChar(int64(s[i])) {
+        i = i + 1
+    }
+    if i > 0 && i < n && s[i] == 58 {
+        xa_out.addN(s, i + 1)
+        xa_out.byte(10)
+        if i == 6 && memEq(s, "_start", 6) {
+            xE("mov x28, sp")
+        }
+        xLineOf(s + i + 1, n - i - 1)
+        return
+    }
+    if s[0] == 46 {
+        // директиви - як є (секції, .balign, .byte/.quad/.long, .globl, .type)
+        if n > 22 && memEq(s, ".section .note.GNU-stack", 24) {
+            return
+        }
+        xa_out.addN(s, n)
+        xa_out.byte(10)
+        return
+    }
+    // коментар # до кінця рядка
+    var m = n
+    for k in 0..n {
+        if s[k] == 35 && m == n {
+            m = k
+        }
+    }
+    s = a64Trim(s, m, addr(n))
+    xa_src = strNDup(s, n)
+    var e: int64 = 0
+    while e < n && !isSp(int64(s[e])) {
+        e = e + 1
+    }
+    var mn = strNDup(s, e)
+    if strEq(mn, "rep") || strEq(mn, "lock") {
+        var rl: int64 = 0
+        var rs = a64Trim(s + e, n - e, addr(rl))
+        if strEq(mn, "rep") {
+            xRep(strNDup(rs, rl))
+            return
+        }
+        var e2: int64 = 0
+        while e2 < rl && !isSp(int64(rs[e2])) {
+            e2 = e2 + 1
+        }
+        xIns(strNDup(rs, e2), xOps(rs + e2, rl - e2))
+        return
+    }
+    xIns(mn, xOps(s + e, n - e))
+}
+
+// таблиця номерів syscall x86-64 -> AArch64 (65535 - немає прямого відповідника)
+func xSysTable() -> ptr<int64> {
+    var t: ptr<int64> = asptr(alloc(8 * 440))
+    for i in 0..440 {
+        t[i] = 65535
+    }
+    var pairs = "0:63 1:64 3:57 5:80 8:62 9:222 10:226 11:215 12:214 13:134 14:135 15:139 16:29 17:67 18:68 19:65 20:66 24:124 25:216 28:233 32:23 35:101 39:172 41:198 42:203 43:202 44:206 45:207 46:211 47:212 48:210 49:200 50:201 51:204 52:205 53:199 54:208 55:209 59:221 60:93 61:260 62:129 63:160 72:25 73:32 74:82 75:83 76:45 77:46 79:17 80:49 81:50 95:166 96:169 97:163 98:165 99:179 102:174 104:176 107:175 108:177 110:173 112:157 137:43 138:44 186:178 200:130 202:98 204:123 217:61 218:96 228:113 229:114 230:115 231:94 234:131 257:56 258:34 263:35 267:78 269:48 280:88 288:242 292:24 293:59 302:261 318:278 "
+    var p: int64 = 0
+    while pairs[p] != 0 {
+        var a: int64 = 0
+        while pairs[p] != 58 {
+            a = a * 10 + int64(pairs[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        var b: int64 = 0
+        while pairs[p] != 32 {
+            b = b * 10 + int64(pairs[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        t[a] = b
+    }
+    return t
+}
+
+// прапорці open x86-64 -> AArch64 у регістрі xR: O_DIRECTORY 0x10000 -> 0x4000, O_NOFOLLOW
+// 0x20000 -> 0x8000, O_DIRECT 0x4000 -> 0x10000, O_LARGEFILE 0x8000 -> 0x20000 (решта однакові)
+func xOpenFlags(r: int64, tag: ptr<uint8>) {
+    var o = xa_out
+    o.add("    mov x17, x")
+    o.addInt(r)
+    o.add("\n    and x")
+    o.addInt(r)
+    o.add(", x17, #-245761\n")
+    var bits = "16 16384 17 32768 14 65536 15 131072 "
+    var p: int64 = 0
+    var k: int64 = 0
+    while bits[p] != 0 {
+        var a: int64 = 0
+        while bits[p] != 32 {
+            a = a * 10 + int64(bits[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        var b: int64 = 0
+        while bits[p] != 32 {
+            b = b * 10 + int64(bits[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        o.add("    tbz x17, #")
+        o.addInt(a)
+        o.add(", .Lof_")
+        o.add(tag)
+        o.addInt(k)
+        o.add("\n    orr x")
+        o.addInt(r)
+        o.add(", x")
+        o.addInt(r)
+        o.add(", #")
+        o.addInt(b)
+        o.add("\n.Lof_")
+        o.add(tag)
+        o.addInt(k)
+        o.add(":\n")
+        k = k + 1
+    }
+}
+
+// рантайм перекладу: __nx_sys (syscall x86-64 на AArch64) і __nx_fprem (fmod як x87 fprem)
+func xRuntime() {
+    var o = xa_out
+    o.add(".section .text\n")
+    // вхід: номер x86 у x0, аргументи - у регістрах x86: rdi x5, rsi x4, rdx x2, r10 x9, r8 x6,
+    // r9 x7. Вихід: x0. Зберігає все, крім rcx (x1) і r11 (x10), як syscall у x86.
+    o.add("__nx_sys:\n")
+    o.add("    sub x28, x28, #48\n")
+    o.add("    stp x2, x3, [x28]\n")
+    o.add("    stp x4, x5, [x28, #16]\n")
+    o.add("    stp x9, x30, [x28, #32]\n")
+    o.add("    mov x10, x30\n")
+    o.add("    mov x8, x0\n")
+    o.add("    mov x0, x5\n")
+    o.add("    mov x1, x4\n")
+    o.add("    mov x3, x9\n")
+    o.add("    mov x4, x6\n")
+    o.add("    mov x5, x7\n")
+    // особливі
+    o.add("    cmp x8, #2\n    b.eq .Lsys_open\n")
+    o.add("    cmp x8, #4\n    b.eq .Lsys_stat\n")
+    o.add("    cmp x8, #5\n    b.eq .Lsys_fstat\n")
+    o.add("    cmp x8, #6\n    b.eq .Lsys_lstat\n")
+    o.add("    cmp x8, #7\n    b.eq .Lsys_poll\n")
+    o.add("    cmp x8, #21\n    b.eq .Lsys_access\n")
+    o.add("    cmp x8, #22\n    b.eq .Lsys_pipe\n")
+    o.add("    cmp x8, #33\n    b.eq .Lsys_dup2\n")
+    o.add("    cmp x8, #56\n    b.eq .Lsys_clone\n")
+    o.add("    cmp x8, #57\n    b.eq .Lsys_fork\n")
+    o.add("    cmp x8, #82\n    b.eq .Lsys_rename\n")
+    o.add("    cmp x8, #83\n    b.eq .Lsys_mkdir\n")
+    o.add("    cmp x8, #84\n    b.eq .Lsys_rmdir\n")
+    o.add("    cmp x8, #87\n    b.eq .Lsys_unlink\n")
+    o.add("    cmp x8, #89\n    b.eq .Lsys_readlink\n")
+    o.add("    cmp x8, #90\n    b.eq .Lsys_chmod\n")
+    o.add("    cmp x8, #158\n    b.eq .Lsys_arch_prctl\n")
+    o.add("    cmp x8, #262\n    b.eq .Lsys_fstatat\n")
+    o.add("    cmp x8, #257\n    b.eq .Lsys_openat\n")
+    // прямий переклад за таблицею
+    o.add("    cmp x8, #440\n    b.hs .Lsys_nosys\n")
+    o.add("    adrp x16, .Lsys_tab\n    add x16, x16, :lo12:.Lsys_tab\n")
+    o.add("    ldrh w8, [x16, x8, lsl #1]\n")
+    o.add("    mov x16, #65535\n")
+    o.add("    cmp x8, x16\n    b.eq .Lsys_nosys\n")
+    o.add(".Lsys_call:\n    svc #0\n")
+    o.add(".Lsys_out:\n")
+    o.add("    ldp x2, x3, [x28]\n")
+    o.add("    ldp x4, x5, [x28, #16]\n")
+    o.add("    ldp x9, x30, [x28, #32]\n")
+    o.add("    add x28, x28, #48\n")
+    o.add("    ret\n")
+    o.add(".Lsys_nosys:\n    mov x0, #-38\n    b .Lsys_out\n")
+    // open(path, flags, mode) -> openat(AT_FDCWD, ...)
+    o.add(".Lsys_open:\n    mov x3, x2\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n")
+    o.add(".Lsys_openat:\n")
+    xOpenFlags(2, "o")
+    o.add("    mov x8, #56\n    b .Lsys_call\n")
+    // stat/lstat -> newfstatat(AT_FDCWD, path, buf, flags) + розмітка x86
+    o.add(".Lsys_stat:\n    mov x3, #0\n    b .Lsys_stat2\n")
+    o.add(".Lsys_lstat:\n    mov x3, #256\n")
+    o.add(".Lsys_stat2:\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #79\n    svc #0\n    b .Lsys_statfix\n")
+    o.add(".Lsys_fstatat:\n    mov x8, #79\n    svc #0\n    b .Lsys_statfix\n")
+    o.add(".Lsys_fstat:\n    mov x2, x1\n    mov x8, #80\n    svc #0\n")
+    // struct stat AArch64 -> x86-64 (буфер у x2): mode/nlink/uid/gid/rdev/blksize
+    o.add(".Lsys_statfix:\n    cbnz x0, .Lsys_out\n")
+    o.add("    ldr w16, [x2, #16]\n    ldr w17, [x2, #20]\n    ldr w3, [x2, #24]\n    ldr w4, [x2, #28]\n    ldr x5, [x2, #32]\n")
+    o.add("    str x17, [x2, #16]\n    str w16, [x2, #24]\n    str w3, [x2, #28]\n    str w4, [x2, #32]\n    str wzr, [x2, #36]\n    str x5, [x2, #40]\n")
+    o.add("    ldr w16, [x2, #56]\n    str x16, [x2, #56]\n    b .Lsys_out\n")
+    // poll(fds, n, ms) -> ppoll(fds, n, ts | NULL, NULL, 8)
+    o.add(".Lsys_poll:\n    sub x28, x28, #16\n    mov x16, x2\n    mov x2, #0\n    tbnz x16, #63, .Lsys_poll2\n")
+    o.add("    mov x17, #1000\n    udiv x3, x16, x17\n    mul x4, x3, x17\n    sub x4, x16, x4\n    movz x17, #16960, lsl #0\n    movk x17, #15, lsl #16\n    mul x4, x4, x17\n")
+    o.add("    stp x3, x4, [x28]\n    mov x2, x28\n")
+    o.add(".Lsys_poll2:\n    mov x3, #0\n    mov x4, #8\n    mov x8, #73\n    svc #0\n    add x28, x28, #16\n    b .Lsys_out\n")
+    o.add(".Lsys_access:\n    mov x3, #0\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #48\n    b .Lsys_call\n")
+    o.add(".Lsys_pipe:\n    mov x1, #0\n    mov x8, #59\n    b .Lsys_call\n")
+    // dup2(a, a) - перевірка fd (dup3 тут дав би EINVAL)
+    o.add(".Lsys_dup2:\n    cmp x0, x1\n    b.eq .Lsys_dup2s\n    mov x2, #0\n    mov x8, #24\n    b .Lsys_call\n")
+    o.add(".Lsys_dup2s:\n    mov x16, x0\n    mov x1, #1\n    mov x8, #25\n    svc #0\n    tbnz x0, #63, .Lsys_out\n    mov x0, x16\n    b .Lsys_out\n")
+    // clone(flags, sp, ptid, ctid, tls) -> clone(flags, sp, ptid, tls, ctid); дитина з новим стеком:
+    // x28 = sp, повернення через x10
+    o.add(".Lsys_clone:\n    mov x16, x3\n    mov x3, x4\n    mov x4, x16\n    mov x16, x1\n    mov x8, #220\n    svc #0\n")
+    o.add("    cbnz x0, .Lsys_out\n    cbz x16, .Lsys_out\n    mov x28, sp\n    mov x30, x10\n    ret\n")
+    o.add(".Lsys_fork:\n    mov x0, #17\n    mov x1, #0\n    mov x2, #0\n    mov x3, #0\n    mov x4, #0\n    mov x8, #220\n    b .Lsys_call\n")
+    o.add(".Lsys_rename:\n    mov x3, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x2, #-100\n    mov x4, #0\n    mov x8, #276\n    b .Lsys_call\n")
+    o.add(".Lsys_mkdir:\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #34\n    b .Lsys_call\n")
+    o.add(".Lsys_rmdir:\n    mov x2, #512\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #35\n    b .Lsys_call\n")
+    o.add(".Lsys_unlink:\n    mov x2, #0\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #35\n    b .Lsys_call\n")
+    o.add(".Lsys_readlink:\n    mov x3, x2\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #78\n    b .Lsys_call\n")
+    o.add(".Lsys_chmod:\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #53\n    b .Lsys_call\n")
+    // arch_prctl(ARCH_SET_FS 0x1002 / ARCH_GET_FS 0x1003, addr) -> tpidr_el0
+    o.add(".Lsys_arch_prctl:\n    mov x16, #4098\n    cmp x0, x16\n    b.ne .Lsys_ap2\n    msr tpidr_el0, x1\n    mov x0, #0\n    b .Lsys_out\n")
+    o.add(".Lsys_ap2:\n    mov x16, #4099\n    cmp x0, x16\n    b.ne .Lsys_ap3\n    mrs x16, tpidr_el0\n    str x16, [x1]\n    mov x0, #0\n    b .Lsys_out\n")
+    o.add(".Lsys_ap3:\n    mov x0, #-22\n    b .Lsys_out\n")
+    // __nx_div0: ділення на нуль - tgkill(getpid, gettid, SIGFPE), як апаратний #DE у x86
+    o.add("__nx_div0:\n    mov x8, #178\n    svc #0\n    mov x1, x0\n    mov x8, #172\n    svc #0\n    mov x2, #8\n    mov x8, #131\n    svc #0\n    b __nx_div0\n")
+    // __nx_fprem: d31 = fmod(d31, d30) точно (залишок зі знаком діленого); d28, d29, x15..x17
+    o.add("__nx_fprem:\n")
+    o.add("    fcmp d31, d31\n    b.vs .Lfp_ret\n")
+    o.add("    fcmp d30, d30\n    b.vs .Lfp_b\n")
+    o.add("    fabs d29, d31\n    fabs d28, d30\n")
+    o.add("    fmov x16, d29\n    lsr x16, x16, #52\n    cmp x16, #2047\n    b.eq .Lfp_nan\n")
+    o.add("    fcmp d28, #0\n    b.eq .Lfp_nan\n")
+    o.add(".Lfp_loop:\n    fcmp d29, d28\n    b.lt .Lfp_done\n")
+    o.add("    fmov d27, d28\n")
+    o.add(".Lfp_dbl:\n    fadd d26, d27, d27\n    fcmp d26, d29\n    b.gt .Lfp_sub\n    fmov d27, d26\n    b .Lfp_dbl\n")
+    o.add(".Lfp_sub:\n    fsub d29, d29, d27\n    b .Lfp_loop\n")
+    o.add(".Lfp_done:\n    fmov x16, d31\n    tbz x16, #63, .Lfp_pos\n    fneg d29, d29\n")
+    o.add(".Lfp_pos:\n    fmov d31, d29\n    ret\n")
+    o.add(".Lfp_b:\n    fmov d31, d30\n    ret\n")
+    o.add(".Lfp_nan:\n    movz x16, #65528, lsl #48\n    fmov d31, x16\n")
+    o.add(".Lfp_ret:\n    ret\n")
+    o.add(".section .rodata\n    .balign 2\n.Lsys_tab:\n")
+    var t = xSysTable()
+    for i in 0..440 {
+        if i % 16 == 0 {
+            o.add("    .hword ")
+        } else {
+            o.add(", ")
+        }
+        o.addInt(t[i])
+        if i % 16 == 15 || i == 439 {
+            o.byte(10)
+        }
+    }
+}
+
+// x86-64 текст -> AArch64 текст
+func translateX86(text: ptr<uint8>, n: int64) -> ptr<StrBuf> {
+    xa_out = strBufNew()
+    xa_ln = strBufNew()
+    xa_out.add("// перекладено з x86-64 (selfhost/x86_a64.nx) - НЕ редагувати вручну\n")
+    var st: int64 = 0
+    xa_line = 0
+    for i in 0..(n + 1) {
+        if i == n || text[i] == 10 {
+            xa_line = xa_line + 1
+            xLineOf(text + st, i - st)
+            st = i + 1
+        }
+    }
+    xRuntime()
+    return xa_out
+}

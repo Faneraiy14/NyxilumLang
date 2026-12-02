@@ -34,7 +34,8 @@ fi
 # запуску, тут пройшли б без сенсу чи забруднили б диск поза sandbox).
 # nx-next свідомо не має полотна surface* і pty ("Функція ... недоступна") - лише C#
 NEXT_SKIP="test_pty.nx test_surface.nx test_surface_scale.nx test_surface_ttf.nx test_surface_pixels.nx"
-SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_try_loop_exit.nx"
+# NX_EXTRA_SKIP - ще тести для пропуску (напр. перевірки швидкості під емуляцією qemu-aarch64)
+SKIP="${NX_EXTRA_SKIP:-} test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_try_loop_exit.nx"
 
 # Тести, де помилка — очікуваний результат.
 EXPECT_ERROR="test_duplicate_function.nx test_selective_import_excludes.nx test_throw_uncaught.nx test_nested_scope_error.nx test_selective_import_missing.nx test_lib_testing_fail.nx test_parser_stack_limits.nx"
