@@ -1,0 +1,27 @@
+#!/bin/bash
+# mac_build.sh ТЕКА - на Linux: Mach-O для macOS ARM64 (nxc --macho, ARM64 крок 5) - nxc, системні
+# тести, div0, forms і еталони до них; запускає їх tests/a64/mac_run.sh ТЕКА на macOS.
+set -e
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/tests/common.sh"
+nx_need_nxc
+OUT="${1:?тека}"
+mkdir -p "$OUT"
+cd "$ROOT"
+P=selfhost/prelude/X64Prelude.nx
+"$NXC" selfhost/nxc.nx -o "$OUT/nxc1" --macho --prelude $P
+"$NXC" selfhost/nxc.nx -o "$OUT/nxc_ref.s" --prelude $P
+for f in tests/systems/[0-9][0-9]_*.nx; do
+    b=$(basename "$f" .nx)
+    [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
+    "$NXC" "$f" -o "$OUT/$b" --macho --prelude $P --lib lib
+    cp tests/systems/$b.expected "$OUT/"
+done
+for t in div0 forms; do
+    "$NXC" tests/a64/$t.nx -o "$OUT/$t" --macho --prelude $P
+done
+W="$(mktemp -d)"
+"$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
+"$W/fx" > "$OUT/forms.expected"
+rm -rf "$W"
+echo "mac_build: $(ls "$OUT" | wc -l) файлів у $OUT"

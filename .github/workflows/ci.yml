@@ -701,6 +701,37 @@ jobs:
         with:
           name: win-pe-nxc
           path: /tmp/winart
+      # ARM64 крок 2 (3.19): nxc --arch arm64 і nx для linux-arm64 - для job linux-arm64 (справжній ARM)
+      - name: ARM64 target - nxc, system tests and nx for linux-arm64 (for linux-arm64)
+        run: |
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc
+          mkdir -p /tmp/a64art
+          "$NXC" selfhost/nxc.nx -o /tmp/a64art/nxc1 --elf --arch arm64 --prelude selfhost/prelude/X64Prelude.nx
+          "$NXC" selfhost/nxc.nx -o /tmp/a64art/nxc_ref.s --prelude selfhost/prelude/X64Prelude.nx
+          for f in tests/systems/[0-9][0-9]_*.nx; do
+            b=$(basename "$f" .nx)
+            [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
+            "$NXC" "$f" -o /tmp/a64art/$b --elf --arch arm64 --prelude selfhost/prelude/X64Prelude.nx --lib lib
+            cp tests/systems/$b.expected /tmp/a64art/
+          done
+          for t in div0 forms; do
+            "$NXC" tests/a64/$t.nx -o /tmp/a64art/$t --elf --arch arm64 --prelude selfhost/prelude/X64Prelude.nx
+          done
+          "$NXC" tests/a64/forms.nx -o /tmp/forms_x86 --elf --prelude selfhost/prelude/X64Prelude.nx
+          /tmp/forms_x86 > /tmp/a64art/forms.expected
+          bash nxhost-nx/build.sh /tmp/a64art/nx --elf-arm64
+          ls /tmp/a64art | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a64-nxc
+          path: /tmp/a64art
+      # ARM64 крок 5: Mach-O для macOS ARM64 (nxc --macho) - для job macos-arm64
+      - name: macOS ARM64 target - Mach-O nxc and system tests (for macos-arm64)
+        run: bash tests/a64/mac_build.sh /tmp/macart
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-nxc
+          path: /tmp/macart
 
   # H5: справжня Windows запускає .exe, які записав власний асемблер nxc на Linux, і nxc.exe
   # збирає сам себе (стадії 1 = 2 = 3, .s = Linux-nxc). Без .NET, без MSVC - лише kernel32.
@@ -735,6 +766,71 @@ jobs:
           done
           echo "тестів: $n"
           exit $fail
+
+  # ARM64 крок 2 (3.19): справжній ARM (не qemu) запускає ELF ARM64, які записав nxc на Linux x86-64:
+  # nxc збирає сам себе (стадії 1 = 2 = 3, .s = x86-nxc), системні тести, nx - мовні тести нативно
+  # (тут перевіряються і порядок пам'яті, і швидкість - qemu-user їх не показує).
+  linux-arm64:
+    needs: no-dotnet
+    runs-on: ubuntu-24.04-arm
+    env:
+      NX_NO_CACHE: '1'
+      NX_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: a64-nxc
+          path: a64art
+      - name: nxc builds itself on ARM64; system tests on ARM64
+        run: |
+          set -e
+          chmod +x a64art/nxc1 a64art/nx/nx a64art/div0 a64art/forms a64art/[0-9][0-9]_*
+          uname -m
+          P=selfhost/prelude/X64Prelude.nx
+          ./a64art/nxc1 selfhost/nxc.nx -o nxc2 --elf --arch arm64 --prelude $P
+          ./nxc2 selfhost/nxc.nx -o nxc3 --elf --arch arm64 --prelude $P
+          ./nxc3 selfhost/nxc.nx -o nxc3.s --prelude $P
+          cmp a64art/nxc1 nxc2 && cmp nxc2 nxc3 && echo "стадії 1 = 2 = 3"
+          cmp nxc3.s a64art/nxc_ref.s && echo ".s = .s від x86-nxc"
+          fail=0; n=0
+          for e in a64art/[0-9][0-9]_*; do
+            case "$e" in *.expected) continue ;; esac
+            b=$(basename "$e"); n=$((n + 1))
+            want=$(grep -oP '^// expect-exit: \K[0-9]+' tests/systems/$b.nx || true); want=${want:-0}
+            mkdir -p run_$b
+            set +e; out=$(cd run_$b && NX_TEST_VAR=значення ../a64art/$b "перший аргумент" two 2>&1); code=$?; set -e
+            if [ "$code" != "$want" ]; then echo "РІЗНЕ: $b - код виходу $code, очікувався $want"; fail=1
+            elif [ "$out" == "$(cat a64art/$b.expected)" ]; then echo "ok $b"; else echo "РІЗНЕ: $b"; diff <(echo "$out") a64art/$b.expected | head -10 || true; fail=1; fi
+          done
+          echo "тестів: $n"
+          c=$(./a64art/div0 > /dev/null 2>&1; echo $?) 2>/dev/null
+          [ $c = 136 ] && echo "div0: SIGFPE" || { echo "div0: код $c"; fail=1; }
+          ./a64art/forms | cmp - a64art/forms.expected && echo "forms = x86" || fail=1
+          exit $fail
+      - name: nx for linux-arm64 - language tests natively
+        run: |
+          set -o pipefail
+          ./a64art/nx/nx --version
+          NX_NEXT="$(pwd)/a64art/nx/nx" bash tests/run_all.sh | tail -3
+          NX_USE_GOLDEN=1 NX_NEXT="$(pwd)/a64art/nx/nx" bash nxhost/run_compare.sh | tail -2
+
+  # ARM64 крок 5: справжній macOS на Apple Silicon запускає Mach-O, які записав nxc на Linux
+  # (підпис ad-hoc, виклики ОС - сирі svc #0x80): nxc збирає сам себе, системні тести.
+  macos-arm64:
+    needs: no-dotnet
+    runs-on: macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-nxc
+          path: macart
+      - name: Mach-O from nxc runs on macOS ARM64; nxc builds itself; system tests
+        run: bash tests/a64/mac_run.sh macart
 
   # H8 крок 9b: Windows без .NET - nyxvm і nx-next (MSVC) проти золота C#, C API, кубик, підкоманди
   # нового nx. .nxb робить nxc.exe з артефакту job no-dotnet (зібраний Linux-nxc).
