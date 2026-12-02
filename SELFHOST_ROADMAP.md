@@ -309,7 +309,7 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 | 2.4b | пісочниця NX_SANDBOX=1 (nxhost/sandbox.c → nxhost-nx/sandbox.nx) | ✅ (9cdb55a); аудит ✅ (e1bae09: дві втечі через symlink — і в C, і в C#; закрито в C і nx). Рішення за автором: import поза текою, osEnv/nxPath у пісочниці. Витоки обгорток ✅ (57a4015, leak_test.sh) |
 | 2.5 | spawn і канали у звичайному режимі (потоки lib/sys, воркер-VM) | ✅ (25e6e87, hostconc.nx; глобальний стан під замками/out-параметри); run_compare 84 однаково, 4 не підтримано (pty, surface*). Аудит — у роботі |
 | 2.6 | Windows: nxhost-nx як PE (X64WinPrelude, wincall), CI | ✅ (1e0b7c0, 57f11d4): win_compare 84/3/4/0 і під wine, і на справжній Windows у CI (job windows блокуючий). Аудит ✅: виправлено перекриття буферів у tmWinOffset (time.nx) і витоки nhCompileFs/nhStdlibDir (main.nx); аудит перед релізом зловив double free у моєму ж виправленні (__nx_unixpath звільняє аргумент) — прибрано. Відкрито на Windows: шлях /Z:/ у помилках db/zip, коди помилок db, procKill 137 проти -1, polling замість futex, format/lint/REPL (tools/util.nx), sandbox лише текстова перевірка, разовий витік lib у compile-native, застарілий коментар envGet у mkwinprelude.py |
-| 2.7 | реліз: `nx` = nxhost-nx на Linux і Windows (macOS — C nxhost до Mach-O в Етапі 3) | у роботі: NyxilumNode v2.1.0-beta (release-v2.yml збирає nx через nxhost-nx/build.sh). C nxhost НЕ прибираємо: еталон диференціальних тестів (run_compare, *_test.sh з NX_NEXT_C) і nx для macOS |
+| 2.7 | реліз: `nx` = nxhost-nx на Linux і Windows (macOS — C nxhost до Mach-O в Етапі 3) | ✅ NyxilumNode v2.1.0-beta (02.12.2026, prerelease; Latest лишається v1.10.5): release-v2.yml збирає nx через nxhost-nx/build.sh; аудит перед релізом ✅ (зловив double free, виправлено в 29cbd27); перевірено install.sh --beta, update-self, архіви Linux/Windows. C nxhost НЕ прибираємо: еталон диференціальних тестів і nx для macOS (.arch/decisions.txt) |
 
 **Етап 3 — нове.**
 - **GUI свій**: Linux — перенести наш X11-клієнт (C# `Runtime/X11/` — уже свій протокол, без
@@ -325,6 +325,15 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
   запис — для Korin); шум Perlin/Simplex, генератор випадкових чисел із seed, матриці 4×4;
   множина (set), черга з пріоритетом; таймери/цикл подій; UUID, логування.
   Найперше — шляхи, аргументи командного рядка, формати.
+
+| Крок | Що | Стан |
+|---|---|---|
+| 3.1 | `lib/path.nx` — шляхи як рядки (join, base, dir, ext, normalize, relative; диски Windows) | ✅ аудит ✅ (5 зауважень виправлено: диск лише A-Z, `C:`+`a`, провідні крапки в ext, `..` у from для relative - помилка; UNC свідомо не підтримано) |
+| 3.2 | `lib/args.nx` — розбір аргументів командного рядка | у роботі |
+| 3.3 | формати: CSV, INI | |
+
+Знайдено попутно (не з Етапу 3): `nx format` (і C#-еталон, і nxfmt) не екранує рядки назад —
+`"\\"` стає `"\"`, файл ламається; також додає `: any` і дужки в `if (...)`. Потребує окремого кроку.
 
 Правило бібліотек (30.11.2026): системні бібліотеки ОС — можна, якщо в ОС іншого шляху нема
 (kernel32/user32/gdi32/ws2_32/crypt32, libSystem, рантайм Objective-C); сторонні — ні, особливо

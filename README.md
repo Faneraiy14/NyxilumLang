@@ -271,7 +271,7 @@ selfhosted/   NyxilumLang interpreter, written in NyxilumLang
 bootstrap/    early minimal self-host
 tests/        tests + run_all.sh
 programs/     examples (nx_dashboard — a system dashboard, guess_the_number — a "guess the number" game)
-lib/          standard library of .nx modules (strings, collections, datetime, testing, http_client, telegram, discord) — pulled in via import
+lib/          standard library of .nx modules (strings, path, collections, datetime, testing, http_client, telegram, discord) — pulled in via import
 ```
 
 ## Native x86 Compilation
