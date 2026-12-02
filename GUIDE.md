@@ -635,7 +635,7 @@ func main() {
   `clipboardGet()` / `clipboardSet(text)`, `timeMs()` (milliseconds).
 - `NX_HEADLESS=1` - a canvas without a window (tests, CI).
 - The new `nx` (nxhost-nx) draws pixel-identically to the C# nx. Window: on Linux - X11 (its own protocol
-  client, no Xlib; `DISPLAY`, cookie from `~/.Xauthority`); no window on Windows yet (only `NX_HEADLESS=1`).
+  client, no Xlib; `DISPLAY`, cookie from `~/.Xauthority`); on Windows - Win32 (user32/gdi32 directly, no WinForms).
   `surfaceDrawFrame`, `NX_STAGE_DIR` and the clipboard are still being ported (Stage 3). The new `nx` reads
   window events while the program waits for events or polls (`surfaceNextEvent`, `surfacePresent`,
   `surfaceKeyDown`...): a program computing for a long time without these calls won't repaint an uncovered window. The largest

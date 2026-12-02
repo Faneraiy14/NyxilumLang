@@ -617,7 +617,7 @@ func main() {
   `clipboardGet()` / `clipboardSet(текст)`, `timeMs()` (мілісекунди).
 - `NX_HEADLESS=1` - полотно без вікна (автотести, CI): усе працює, крім показу на екрані.
 - Новий `nx` (nxhost-nx) малює піксель-у-піксель як C#-nx. Вікно: на Linux - X11 (свій клієнт протоколу,
-  без Xlib; `DISPLAY`, cookie з `~/.Xauthority`); на Windows вікна ще нема (лише `NX_HEADLESS=1`).
+  без Xlib; `DISPLAY`, cookie з `~/.Xauthority`); на Windows - Win32 (user32/gdi32 напряму, без WinForms).
   `surfaceDrawFrame`, `NX_STAGE_DIR` і буфер обміну ще переносяться (Етап 3). Події вікна новий `nx` читає,
   коли програма чекає подій чи питає стан (`surfaceNextEvent`, `surfacePresent`, `surfaceKeyDown`...):
   програма, що довго рахує без цих викликів, не перемальовує вікно після його перекриття. Найбільше полотно - 65536

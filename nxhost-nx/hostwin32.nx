@@ -1,0 +1,545 @@
+// hostwin32.nx - вікно полотна surface* на Windows (Етап 3, GUI крок 3): чистий Win32 через
+// wincall (user32/gdi32), без WinForms. Порт поведінки src/NyxilumLang/Runtime/Canvas/
+// WinFormsSurfaceBackend.cs: ті самі події й назви клавіш.
+// Повідомлення обробляються на потоці VM: віконна процедура (__nx_wndproc_entry, її кличе Windows
+// через трамплін nxc __nx_wndproc_asm) лише складає події в чергу вікна, а wwPump після
+// DispatchMessageW перетворює їх на події VM. Кадр - копія пікселів полотна (BGRX, як DIB 32 біти),
+// WM_PAINT малює її SetDIBitsToDevice.
+// Увесь код - під isWindows(): у збірці для Linux гілки не компілюються.
+
+import "../nyxvm-nx/api.nx"
+import "hostutil.nx"
+
+struct WWin {
+    hwnd: int64
+    w: int64            // розмір клієнтської області
+    h: int64
+    frame: ptr<uint32>  // останній показаний кадр
+    fw: int64
+    fh: int64
+    evq: ptr<Vec>       // сирі події: по 6 int64 на подію (тип, a, b, c, d, модифікатори)
+    alive: bool         // false - вікно знищене (WM_DESTROY)
+    hiSur: int64        // старша половина сурогатної пари з WM_CHAR, 0 - нема
+}
+
+var WW_CLASS_DONE = false
+var WW_LIST: ptr<Vec> = null   // усі відкриті WWin (за hwnd шукає віконна процедура)
+
+// типи сирих подій
+var WE_MOVE: int64 = 1
+var WE_DOWN: int64 = 2
+var WE_UP: int64 = 3
+var WE_WHEEL: int64 = 4
+var WE_KEY: int64 = 5
+var WE_KEYUP: int64 = 6
+var WE_TEXT: int64 = 7
+var WE_RESIZE: int64 = 8
+var WE_CLOSE: int64 = 9
+
+func wwFind(hwnd: int64) -> ptr<WWin> {
+    if WW_LIST == null {
+        return asptr(0)
+    }
+    for i in 0..WW_LIST.len {
+        var w: ptr<WWin> = asptr(WW_LIST.data[i])
+        if w.hwnd == hwnd {
+            return w
+        }
+    }
+    return asptr(0)
+}
+
+func wwMods() -> int64 {
+    var m: int64 = 0
+    if isWindows() {
+        // GetKeyState: старший біт SHORT - клавіша натиснута (як Control.ModifierKeys)
+        if (wincall("user32.dll!GetKeyState", 16) & 32768) != 0 {
+            m = m | 1
+        }
+        if (wincall("user32.dll!GetKeyState", 17) & 32768) != 0 {
+            m = m | 2
+        }
+        if (wincall("user32.dll!GetKeyState", 18) & 32768) != 0 {
+            m = m | 4
+        }
+    }
+    return m
+}
+
+func wwQueue(w: ptr<WWin>, t: int64, a: int64, b: int64, c: int64, d: int64) {
+    w.evq.push(t)
+    w.evq.push(a)
+    w.evq.push(b)
+    w.evq.push(c)
+    w.evq.push(d)
+    w.evq.push(wwMods())
+}
+
+func wwS16(v: int64) -> int64 {
+    var x = v & 65535
+    if x >= 32768 {
+        return x - 65536
+    }
+    return x
+}
+
+func wwPaint(w: ptr<WWin>) {
+    if isWindows() {
+        var ps: ptr<uint8> = asptr(stackbuf(80))
+        var hdc = wincall("user32.dll!BeginPaint", w.hwnd, ps)
+        if hdc != 0 && w.frame != null {
+            // BITMAPINFOHEADER: 32 біти, висота від'ємна - рядки згори вниз (як у полотні)
+            var bmi: ptr<uint8> = asptr(stackbuf(48))
+            memset(bmi, 0, 48)
+            var b32: ptr<int32> = asptr(bmi)
+            b32[0] = 40
+            b32[1] = int32(w.fw)
+            b32[2] = int32(0 - w.fh)
+            var b16: ptr<uint16> = asptr(bmi + 12)
+            b16[0] = 1
+            b16[1] = 32
+            wincall("gdi32.dll!SetDIBitsToDevice", hdc, 0, 0, w.fw, w.fh, 0, 0, 0, w.fh, w.frame, bmi, 0)
+        }
+        wincall("user32.dll!EndPaint", w.hwnd, ps)
+    }
+}
+
+// віконна процедура (кличе Windows через __nx_wndproc_asm на потоці, що робить DispatchMessageW)
+func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 {
+    if isWindows() {
+        var w = wwFind(hwnd)
+        var m = msg & 4294967295
+        if w != null {
+            if m == 15 {                       // WM_PAINT
+                wwPaint(w)
+                return 0
+            }
+            if m == 20 {                       // WM_ERASEBKGND - фон не стирати (миготіння)
+                return 1
+            }
+            if m == 5 {                        // WM_SIZE
+                var cw = lp & 65535
+                var ch = (lp >> 16) & 65535
+                if cw > 0 && ch > 0 && (cw != w.w || ch != w.h) {
+                    w.w = cw
+                    w.h = ch
+                    wwQueue(w, WE_RESIZE, cw, ch, 0, 0)
+                }
+                return 0
+            }
+            if m == 512 {                      // WM_MOUSEMOVE
+                wwQueue(w, WE_MOVE, wwS16(lp), wwS16(lp >> 16), 0, 0)
+                return 0
+            }
+            if m == 513 || m == 516 || m == 519 {   // L/R/M BUTTONDOWN
+                var btn: int64 = 1
+                if m == 516 {
+                    btn = 3
+                } else if m == 519 {
+                    btn = 2
+                }
+                wincall("user32.dll!SetCapture", hwnd)
+                wwQueue(w, WE_DOWN, wwS16(lp), wwS16(lp >> 16), btn, 0)
+                return 0
+            }
+            if m == 514 || m == 517 || m == 520 {   // L/R/M BUTTONUP
+                var btn2: int64 = 1
+                if m == 517 {
+                    btn2 = 3
+                } else if m == 520 {
+                    btn2 = 2
+                }
+                if (wp & 115) == 0 {           // жодної кнопки (MK_L/R/M/X1/X2) більше не натиснуто
+                    wincall("user32.dll!ReleaseCapture")
+                }
+                wwQueue(w, WE_UP, wwS16(lp), wwS16(lp >> 16), btn2, 0)
+                return 0
+            }
+            if m == 523 || m == 524 {          // WM_XBUTTONDOWN/UP: у C# - кнопка 0
+                var t3 = WE_DOWN
+                if m == 524 {
+                    t3 = WE_UP
+                }
+                wwQueue(w, t3, wwS16(lp), wwS16(lp >> 16), 0, 0)
+                return 1
+            }
+            if m == 522 {                      // WM_MOUSEWHEEL: координати екранні
+                var pt: ptr<int32> = asptr(stackbuf(8))
+                pt[0] = int32(wwS16(lp))
+                pt[1] = int32(wwS16(lp >> 16))
+                wincall("user32.dll!ScreenToClient", hwnd, pt)
+                wwQueue(w, WE_WHEEL, int64(pt[0]), int64(pt[1]), wwS16(wp >> 16), 0)
+                return 0
+            }
+            if m == 256 || m == 260 {          // WM_KEYDOWN, WM_SYSKEYDOWN
+                wwQueue(w, WE_KEY, wp & 255, 0, 0, 0)
+                if m == 256 {
+                    return 0
+                }
+            }
+            if m == 257 || m == 261 {          // WM_KEYUP, WM_SYSKEYUP
+                wwQueue(w, WE_KEYUP, wp & 255, 0, 0, 0)
+                if m == 257 {
+                    return 0
+                }
+            }
+            if m == 258 {                      // WM_CHAR: UTF-16, пари сурогатів - двома повідомленнями
+                var u = wp & 65535
+                if u >= 55296 && u <= 56319 {
+                    w.hiSur = u
+                    return 0
+                }
+                var cp = u
+                if u >= 56320 && u <= 57343 {
+                    if w.hiSur == 0 {
+                        return 0
+                    }
+                    cp = 65536 + ((w.hiSur - 55296) << 10) + (u - 56320)
+                }
+                w.hiSur = 0
+                wwQueue(w, WE_TEXT, cp, 0, 0, 0)
+                return 0
+            }
+            if m == 16 {                       // WM_CLOSE: вікно закривається (як FormClosed у C#)
+                wwQueue(w, WE_CLOSE, 0, 0, 0, 0)
+            }
+            if m == 2 {                        // WM_DESTROY
+                w.alive = false
+            }
+        }
+        return wincall("user32.dll!DefWindowProcW", hwnd, msg, wp, lp)
+    }
+    return 0
+}
+
+func wwRegisterClass() -> bool {
+    if WW_CLASS_DONE {
+        return true
+    }
+    if isWindows() {
+        var hinst = wincall("GetModuleHandleW", 0)
+        var wc: ptr<uint8> = asptr(stackbuf(80))
+        memset(wc, 0, 80)
+        var u32: ptr<uint32> = asptr(wc)
+        u32[0] = 80
+        u32[1] = 3                             // CS_HREDRAW | CS_VREDRAW
+        var p64: ptr<int64> = asptr(wc)
+        p64[1] = int64(__nx_wndproc())
+        p64[3] = hinst
+        p64[5] = wincall("user32.dll!LoadCursorW", 0, 32512)   // IDC_ARROW
+        p64[8] = int64(__nx_wide("NyxilumSurface"))
+        if (wincall("user32.dll!RegisterClassExW", wc) & 65535) == 0 {
+            return false
+        }
+        WW_CLASS_DONE = true
+        return true
+    }
+    return false
+}
+
+// вікно w x h (клієнтська область) посередині екрана; null + err (alloc-рядок)
+func wwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<WWin> {
+    if isWindows() {
+        if !wwRegisterClass() {
+            err[0] = hDup("surfaceOpen: не вдалося зареєструвати клас вікна (RegisterClassExW)")
+            return asptr(0)
+        }
+        if WW_LIST == null {
+            WW_LIST = vecNew()
+        }
+        var style: int64 = 13565952            // WS_OVERLAPPEDWINDOW
+        var rc: ptr<int32> = asptr(stackbuf(16))
+        rc[0] = 0
+        rc[1] = 0
+        rc[2] = int32(w)
+        rc[3] = int32(h)
+        wincall("user32.dll!AdjustWindowRectEx", rc, style, 0, 0)
+        var ow = int64(rc[2]) - int64(rc[0])
+        var oh = int64(rc[3]) - int64(rc[1])
+        var sw = wincall("user32.dll!GetSystemMetrics", 0) & 4294967295
+        var sh = wincall("user32.dll!GetSystemMetrics", 1) & 4294967295
+        var x = (sw - ow) / 2
+        var y = (sh - oh) / 2
+        if x < 0 {
+            x = 0
+        }
+        if y < 0 {
+            y = 0
+        }
+        var ww: ptr<WWin> = asptr(alloc(sizeof(WWin)))
+        memset(ww, 0, sizeof(WWin))
+        ww.evq = vecNew()
+        ww.w = w
+        ww.h = h
+        ww.alive = true
+        WW_LIST.push(int64(ww))
+        var cls = __nx_wide("NyxilumSurface")
+        var t = __nx_wide(title)
+        var hinst = wincall("GetModuleHandleW", 0)
+        // поки CreateWindowExW не повернув hwnd, віконна процедура цього вікна не знаходить (hwnd = -1):
+        // повідомлення створення йдуть у DefWindowProcW
+        ww.hwnd = -1
+        var hwnd = wincall("user32.dll!CreateWindowExW", 0, cls, t, style, x, y, ow, oh, 0, 0, hinst, 0)
+        free(cls)
+        free(t)
+        if hwnd == 0 {
+            wwForget(ww)
+            ww.evq.release()
+            free(ww)
+            err[0] = hDup("surfaceOpen: не вдалося створити вікно (CreateWindowExW)")
+            return asptr(0)
+        }
+        ww.hwnd = hwnd
+        wincall("user32.dll!ShowWindow", hwnd, 5)
+        // справжня клієнтська область (Windows має найменшу ширину вікна): якщо не та, що просили, -
+        // подія resize, як Resize у WinForms
+        var cr: ptr<int32> = asptr(stackbuf(16))
+        if (wincall("user32.dll!GetClientRect", hwnd, cr) & 4294967295) != 0 {
+            var cw = int64(cr[2])
+            var ch = int64(cr[3])
+            if cw > 0 && ch > 0 && (cw != ww.w || ch != ww.h) {
+                ww.w = cw
+                ww.h = ch
+                wwQueue(ww, WE_RESIZE, cw, ch, 0, 0)
+            }
+        }
+        wincall("user32.dll!UpdateWindow", hwnd)
+        wincall("user32.dll!SetForegroundWindow", hwnd)
+        return ww
+    }
+    err[0] = hDup("surfaceOpen: Win32 - лише на Windows")
+    return asptr(0)
+}
+
+func wwForget(ww: ptr<WWin>) {
+    if WW_LIST == null {
+        return
+    }
+    for i in 0..WW_LIST.len {
+        if WW_LIST.data[i] == int64(ww) {
+            WW_LIST.data[i] = WW_LIST.data[WW_LIST.len - 1]
+            WW_LIST.len = WW_LIST.len - 1
+            return
+        }
+    }
+}
+
+func wwClose(ww: ptr<WWin>) {
+    if ww == null {
+        return
+    }
+    if isWindows() {
+        if ww.alive {
+            wincall("user32.dll!DestroyWindow", ww.hwnd)
+        }
+    }
+    wwForget(ww)
+    ww.evq.release()
+    if ww.frame != null {
+        free(ww.frame)
+    }
+    free(ww)
+}
+
+func wwSetTitle(ww: ptr<WWin>, title: ptr<uint8>) {
+    if isWindows() {
+        if ww.alive {
+            var t = __nx_wide(title)
+            wincall("user32.dll!SetWindowTextW", ww.hwnd, t)
+            free(t)
+        }
+    }
+}
+
+// перекласти повідомлення Windows у чергу вікна; ms - скільки чекати першого (0 - лише готові)
+func wwDispatch(ms: int64) {
+    if isWindows() {
+        if ms > 0 {
+            // MsgWaitForMultipleObjects(0, null, FALSE, ms, QS_ALLINPUT)
+            wincall("user32.dll!MsgWaitForMultipleObjects", 0, 0, 0, ms, 1279)
+        }
+        var msg: ptr<uint8> = asptr(stackbuf(48))
+        while (wincall("user32.dll!PeekMessageW", msg, 0, 0, 0, 1) & 4294967295) != 0 {
+            wincall("user32.dll!TranslateMessage", msg)
+            wincall("user32.dll!DispatchMessageW", msg)
+        }
+    }
+}
+
+func wwPresent(ww: ptr<WWin>, c: ptr<Canvas>) {
+    if isWindows() {
+        if !ww.alive {
+            return
+        }
+        var n = c.w * c.h
+        if ww.frame == null || ww.fw * ww.fh != n {
+            if ww.frame != null {
+                free(ww.frame)
+            }
+            ww.frame = asptr(alloc(n * 4))
+            if ww.frame == null {
+                ww.fw = 0
+                ww.fh = 0
+                return
+            }
+        }
+        memcpy(ww.frame, c.px, n * 4)
+        ww.fw = c.w
+        ww.fh = c.h
+        wincall("user32.dll!InvalidateRect", ww.hwnd, 0, 0)
+        wincall("user32.dll!UpdateWindow", ww.hwnd)
+        wwDispatch(0)
+    }
+}
+
+// назва клавіші за віртуальним кодом (ті самі назви, що в X11) або null
+func wwKeyName(vk: int64) -> ptr<uint8> {
+    var b = strBufNew()
+    if vk >= 65 && vk <= 90 {
+        b.byte(vk + 32)
+    } else if vk >= 48 && vk <= 57 {
+        b.byte(vk)
+    } else if vk >= 96 && vk <= 105 {
+        b.byte(48 + vk - 96)
+    } else if vk >= 112 && vk <= 123 {
+        b.byte(70)
+        b.addInt(vk - 111)
+    } else {
+        var s: ptr<uint8> = asptr(0)
+        if vk == 8 { s = "Backspace" }
+        if vk == 9 { s = "Tab" }
+        if vk == 13 { s = "Enter" }
+        if vk == 27 { s = "Escape" }
+        if vk == 46 { s = "Delete" }
+        if vk == 45 { s = "Insert" }
+        if vk == 37 { s = "Left" }
+        if vk == 38 { s = "Up" }
+        if vk == 39 { s = "Right" }
+        if vk == 40 { s = "Down" }
+        if vk == 36 { s = "Home" }
+        if vk == 35 { s = "End" }
+        if vk == 33 { s = "PageUp" }
+        if vk == 34 { s = "PageDown" }
+        if vk == 32 { s = "Space" }
+        if vk == 16 || vk == 160 || vk == 161 { s = "Shift" }
+        if vk == 17 || vk == 162 || vk == 163 { s = "Control" }
+        if vk == 18 || vk == 164 || vk == 165 { s = "Alt" }
+        if vk == 91 || vk == 92 { s = "Super" }
+        if vk == 20 { s = "CapsLock" }
+        if vk == 189 { s = "-" }
+        if vk == 187 { s = "=" }
+        if vk == 219 { s = "[" }
+        if vk == 221 { s = "]" }
+        if vk == 186 { s = ";" }
+        if vk == 222 { s = "'" }
+        if vk == 188 { s = "," }
+        if vk == 190 { s = "." }
+        if vk == 191 { s = "/" }
+        if vk == 220 { s = "\\" }
+        if vk == 192 { s = "`" }
+        if vk == 107 { s = "+" }
+        if vk == 109 { s = "-" }
+        if vk == 106 { s = "*" }
+        if vk == 111 { s = "/" }
+        if vk == 110 { s = "." }
+        if s == null {
+            b.release()
+            return asptr(0)
+        }
+        b.add(s)
+    }
+    var r = b.dup()
+    b.release()
+    return r
+}
+
+// подія з type і time - та сама, що у вікні X11
+func wwEvent(vm: ptr<VM>, typ: ptr<uint8>) -> int64 {
+    return xwEvent(vm, typ)
+}
+
+func wwModsTo(vm: ptr<VM>, e: int64, m: int64) {
+    nyx_field_set(vm, e, "shift", nyx_bool(int32(m & 1)))
+    nyx_field_set(vm, e, "ctrl", nyx_bool(int32((m >> 1) & 1)))
+    nyx_field_set(vm, e, "alt", nyx_bool(int32((m >> 2) & 1)))
+}
+
+func wwMouseTo(vm: ptr<VM>, e: int64, x: int64, y: int64, m: int64) {
+    nyx_field_set(vm, e, "x", nyx_number(float64(x)))
+    nyx_field_set(vm, e, "y", nyx_number(float64(y)))
+    wwModsTo(vm, e, m)
+}
+
+// повідомлення Windows -> події полотна; ms - скільки чекати першого
+func wwPump(vm: ptr<VM>, s: ptr<Surf>, ww: ptr<WWin>, ms: int64) {
+    wwDispatch(ms)
+    var k: int64 = 0
+    var q = ww.evq
+    while k + 6 <= q.len {
+        var t = q.data[k]
+        var a = q.data[k + 1]
+        var b = q.data[k + 2]
+        var c = q.data[k + 3]
+        var m = q.data[k + 5]
+        k = k + 6
+        if t == WE_MOVE {
+            var e = wwEvent(vm, "mousemove")
+            wwMouseTo(vm, e, a, b, m)
+            sfPost(vm, s, e)
+        } else if t == WE_DOWN || t == WE_UP {
+            var typ: ptr<uint8> = "mouseup"
+            if t == WE_DOWN {
+                typ = "mousedown"
+            }
+            var e2 = wwEvent(vm, typ)
+            wwMouseTo(vm, e2, a, b, m)
+            nyx_field_set(vm, e2, "button", nyx_number(float64(c)))
+            sfPost(vm, s, e2)
+        } else if t == WE_WHEEL {
+            var e3 = wwEvent(vm, "wheel")
+            wwMouseTo(vm, e3, a, b, m)
+            var dy = 1.0
+            if c > 0 {
+                dy = -1.0
+            }
+            nyx_field_set(vm, e3, "dy", nyx_number(dy))
+            nyx_field_set(vm, e3, "dx", nyx_number(0.0))
+            sfPost(vm, s, e3)
+        } else if t == WE_KEY || t == WE_KEYUP {
+            var name = wwKeyName(a)
+            if name != null {
+                var typ2: ptr<uint8> = "keyup"
+                if t == WE_KEY {
+                    typ2 = "key"
+                }
+                var e4 = wwEvent(vm, typ2)
+                nyx_field_set(vm, e4, "key", hString(vm, name))
+                free(name)
+                wwModsTo(vm, e4, m)
+                sfPost(vm, s, e4)
+            }
+        } else if t == WE_TEXT {
+            // керівні символи і Ctrl без Alt (Ctrl+Alt = AltGr - друкує) - не текст
+            // char.IsControl у C#: 0..31 і 127..159
+            if a >= 32 && (a < 127 || a > 159) && (m & 6) != 2 {
+                var e5 = wwEvent(vm, "text")
+                var sb = strBufNew()
+                xwPutUtf8(sb, a)
+                nyx_field_set(vm, e5, "text", hString(vm, sb.cstr()))
+                sb.release()
+                sfPost(vm, s, e5)
+            }
+        } else if t == WE_RESIZE {
+            var e6 = wwEvent(vm, "resize")
+            nyx_field_set(vm, e6, "width", nyx_number(float64(a)))
+            nyx_field_set(vm, e6, "height", nyx_number(float64(b)))
+            sfPost(vm, s, e6)
+        } else if t == WE_CLOSE {
+            sfPost(vm, s, wwEvent(vm, "close"))
+        }
+    }
+    q.len = 0
+    if !ww.alive && !s.closed {
+        sfPost(vm, s, wwEvent(vm, "close"))
+    }
+}
