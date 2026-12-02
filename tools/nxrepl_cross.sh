@@ -24,7 +24,7 @@ if [ $# -gt 0 ]; then FILES=("$@"); else FILES=(tools/cases/repl/*.txt tests/*.n
 KNOWN_HOST="bench_loop test_lib_log test_lib_timers calculator test_archive test_bytecode_cache test_chacha20 test_concurrency test_date
   test_db_sandbox_escape test_file_bytes test_graphics2d test_graphics3d test_graphics_image_sound test_lib_datetime test_mysql
   test_nyxilumdb test_os_process_disk test_postgres test_process test_pty test_regex test_runtime test_surface
-  test_surface_scale test_surface_ttf test_timestamp_number ws_client_check ws_timeout_recovery_check"
+  test_surface_scale test_surface_ttf test_surface_pixels test_timestamp_number ws_client_check ws_timeout_recovery_check"
 # Текст помилки файлу: C#-VM пише повний шлях ('/тека/x.txt'), nyxvm - як у програмі ('x.txt').
 KNOWN_PATH="complex_demo test_sandbox_symlink test_bad_utf8"   # test_bad_utf8: файл не знайдено (шлях) -> далі null і різний текст внутрішньої помилки
 # Корутина, створена в попередньому рядку REPL: її байткоду вже нема (кожен рядок - свій .nxb) - в

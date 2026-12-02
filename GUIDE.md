@@ -634,6 +634,9 @@ func main() {
   `surfaceSave(s, "frame.png")`, `surfacePostEvent(s, event)` (synthetic input for tests/demos),
   `clipboardGet()` / `clipboardSet(text)`, `timeMs()` (milliseconds).
 - `NX_HEADLESS=1` - a canvas without a window (tests, CI).
+- The new `nx` (nxhost-nx): headless only for now (`NX_HEADLESS=1`), pixel-identical to the C# nx;
+  windows (X11, Win32), `surfaceDrawFrame` and the clipboard are still being ported (Stage 3). The largest
+  canvas is 65536 pixels per side and 268435456 pixels in total (1 GB); larger is a catchable `surfaceOpen` error.
 - Demo: `nx programs/surface_demo.nx`.
 
 ### Built-in Functions

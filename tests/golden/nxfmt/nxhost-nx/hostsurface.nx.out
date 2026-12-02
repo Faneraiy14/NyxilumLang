@@ -1,0 +1,1905 @@
+// nx на Nyx: полотно surface* (Етап 3, GUI крок 1) - порт C# Runtime/Canvas/SoftCanvas.cs,
+// PsfFont.cs, Surface.cs, SurfaceModule.cs, PngWriter.cs. Пікселі малюються в пам'яті однаково на
+// всіх платформах; показ - бекенд (поки лише без вікна: NX_HEADLESS=1 чи NX_STAGE_DIR не задано ->
+// теж без вікна, X11 і Win32 - наступні кроки). Шрифти - вшиті Terminus і Noto (fonts_data.nx,
+// TTF - hostttf.nx).
+// Обчислення - ті самі, що в C# (int, Math.Round до парного, double у многокутнику), тож пікселі
+// збігаються з C#-nx побайтово (tests/test_surface_pixels.nx).
+import "../nyxvm-nx/api.nx"
+import "../lib/sys/deflate.nx"
+import "../lib/sys/base64.nx"
+import "hostutil.nx"
+import "fonts_data.nx"
+import "hostttf.nx"
+
+// ---------- шрифт PSF ----------
+struct Psf {
+    width: int64
+    height: int64
+    rowBytes: int64
+    bpg: int64          // байтів на гліф
+    count: int64
+    glyphs: ptr<uint8>
+    keys: ptr<int64>    // відсортовані коди
+    vals: ptr<int64>
+    nmap: int64
+    fallback: int64
+}
+
+func psfMapAdd(f: ptr<Psf>, cp: int64, g: int64) {
+    // TryAdd: перший запис перемагає
+    var lo: int64 = 0
+    var hi = f.nmap
+    while lo < hi {
+        var mid = (lo + hi) / 2
+        if f.keys[mid] < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < f.nmap && f.keys[lo] == cp {
+        return
+    }
+    var i = f.nmap
+    while i > lo {
+        f.keys[i] = f.keys[i - 1]
+        f.vals[i] = f.vals[i - 1]
+        i = i - 1
+    }
+    f.keys[lo] = cp
+    f.vals[lo] = g
+    f.nmap = f.nmap + 1
+}
+
+// номер гліфа; -1 - нема
+func psfFind(f: ptr<Psf>, cp: int64) -> int64 {
+    var lo: int64 = 0
+    var hi = f.nmap
+    while lo < hi {
+        var mid = (lo + hi) / 2
+        if f.keys[mid] < cp {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < f.nmap && f.keys[lo] == cp {
+        return f.vals[lo]
+    }
+    return -1
+}
+
+func psfGlyph(f: ptr<Psf>, cp: int64) -> int64 {
+    var g = psfFind(f, cp)
+    if g < 0 {
+        return f.fallback
+    }
+    return g
+}
+
+func psfPixel(f: ptr<Psf>, g: int64, x: int64, y: int64) -> bool {
+    var b = int64(f.glyphs[g * f.bpg + y * f.rowBytes + (x >> 3)])
+    return (b & (128 >> (x & 7))) != 0
+}
+
+func psfU32(d: ptr<uint8>, at: int64) -> int64 {
+    return int64(d[at]) | (int64(d[at + 1]) << 8) | (int64(d[at + 2]) << 16) | (int64(d[at + 3]) << 24)
+}
+
+func psfLoad(d: ptr<uint8>, n: int64) -> ptr<Psf> {
+    var f: ptr<Psf> = asptr(alloc(sizeof(Psf)))
+    memset(f, 0, sizeof(Psf))
+    var cap: int64 = 4096
+    f.keys = asptr(alloc(cap * 8))
+    f.vals = asptr(alloc(cap * 8))
+    if n > 4 && d[0] == 54 && d[1] == 4 {
+        var mode = int64(d[2])
+        var count: int64 = 256
+        if (mode & 1) != 0 {
+            count = 512
+        }
+        f.width = 8
+        f.height = int64(d[3])
+        f.rowBytes = 1
+        f.bpg = int64(d[3])
+        f.count = count
+        f.glyphs = d + 4
+        if (mode & 2) != 0 {
+            var pos = 4 + count * f.bpg
+            var g: int64 = 0
+            while g < count && pos + 1 < n {
+                while pos + 1 < n {
+                    var u = int64(d[pos]) | (int64(d[pos + 1]) << 8)
+                    pos = pos + 2
+                    if u == 65535 {
+                        break
+                    }
+                    if u != 65534 && f.nmap < cap {
+                        psfMapAdd(f, u, g)
+                    }
+                }
+                g = g + 1
+            }
+        } else {
+            for g in 0..count {
+                psfMapAdd(f, g, g)
+            }
+        }
+    } else if n > 32 && d[0] == 114 && d[1] == 181 && d[2] == 74 && d[3] == 134 {
+        var hs = psfU32(d, 8)
+        var flags = psfU32(d, 12)
+        var count = psfU32(d, 16)
+        f.bpg = psfU32(d, 20)
+        f.height = psfU32(d, 24)
+        f.width = psfU32(d, 28)
+        f.rowBytes = (f.width + 7) / 8
+        f.count = count
+        f.glyphs = d + hs
+        if (flags & 1) != 0 {
+            var pos = hs + count * f.bpg
+            var g: int64 = 0
+            while g < count && pos < n {
+                while pos < n && d[pos] != 255 {
+                    if d[pos] == 254 {
+                        pos = pos + 1
+                        continue
+                    }
+                    var b0 = int64(d[pos])
+                    var ln: int64 = 4
+                    var cp: int64 = 0
+                    if b0 < 128 {
+                        ln = 1
+                        cp = b0
+                    } else if b0 < 224 {
+                        ln = 2
+                        cp = b0 & 31
+                    } else if b0 < 240 {
+                        ln = 3
+                        cp = b0 & 15
+                    } else {
+                        cp = b0 & 7
+                    }
+                    if pos + ln > n {
+                        pos = n
+                        break
+                    }
+                    for k in 1..ln {
+                        cp = (cp << 6) | (int64(d[pos + k]) & 63)
+                    }
+                    if f.nmap < cap {
+                        psfMapAdd(f, cp, g)
+                    }
+                    pos = pos + ln
+                }
+                pos = pos + 1
+                g = g + 1
+            }
+        } else {
+            for g in 0..count {
+                psfMapAdd(f, g, g)
+            }
+        }
+    } else {
+        return asptr(0)
+    }
+    f.fallback = psfFind(f, 63)
+    if f.fallback < 0 {
+        f.fallback = 0
+    }
+    return f
+}
+
+var SF_FONTS: ptr<int64> = null     // ptr<Psf> за номером (gen_fonts.py), ліниво
+var SF_FONT_LOCK: int32 = 0
+
+func sfFont(i: int64) -> ptr<Psf> {
+    __nx_lock(addr(SF_FONT_LOCK))
+    if SF_FONTS == null {
+        SF_FONTS = asptr(alloc(16 * 8))
+        memset(SF_FONTS, 0, 16 * 8)
+    }
+    var f: ptr<Psf> = asptr(SF_FONTS[i])
+    if f == null {
+        var sb = strBufNew()
+        sfFontGz(i, sb)
+        var gzLen: int64 = 0
+        var gz = base64Decode(sb.data, sb.len, addr(gzLen))
+        // gzip без прапорців (gen_fonts.py бере файли як є): 10 байтів заголовка, 8 - хвіст
+        var r = inflateBuf(gz + 10, gzLen - 18, false)
+        f = psfLoad(r.data, r.len)
+        SF_FONTS[i] = int64(f)
+        free(gz)
+        sb.release()
+    }
+    __nx_unlock(addr(SF_FONT_LOCK))
+    return f
+}
+
+// PsfFont.ForSize: найбільший вшитий не вищий за size; понад 32 - 32 px, збільшений цілим множником
+func sfForSize(size0: int64, bold: bool, scaleOut: ptr<int64>) -> ptr<Psf> {
+    var size = size0
+    var scale: int64 = 1
+    if size > 32 {
+        scale = int64(mRint(float64(size) / 32.0))
+        if scale < 1 {
+            scale = 1
+        }
+        size = int64(mRint(float64(size) / float64(scale)))
+    }
+    scaleOut[0] = scale
+    // Regular: 12 14 16 20 24 28 32 (номери 0..6); Bold: 14 16 20 24 28 32 (7..12)
+    var hs = stackbuf(56)
+    var h: ptr<int64> = asptr(hs)
+    h[0] = 12
+    h[1] = 14
+    h[2] = 16
+    h[3] = 20
+    h[4] = 24
+    h[5] = 28
+    h[6] = 32
+    if bold {
+        var pick: int64 = 7
+        for k in 1..7 {
+            if h[k] <= size {
+                pick = 6 + k
+            }
+        }
+        return sfFont(pick)
+    }
+    var pick2: int64 = 0
+    for k in 0..7 {
+        if h[k] <= size {
+            pick2 = k
+        }
+    }
+    return sfFont(pick2)
+}
+
+// ---------- полотно ----------
+struct Canvas {
+    w: int64
+    h: int64
+    px: ptr<uint32>
+    cx0: int64
+    cy0: int64
+    cx1: int64
+    cy1: int64
+    clips: ptr<Vec>     // по 4 числа на рівень
+}
+
+// найбільше полотно: 2^28 пікселів (1 ГБ), сторона до 65536; більше - помилка, а не падіння
+func cvSizeOk(w: int64, h: int64) -> bool {
+    return w <= 65536 && h <= 65536 && w * h <= 268435456
+}
+
+// null - завелике полотно чи пам'яті не дали
+func cvNew(w0: int64, h0: int64) -> ptr<Canvas> {
+    var w = w0
+    var h = h0
+    if w < 1 {
+        w = 1
+    }
+    if h < 1 {
+        h = 1
+    }
+    if !cvSizeOk(w, h) {
+        return asptr(0)
+    }
+    var px: ptr<uint32> = asptr(alloc(w * h * 4))
+    if px == null {
+        return asptr(0)
+    }
+    var c: ptr<Canvas> = asptr(alloc(sizeof(Canvas)))
+    c.w = w
+    c.h = h
+    c.px = px
+    memset(c.px, 0, w * h * 4)
+    c.clips = vecNew()
+    cvResetClip(c)
+    return c
+}
+
+func cvResetClip(c: ptr<Canvas>) {
+    c.cx0 = 0
+    c.cy0 = 0
+    c.cx1 = c.w
+    c.cy1 = c.h
+}
+
+// false - завеликий розмір чи пам'яті не дали (полотно лишається як було)
+func cvResize(c: ptr<Canvas>, w0: int64, h0: int64) -> bool {
+    var w = w0
+    var h = h0
+    if w < 1 {
+        w = 1
+    }
+    if h < 1 {
+        h = 1
+    }
+    if w == c.w && h == c.h {
+        return true
+    }
+    if !cvSizeOk(w, h) {
+        return false
+    }
+    var np: ptr<uint32> = asptr(alloc(w * h * 4))
+    if np == null {
+        return false
+    }
+    memset(np, 0, w * h * 4)
+    var mh = c.h
+    if h < mh {
+        mh = h
+    }
+    var mw = c.w
+    if w < mw {
+        mw = w
+    }
+    for y in 0..mh {
+        memcpy(np + y * w, c.px + y * c.w, mw * 4)
+    }
+    free(c.px)
+    c.px = np
+    c.w = w
+    c.h = h
+    c.clips.len = 0
+    cvResetClip(c)
+    return true
+}
+
+func cvPushClip(c: ptr<Canvas>, x: int64, y: int64, w: int64, h: int64) {
+    c.clips.push(c.cx0)
+    c.clips.push(c.cy0)
+    c.clips.push(c.cx1)
+    c.clips.push(c.cy1)
+    c.cx0 = imax(c.cx0, x)
+    c.cy0 = imax(c.cy0, y)
+    c.cx1 = imin(c.cx1, x + w)
+    c.cy1 = imin(c.cy1, y + h)
+    if c.cx1 < c.cx0 {
+        c.cx1 = c.cx0
+    }
+    if c.cy1 < c.cy0 {
+        c.cy1 = c.cy0
+    }
+}
+
+func cvPopClip(c: ptr<Canvas>) {
+    if c.clips.len >= 4 {
+        var n = c.clips.len
+        c.cx0 = c.clips.data[n - 4]
+        c.cy0 = c.clips.data[n - 3]
+        c.cx1 = c.clips.data[n - 2]
+        c.cy1 = c.clips.data[n - 1]
+        c.clips.len = n - 4
+    } else {
+        cvResetClip(c)
+    }
+}
+
+func cvBlend(dst: int64, src: int64, a: int64) -> int64 {
+    var ia = 255 - a
+    var r = (((src >> 16) & 255) * a + ((dst >> 16) & 255) * ia) / 255
+    var g = (((src >> 8) & 255) * a + ((dst >> 8) & 255) * ia) / 255
+    var b = ((src & 255) * a + (dst & 255) * ia) / 255
+    return (r << 16) | (g << 8) | b
+}
+
+func cvPlot(c: ptr<Canvas>, x: int64, y: int64, color: int64) {
+    if x < c.cx0 || y < c.cy0 || x >= c.cx1 || y >= c.cy1 {
+        return
+    }
+    var a = (color >> 24) & 255
+    var i = y * c.w + x
+    if a == 0 || a == 255 {
+        c.px[i] = uint32(color & 16777215)
+    } else {
+        c.px[i] = uint32(cvBlend(int64(c.px[i]), color, a))
+    }
+}
+
+func cvHLine(c: ptr<Canvas>, x0i: int64, x1i: int64, y: int64, color: int64) {
+    if y < c.cy0 || y >= c.cy1 {
+        return
+    }
+    var x0 = imax(x0i, c.cx0)
+    var x1 = imin(x1i, c.cx1)
+    if x1 <= x0 {
+        return
+    }
+    var a = (color >> 24) & 255
+    var row = y * c.w
+    if a == 0 || a == 255 {
+        var col = uint32(color & 16777215)
+        for x in x0..x1 {
+            c.px[row + x] = col
+        }
+    } else {
+        for x in x0..x1 {
+            c.px[row + x] = uint32(cvBlend(int64(c.px[row + x]), color, a))
+        }
+    }
+}
+
+func cvClear(c: ptr<Canvas>, color: int64) {
+    c.clips.len = 0
+    cvResetClip(c)
+    var col = uint32(color & 16777215)
+    var n = c.w * c.h
+    for i in 0..n {
+        c.px[i] = col
+    }
+}
+
+func cvFillRect(c: ptr<Canvas>, x: int64, y: int64, w: int64, h: int64, color: int64) {
+    var y0 = imax(y, c.cy0)
+    var y1 = imin(y + h, c.cy1)
+    var yy = y0
+    while yy < y1 {
+        cvHLine(c, x, x + w, yy, color)
+        yy = yy + 1
+    }
+}
+
+func cvStrokeRect(c: ptr<Canvas>, x: int64, y: int64, w: int64, h: int64, color: int64, t0: int64) {
+    if w <= 0 || h <= 0 {
+        return
+    }
+    var t = imax(1, imin(t0, imin(w, h) / 2 + 1))
+    cvFillRect(c, x, y, w, t, color)
+    cvFillRect(c, x, y + h - t, w, t, color)
+    cvFillRect(c, x, y + t, t, h - 2 * t, color)
+    cvFillRect(c, x + w - t, y + t, t, h - 2 * t, color)
+}
+
+func fmax0(x: float64) -> float64 {
+    if x > 0.0 {
+        return x
+    }
+    return 0.0
+}
+
+func cvFillRoundRect(c: ptr<Canvas>, x: int64, y: int64, w: int64, h: int64, r0: int64, color: int64) {
+    var r = imax(0, imin(r0, imin(w, h) / 2))
+    var yy: int64 = 0
+    while yy < h {
+        var inset: int64 = 0
+        var dy: int64 = -1
+        if yy < r {
+            dy = r - yy - 1
+        } else if yy >= h - r {
+            dy = yy - (h - r)
+        }
+        if dy >= 0 {
+            var fd = float64(dy) + 0.5
+            var dx = sqrt(fmax0(float64(r * r) - fd * fd))
+            inset = r - int64(mRint(dx))
+        }
+        cvHLine(c, x + inset, x + w - inset, y + yy, color)
+        yy = yy + 1
+    }
+}
+
+func cvFillCircle(c: ptr<Canvas>, cx: int64, cy: int64, radius: int64, color: int64) {
+    var dy = 0 - radius
+    while dy <= radius {
+        var dx = int64(mRint(sqrt(fmax0(float64(radius * radius - dy * dy)))))
+        cvHLine(c, cx - dx, cx + dx + 1, cy + dy, color)
+        dy = dy + 1
+    }
+}
+
+func cvStrokeCircle(c: ptr<Canvas>, cx: int64, cy: int64, radius: int64, color: int64, t: int64) {
+    var rOut = radius
+    var rIn = imax(0, radius - imax(1, t))
+    var dy = 0 - rOut
+    while dy <= rOut {
+        var xo = int64(mRint(sqrt(fmax0(float64(rOut * rOut - dy * dy)))))
+        var ady = dy
+        if ady < 0 {
+            ady = 0 - ady
+        }
+        if ady >= rIn {
+            cvHLine(c, cx - xo, cx + xo + 1, cy + dy, color)
+        } else {
+            var xi = int64(mRint(sqrt(fmax0(float64(rIn * rIn - dy * dy)))))
+            cvHLine(c, cx - xo, cx - xi, cy + dy, color)
+            cvHLine(c, cx + xi + 1, cx + xo + 1, cy + dy, color)
+        }
+        dy = dy + 1
+    }
+}
+
+func cvLine(c: ptr<Canvas>, ax: int64, ay: int64, x1: int64, y1: int64, color: int64, t: int64) {
+    var x0 = ax
+    var y0 = ay
+    var dx = x1 - x0
+    if dx < 0 {
+        dx = 0 - dx
+    }
+    var sx: int64 = -1
+    if x0 < x1 {
+        sx = 1
+    }
+    var dy = y1 - y0
+    if dy > 0 {
+        dy = 0 - dy
+    }
+    var sy: int64 = -1
+    if y0 < y1 {
+        sy = 1
+    }
+    var err = dx + dy
+    var half = (t - 1) / 2
+    for guard in 0..100000 {
+        if t <= 1 {
+            cvPlot(c, x0, y0, color)
+        } else {
+            cvFillRect(c, x0 - half, y0 - half, t, t, color)
+        }
+        if x0 == x1 && y0 == y1 {
+            break
+        }
+        var e2 = 2 * err
+        if e2 >= dy {
+            err = err + dy
+            x0 = x0 + sx
+        }
+        if e2 <= dx {
+            err = err + dx
+            y0 = y0 + sy
+        }
+    }
+}
+
+// многокутник: pts - пари double (x, y), n точок; парно-непарне правило
+func cvFillPolygon(c: ptr<Canvas>, pts: ptr<float64>, n: int64, color: int64) {
+    if n < 3 {
+        return
+    }
+    var minY = pts[1]
+    var maxY = pts[1]
+    for i in 0..n {
+        var py = pts[i * 2 + 1]
+        if py < minY {
+            minY = py
+        }
+        if py > maxY {
+            maxY = py
+        }
+    }
+    var y0 = imax(c.cy0, cint(mFloor(minY)))
+    var y1 = imin(c.cy1 - 1, cint(mCeil(maxY)))
+    var xs: ptr<float64> = asptr(alloc(n * 8 + 8))
+    var y = y0
+    while y <= y1 {
+        var sy = float64(y) + 0.5
+        var k: int64 = 0
+        for i in 0..n {
+            var j = (i + 1) % n
+            var ax = pts[i * 2]
+            var ay = pts[i * 2 + 1]
+            var bx = pts[j * 2]
+            var by = pts[j * 2 + 1]
+            if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                // вставка з сортуванням (List.Sort для double - за зростанням)
+                var v = ax + (sy - ay) / (by - ay) * (bx - ax)
+                var p = k
+                while p > 0 && xs[p - 1] > v {
+                    xs[p] = xs[p - 1]
+                    p = p - 1
+                }
+                xs[p] = v
+                k = k + 1
+            }
+        }
+        var q: int64 = 0
+        while q + 1 < k {
+            cvHLine(c, cint(mRint(xs[q])), cint(mRint(xs[q + 1])), y, color)
+            q = q + 2
+        }
+        y = y + 1
+    }
+    free(xs)
+}
+
+// наступний символ UTF-16 з позиції i[0] (сурогатна пара - один; половинка - U+FFFD)
+func sfNextCp(s: ptr<uint16>, n: int64, i: ptr<int64>) -> int64 {
+    var k = i[0]
+    var c = int64(s[k])
+    i[0] = k + 1
+    if c >= 55296 && c <= 56319 && k + 1 < n {
+        var d = int64(s[k + 1])
+        if d >= 56320 && d <= 57343 {
+            i[0] = k + 2
+            return 65536 + ((c - 55296) << 10) + (d - 56320)
+        }
+    }
+    if c >= 55296 && c <= 57343 {
+        return 65533
+    }
+    return c
+}
+
+var SF_FACE: ptr<uint8> = "pixel"
+
+// Ttf(size, bold): шрифт, em і базова лінія для клітинки висотою size
+func sfTtfMetrics(size: int64, bold: bool, emOut: ptr<float32>, baseOut: ptr<int64>) -> ptr<Ttf> {
+    var f = ttfFace(SF_FACE, bold)
+    var em = f32(size) * float32(0.94)
+    var sc = em / f32(f.upem)
+    var asc = f32(f.asc) * sc
+    var desc = f32(0 - f.desc) * sc
+    emOut[0] = em
+    baseOut[0] = cint(mRint(float64((f32(size) - (asc + desc)) / float32(2.0) + asc)))
+    return f
+}
+
+// гліфа нема в поточному TTF: інший Noto, далі null - піксельний Terminus
+func sfFallback(f: ptr<Ttf>, cp: int64, bold: bool) -> ptr<Ttf> {
+    if ttfHasGlyph(f, cp) {
+        return f
+    }
+    var oname: ptr<uint8> = "mono"
+    if strEq(SF_FACE, "mono") {
+        oname = "sans"
+    }
+    var other = ttfFace(oname, bold)
+    if ttfHasGlyph(other, cp) {
+        return other
+    }
+    return asptr(0)
+}
+
+func sfCharWidth(f: ptr<Ttf>, em: float32, cp: int64, size: int64, bold: bool) -> float32 {
+    var ff = sfFallback(f, cp, bold)
+    if ff != null {
+        return f32(ttfAdvance(ff, ttfGlyphIndex(ff, cp))) * em / f32(ff.upem)
+    }
+    var sc: int64 = 1
+    var pf = sfForSize(size, bold, addr(sc))
+    return f32(pf.width * sc)
+}
+
+func sfTtfWidth(s: ptr<uint16>, n: int64, size: int64, bold: bool) -> float32 {
+    var em = float32(0.0)
+    var bl: int64 = 0
+    var f = sfTtfMetrics(size, bold, addr(em), addr(bl))
+    var sc = em / f32(f.upem)
+    var w = float32(0.0)
+    var space = f32(ttfAdvance(f, ttfGlyphIndex(f, 32))) * sc
+    var i: int64 = 0
+    while i < n {
+        var cp = sfNextCp(s, n, addr(i))
+        if cp == 9 {
+            w = w + space * float32(4.0)
+            continue
+        }
+        w = w + sfCharWidth(f, em, cp, size, bold)
+    }
+    return w
+}
+
+func cvDrawTtf(c: ptr<Canvas>, s: ptr<uint16>, n: int64, x: int64, y: int64, size: int64, color: int64, bold: bool) -> int64 {
+    var em = float32(0.0)
+    var baseline: int64 = 0
+    var f = sfTtfMetrics(size, bold, addr(em), addr(baseline))
+    if y >= c.cy1 || y + size * 2 <= c.cy0 {
+        return cint(mRint(float64(sfTtfWidth(s, n, size, bold))))
+    }
+    var sc = em / f32(f.upem)
+    var pen = f32(x)
+    var space = f32(ttfAdvance(f, ttfGlyphIndex(f, 32))) * sc
+    var ca = (color >> 24) & 255
+    if ca == 0 {
+        ca = 255
+    }
+    var col = color & 16777215
+    var by = y + baseline
+    var i: int64 = 0
+    while i < n {
+        var cp = sfNextCp(s, n, addr(i))
+        if cp == 9 {
+            pen = pen + space * float32(4.0)
+            continue
+        }
+        var ff = sfFallback(f, cp, bold)
+        if ff == null {
+            var psc: int64 = 1
+            var pf = sfForSize(size, bold, addr(psc))
+            var pg = psfGlyph(pf, cp)
+            var px0 = cint(mRint(float64(pen)))
+            var py0 = y + (size - pf.height * psc) / 2
+            for gy2 in 0..pf.height {
+                for gx2 in 0..pf.width {
+                    if psfPixel(pf, pg, gx2, gy2) {
+                        if psc == 1 {
+                            cvPlot(c, px0 + gx2, py0 + gy2, color)
+                        } else {
+                            cvFillRect(c, px0 + gx2 * psc, py0 + gy2 * psc, psc, psc, color)
+                        }
+                    }
+                }
+            }
+            pen = pen + f32(pf.width * psc)
+            continue
+        }
+        var g = ttfRender(ff, ttfGlyphIndex(ff, cp), em)
+        var gx = cint(mRint(float64(pen))) + g.left
+        var gy = by + g.top
+        if g.w > 0 && gx < c.cx1 && gx + g.w > c.cx0 && gy < c.cy1 && gy + g.h > c.cy0 {
+            var y0 = imax(gy, c.cy0)
+            var y1 = imin(gy + g.h, c.cy1)
+            var x0 = imax(gx, c.cx0)
+            var x1 = imin(gx + g.w, c.cx1)
+            var yy = y0
+            while yy < y1 {
+                var src = (yy - gy) * g.w - gx
+                var dst = yy * c.w
+                var xx = x0
+                while xx < x1 {
+                    var a = int64(g.alpha[src + xx])
+                    if a != 0 {
+                        a = a * ca / 255
+                        if a >= 255 {
+                            c.px[dst + xx] = uint32(col)
+                        } else {
+                            c.px[dst + xx] = uint32(cvBlend(int64(c.px[dst + xx]), col, a))
+                        }
+                    }
+                    xx = xx + 1
+                }
+                yy = yy + 1
+            }
+        }
+        pen = pen + g.adv
+    }
+    return cint(mRint(float64(pen - f32(x))))
+}
+
+func sfTextWidth(s: ptr<uint16>, n: int64, size: int64, bold: bool) -> int64 {
+    if !strEq(SF_FACE, "pixel") {
+        return cint(mRint(float64(sfTtfWidth(s, n, size, bold))))
+    }
+    var scale: int64 = 1
+    var f = sfForSize(size, bold, addr(scale))
+    var cnt: int64 = 0
+    var i: int64 = 0
+    while i < n {
+        var c = int64(s[i])
+        if c >= 55296 && c <= 56319 && i + 1 < n {
+            var d = int64(s[i + 1])
+            if d >= 56320 && d <= 57343 {
+                i = i + 1
+            }
+        }
+        cnt = cnt + 1
+        i = i + 1
+    }
+    return cnt * f.width * scale
+}
+
+func sfTextHeight(size: int64, bold: bool) -> int64 {
+    if !strEq(SF_FACE, "pixel") {
+        return size
+    }
+    var scale: int64 = 1
+    var f = sfForSize(size, bold, addr(scale))
+    return f.height * scale
+}
+
+func cvDrawText(c: ptr<Canvas>, s: ptr<uint16>, n: int64, x: int64, y: int64, size: int64, color: int64, bold: bool) -> int64 {
+    if !strEq(SF_FACE, "pixel") {
+        return cvDrawTtf(c, s, n, x, y, size, color, bold)
+    }
+    var scale: int64 = 1
+    var f = sfForSize(size, bold, addr(scale))
+    var gw = f.width * scale
+    var gh = f.height * scale
+    var cx = x
+    if y >= c.cy1 || y + gh <= c.cy0 {
+        return sfTextWidth(s, n, size, bold)
+    }
+    var i: int64 = 0
+    while i < n {
+        var cp = sfNextCp(s, n, addr(i))
+        if cp == 9 {
+            cx = cx + gw * 4
+            continue
+        }
+        if cp != 32 && cx + gw > c.cx0 && cx < c.cx1 {
+            var g = psfGlyph(f, cp)
+            for gy in 0..f.height {
+                for gx in 0..f.width {
+                    if psfPixel(f, g, gx, gy) {
+                        if scale == 1 {
+                            cvPlot(c, cx + gx, y + gy, color)
+                        } else {
+                            cvFillRect(c, cx + gx * scale, y + gy * scale, scale, scale, color)
+                        }
+                    }
+                }
+            }
+        }
+        cx = cx + gw
+    }
+    return cx - x
+}
+
+// ---------- PNG (PngWriter.cs: RGB 8 біт, фільтр 0) ----------
+func sfBE(b: ptr<uint8>, v: int64) {
+    b[0] = uint8((v >> 24) & 255)
+    b[1] = uint8((v >> 16) & 255)
+    b[2] = uint8((v >> 8) & 255)
+    b[3] = uint8(v & 255)
+}
+
+func sfChunk(sb: ptr<StrBuf>, typ: ptr<uint8>, data: ptr<uint8>, n: int64) {
+    var b = stackbuf(8)
+    sfBE(b, n)
+    sb.addN(b, 4)
+    sb.addN(typ, 4)
+    if n > 0 {
+        sb.addN(data, n)
+    }
+    var crc = crc32(uint32(0), typ, 4)
+    if n > 0 {
+        crc = crc32(crc, data, n)
+    }
+    sfBE(b, int64(crc))
+    sb.addN(b, 4)
+}
+
+func adler32n(p: ptr<uint8>, n: int64) -> int64 {
+    var a: int64 = 1
+    var b: int64 = 0
+    for i in 0..n {
+        a = (a + int64(p[i])) % 65521
+        b = (b + a) % 65521
+    }
+    return (b << 16) | a
+}
+
+// PNG у пам'яті (alloc), довжина - outLen; null - не дали пам'яті під сирі рядки (найбільший буфер;
+// збої дрібніших alloc у deflate далі не перевіряються)
+func cvPng(c: ptr<Canvas>, outLen: ptr<int64>) -> ptr<uint8> {
+    var rowLen = 1 + c.w * 3
+    var raw: ptr<uint8> = asptr(alloc(rowLen * c.h + 1))
+    if raw == null {
+        return asptr(0)
+    }
+    for y in 0..c.h {
+        var r = raw + y * rowLen
+        r[0] = 0
+        for x in 0..c.w {
+            var p = int64(c.px[y * c.w + x])
+            r[1 + x * 3] = uint8((p >> 16) & 255)
+            r[2 + x * 3] = uint8((p >> 8) & 255)
+            r[3 + x * 3] = uint8(p & 255)
+        }
+    }
+    var rawLen = rowLen * c.h
+    var dl: int64 = 0
+    var z = deflateBuf(raw, rawLen, addr(dl))
+    var zb = strBufNew()
+    zb.byte(120)
+    zb.byte(1)
+    zb.addN(z, dl)
+    var ad = stackbuf(8)
+    sfBE(ad, adler32n(raw, rawLen))
+    zb.addN(ad, 4)
+    free(z)
+    free(raw)
+    var sb = strBufNew()
+    var sig = stackbuf(8)
+    sig[0] = 137
+    sig[1] = 80
+    sig[2] = 78
+    sig[3] = 71
+    sig[4] = 13
+    sig[5] = 10
+    sig[6] = 26
+    sig[7] = 10
+    sb.addN(sig, 8)
+    var ih = stackbuf(16)
+    sfBE(ih, c.w)
+    sfBE(ih + 4, c.h)
+    ih[8] = 8
+    ih[9] = 2
+    ih[10] = 0
+    ih[11] = 0
+    ih[12] = 0
+    sfChunk(sb, "IHDR", ih, 13)
+    sfChunk(sb, "IDAT", zb.data, zb.len)
+    sfChunk(sb, "IEND", asptr(0), 0)
+    zb.release()
+    outLen[0] = sb.len
+    var out: ptr<uint8> = asptr(alloc(sb.len + 1))
+    memcpy(out, sb.data, sb.len)
+    sb.release()
+    return out
+}
+
+// ---------- полотно-вікно (Surface.cs) ----------
+// Подія в черзі - закріплене (nyx_pin) значення-структура скрипта. Події від вікна (X11/Win32,
+// наступні кроки) теж ставатимуть такими структурами на потоці VM.
+struct Surf {
+    cv: ptr<Canvas>
+    closed: bool
+    backend: int64      // 0 - без вікна
+    q: ptr<Vec>         // pin-номери подій (FIFO)
+    qhead: int64
+    lastMove: int64     // pin останнього mousemove, -1 - нема
+    lastTaken: bool
+    mouseX: int64
+    mouseY: int64
+    mouseDown: bool
+    keys: ptr<Vec>      // ptr<uint8> - назви натиснутих клавіш
+    vm: ptr<VM>
+}
+
+var SF_SCALE: float64 = 1.0
+
+func sfFinalize(p: ptr<void>, ud: ptr<void>) {
+    var s: ptr<Surf> = asptr(p)
+    // непрочитані події - відкріпити (інакше лишились би в VM до її знищення)
+    var k = s.qhead
+    while k < s.q.len {
+        nyx_unpin(s.vm, int32(s.q.data[k]))
+        k = k + 1
+    }
+    s.q.release()
+    free(s.cv.px)
+    s.cv.clips.release()
+    free(s.cv)
+    for i in 0..s.keys.len {
+        free(asptr(s.keys.data[i]))
+    }
+    s.keys.release()
+    free(s)
+}
+
+func sfGet(vm: ptr<VM>, v: int64) -> ptr<Surf> {
+    var s: ptr<Surf> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "Surface")))
+    if s == null {
+        nyx_raise(vm, "Очікувалося полотно (результат surfaceOpen)")
+    }
+    return s
+}
+
+// I(o): double -> (int) усіченням, інакше Convert.ToInt32
+func sfI(vm: ptr<VM>, v: int64, out: ptr<int64>) -> bool {
+    if nyx_type(v) == T_NUMBER {
+        out[0] = cint(nyx_to_number(v))
+        return true
+    }
+    return hInt32(vm, v, out)
+}
+
+// C(o): колір - (uint)(long)d
+func sfC(vm: ptr<VM>, v: int64, out: ptr<int64>) -> bool {
+    if nyx_type(v) == T_NUMBER {
+        var d = nyx_to_number(v)
+        // (uint)(long)d як у .NET 9+: NaN -> 0, за межами long - насичення
+        var l: int64 = 0
+        if d != d {
+            l = 0
+        } else if d >= 9223372036854775807.0 {
+            l = 9223372036854775807
+        } else if d <= -9223372036854775808.0 {
+            l = -9223372036854775807 - 1
+        } else {
+            l = int64(d)
+        }
+        out[0] = l & 4294967295
+        return true
+    }
+    var t: int64 = 0
+    if !hInt32(vm, v, addr(t)) {
+        return false
+    }
+    out[0] = t & 4294967295
+    return true
+}
+
+// X(v): координата з урахуванням масштабу
+func sfX(vm: ptr<VM>, v: int64, out: ptr<int64>) -> bool {
+    if SF_SCALE == 1.0 {
+        return sfI(vm, v, out)
+    }
+    var d: float64 = 0.0
+    if !hNum(vm, v, addr(d)) {
+        return false
+    }
+    out[0] = cint(mRint(d * SF_SCALE))
+    return true
+}
+
+func sfT(t: int64) -> int64 {
+    if SF_SCALE == 1.0 {
+        return t
+    }
+    return imax(1, cint(mRint(float64(t) * SF_SCALE)))
+}
+
+// R(x, y, w, h): прямокутник, краї округлюються окремо
+func sfR(vm: ptr<VM>, argv: ptr<int64>, at: int64, q: ptr<int64>) -> bool {
+    if SF_SCALE == 1.0 {
+        for k in 0..4 {
+            if !sfI(vm, argv[at + k], q + k) {
+                return false
+            }
+        }
+        return true
+    }
+    var d = stackbuf(32)
+    var dd: ptr<float64> = asptr(d)
+    for k in 0..4 {
+        if !hNum(vm, argv[at + k], dd + k) {
+            return false
+        }
+    }
+    var x0 = cint(mRint(dd[0] * SF_SCALE))
+    var y0 = cint(mRint(dd[1] * SF_SCALE))
+    q[0] = x0
+    q[1] = y0
+    q[2] = cint(mRint((dd[0] + dd[2]) * SF_SCALE)) - x0
+    q[3] = cint(mRint((dd[1] + dd[3]) * SF_SCALE)) - y0
+    return true
+}
+
+// OptI(a, i, def)
+func sfOptI(vm: ptr<VM>, argc: int32, argv: ptr<int64>, i: int64, def: int64, out: ptr<int64>) -> bool {
+    if int64(argc) > i && nyx_type(argv[i]) != T_NULL {
+        return sfI(vm, argv[i], out)
+    }
+    out[0] = def
+    return true
+}
+
+func sfOptB(argc: int32, argv: ptr<int64>, i: int64) -> bool {
+    return int64(argc) > i && nyx_type(argv[i]) == T_BOOL && nyx_to_bool(argv[i]) != 0
+}
+
+// текст аргументу (?.ToString() ?? "") як UTF-16
+func sfText(vm: ptr<VM>, v: int64, n: ptr<int64>) -> ptr<uint16> {
+    var sv = v
+    if nyx_type(v) != T_STRING {
+        sv = hString(vm, nyx_to_string(vm, v))
+        if nyx_type(v) == T_NULL {
+            sv = nyx_string(vm, "")
+        }
+    }
+    return nyx_string_chars(sv, n)
+}
+
+func sfNowMs() -> float64 {
+    return float64(monoNanos() / 1000000)
+}
+
+func sfNum(vm: ptr<VM>, e: int64, key: ptr<uint8>, out: ptr<float64>) -> bool {
+    var v: int64 = 0
+    if nyx_field_get(vm, e, key, addr(v)) == 0 || nyx_type(v) != T_NUMBER {
+        return false
+    }
+    out[0] = nyx_to_number(v)
+    return true
+}
+
+// копія рядкового поля (alloc; звільняти) або null. Копія обов'язкова: nyx_to_string віддає
+// буфер VM, який наступний виклик звільняє
+func sfStrField(vm: ptr<VM>, e: int64, key: ptr<uint8>) -> ptr<uint8> {
+    var v: int64 = 0
+    if nyx_field_get(vm, e, key, addr(v)) == 0 || nyx_type(v) != T_STRING {
+        return asptr(0)
+    }
+    return hDup(nyx_to_string(vm, v))
+}
+
+func sfEqNoCase(a: ptr<uint8>, b: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while true {
+        var x = int64(a[i])
+        var y = int64(b[i])
+        if x >= 65 && x <= 90 {
+            x = x + 32
+        }
+        if y >= 65 && y <= 90 {
+            y = y + 32
+        }
+        if x != y {
+            return false
+        }
+        if x == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func sfKeyIdx(s: ptr<Surf>, k: ptr<uint8>) -> int64 {
+    for i in 0..s.keys.len {
+        if sfEqNoCase(asptr(s.keys.data[i]), k) {
+            return i
+        }
+    }
+    return -1
+}
+
+// Surface.Post: стан опитування + злиття mousemove + у чергу
+func sfPost(vm: ptr<VM>, s: ptr<Surf>, e: int64) {
+    var typ = sfStrField(vm, e, "type")
+    var d: float64 = 0.0
+    if sfNum(vm, e, "x", addr(d)) {
+        s.mouseX = cint(d)
+    }
+    if sfNum(vm, e, "y", addr(d)) {
+        s.mouseY = cint(d)
+    }
+    var b: float64 = 0.0
+    if strEq(typ, "mousedown") && sfNum(vm, e, "button", addr(b)) && b == 1.0 {
+        s.mouseDown = true
+    }
+    if strEq(typ, "mouseup") && sfNum(vm, e, "button", addr(b)) && b == 1.0 {
+        s.mouseDown = false
+    }
+    var key = sfStrField(vm, e, "key")
+    if strEq(typ, "key") && key != null && sfKeyIdx(s, key) < 0 {
+        s.keys.push(int64(hDup(key)))
+    }
+    if strEq(typ, "keyup") && key != null {
+        var ki = sfKeyIdx(s, key)
+        if ki >= 0 {
+            free(asptr(s.keys.data[ki]))
+            s.keys.data[ki] = s.keys.data[s.keys.len - 1]
+            s.keys.len = s.keys.len - 1
+        }
+    }
+    if strEq(typ, "close") {
+        s.closed = true
+    }
+    var isMove = strEq(typ, "mousemove")
+    free(typ)
+    if key != null {
+        free(key)
+    }
+    if isMove && s.lastMove >= 0 && !s.lastTaken {
+        var lm = nyx_pinned(vm, int32(s.lastMove))
+        var v: int64 = 0
+        if nyx_field_get(vm, e, "x", addr(v)) != 0 {
+            nyx_field_set(vm, lm, "x", v)
+        }
+        if nyx_field_get(vm, e, "y", addr(v)) != 0 {
+            nyx_field_set(vm, lm, "y", v)
+        }
+        if nyx_field_get(vm, e, "time", addr(v)) != 0 {
+            nyx_field_set(vm, lm, "time", v)
+        }
+        return
+    }
+    var pin = int64(nyx_pin(vm, e))
+    if isMove {
+        s.lastMove = pin
+        s.lastTaken = false
+    }
+    s.q.push(pin)
+}
+
+// Surface.NextEvent: waitMs 0 - не чекати, < 0 - безкінечно
+func sfNext(vm: ptr<VM>, s: ptr<Surf>, waitMs: int64) -> int64 {
+    var deadline = sfNowMs() + float64(waitMs)
+    while true {
+        if s.qhead < s.q.len {
+            var pin = s.q.data[s.qhead]
+            s.qhead = s.qhead + 1
+            if s.qhead == s.q.len {
+                s.qhead = 0
+                s.q.len = 0
+            }
+            var e = nyx_pinned(vm, int32(pin))
+            nyx_unpin(vm, int32(pin))
+            if pin == s.lastMove {
+                s.lastTaken = true
+                s.lastMove = -1
+            }
+            var typ = sfStrField(vm, e, "type")
+            var isResize = typ != null && strEq(typ, "resize")
+            if typ != null {
+                free(typ)
+            }
+            if isResize {
+                var w: float64 = 0.0
+                var h: float64 = 0.0
+                if sfNum(vm, e, "width", addr(w)) && sfNum(vm, e, "height", addr(h)) {
+                    var oldPx = s.cv.w * s.cv.h
+                    if cvResize(s.cv, cint(w), cint(h)) {
+                        // лише приріст: старий буфер звільнено одразу
+                        nyx_heap_pressure(vm, (s.cv.w * s.cv.h - oldPx) * 4)
+                    }
+                }
+            }
+            return e
+        }
+        if s.closed {
+            return nyx_null()
+        }
+        if waitMs >= 0 && sfNowMs() >= deadline {
+            return nyx_null()
+        }
+        var left: float64 = 15.0
+        if waitMs >= 0 && deadline - sfNowMs() < left {
+            left = deadline - sfNowMs()
+        }
+        if left >= 1.0 {
+            sleepMs(int64(left))
+        }
+    }
+    return nyx_null()
+}
+
+// копія події з координатами у логічних пікселях (масштаб != 1)
+func sfScaledCopy(vm: ptr<VM>, e: int64, mul: bool) -> int64 {
+    var c = nyx_struct_new(vm)
+    var keys = nyx_map_keys(vm, e)
+    var n = nyx_array_len(keys)
+    for i in 0..int64(n) {
+        var k = nyx_array_get(keys, int32(i))
+        var ks = nyx_to_string(vm, k)
+        var v: int64 = 0
+        nyx_field_get(vm, e, ks, addr(v))
+        if nyx_type(v) == T_NUMBER && (strEq(ks, "x") || strEq(ks, "y") || strEq(ks, "width") || strEq(ks, "height")) {
+            if mul {
+                v = nyx_number(mRint(nyx_to_number(v) * SF_SCALE))
+            } else {
+                v = nyx_number(mFloor(nyx_to_number(v) / SF_SCALE))
+            }
+        }
+        nyx_field_set(vm, c, ks, v)
+    }
+    return c
+}
+
+// ---------- функції скрипта ----------
+func n_rgb(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var c = stackbuf(24)
+    var v: ptr<int64> = asptr(c)
+    for k in 0..3 {
+        if !sfI(vm, argv[k], v + k) {
+            return 2
+        }
+        v[k] = imax(0, imin(255, v[k]))
+    }
+    ret[0] = nyx_number(float64((v[0] << 16) | (v[1] << 8) | v[2]))
+    return 0
+}
+
+func n_rgba(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 4) {
+        return 2
+    }
+    var c = stackbuf(32)
+    var v: ptr<int64> = asptr(c)
+    for k in 0..4 {
+        if !sfI(vm, argv[k], v + k) {
+            return 2
+        }
+        v[k] = imax(0, imin(255, v[k]))
+    }
+    ret[0] = nyx_number(float64((v[3] << 24) | (v[0] << 16) | (v[1] << 8) | v[2]))
+    return 0
+}
+
+func n_surfaceOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if sbOn() {
+        return hRaise(vm, "Пісочниця: відкриття GUI-вікон заборонено (NX_SANDBOX=1)")
+    }
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var w: int64 = 0
+    var h: int64 = 0
+    if !sfI(vm, argv[1], addr(w)) || !sfI(vm, argv[2], addr(h)) {
+        return 2
+    }
+    var hl = envGet("NX_HEADLESS")
+    var headless = hl != null && strEq(hl, "1")
+    hEnvFree(hl)
+    if !headless {
+        return hRaise(vm, "surfaceOpen: вікна в цьому nx ще немає (GUI переноситься з C#-nx, Етап 3); NX_HEADLESS=1 - полотно без вікна")
+    }
+    var cv = cvNew(w, h)
+    if cv == null {
+        return hRaise(vm, "surfaceOpen: полотно завелике чи бракує пам'яті (найбільше - 65536 на бік і 268435456 пікселів)")
+    }
+    // пікселі - нативна пам'ять, якої збирач VM не бачить: без цього програма, що відкриває полотна
+    // в циклі, роздувалась до гігабайтів, поки збирач «не бачив причини» збирати
+    nyx_heap_pressure(vm, cv.w * cv.h * 4)
+    var s: ptr<Surf> = asptr(alloc(sizeof(Surf)))
+    memset(s, 0, sizeof(Surf))
+    s.cv = cv
+    s.q = vecNew()
+    s.keys = vecNew()
+    s.lastMove = -1
+    s.lastTaken = true
+    s.vm = vm
+    ret[0] = nyx_object(vm, nyx_class_find(vm, "Surface"), s)
+    return 0
+}
+
+func n_surfaceClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    s.closed = true
+    return 0
+}
+
+func n_surfaceIsOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    ret[0] = nyx_bool(int32(!s.closed))
+    return 0
+}
+
+func n_surfaceWidth(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    ret[0] = nyx_number(mFloor(float64(s.cv.w) / SF_SCALE))
+    return 0
+}
+
+func n_surfaceHeight(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    ret[0] = nyx_number(mFloor(float64(s.cv.h) / SF_SCALE))
+    return 0
+}
+
+func n_surfaceScale(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var prev = SF_SCALE
+    if argc > 0 && nyx_type(argv[0]) != T_NULL {
+        var d: float64 = 0.0
+        if !hNum(vm, argv[0], addr(d)) {
+            return 2
+        }
+        if d < 0.5 {
+            d = 0.5
+        }
+        if d > 4.0 {
+            d = 4.0
+        }
+        SF_SCALE = d
+    }
+    ret[0] = nyx_number(prev)
+    return 0
+}
+
+func n_surfaceTitle(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    if sfGet(vm, argv[0]) == null {
+        return 2
+    }
+    return 0
+}
+
+func n_surfacePresent(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    if sfGet(vm, argv[0]) == null {
+        return 2
+    }
+    return 0
+}
+
+func n_surfaceClear(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    var c: int64 = 0
+    if s == null || !sfC(vm, argv[1], addr(c)) {
+        return 2
+    }
+    cvClear(s.cv, c)
+    return 0
+}
+
+// прямокутні: вид 0 - rect, 1 - rectLine, 2 - roundRect, 3 - clip
+func sfRectOp(vm: ptr<VM>, argc: int32, argv: ptr<int64>, kind: int64) -> int32 {
+    var need: int32 = 6
+    if kind == 2 {
+        need = 7
+    } else if kind == 3 {
+        need = 5
+    }
+    if !hNeed(vm, argc, need) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var qb = stackbuf(32)
+    var q: ptr<int64> = asptr(qb)
+    if !sfR(vm, argv, 1, q) {
+        return 2
+    }
+    var c: int64 = 0
+    if kind == 0 {
+        if !sfC(vm, argv[5], addr(c)) {
+            return 2
+        }
+        cvFillRect(s.cv, q[0], q[1], q[2], q[3], c)
+    } else if kind == 1 {
+        var t: int64 = 1
+        if !sfC(vm, argv[5], addr(c)) || !sfOptI(vm, argc, argv, 6, 1, addr(t)) {
+            return 2
+        }
+        cvStrokeRect(s.cv, q[0], q[1], q[2], q[3], c, sfT(t))
+    } else if kind == 2 {
+        var r: int64 = 0
+        if !sfX(vm, argv[5], addr(r)) || !sfC(vm, argv[6], addr(c)) {
+            return 2
+        }
+        cvFillRoundRect(s.cv, q[0], q[1], q[2], q[3], r, c)
+    } else {
+        cvPushClip(s.cv, q[0], q[1], q[2], q[3])
+    }
+    return 0
+}
+
+func n_surfaceRect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return sfRectOp(vm, argc, argv, 0)
+}
+
+func n_surfaceRectLine(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return sfRectOp(vm, argc, argv, 1)
+}
+
+func n_surfaceRoundRect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return sfRectOp(vm, argc, argv, 2)
+}
+
+func n_surfaceClip(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return sfRectOp(vm, argc, argv, 3)
+}
+
+func n_surfaceUnclip(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    cvPopClip(s.cv)
+    return 0
+}
+
+// кола: вид 0 - circle, 1 - circleLine
+func sfCircleOp(vm: ptr<VM>, argc: int32, argv: ptr<int64>, kind: int64) -> int32 {
+    if !hNeed(vm, argc, 5) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var x: int64 = 0
+    var y: int64 = 0
+    var r: int64 = 0
+    var c: int64 = 0
+    if !sfX(vm, argv[1], addr(x)) || !sfX(vm, argv[2], addr(y)) || !sfX(vm, argv[3], addr(r)) || !sfC(vm, argv[4], addr(c)) {
+        return 2
+    }
+    if kind == 0 {
+        cvFillCircle(s.cv, x, y, r, c)
+    } else {
+        var t: int64 = 1
+        if !sfOptI(vm, argc, argv, 5, 1, addr(t)) {
+            return 2
+        }
+        cvStrokeCircle(s.cv, x, y, r, c, sfT(t))
+    }
+    return 0
+}
+
+func n_surfaceCircle(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return sfCircleOp(vm, argc, argv, 0)
+}
+
+func n_surfaceCircleLine(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return sfCircleOp(vm, argc, argv, 1)
+}
+
+func n_surfaceLine(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 6) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var p = stackbuf(32)
+    var q: ptr<int64> = asptr(p)
+    for k in 0..4 {
+        if !sfX(vm, argv[1 + k], q + k) {
+            return 2
+        }
+    }
+    var c: int64 = 0
+    var t: int64 = 1
+    if !sfC(vm, argv[5], addr(c)) || !sfOptI(vm, argc, argv, 6, 1, addr(t)) {
+        return 2
+    }
+    cvLine(s.cv, q[0], q[1], q[2], q[3], c, sfT(t))
+    return 0
+}
+
+func n_surfacePolygon(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_ARRAY {
+        return hRaise(vm, "surfacePolygon: другий аргумент - масив [x1, y1, x2, y2, ...]")
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var n = int64(nyx_array_len(argv[1]))
+    var np = n / 2
+    var pts: ptr<float64> = asptr(alloc(np * 16 + 16))
+    for i in 0..np * 2 {
+        var d: float64 = 0.0
+        if !hNum(vm, nyx_array_get(argv[1], int32(i)), addr(d)) {
+            free(pts)
+            return 2
+        }
+        pts[i] = d * SF_SCALE
+    }
+    var c: int64 = 0
+    if !sfC(vm, argv[2], addr(c)) {
+        free(pts)
+        return 2
+    }
+    cvFillPolygon(s.cv, pts, np, c)
+    free(pts)
+    return 0
+}
+
+func sfSz(size: int64) -> int64 {
+    if SF_SCALE == 1.0 {
+        return size
+    }
+    return imax(1, cint(mRint(float64(size) * SF_SCALE)))
+}
+
+func sfUnscale(w: int64) -> float64 {
+    if SF_SCALE == 1.0 {
+        return float64(w)
+    }
+    return mRint(float64(w) / SF_SCALE)
+}
+
+func n_surfaceText(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 6) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var n: int64 = 0
+    var t = sfText(vm, argv[1], addr(n))
+    var x: int64 = 0
+    var y: int64 = 0
+    var size: int64 = 0
+    var c: int64 = 0
+    if !sfX(vm, argv[2], addr(x)) || !sfX(vm, argv[3], addr(y)) || !sfI(vm, argv[4], addr(size)) || !sfC(vm, argv[5], addr(c)) {
+        return 2
+    }
+    var w = cvDrawText(s.cv, t, n, x, y, sfSz(size), c, sfOptB(argc, argv, 6))
+    ret[0] = nyx_number(sfUnscale(w))
+    return 0
+}
+
+func n_textWidth(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var n: int64 = 0
+    var t = sfText(vm, argv[0], addr(n))
+    var size: int64 = 0
+    if !sfI(vm, argv[1], addr(size)) {
+        return 2
+    }
+    ret[0] = nyx_number(sfUnscale(sfTextWidth(t, n, sfSz(size), sfOptB(argc, argv, 2))))
+    return 0
+}
+
+func n_textHeight(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var size: int64 = 0
+    if !sfI(vm, argv[0], addr(size)) {
+        return 2
+    }
+    var bold = sfOptB(argc, argv, 1)
+    if SF_SCALE == 1.0 {
+        ret[0] = nyx_number(float64(sfTextHeight(size, bold)))
+    } else {
+        ret[0] = nyx_number(mRint(float64(sfTextHeight(sfSz(size), bold)) / SF_SCALE))
+    }
+    return 0
+}
+
+func n_surfaceFont(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var prev = SF_FACE
+    var f: ptr<uint8> = "pixel"
+    if argc > 0 && nyx_type(argv[0]) != T_NULL {
+        f = nyx_to_string(vm, argv[0])
+    }
+    if strEq(f, "pixel") {
+        SF_FACE = "pixel"
+    } else if strEq(f, "sans") {
+        SF_FACE = "sans"
+    } else if strEq(f, "mono") {
+        SF_FACE = "mono"
+    } else {
+        return hRaise(vm, "surfaceFont: \"pixel\", \"sans\" або \"mono\"")
+    }
+    ret[0] = nyx_string(vm, prev)
+    return 0
+}
+
+func n_surfaceGetPixel(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var x: int64 = 0
+    var y: int64 = 0
+    if !sfX(vm, argv[1], addr(x)) || !sfX(vm, argv[2], addr(y)) {
+        return 2
+    }
+    if x < 0 || y < 0 || x >= s.cv.w || y >= s.cv.h {
+        ret[0] = nyx_number(-1.0)
+    } else {
+        ret[0] = nyx_number(float64(int64(s.cv.px[y * s.cv.w + x])))
+    }
+    return 0
+}
+
+func n_surfaceNextEvent(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var w: int64 = -1
+    if !sfOptI(vm, argc, argv, 1, -1, addr(w)) {
+        return 2
+    }
+    nyx_flush(vm)
+    var e = sfNext(vm, s, w)
+    if nyx_type(e) != T_NULL && SF_SCALE != 1.0 {
+        e = sfScaledCopy(vm, e, false)
+    }
+    ret[0] = e
+    return 0
+}
+
+func n_surfaceMouseX(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    ret[0] = nyx_number(mFloor(float64(s.mouseX) / SF_SCALE))
+    return 0
+}
+
+func n_surfaceMouseY(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    ret[0] = nyx_number(mFloor(float64(s.mouseY) / SF_SCALE))
+    return 0
+}
+
+func n_surfaceMouseDown(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    ret[0] = nyx_bool(int32(s.mouseDown))
+    return 0
+}
+
+func n_surfaceKeyDown(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var k: ptr<uint8> = ""
+    if nyx_type(argv[1]) != T_NULL {
+        k = nyx_to_string(vm, argv[1])
+    }
+    ret[0] = nyx_bool(int32(sfKeyIdx(s, k) >= 0))
+    return 0
+}
+
+func n_surfaceSave(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var p = hStr(vm, argv[1])
+    if sbCheckPath(vm, p) != 0 {
+        free(p)
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        free(p)
+        return 2
+    }
+    var n: int64 = 0
+    var png = cvPng(s.cv, addr(n))
+    if png == null {
+        free(p)
+        return hRaise(vm, "surfaceSave: бракує пам'яті для PNG")
+    }
+    var fd: int64 = -1
+    if p[0] != 0 {
+        fd = fileCreate(p)
+    }
+    var ok = fd >= 0
+    if ok {
+        var off: int64 = 0
+        while off < n {
+            var w = fdWrite(fd, png + off, n - off)
+            if w == -4 {
+                continue
+            }
+            if w <= 0 {
+                ok = false
+                break
+            }
+            off = off + w
+        }
+        fdClose(fd)
+    }
+    free(png)
+    if !ok {
+        var a = hCat3("surfaceSave: не вдалося записати ('", p, "')")
+        free(p)
+        var rc = hRaise(vm, a)
+        free(a)
+        return rc
+    }
+    free(p)
+    return 0
+}
+
+func n_surfacePostEvent(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var t = nyx_type(argv[1])
+    if t != 5 && t != 6 {
+        return hRaise(vm, "surfacePostEvent: другий аргумент - подія (структура чи мапа) з полем type")
+    }
+    var tv: int64 = 0
+    if nyx_field_get(vm, argv[1], "type", addr(tv)) == 0 || nyx_type(tv) != T_STRING {
+        return hRaise(vm, "surfacePostEvent: подія мусить мати поле type (рядок)")
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    // MakeEvent(type) + усі поля (ключі мапи - лише рядки)
+    var e = nyx_struct_new(vm)
+    nyx_field_set(vm, e, "type", tv)
+    nyx_field_set(vm, e, "time", nyx_number(sfNowMs()))
+    var keys = nyx_map_keys(vm, argv[1])
+    var n = nyx_array_len(keys)
+    for i in 0..int64(n) {
+        var k = nyx_array_get(keys, int32(i))
+        if nyx_type(k) != T_STRING {
+            continue
+        }
+        var ks = nyx_to_string(vm, k)
+        var v: int64 = 0
+        nyx_field_get(vm, argv[1], ks, addr(v))
+        nyx_field_set(vm, e, ks, v)
+    }
+    if SF_SCALE != 1.0 {
+        e = sfScaledCopy(vm, e, true)
+    }
+    sfPost(vm, s, e)
+    return 0
+}
+
+func registerSurface(vm: ptr<VM>) {
+    nyx_class_new(vm, "Surface", funcaddr(sfFinalize), asptr(0))
+    hReg(vm, "rgb", -1, funcaddr(n_rgb))
+    hReg(vm, "rgba", -1, funcaddr(n_rgba))
+    hReg(vm, "surfaceOpen", -1, funcaddr(n_surfaceOpen))
+    hReg(vm, "surfaceClose", -1, funcaddr(n_surfaceClose))
+    hReg(vm, "surfaceIsOpen", -1, funcaddr(n_surfaceIsOpen))
+    hReg(vm, "surfaceWidth", -1, funcaddr(n_surfaceWidth))
+    hReg(vm, "surfaceHeight", -1, funcaddr(n_surfaceHeight))
+    hReg(vm, "surfaceScale", -1, funcaddr(n_surfaceScale))
+    hReg(vm, "surfaceTitle", -1, funcaddr(n_surfaceTitle))
+    hReg(vm, "surfacePresent", -1, funcaddr(n_surfacePresent))
+    hReg(vm, "surfaceClear", -1, funcaddr(n_surfaceClear))
+    hReg(vm, "surfaceRect", -1, funcaddr(n_surfaceRect))
+    hReg(vm, "surfaceRectLine", -1, funcaddr(n_surfaceRectLine))
+    hReg(vm, "surfaceRoundRect", -1, funcaddr(n_surfaceRoundRect))
+    hReg(vm, "surfaceCircle", -1, funcaddr(n_surfaceCircle))
+    hReg(vm, "surfaceCircleLine", -1, funcaddr(n_surfaceCircleLine))
+    hReg(vm, "surfaceLine", -1, funcaddr(n_surfaceLine))
+    hReg(vm, "surfacePolygon", -1, funcaddr(n_surfacePolygon))
+    hReg(vm, "surfaceText", -1, funcaddr(n_surfaceText))
+    hReg(vm, "textWidth", -1, funcaddr(n_textWidth))
+    hReg(vm, "textHeight", -1, funcaddr(n_textHeight))
+    hReg(vm, "surfaceFont", -1, funcaddr(n_surfaceFont))
+    hReg(vm, "surfaceGetPixel", -1, funcaddr(n_surfaceGetPixel))
+    hReg(vm, "surfaceClip", -1, funcaddr(n_surfaceClip))
+    hReg(vm, "surfaceUnclip", -1, funcaddr(n_surfaceUnclip))
+    hReg(vm, "surfaceNextEvent", -1, funcaddr(n_surfaceNextEvent))
+    hReg(vm, "surfaceMouseX", -1, funcaddr(n_surfaceMouseX))
+    hReg(vm, "surfaceMouseY", -1, funcaddr(n_surfaceMouseY))
+    hReg(vm, "surfaceMouseDown", -1, funcaddr(n_surfaceMouseDown))
+    hReg(vm, "surfaceKeyDown", -1, funcaddr(n_surfaceKeyDown))
+    hReg(vm, "surfaceSave", -1, funcaddr(n_surfaceSave))
+    hReg(vm, "surfacePostEvent", -1, funcaddr(n_surfacePostEvent))
+}
+
+[код 0]
