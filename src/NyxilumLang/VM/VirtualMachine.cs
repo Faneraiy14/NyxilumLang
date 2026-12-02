@@ -587,6 +587,35 @@ public partial class VirtualMachine
             NyxilumLang.Runtime.Sandbox.CheckPath(path);
             return File.ReadAllLines(path).Select(l => (object)l).ToList();
         };
+        // Двійкові файли (Етап 3, крок 3.8): байти - масив чисел 0..255, як у tcpSend і lib/bytes.nx.
+        // Тексти помилок - свої й однакові в усіх реалізаціях (nxhost/fs.c, nxhost-nx/fs.nx).
+        _nativeFunctions["readFileBytes"] = args => {
+            var path = args.Length > 0 ? args[0]?.ToString() ?? "" : "";
+            if (path.Length == 0) throw new Exception("readFileBytes: файл не знайдено ('')");
+            NyxilumLang.Runtime.Sandbox.CheckPath(path);
+            if (!File.Exists(path)) throw new Exception($"readFileBytes: файл не знайдено ('{path}')");
+            byte[] data;
+            try {
+                // до кінця потоку (а не fs.Length: у /proc і пристроїв довжина 0), не більше 256 МБ
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var ms = new MemoryStream();
+                var chunk = new byte[65536];
+                while (true) {
+                    int r = fs.Read(chunk, 0, chunk.Length);
+                    if (r <= 0) break;
+                    if (ms.Length + r > BinaryFileMax) throw new Exception("readFileBytes: файл більший за 256 МБ");
+                    ms.Write(chunk, 0, r);
+                }
+                data = ms.ToArray();
+            } catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) {
+                throw new Exception($"readFileBytes: не вдалося прочитати ('{path}')");
+            }
+            var list = new List<object>(data.Length);
+            foreach (var b in data) list.Add((double)b);
+            return list;
+        };
+        _nativeFunctions["writeFileBytes"] = args => WriteBytes(args, "writeFileBytes", FileMode.Create);
+        _nativeFunctions["appendFileBytes"] = args => WriteBytes(args, "appendFileBytes", FileMode.Append);
         // Без цих п'яти видалення/теки не було ЖОДНОГО способу прибрати чи
         // переглянути файли з .nx-коду (лише читати/писати/дізнатись, чи є
         // файл) - лаунчеру, наприклад, треба вміти видалити мод чи цілу
@@ -2051,6 +2080,31 @@ public partial class VirtualMachine
         _frameStack.Push(_currentFrame);
         _currentFrame = new Frame();
         _ip = addr;
+    }
+
+    // 256 МБ: масив чисел у пам'яті вже в рази більший за файл
+    private const long BinaryFileMax = 256L * 1024 * 1024;
+
+    private static object WriteBytes(object[] args, string fn, FileMode mode)
+    {
+        var path = args.Length > 0 ? args[0]?.ToString() ?? "" : "";
+        if (path.Length > 0) NyxilumLang.Runtime.Sandbox.CheckPath(path);
+        if (args.Length < 2 || args[1] is not List<object> list) throw new Exception($"{fn}: другий аргумент - масив байтів (0..255)");
+        var data = new byte[list.Count];
+        for (int i = 0; i < list.Count; i++) {
+            double d = list[i] switch { double x => x, int x => x, long x => x, _ => -1 };
+            if (d < 0 || d > 255 || d != Math.Floor(d))
+                throw new Exception($"{fn}: елемент [{i}] має бути цілим числом 0..255");
+            data[i] = (byte)d;
+        }
+        if (path.Length == 0 || Directory.Exists(path)) throw new Exception($"{fn}: не вдалося записати ('{path}')");
+        try {
+            using var fs = new FileStream(path, mode, FileAccess.Write, FileShare.Read);
+            fs.Write(data, 0, data.Length);
+        } catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) {
+            throw new Exception($"{fn}: не вдалося записати ('{path}')");
+        }
+        return true;
     }
 
     private static bool ValuesEqual(object? a, object? b)

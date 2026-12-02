@@ -175,6 +175,7 @@ public class Compiler
         "print", "printNoNewLine",
         "readLine", "readInt", "readDouble",
         "readFile", "writeFile", "appendFile", "fileExists", "readLines",
+        "readFileBytes", "writeFileBytes", "appendFileBytes",
         "deleteFile", "makeDir", "dirExists", "deleteDir", "listDir", "movePath", "copyFile", "fileModified",
         "sqrt", "abs", "pow", "sin", "cos", "tan",
         "round", "floor", "ceil", "max", "min", "clamp",

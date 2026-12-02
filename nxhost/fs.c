@@ -392,6 +392,100 @@ NXH_FN(n_fileModified)
     return NYX_OK;
 }
 
+/* ---------- двійкові файли (Етап 3, крок 3.8): readFileBytes, writeFileBytes, appendFileBytes ----------
+ * Байти - масив чисел 0..255. Тексти помилок - свої, однакові з C# і nxhost-nx/fs.nx. */
+#define BIN_MAX (256LL * 1024 * 1024)
+
+static FILE *bin_fopen(const char *p, const char *mode)
+{
+#ifdef _WIN32
+    wchar_t *w = nxh_wide(p), *m = nxh_wide(mode);
+    FILE *f = _wfopen(w, m);
+    free(w);
+    free(m);
+    return f;
+#else
+    return fopen(p, mode);
+#endif
+}
+
+NXH_FN(n_readFileBytes)
+{
+    (void)ud;
+    char *p = argc > 0 ? nxh_str(vm, argv[0]) : strdup("");
+    if (!*p || path_kind(p) != P_FILE) {
+        int rc = nxh_raisef(vm, "readFileBytes: файл не знайдено ('%s')", p);
+        free(p);
+        return rc;
+    }
+    FILE *f = bin_fopen(p, "rb");
+    if (!f) {
+        int rc = nxh_raisef(vm, "readFileBytes: не вдалося прочитати ('%s')", p);
+        free(p);
+        return rc;
+    }
+    /* спершу сирі байти (не більше 256 МБ), масив - лише в кінці: /dev/zero не роздуває пам'ять до 2 ГБ */
+    size_t cap = 65536, n = 0;
+    unsigned char *buf = malloc(cap);
+    int rc = NYX_OK;
+    for (;;) {
+        if (n == cap) {
+            if (cap >= (size_t)BIN_MAX + 1) { rc = nyx_raise(vm, "readFileBytes: файл більший за 256 МБ"); break; }
+            cap *= 2;
+            if (cap > (size_t)BIN_MAX + 1) cap = (size_t)BIN_MAX + 1;
+            buf = realloc(buf, cap);
+        }
+        size_t r = fread(buf + n, 1, cap - n, f);
+        if (r == 0) {
+            if (ferror(f)) rc = nxh_raisef(vm, "readFileBytes: не вдалося прочитати ('%s')", p);
+            break;
+        }
+        n += r;
+        if (n > (size_t)BIN_MAX) { rc = nyx_raise(vm, "readFileBytes: файл більший за 256 МБ"); break; }
+    }
+    fclose(f);
+    free(p);
+    if (rc != NYX_OK) { free(buf); return rc; }
+    NyxVal a = nyx_array_new(vm);
+    for (size_t i = 0; i < n; i++) nyx_array_push(vm, a, nyx_number(buf[i]));
+    free(buf);
+    *ret = a;
+    return NYX_OK;
+}
+
+static int write_bytes(NyxVM *vm, int argc, const NyxVal *argv, NyxVal *ret, const char *fn, const char *mode)
+{
+    char *p = argc > 0 ? nxh_str(vm, argv[0]) : strdup("");
+    int n = argc > 1 ? nyx_array_len(argv[1]) : -1;
+    if (n < 0) {
+        free(p);
+        return nxh_raisef(vm, "%s: другий аргумент - масив байтів (0..255)", fn);
+    }
+    unsigned char *b = malloc(n > 0 ? (size_t)n : 1);
+    for (int i = 0; i < n; i++) {
+        NyxVal v = nyx_array_get(argv[1], i);
+        double d = nyx_is_number(v) ? nyx_to_number(v) : -1;
+        if (!(d >= 0 && d <= 255 && d == (double)(int)d)) {
+            free(b);
+            free(p);
+            return nxh_raisef(vm, "%s: елемент [%d] має бути цілим числом 0..255", fn, i);
+        }
+        b[i] = (unsigned char)d;
+    }
+    FILE *f = NULL;
+    if (*p && path_kind(p) != P_DIR) f = bin_fopen(p, mode);
+    int rc = NYX_OK;
+    if (!f || (n > 0 && fwrite(b, 1, (size_t)n, f) != (size_t)n)) rc = nxh_raisef(vm, "%s: не вдалося записати ('%s')", fn, p);
+    if (f && fclose(f) != 0 && rc == NYX_OK) rc = nxh_raisef(vm, "%s: не вдалося записати ('%s')", fn, p);
+    free(b);
+    free(p);
+    if (rc != NYX_OK) return rc;
+    *ret = nyx_bool(1);
+    return NYX_OK;
+}
+NXH_FN(n_writeFileBytes) { (void)ud; return write_bytes(vm, argc, argv, ret, "writeFileBytes", "wb"); }
+NXH_FN(n_appendFileBytes) { (void)ud; return write_bytes(vm, argc, argv, ret, "appendFileBytes", "ab"); }
+
 void nxh_register_fs(NyxVM *vm)
 {
     nyx_register(vm, "makeDir", -1, n_makeDir, NULL);
@@ -401,4 +495,7 @@ void nxh_register_fs(NyxVM *vm)
     nyx_register(vm, "movePath", -1, n_movePath, NULL);
     nyx_register(vm, "copyFile", -1, n_copyFile, NULL);
     nyx_register(vm, "fileModified", -1, n_fileModified, NULL);
+    nyx_register(vm, "readFileBytes", -1, n_readFileBytes, NULL);
+    nyx_register(vm, "writeFileBytes", -1, n_writeFileBytes, NULL);
+    nyx_register(vm, "appendFileBytes", -1, n_appendFileBytes, NULL);
 }

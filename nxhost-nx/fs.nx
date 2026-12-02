@@ -395,6 +395,165 @@ func n_fileModified(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     return 0
 }
 
+// ---------- двійкові файли (Етап 3, крок 3.8; nxhost/fs.c): readFileBytes, writeFileBytes, appendFileBytes ----------
+// Байти - масив чисел 0..255. Тексти помилок - свої, однакові з C і C#.
+var FS_BIN_MAX: int64 = 268435456   // 256 МБ
+
+func fsRaisePath(vm: ptr<VM>, fn: ptr<uint8>, what: ptr<uint8>, p: ptr<uint8>) -> int32 {
+    var a = hCat3(fn, what, p)
+    var rc = hRaise3(vm, a, "')", "")
+    free(a)
+    return rc
+}
+
+func n_readFileBytes(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var p: ptr<uint8> = null
+    if argc > 0 {
+        p = hStr(vm, argv[0])
+    } else {
+        p = hDup("")
+    }
+    if hKind(p) != 1 {
+        var r = fsRaisePath(vm, "readFileBytes", ": файл не знайдено ('", p)
+        free(p)
+        return r
+    }
+    var fd = fileOpen(p)
+    if fd < 0 {
+        var r2 = fsRaisePath(vm, "readFileBytes", ": не вдалося прочитати ('", p)
+        free(p)
+        return r2
+    }
+    // спершу сирі байти (не більше 256 МБ), масив - лише в кінці: /dev/zero не роздуває пам'ять
+    var cap: int64 = 65536
+    var n: int64 = 0
+    var buf: ptr<uint8> = asptr(alloc(cap))
+    var rc: int32 = 0
+    while true {
+        if n == cap {
+            if cap >= FS_BIN_MAX + 1 {
+                rc = hRaise(vm, "readFileBytes: файл більший за 256 МБ")
+                break
+            }
+            cap = cap * 2
+            if cap > FS_BIN_MAX + 1 {
+                cap = FS_BIN_MAX + 1
+            }
+            buf = asptr(realloc(buf, cap))
+        }
+        var r3 = fdRead(fd, buf + n, cap - n)
+        if r3 == -4 {
+            continue
+        }
+        if r3 < 0 {
+            rc = fsRaisePath(vm, "readFileBytes", ": не вдалося прочитати ('", p)
+            break
+        }
+        if r3 == 0 {
+            break
+        }
+        n = n + r3
+        if n > FS_BIN_MAX {
+            rc = hRaise(vm, "readFileBytes: файл більший за 256 МБ")
+            break
+        }
+    }
+    fdClose(fd)
+    free(p)
+    if rc != 0 {
+        free(buf)
+        return rc
+    }
+    var a = nyx_array_new(vm)
+    var i: int64 = 0
+    while i < n {
+        nyx_array_push(vm, a, nyx_number(float64(int64(buf[i]))))
+        i = i + 1
+    }
+    free(buf)
+    ret[0] = a
+    return 0
+}
+
+func fsWriteBytes(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, fn: ptr<uint8>, append: bool) -> int32 {
+    var p: ptr<uint8> = null
+    if argc > 0 {
+        p = hStr(vm, argv[0])
+    } else {
+        p = hDup("")
+    }
+    var n: int64 = -1
+    if argc > 1 {
+        n = int64(nyx_array_len(argv[1]))
+    }
+    if n < 0 {
+        free(p)
+        return hRaise3(vm, fn, ": другий аргумент - масив байтів (0..255)", "")
+    }
+    var b: ptr<uint8> = asptr(alloc(n + 1))
+    var i: int64 = 0
+    while i < n {
+        var v = nyx_array_get(argv[1], int32(i))
+        var d: float64 = -1.0
+        if nyx_is_number(v) != 0 {
+            d = nyx_to_number(v)
+        }
+        if !(d >= 0.0 && d <= 255.0 && d == float64(int64(d))) {
+            free(b)
+            free(p)
+            var num = hInt(i)
+            var m = hCat3(fn, ": елемент [", num)
+            var r = hRaise3(vm, m, "] має бути цілим числом 0..255", "")
+            free(m)
+            free(num)
+            return r
+        }
+        b[i] = uint8(int64(d))
+        i = i + 1
+    }
+    var fd: int64 = -1
+    if p[0] != 0 && hKind(p) != 2 {
+        if append {
+            fd = fileAppend(p)
+        } else {
+            fd = fileCreate(p)
+        }
+    }
+    var ok = fd >= 0
+    if ok {
+        var off: int64 = 0
+        while off < n {
+            var w = fdWrite(fd, b + off, n - off)
+            if w == -4 {
+                continue
+            }
+            if w <= 0 {
+                ok = false
+                break
+            }
+            off = off + w
+        }
+        fdClose(fd)
+    }
+    free(b)
+    if !ok {
+        var r2 = fsRaisePath(vm, fn, ": не вдалося записати ('", p)
+        free(p)
+        return r2
+    }
+    free(p)
+    ret[0] = nyx_bool(1)
+    return 0
+}
+
+func n_writeFileBytes(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return fsWriteBytes(vm, argc, argv, ret, "writeFileBytes", false)
+}
+
+func n_appendFileBytes(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return fsWriteBytes(vm, argc, argv, ret, "appendFileBytes", true)
+}
+
 func registerFs(vm: ptr<VM>) {
     hReg(vm, "makeDir", -1, funcaddr(n_makeDir))
     hReg(vm, "dirExists", -1, funcaddr(n_dirExists))
@@ -403,4 +562,7 @@ func registerFs(vm: ptr<VM>) {
     hReg(vm, "movePath", -1, funcaddr(n_movePath))
     hReg(vm, "copyFile", -1, funcaddr(n_copyFile))
     hReg(vm, "fileModified", -1, funcaddr(n_fileModified))
+    hReg(vm, "readFileBytes", -1, funcaddr(n_readFileBytes))
+    hReg(vm, "writeFileBytes", -1, funcaddr(n_writeFileBytes))
+    hReg(vm, "appendFileBytes", -1, funcaddr(n_appendFileBytes))
 }
