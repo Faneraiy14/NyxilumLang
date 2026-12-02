@@ -50,12 +50,15 @@ command -v timeout > /dev/null || {
     chmod +x "$T/timeout"; export PATH="$T:$PATH"
 }
 export NXC="$T/nxc"
-NX_EXTRA_SKIP=test_chacha20.nx NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
+# test_chacha20 - швидкість; test_os_process_disk - /proc (на macOS - sysctl, ще нема)
+NX_EXTRA_SKIP="test_chacha20.nx test_os_process_disk.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 grep -E "^(Успішно|  test|Проблемні)" "$T/ra.log" | head -30
-KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
+grep -A8 "❌ test_websocket_server" "$T/ra.log" | head -12; echo "--- ws server log:"; head -12 /tmp/nx_ws_server.log 2>/dev/null
+# test_pty - псевдотермінал Linux (/dev/ptmx, TIOCSPTLCK) - на macOS ще нема
+KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx test_pty.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
 tail -12 "$T/cmp.log"
 # діагностика розбіжностей (вивід + код як у tests/golden/compare)
-for t in ${MAC_DIAG:-test_process.nx test_bytecode_cache.nx test_os_process_disk.nx test_websocket_server.nx}; do
+for t in ${MAC_DIAG:-test_process.nx test_bytecode_cache.nx}; do
     echo "--- $t"
     c=0; (cd tests && tmo 60 "$A/nx/nx" "$t" < /dev/null > "$T/o.txt" 2>&1) || c=$?
     { cat "$T/o.txt"; echo "[код $c]"; } | diff - "tests/golden/compare/$t.out" | head -25
