@@ -326,13 +326,19 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
   3. ✅ syscall (там само): номери x86-64 перекладає рантайм `__nx_sys` (таблиця + open/stat/pipe/
      fork/clone/rename/… через *at-виклики, struct stat → розмітка x86-64, прапорці open), тож
      lib/sys і nxhost-nx не роздвоюються;
-  4. nxhost-nx (`nx`) на ARM64 Linux: ✅ збирається (`nxhost-nx/build.sh тека --elf-arm64`), мовні
-     тести в qemu (CI); лишилось — реліз linux-arm64, перевірка на справжньому ARM (швидкість:
-     call/ret і переходи емулюються довшими послідовностями), Android/Termux;
-  5. macOS (нижче) — одразу на ARM64 (Apple Silicon).
-- **macOS** (так — «якщо вже збирається під Windows і Linux, чого б і ні»): Mach-O у своєму
-  асемблері, виклики ОС через libSystem (прямі syscall Apple не підтримує), ad-hoc підпис
-  (SHA-256 — свій); перевірка — macOS-машини GitHub CI.
+  4. ✅ nxhost-nx (`nx`) на ARM64 Linux (крок 3.20): `nxhost-nx/build.sh тека --elf-arm64`; CI job
+     `linux-arm64` — справжній ARM (ubuntu-24.04-arm), не qemu: системні тести, nxc збирає сам себе,
+     мовні тести nx (run_all, compare). Лишилось: швидкість (переклад поки ≥2,5× повільніший за x86:
+     call/ret і переходи через емульований стек — test_chacha20 не вкладається в 5 с), реліз
+     linux-arm64, Android/Termux;
+  5. ✅ macOS на ARM64 (крок 3.20): `nxc файл.nx -o прог --macho` — Mach-O (selfhost/macho.nx) з
+     ad-hoc підписом (свій SHA-256), dyld + libSystem; виклики ОС — сирі svc #0x80 (рантайм XNU у
+     x86_a64.nx: номери, прапорці, struct stat/dirent/sockaddr, errno), потоки — pthread_create
+     (єдиний імпорт, bind у Mach-O). `nx` для osx-arm64: `nxhost-nx/build.sh тека --macho`. CI job
+     `macos-arm64` (Apple Silicon). Лишилось: список процесів і диск (/proc → sysctl), pty, REPL-
+     перевірка, реліз osx-arm64.
+- **macOS** — див. ARM64 крок 5 вище (зроблено через сирі svc #0x80, а не libSystem: Apple їх
+  офіційно не гарантує, тож при оновленнях macOS це перше місце для перевірки).
 - **Бібліотеки, яких бракує зовсім**: шляхи (pathJoin, dirname, basename, розширення); розбір
   аргументів командного рядка; CSV, INI/TOML, gzip поверх свого deflate; PNG і WAV (читання й
   запис — для Korin); шум Perlin/Simplex, генератор випадкових чисел із seed, матриці 4×4;
@@ -360,6 +366,7 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 | 3.17 | Налагоджувач `NX_DEBUG=1` у новому `nx` (покроковий запуск Nx IDE) — `nyxvm-nx/debug.nx`: рукостискання, s/n/o/c/q, точки зупинки, локальні (назви змінних з `.nxb`) і глобальні, JSON як System.Text.Json (усе поза ASCII — `\uXXXX`). Перевірка лише на повільному шляху `vmSlice` (`vm.GUARD`) — звичайний запуск не сповільнюється | ✅ події збігаються з C#-nx байт у байт (`tests/nxhost/debug_check.sh`, 5 сценаріїв; у CI no-dotnet і windows; під wine теж). **Nx IDE повністю на новому `nx`: усі 20 наборів тестів зелені** (`NX=nx bash tests/run_all.sh` у NyxilumIDE) |
 | 3.18 | ARM64 крок 1: асемблер AArch64 у nxc — `selfhost/asm_a64.nx` (`nxc --asm файл.s -o програма --elf --arch arm64`): синтаксис GNU as, ~150 мнемонік (цілі, логічні з бітовими масками, пам'ять усіх режимів, пари, атомарні, бар'єри, рухома кома, переходи/літерали, adrp + `:lo12:`), статичний ELF64 EM_AARCH64 (секції з межі 4 КБ, сегменти з вирівнюванням 64 КБ). Секції/мітки/дані — спільні з asm.nx. Підмножина (перелік того, чого нема, — у заголовку asm_a64.nx); поза нею — помилка, а не хибні біти | ✅ `tests/a64/asm_check.sh` (у CI linux): `.text` (224 інструкції) і `.data` (escape-и, вісімкові, заповнювачі) побайтово як у aarch64-linux-gnu-as; 124 хибні рядки (ширина й клас регістрів, sp/zr, діапазони, зайві операнди) відкидаються; три аудити з масовим порівнянням проти GNU (~110 тис. згенерованих рядків), знайдене виправлено й додано в тест; програма з власного ELF у qemu-aarch64 — вивід і код як у GNU as + ld |
 | 3.19 | ARM64 крок 2: `nxc файл.nx -o програма --elf --arch arm64` — переклад x86-тексту кодогенератора в AArch64 (`selfhost/x86_a64.nx`): емульований стек x28 зі слотами по 8, call/ret як у x86, jcc з довгим переходом, атомарні через ldaxr/stlxr, `rep movsb/stosb`, x87 fmod (точний `__nx_fprem`), ділення на нуль — SIGFPE як у x86; syscall — рантайм `__nx_sys` (номери, *at-виклики, struct stat, прапорці open). `nx` для linux-arm64: `nxhost-nx/build.sh тека --elf-arm64` | ✅ `tests/a64/systems_check.sh` (CI linux): 29 системних тестів у qemu-aarch64 — вивід і код як .expected; nxc на ARM64 дає той самий .s, що x86-nxc, і збирає сам себе для ARM64 побайтово; div0. `nx` ARM64: run_all у qemu (CI) і compare — як x86 (окрім перевірки швидкості pbkdf2 під емуляцією) |
+| 3.20 | ARM64 кроки 4–5: `nx` на справжньому ARM64 Linux і macOS. macOS — `nxc файл.nx -o прог --macho`: Mach-O arm64 (`selfhost/macho.nx`: PIE, rebase/bind через LC_DYLD_INFO_ONLY, ad-hoc підпис зі своїм SHA-256, стек 64 МБ), рантайм XNU у `x86_a64.nx` (сирі svc #0x80, переклад прапорців, struct stat/dirent/sockaddr, errno, SO_NOSIGPIPE; потоки — pthread_create, futex — __ulock), `atomicLoad` — `ldar` лише за міткою `# acquire`; `nxhost-nx/build.sh --elf-arm64 / --macho`; CI jobs `linux-arm64` і `macos-arm64` | ✅ на справжньому залізі CI: Linux ARM64 і macOS ARM64 — системні 29/29, nxc збирає сам себе, `nx` run_all 102/0, compare 98 однаково (лишились /proc-диск, pty, швидкість chacha20); x86/Windows вихід побайтово як до змін; аудит ✅ (0 блокерів, 3 важливі виправлено: SIGPIPE, перезапис підписаного файлу, стек) |
 
 Знайдено попутно (не з Етапу 3): `nx format` (і C#-еталон, і nxfmt) не екранував рядки назад —
 `"\\"` ставав `"\"`, файл ламався. ✅ Виправлено (аудит ✅): рядки екрануються; запобіжник — результат

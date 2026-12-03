@@ -1,0 +1,29 @@
+#!/bin/bash
+# arm_build.sh ТЕКА - на Linux x86-64: ELF ARM64 (nxc --arch arm64, ARM64 крок 2) - nxc, системні
+# тести, div0, forms з еталонами і nx для linux-arm64; запускає їх tests/a64/arm_run.sh ТЕКА на
+# справжньому ARM64 (CI job linux-arm64).
+set -e
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+. "$ROOT/tests/common.sh"
+nx_need_nxc
+OUT="${1:?тека}"
+mkdir -p "$OUT"
+cd "$ROOT"
+P=selfhost/prelude/X64Prelude.nx
+"$NXC" selfhost/nxc.nx -o "$OUT/nxc1" --elf --arch arm64 --prelude $P
+"$NXC" selfhost/nxc.nx -o "$OUT/nxc_ref.s" --prelude $P
+for f in tests/systems/[0-9][0-9]_*.nx; do
+    b=$(basename "$f" .nx)
+    [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
+    "$NXC" "$f" -o "$OUT/$b" --elf --arch arm64 --prelude $P --lib lib
+    cp tests/systems/$b.expected "$OUT/"
+done
+for t in div0 forms; do
+    "$NXC" tests/a64/$t.nx -o "$OUT/$t" --elf --arch arm64 --prelude $P
+done
+W="$(mktemp -d)"
+"$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
+"$W/fx" > "$OUT/forms.expected"
+rm -rf "$W"
+NXC="$NXC" bash nxhost-nx/build.sh "$OUT/nx" --elf-arm64 > /dev/null
+echo "arm_build: $(ls "$OUT" | wc -l) файлів у $OUT"
