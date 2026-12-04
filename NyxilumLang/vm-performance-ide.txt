@@ -1,0 +1,65 @@
+30.09.2026 - РОЗВІДКА ШВИДКОДІЇ VM (без змін коду; план на окрему сесію).
+Важливо: локальний `nx` (~/.local/bin/nx -> bin/Debug/net10.0/Nx) - DEBUG-збірка, у рази повільніша. PBKDF2 4096: Debug 38 с, Release v1.8.0 9 с (у доках раніше стояла Debug-цифра - виправлено, коміт 9eb39ba). Для бенчмарків - лише Release.
+Мікробенчмарк Release, 10 млн ітерацій (таймер мови - цілі секунди): порожній цикл 2 с (≈0.2 мкс/ітер, з JIT-суперінструкціями циклу), +арифметика (~7 інструкцій) 6 с (≈55 нс/інструкцію), +виклик f(x) 5 с (≈0.3 мкс на виклик), +читання глобальної 4 с (≈0.2 мкс), +індекс масиву 4 с, побітові 6 с. Для .NET-VM реально ~5-20 нс/інструкцію.
+Причини (VM/VirtualMachine.cs):
+1. Локальні змінні - Dictionary<int, object> на кадр; CALL створює НОВИЙ Dictionary на кожен виклик, LOAD_VAR/STORE_VAR - хеш-пошук. Компілятор уже нумерує слоти на функцію -> object[] слотів.
+2. Глобальні - Dictionary<string, object> з пошуком за РЯДКОМ на кожне GET_GLOBAL (+ читання імені з констант і cast) -> резолвити в індекс масиву на етапі компіляції.
+3. Усі значення boxed object у Stack<object>: кожна арифметика - алокація double, PopNum = Convert.ToDouble(object) (IConvertible-диспетч) -> швидкий шлях `x is double d`; довгостроково - unboxed struct Value / NaN-boxing (найбільший виграш, найбільший рефакторинг).
+4. Step() викликається на КОЖНУ інструкцію, з try всередині і try навколо в Run(); + перевірка _super?[_ip] -> внутрішній цикл диспетчу в одному методі.
+Оцінка: п.1+2+3(швидкий шлях) - дні роботи, очікувано 2-4x; п.3 повністю (unboxed) - тиждень+, ще 2-3x.
+
+== 14.10.2026 — полотно surface* (крок 1 IDE на NyxilumLang) ==
+- Мета: IDE, написана на .nx (режим блоків як Scratch + режим коду), для Linux і Windows. Рішення автора: нові C#-«двері» - кросплатформне полотно.
+- Runtime/Canvas/: SoftCanvas - пікселі в пам'яті (uint 0x00RRGGBB, старший байт = альфа), FillRect/StrokeRect/FillRoundRect/кола/Line(товщина)/FillPolygon (сканлайни)/DrawText/clip-стек. Однаковий результат на всіх ОС.
+- PsfFont: PSF1+PSF2, вшиті ресурси NyxilumLang.Fonts.* (Uni2-Terminus 12..32 px + Bold, Terminus Font OFL 1.1, Fonts/LICENSE-TerminusFont.txt); >32 px - цілий масштаб. Кеш увімкнених пікселів гліфа (OnPixels) + швидкий шлях без перевірок clip.
+- Surface: черга подій (Dictionary<string,object> - щоб працював dot-доступ e.type, NxMap його НЕ має), злиття mousemove, стан для опитування (MouseX/Y, KeyDown). Поля подій описані в Surface.cs і GUIDE.
+- X11SurfaceBackend (#if !WINDOWS): X11Window + PointerMotion/KeyRelease, PutImage смугами (MaxRequestLength) ЛИШЕ змінених рядків (порівняння з копією минулого кадру), розкладка з групою XKB (біти 13-14 state), кирилиця keysym 0x6c0..0x6ff, key = латинська назва фізичної клавіші, text = символ розкладки.
+- WinFormsSurfaceBackend (#if WINDOWS): Form + Bitmap LockBits/Marshal.Copy, Pump = DoEvents. ПЕРЕВІРЕНО ЛИШЕ КОМПІЛЯЦІЄЮ (net10.0-windows), живцем на Windows - ні.
+- HeadlessSurfaceBackend: NX_HEADLESS=1 (run_all.sh експортує для всіх тестів).
+- X11-шар: X11Client._sendLock (Send/Request з двох потоків), X11Connection.PixmapFormats, BuildPutImage, MotionNotify парситься, X11Window extraEventMask/OnMotion/OnKeyRelease, SetTitle пише й _NET_WM_NAME UTF-8.
+- Нові вбудовані: timeMs, rgb, rgba, surfaceOpen/Close/IsOpen/Width/Height/Title/Present/Clear/Rect/RectLine/RoundRect/Circle/CircleLine/Line/Polygon/Text/Clip/Unclip/NextEvent/MouseX/MouseY/MouseDown/KeyDown/GetPixel/Save(PNG)/PostEvent, textWidth/textHeight, clipboardGet/Set (wl-copy/xclip/xsel, інакше внутрішній буфер). Лексер: hex-літерали 0x...
+- Заміри (Debug, 1280x800, 100 рядків тексту): малювання ~4 мс/кадр, показ ~2 мс (без змін) / ~27 мс повний кадр до оптимізації.
+- tests/test_surface.nx; програма programs/surface_demo.nx. run_all: 80 пройдено до додавання тесту. Коміт f1e0b22, не запушено.
+- Мап-літералів {..} у мові нема - кандидат для IDE.
+
+== 14.10.2026 — мова для IDE і прискорення VM (331d6d7, adb90f3, 0fb40d2, 77fe873) ==
+- Для IDE: s[i] на рядку (ARRAY_GET, кеш однолітерних рядків), scriptArgs()/scriptDir() (OsModule.ScriptArgs/ScriptDir виставляє Nx.cs перед RunFile), nxPath() (Environment.ProcessPath), procStart(..., {interactive: true}) - stdin відкритий + посимвольне читання виводу (PumpRaw-потоки), procWrite/procCloseInput; помилки компіляції без номера рядка отримують "рядок N: " (Compiler.CompileStatement - обгортка над CompileStatementCore). Парсер досі пише "на рядку N" (IDE розуміє обидва), назви файлу в помилках нема (кандидат).
+- X11-полотно і клавіатура: XkbUseExtension (X11Client.EnableXkb) - без нього сервер НЕ повідомляє групу розкладки (українська невидима); MappingNotify -> перечитати Keymap окремим Task (Request з потоку читання - самоблокування); AltGr для групи 2 = індекси 4/5 core-мапи; NX_KEYDEBUG=1. Перевірено живцем (us+ua, Alt+Shift).
+- Прискорення VM (tests/bench/vm_bench.nx, Release): 3050 -> ~1170 мс. Головне: Step() з ~70 case-ами був завеликим - .NET JIT компілював його БЕЗ оптимізацій (MinOpts). Тепер Step - лише часті інструкції (LOAD/STORE_VAR, глобальні, ADD/SUB/MUL, порівняння, NOT, JUMP, JUMP_IF_FALSE, POP, CALL, RETURN), решта - StepRest(op) (дублікати case-ів там не заважають - гарячі перехоплюються першими). Step/StepRest/TryExecSuper - [AggressiveOptimization] (без розігріву tier-0); ReadArg/PopNum/PopBool/Box - AggressiveInlining.
+- VM/Frame.cs: локальні змінні - масив слотів з маркером Unset (null - звичайне значення; незаданий слот читається як 0, як раніше), Reset по "_used"; пул кадрів (RentFrame/ReturnFrame на RETURN; безпечно - замикання копіюють значення).
+- VM/ValueStack.cs замість Stack<object>; Box(double) - кеш коробок цілих -256..4095, BoxBool.
+- Глобальні: GlobalCell + _globalCache за номером константи (Globals - обчислюваний словник для REPL/spawn).
+- CALL_NATIVE: кеш делегатів за номером константи. Зворотні переходи: int[] лічильник, після HotThreshold не рахує; _hasSuper bool[].
+- Компілятор: for i in a..b крок 1.0 (int 1 йшов повільним ADD і блокував INC_LOCAL), for-in - OpCode.LEN замість виклику len. Нативні компілятори працюють з AST - зміни байткоду їх не стосуються.
+- Заміри IDE: hello world ~200 мс (старт .NET), компіляція 4800 рядків IDE ~180 мс, кадр редактора 5-8 мс, блоків ~6 мс. Ідея для релізу: PublishReadyToRun у release.yml NyxilumNode (старт .NET) - лише з дозволу.
+- run_all: 81/0 після кожного кроку. Не запушено.
+
+[2026-10-14] da173d0: procStart додає дочірньому процесу NX_PARENT_PID; Nx при NX_EXIT_WITH_PARENT=1 запускає фоновий потік, що раз на 1 с перевіряє батька і робить Environment.Exit(0), коли його нема. Потрібно Nx IDE, щоб ігри на сцені не лишались сиротами. Тести: 83/0.
+
+[2026-10-14] Шрифти й масштаб (186c2fb, 319b716)
+- Runtime/Canvas/TtfFont.cs: власний розбір TrueType (head/maxp/hhea/hmtx/loca/glyf, cmap 4 і 12; складені гліфи з матрицями 2x2/xy-масштабом; прив'язка за точками ігнорується). Растеризація: квадратичні криві -> відрізки (n = 1 + floor(sqrt(sqrt(3*dev²)))), накопичення площі/покриття в рядках float-буфера, префіксна сума, |sum| обрізане до 1 (як font-rs), гама 1/1.3 (LUT). Кеш гліфів (гліф, px*16). Face("sans"|"mono", bold) - вбудовані ресурси NyxilumLang.Fonts.Noto*.ttf (Fonts/LICENSE-NotoFonts.txt, OFL-1.1).
+- SoftCanvas.FontFace (статичний, "pixel" типово): TextWidth/TextHeight/DrawText гілкуються на TTF; em = size*0.94, базова лінія центрує ascender+descender у клітинці висотою size, тож розкладка під піксельний шрифт не зсувається; textHeight = size. Альфа-змішування гліфа з кольором (з урахуванням прозорості кольору) у межах clip.
+- SurfaceModule: surfaceFont(name) -> попередній; surfaceScale(k) -> попередній (0.5..4, глобальний на процес): R()/X()/T()/Sz() перераховують прямокутники (краї окремо), радіуси, товщини, розмір тексту; surfaceWidth/Height, MouseX/Y і поля x/y/width/height подій діляться на масштаб; surfacePostEvent множить (у черзі - фізичні пікселі). При масштабі 1 - без змін.
+- Тести: test_surface_ttf.nx, test_surface_scale.nx (усього 87).
+- Швидкість: 45 рядків тексту + clear 1280x800: pixel 3.35 мс, mono 3.9, sans 4.75.
+
+[2026-10-14] Голий return (4952742) - реліз v1.10.1
+- Parser.ParseReturnStatement: значення return - лише якщо наступний токен у ТОМУ Ж рядку (і не "}" / EOF). Раніше "return" + з нового рядка "print(2)" = return print(2): код після return виконувався, а nx ast не показував мертвого коду (Anylint його не бачив). Перевірено: у проєктах ніде не використовувалось значення return з наступного рядка.
+- tests/test_return_newline.nx (усього 88).
+- Також у цій сесії: TTF-шрифти/surfaceScale/запасні гліфи (186c2fb, 319b716, 0410468), зрозумілі помилки для слів мови як імен змінних і параметрів (2a4875a, 336e1f7), вибірковий import не тягне main (b4a9dee), NX_EXIT_WITH_PARENT (da173d0). Релізи NyxilumNode v1.10.0, v1.10.1.
+
+[2026-10-15] nx update-self (a19cfb4), GUIDE (c839a13)
+- Runtime/SelfUpdate.cs: Rid() (win-x64, osx-x64/arm64, linux-x64), GitHub API releases/latest (User-Agent обов'язковий), порівняння Version з assembly, архів Nx-<rid>.zip/.tar.gz (ZipFile / GZip+TarFile) у temp, ide/src|examples|extensions і lib видаляються й копіюються заново, решта - CopyTree поверх; сам nx останнім: Windows - Move у .exe.old + Copy (CleanupOld при старті Nx), Unix - .new + SetUnixFileMode + Move(overwrite). Без прав на запис - повідомлення (/opt, /usr - «постав новий пакет»). Прапорці --check, --force. Перевірено наживо: 1.10.1 -> 1.10.2 з GitHub.
+- GUIDE.md/GUIDE.uk.md: surfaceFont, surfaceScale, procStart interactive/rawArgs, NX_EXIT_WITH_PARENT, nx update-self, правило return у тому ж рядку.
+
+[2026-10-15] update-self для Nx IDE (869831c, 55676b6), nx ide --help (5687c33)
+- SelfUpdate: --repo, --prefix (архів <prefix>-<rid>.<ext>), --current (версія програми замість версії nx); 404 (нема релізів) - «У <repo> ще нема релізів», код 0. Якщо поруч з nx лежить nx-ide.json і --repo не задано - repo/version беруться з нього, prefix NxIDE (nx усередині окремої Nx IDE не поставить поверх неї архів NyxilumNode).
+- RunIde: перший аргумент з "-" - підказка використання, а не тека.
+
+[2026-10-15] Старт і кеш байткоду (b32c1a6) - реліз NyxilumNode v1.10.4, Nx IDE 1.0.2
+- Причина повільного старту (+~100 мс кожен запуск): [MethodImpl(AggressiveOptimization)] на Step/StepRest у VirtualMachine.cs - такі методи НЕ беруться з ReadyToRun і JIT-яться при кожному старті. Прибрано (коментар на місці). PGO вимкнено в csproj (<TieredPGO>false</TieredPGO> -> runtimeconfig System.Runtime.TieredPGO=false): з PGO гарячий код проходить інструментований рівень, бенчмарк VM +~17% CPU; без PGO - як з AggressiveOptimization (заміри CPU-часом /usr/bin/time, бо машина була навантажена). Порожня програма: ~0.25 -> ~0.07 с CPU.
+- Runtime/BytecodeCache.cs: ~/.local/share/nyx/cache/<FNV-1a 64(шлях+версія nx)>.nxc (Windows %LOCALAPPDATA%); формат "NXBC", FormatVersion 1, версія nx, deps [шлях, розмір, LastWriteTimeUtc.Ticks], байткод (Code, Constants з тегами null/string/double/bool/NxFunctionRef без Captured/List<object>, FunctionAddresses, LineMap, VarDecls). Читання - File.ReadAllBytes + MemoryStream. Не SHA256: перший виклик вантажить OpenSSL (~35 мс). Запис - через .tmp + Move. Будь-яка помилка -> звичайна компіляція. NX_NO_CACHE=1 - вимкнути. ModuleResolver.LastFiles ([ThreadStatic]) - прочитані модулі для deps.
+- Nx.Execute: TryLoad -> або лексер/парсер/import/компілятор + Save. NX_TRACE_STARTUP=1 - етапи в stderr.
+- Заміри Nx IDE (11.4 тис. рядків): компіляція лекс 11 + парс 7 + import 69 + компілятор 15 мс; з кешу 12-20 мс. Відкриття до першого кадру: 1.0.1 ~380 мс, 1.0.2 з кешем ~130 мс, без кешу ~280 мс.
+- Мова проти v1.8.3 (чистий час обчислень): цикл 3.2x, fib 3.8x, рядки 3.4x, глобальні 3.2x, масиви 2.2x, структури 2.1x.
+- tests/test_bytecode_cache.nx: зміна імпортованого / головного файла / той самий розмір - нова версія.

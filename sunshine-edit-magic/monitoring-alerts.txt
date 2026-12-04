@@ -1,0 +1,164 @@
+24.09.2026: розвідка алертів - ДВІ паралельні toast-системи в коді.
+shadcn's власний useToast/&lt;Toaster/&gt; (src/hooks/use-toast.ts,
+components/ui/toaster.tsx) підключений у App.tsx, АЛЕ ніде реально не
+викликається - мертвий скаффолд-код. Реально працює - Sonner (toast з
+"sonner", &lt;Sonner /&gt; у App.tsx) - toast.success()/toast.error()
+у usePageEditor.ts (головний handleSave) і всіх Admin*/Index/Novyny/
+Foto сторінках. Бекенд сигналізує помилку через Response::error($msg,
+$code) (кожен Controller) - фронтенд ловить у catch, показує
+err.message через toast.error(). Увесь конвеєр бекенд-помилка ->
+фронтенд-алерт уже існує й підключений - нічого не змінено, лише
+дослідження.
+
+## 24.09.2026 — Sentry (бек+фронт) і uptime-моніторинг з Telegram-алертами
+
+**Sentry — error tracking (не uptime, окрема задача):**
+- Бекенд: `api/src/ErrorHandler.php::register(Config $config)` тепер приймає
+  `Config`, викликає `\Sentry\init(['dsn' => $config->sentryDsn])`, якщо DSN
+  заданий, і в наявному `set_exception_handler` додає `\Sentry\captureException($e)`
+  поруч із існуючим `error_log(...)` — жодної нової логіки помилок, лише
+  дублювання вже пійманого винятку в Sentry. DSN — новий readonly-параметр
+  `Config::$sentryDsn` (той самий `envOrLocal` патерн, що й DB-креденшели):
+  `SENTRY_DSN` в env або `api/config.local.php` (поза git). Пакет
+  `sentry/sentry` (^4.31, БЕЗ фреймворк-специфічних `sentry-laravel`/
+  `sentry-symfony` — проєкт без фреймворку).
+- Фронтенд: `@sentry/react`, ініціалізація в `src/main.tsx` максимально рано
+  (`Sentry.init({dsn: import.meta.env.VITE_SENTRY_DSN})`, з `.env.local`,
+  поза git) — вимкнено повністю, якщо DSN не заданий. `App` обгорнуто в
+  `Sentry.ErrorBoundary` — React render-помилка більше не дає порожній
+  екран без сліду, а й ловиться Sentry.
+- Живцем перевірено (реальні event ID дійшли в Sentry Issues) обома шляхами:
+  прямий `captureException` в PHP через `php -r`/тестовий файл, і через
+  Chrome (справжній `Claude in Chrome`, не sandbox-браузер — sandbox
+  блокує вихідний трафік на `*.ingest.*.sentry.io`, тому перевірка мережі
+  можлива лише в реальному браузері користувача чи через `curl`/бекенд).
+
+**Uptime-моніторинг — окрема, зовнішня від Sentry задача** (Sentry не
+бачить "хостинг повністю ліг", бо для звіту потрібен ЖИВИЙ код застосунку):
+- Новий `.github/workflows/uptime.yml` — `schedule: cron "0 * * * *"`
+  (щогодини, 24 рази/добу) + `workflow_dispatch` для ручного запуску.
+  Пінгає `SITE_URL` (GitHub Actions **Variable**, не секрет — навмисно,
+  щоб міняти URL без правки workflow: `gh variable set SITE_URL --body
+  "..."`), поточне значення `https://new.luchezarikcentr.com/`.
+- Логіка "2 рази поспіль" реалізована ВСЕРЕДИНІ одного запуску (не між
+  годинними запусками) — перша невдала спроба → `sleep 30` → друга спроба
+  → лише якщо ОБИДВІ невдалі, шле алерт. Свідомо простіший варіант із двох
+  обговорених (без збереження стану між запусками через git commit/cache) —
+  реагування за секунди, а не розтягнуте на 2 години.
+- Telegram-бот `@d5ukuqyolhg2x4bot` (юзернейм — навмисно випадковий рядок,
+  незнайдений/непов'язаний із Sviatoslav'ом чи сайтом — приватний акаунт
+  через номер/нік НЕ дає способу знайти, з якими ботами хтось спілкується,
+  Telegram цього взагалі не розкриває). Токен і `chat_id` — GitHub Secrets
+  (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`), репозиторій приватний.
+- Живцем перевірено ОБИДВА шляхи логіки (успіх і невдача) локально через
+  bash, і весь workflow — реальним запуском на GitHub Actions
+  (`gh workflow run uptime.yml` → success за 9с, `SITE_URL` підхопився з
+  variable, секрети замасковані в логах як має бути).
+
+**3 окремих коміти** (бек-Sentry / фронт-Sentry / uptime) — не один
+змішаний, кожен із власним чітким описом "чому".
+
+## 24.09.2026 (продовження) — алерти на кілька Telegram chat_id
+
+CI-фікс (composer.lock) підтвердився зеленим на GitHub (`success` на всіх
+4 job'ах: Backend 8.1/8.4, Frontend, Deploy).
+
+Додано другого отримувача uptime-алертів — дядя Вова (`Sveneld`,
+chat_id `133117334`) написав боту `@d5ukuqyolhg2x4bot`, `chat_id`
+зчитано через `getUpdates`. `TELEGRAM_CHAT_ID` secret тепер список через
+кому (`"1984627589,133117334"`), `uptime.yml` розбирає його
+(`IFS=',' read -ra CHAT_IDS`) і шле алерт у циклі кожному - додати ще
+одного отримувача в майбутньому: він пише боту, зчитуємо chat_id, дописуємо
+в той самий secret через кому (`gh secret set TELEGRAM_CHAT_ID --body
+"стар1,стар2,новий"`), у workflow нічого міняти не треба.
+
+Живцем перевірено (тестова відправка на обидва id вдалась) і повторним
+`workflow_dispatch` на GitHub (success, 9с).
+
+## 2026-10-02 — Uptime-монітор: алерт лише на зміну стану (анти-спам)
+
+Привід: реальний простій (хостинг Вови ліг - Apache+MySQL, сам сервер живий:
+ping+SSH+FTP відповідали, 80/443 відмовляли). Старий `uptime.yml` на кожному
+годинному cron-запуску, поки сайт down, слав новий "🔴 недоступний" обом
+отримувачам (я + дядя Вова chat_id 133117334) - за ніч простою вийшло б 8-10
+однакових алертів.
+
+Зміна (`.github/workflows/uptime.yml`): сповіщення тепер лише на ПЕРЕХІД стану.
+- Стан (up/down) між годинними запусками зберігається у кеші GitHub Actions
+  (`actions/cache@v4`, path `uptime-state`, key `uptime-state-${run_id}` +
+  restore-keys `uptime-state-`) - бо scheduled-workflow "безпам'ятний".
+- up->down: один "🔴 Сайт недоступний"; down->down: тиша; down->up: одне
+  "✅ Сайт знову працює"; up->up: тиша.
+- Workflow завжди exit 0 (статус - через Telegram, не через червоний X),
+  інакше GitHub слав би свої "run failed" листи щогодини простою.
+- Збережено захист від разового глюку: 2 curl-спроби з паузою 30с у межах
+  ОДНОГО запуску (це і є "2 спроби поспіль", не 2 сусідні години).
+- Перевірено локально: YAML валідний, bash -n чистий, dry-run 4 переходів
+  дає правильні гілки. Живий прогін - `gh workflow run uptime.yml` або
+  наступний годинний cron.
+
+ІСТОРІЯ РЕВІЗІЇ 16 (06.10.2026) - 13 пунктів код-рев'ю дяді Вови
+(04.10.2026) + повний аудит Claude. Коміти 0ec84a6..3b81318 (8 шт).
+Правило Sviatoslav: супер-адмін існує ЛИШЕ для керування маминим
+привітанням - нові обмеження "лише супер" стосуються тільки приватних
+ключів (mom_admin_ids/mom_admin_id), усе інше звичайний = супер.
+
+06.10.2026 (2940c0a): .github/workflows/uptime.yml ВИДАЛЕНО - моніторинг
+тепер окремий бот Sunshine-Uptime (Render, кожні 5 хв, 3 сайти). Секрети
+TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID і змінна SITE_URL видалені з репо.
+Для переїзду на основний домен тепер достатньо .env VITE_SITE_URL (+
+оновити url у Sunshine-Uptime/sites.nx, якщо зміниться адреса new.).
+ІСТОРІЯ РЕВІЗІЇ 19 (06.10.2026) - ФОН САЙТУ: банер-поле на весь екран.
+Мама затвердила прототип. Коміт див. git log ("Фон сайту: ...").
+- src/components/FieldBackdrop.tsx: position:fixed -z-10 сцена. Банер
+  сторінки (savedImages[bannerKey] || BANNER_MAP) угорі в природних
+  пропорціях, висота BANNER_HEIGHT = max(28.9vw, 34vh), mask-image
+  ховає білий низ банера. SVG-поля (viewBox 0 335 1440 965, xMidYMin
+  slice) починаються на 62% висоти банера: 3 шари пагорбів + найближче
+  поле з борознами до точки сходу і ромашками. Паралакс через rAF,
+  scrollY обмежено MAX_SCROLL=1200 (інакше на довгих сторінках знизу
+  відкривалась порожнеча), вимкнено при prefers-reduced-motion.
+- PageLayout: обгортка .field-layout зі style --page-tint і
+  --primary/secondary/accent-text (readableTextColor ПІД відтінок
+  сторінки). Верхня смуга банера -> прозорий простір
+  calc(BANNER_HEIGHT*0.72) з лого/телефоном; у режимі редагування кнопки
+  BannerUploadButton ("Змінити банер" -> той самий onImageChange) і
+  PageBgPicker ("Фон сторінки": 8 TINT_PRESETS, input color з
+  debounce 500мс + flush при закритті / cancel при виборі пресета, "Авто з
+  банера" = null). Зберігається ОДРАЗУ: settings.php key
+  page-bg-<home|шлях>; кеш останнього відтінку в localStorage
+  (tint-cache:<key>, через safeStorage) проти блимання.
+- src/lib/bannerTint.ts: tintFromPixels (без майже-білих), sampleImageTint
+  (canvas, верхні 70%), clampTint (L 84-95% - текст завжди читається),
+  hexToTint/tintToHex, DEFAULT_TINT, TINT_PRESETS.
+- EditModeContext: загальні loadSetting(key) / saveSetting(key, value).
+- index.css: .field-layout main > section, > header, > footer - панелі
+  hsl(var(--page-tint)/.92) + backdrop-blur, radius 28px, max-width
+  1280 (шапка 1400 - адмін-кнопки інакше переносили меню).
+- Тести: bannerTint.test.ts (контраст тексту на всіх пресетах і на
+  найтемнішому дозволеному), e2e/page-background.spec.ts (збереження й
+  видимість відвідувачу + 2 регресії самоаудиту debounce), a11y axe на
+  всіх сторінках з новим фоном. Живцем у docker: фон і банер зберігаються.
+
+07.10.2026 (7cf2f6c) - два листи Sentry.
+1) "Failed to fetch dynamically imported module .../Novyny-C_u9dA3_.js":
+   наслідок code-splitting (React.lazy). Після деплою старі хешовані файли
+   сторінок видаляються; вкладка, відкрита ДО деплою, просила старий файл,
+   а SPA-фолбек .htaccess віддавав index.html (200 HTML) -> ErrorBoundary.
+   Фікс: src/lib/lazyWithReload.ts (lazyWithReload замість lazy в App.tsx;
+   isChunkLoadError + reloadOnce: одне window.location.reload() не частіше
+   разу на 5 хв, мітка chunk-reload-at у sessionStorage - вікно 10с давало
+   б нескінченне коло на повільній мережі, знайдено самоаудитом);
+   main.tsx: vite:preloadError -> reloadOnce. public/.htaccess: відсутній
+   ^assets/ -> R=404 (до SPA-фолбеку); index.html Cache-Control no-cache;
+   /assets/* immutable на рік (на проді nginx і так ставить max-age=10 років).
+   Перевірено на проді: старий Novyny-C_u9dA3_.js -> 404, / і /novyny -> no-cache.
+   e2e/stale-chunk.spec.ts.
+2) PDOException-и 06.10 07:07-07:09 UTC (SectionRepository, LoginHistory,
+   MamaDevice) + SecurityError - це МОЇ локальні атаки аудиту в docker (база
+   "sunshine", не luchezarik_new), уже виправлені 92b81b3. Причина шуму:
+   не було .dockerignore -> .env.local (VITE_SENTRY_DSN) і
+   api/config.local.php (SENTRY_DSN) потрапляли в docker-образ; фронт слав і
+   з dev-сервера. Тепер: .dockerignore (node_modules, .git, .env.local,
+   config.local.php, api/vendor...), Sentry фронт лише import.meta.env.PROD,
+   docker-compose SENTRY_ENVIRONMENT=docker-local.

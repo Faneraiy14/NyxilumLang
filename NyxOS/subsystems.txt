@@ -1,0 +1,154 @@
+--- Фаза E: мережа (13.09.2026) ---
+
+- `src/pci.c/.h` - шина PCI: CONFIG_ADDRESS/CONFIG_DATA (порти
+  0xCF8/0xCFC), `pci_scan()`/`pci_find_device()`. `io.h` отримав
+  32-бітні `inl`/`outl`.
+- `src/rtl8139.c/.h` - драйвер мережевої картки RTL8139, ПОВНІСТЮ
+  ПОЛЛІНГОВИЙ (не переривання) - `rtl8139_poll()` перевіряє біт BUFE
+  регістра CMD напряму. RX-кільце (8К+запас, WRAP-режим), TX (4
+  буфери по колу).
+- `lib/lwip/` (ВЕНДОРЕНЕ) - справжній TCP/IP-стек lwIP (BSD-ліцензія,
+  github.com/lwip-tcpip/lwip, STABLE-2_2_0). NO_SYS=1 (немає потоків -
+  net_poll(), як і rtl8139_poll()). core/ (без altcp*, без ipv6-
+  РЕАЛІЗАЦІЙ, але ipv6-ЗАГОЛОВКИ залишені - потрібні для компіляції) +
+  netif/ethernet.c.
+- `lib/lwip/port/` - порт-шар під freestanding NyxOS: `arch/cc.h`
+  (типи, BYTE_ORDER, PACK_STRUCT, LWIP_NO_INTTYPES_H/LIMITS_H/CTYPE_H=1),
+  `sys_arch.c` (sys_now() з timer.c, LWIP_RAND()), `libc_shim.c` +
+  власні `string.h`/`stdlib.h` (перекривають системні через порядок
+  пошуку -I), `lwipopts.h` (LWIP_DHCP/DNS/TCP/UDP/RAW=1, IPV6=0,
+  MEM_SIZE=24K - RAW довелось увімкнути пізніше для ping).
+- `src/ethernetif.c/.h` - "клей" rtl8139.c<->lwIP.
+- `src/net.c/.h` - net_init()/net_poll().
+- `src/httpclient.c/.h` - HTTP через сирий TCP API lwIP (НЕ сокети).
+- `src/pingclient.c/.h` (ДОДАНО ПІЗНІШЕ) - ICMP через сирий (raw) API.
+- shell.c: `lspci`, `nettest`, `net`, `http <хост>`, `ping <хост>`.
+
+**3 РЕАЛЬНІ БАГИ Фази E:**
+1. `<inttypes.h>`/`<limits.h>`/`<ctype.h>` у lwip/arch.h тягнуть шар
+   glibc "bits/*.h" хоста - виправлено `LWIP_NO_*_H=1` у cc.h.
+2. `<string.h>`/`<stdlib.h>` (кутові дужки) з core-файлів lwIP так само
+   тягли системні заголовки - виправлено власними freestanding
+   версіями в `lib/lwip/port/`.
+3. **НАЙСЕРЙОЗНІШИЙ:** `rtl8139_init()` вмикав апаратні переривання
+   картки (IMR=ROK|TOK) БЕЗ реєстрації обробника IRQ і БЕЗ підтвердження
+   регістра ISR - переривання RTL8139 РІВНЕВЕ, тому перший прийнятий
+   пакет спричинив ШТОРМ переривань (мільйони IRQ11/сек - підтверджено
+   `qemu -d int`). Виправлено: IMR=0x0000 (повністю поллінговий).
+
+Перевірено живцем: "net" - DHCP (10.0.2.15), "http example.com" -
+"HTTP/1.1 200 OK" через РЕАЛЬНИЙ інтернет, "ping example.com" - 10мс.
+
+--- Фаза F: пакетний менеджер (13.09.2026) ---
+
+- `src/pkg.c/.h` - формат `.nyxpkg`: "NYXP" + назва(32Б) + версія(16Б)
+  + розмір коду(4Б LE) + сирий код.
+- shell.c: `install <пакет>` - качає з PKG_SERVER_HOST:PORT
+  (10.0.2.2:8000 - хост-машина з точки зору QEMU slirp), розбирає,
+  записує на NyxFS.
+- `make-pkg.py` + `pkg-repo/` - `python3 -m http.server` як ТЕСТОВИЙ
+  сервер (НЕ публічна інфраструктура).
+
+Перевірено живцем ПОВНИЙ цикл: install hello -> run hello.bin.
+
+--- Фаза G: браузер (13.09.2026) ---
+
+- `src/htmlparse.c/.h` - викидає теги, вміст `<script>`/`<style>`/
+  `<title>` (title спершу забули - "Example DomainExample Domain"
+  двічі, виправлено), розкодовує HTML-сутності.
+- `src/browser.c/.h` - http_get() + розбір HTML + вікно (window.c) з
+  переносом по словах. ЧЕСНО: без верстки/CSS/картинок/JS/прокрутки.
+
+РЕАЛЬНИЙ БАГ (компілятор, -Waggressive-loop-optimizations): рядок
+помилки ДОВШИЙ за буфер рядка (кирилиця UTF-8 - 2 байти/літеру) -
+виправлено явною перевіркою межі.
+
+Перевірено живцем: "browser example.com" - реальний текст сторінки.
+
+--- Фаза I: акаунти + безпека (13.09.2026) ---
+
+- `src/auth.c/.h` - перший запуск створює користувача, наступні
+  вимагають пароль (FNV-1a хеш - ЧЕСНО НЕ криптостійкий, немає солі).
+- **Перегляд безпеки** - знайдено й виправлено 3 РЕАЛЬНІ переповнення
+  буфера: (1) shell.c "install" - назва пакета від КОРИСТУВАЧА в
+  path[64] без перевірки, (2) НЕБЕЗПЕЧНІШЕ - pkg_name від ВІДДАЛЕНОГО
+  сервера в binname[32]+".bin" без перевірки, (3) httpclient.c
+  http_get() - request_buf[256] без перевірки межі взагалі. Усі три
+  виправлені явними перевірками.
+
+## 2026-10-02 — Файлові syscall'и + міні-libc для user-програм (ROADMAP п.12/13)
+
+Інфраструктура міні-libc уже існувала (`programs/libnyx.h` + start.s + user.ld +
+build.sh, syscalls 0-4). Блок 3 додав роботу з файлами NyxFS прямо з user-C.
+
+- `usermode.c` syscall_handler: нові номери поверх 0-4:
+  5=fread(name,buf,buflen)->розмір/-1 (fs_read), 6=fwrite(name,data,len)->0/-1
+  (fs_create), 7=fexists(name)->1/0, 8=fdelete(name)->0/-1. Вказівники процесу
+  читаються напряму (identity-map, та сама свідома спрощеність, що й syscall #2);
+  fs.c сам обмежує запис межами розділу.
+- `programs/libnyx.h`: обгортки nyx_fread/nyx_fwrite/nyx_fexists/nyx_fdelete
+  (int 0x80, "memory"-clobber) + хелпер nyx_strlen.
+- `programs/hello.c`: демонструє delete->write->read->print (повторюваний).
+- `programs/build.sh` -> src/hello_program.h (1028 байтів, < FRAME_SIZE 4096).
+- User-space malloc свідомо НЕ додавав (поки не потрібен).
+
+Перевірено живцем (QEMU -kernel, повний флоу: sgdisk -o порожній GPT ->
+nyxinstall 2 -> TAK -> diskmount -> акаунт a/a -> install-hello -> run hello.bin):
+"Записав файл ctest.txt", "Прочитав назад: Рядок, записаний C-програмою через
+файловий syscall." (точний вміст). shell `ls` показує ctest.txt (88Б) +
+hello.bin (1028Б). Повторний run hello.bin працює (fdelete прибирає старий
+перед fwrite). Syscalls 0-4 не чіпані.
+
+ПЕРЕДІСНУЮЧИЙ БАГ (не Блок 3, знайдено по дорозі): shell `cat` друкує файл
+побайтово через vga_putc (shell.c ~845), а vga_putc НЕ декодує UTF-8 - тож
+кирилиця (2 байти/символ) виходить кракозябрами. Дані у файлі правильні
+(програма читає й друкує через vga_print коректно). Фікс: cat має друкувати
+через vga_print (UTF-8-aware), а не побайтовий vga_putc. Винесено окремо.
+
+РОЗ'ЯСНЕННЯ (nyxinstall+diskmount в ОДНОМУ бусті): перший раз diskmount одразу
+після nyxinstall дав "файлова система не змогла ініціалізуватись", а після
+ребуту - форматнулась і підключилась нормально. Схоже на кеш/стан диска в
+межах одного boot; не досліджено глибше (не стосується Блоку 3).
+
+== 02.10.2026 — Фікс: shell `cat` псував кирилицю (UTF-8) ==
+
+Симптом: `cat <файл>` виводив кракозябри для файлів з UTF-8-текстом, хоча
+самі дані у файлі коректні (та сама ctest.txt, прочитана user-програмою
+hello.bin через nyx_fread->nyx_print, показувалась правильно).
+
+Причина (src/shell.c, гілка "cat "): файл друкувався ПОБАЙТОВО в циклі
+через vga_putc((char) file_buf[i]). vga_putc НЕ декодує UTF-8 — трактує
+кожен байт як індекс шрифту (CP437-подібно), тож кожен 2-байтовий
+кириличний символ виходив двома сміттєвими гліфами. Баг суто в рендері
+cat, не в даних.
+
+Фікс: читаємо через fs_read(..., sizeof(file_buf) - 1, ...) (резерв під
+термінатор — той самий "sizeof-1 + '\0'" шаблон, що й у kernel.c для
+boot.cfg), зануляємо file_buf[out_size] і друкуємо одним
+vga_print((const char*) file_buf), яка коректно декодує 2-байтові
+кириличні послідовності (U+0400..U+04FF + Ґ/ґ) у байт-коди власного
+шрифту. Побайтовий цикл vga_putc прибрано.
+
+Жива перевірка (QEMU -kernel, headless + HMP monitor sendkey/screendump,
+свіжий порожній GPT build/disk.img через sgdisk -o): nyxinstall 2 -> TAK
+-> diskmount -> реєстрація акаунта -> install-hello -> run hello.bin
+(створює ctest.txt) -> `cat ctest.txt`. Результат: кирилиця читається
+нормально ("Рядок, записаний C-програмою через файловий syscall."),
+збігається з readback'ом самої hello.bin. Підтверджено скриншотом.
+
+== 2026-10-11 Адресні простори процесів + NyxFS 2 (WIP) ==
+- paging.c: PD на процес (paging_create_address_space/destroy/map_user/user_range_ok/switch). USER-вікно 0x40000000-0xC0000000 (код з USER_BASE, стек 4 сторінки зверху USER_END); ядро (identity-map усієї RAM до 1ГБ, MMIO) спільне без PAGE_USER, нові ядрові PDE поширюються на живі PD. pmm не видає кадри >1ГБ і 4-16МБ (купа).
+- process.c: кожен процес має pd; перемикання CR3 у start_scheduler/scheduler_tick/exit; при завершенні кадри звільняються; програми до 4 МБ (MAX_CODE_PAGES 1024, з ядра 0.1.0.50; раніше 64 сторінки). programs/user.ld лінкує на 0x40000000.
+- process_owns_range -> paging_user_range_ok (перевірка PTE USER|RW).
+- fs.c: first-fit alloc_sectors (повторне використання місця), fs_write (перезапис), fs_stats; syscall fwrite перезаписує. НЕ перевірено живцем (потрібен змонтований диск).
+- Перевірено: crashtest, multitask, usertest, meminfo без витоку, desktop під UEFI.
+
+
+== Рівні прав у NyxOS (стан 28.10.2026) ==
+Від найсильнішого до найслабшого (так у більшості ОС):
+1. Ядро (Ring0) - може все: пам'ять, диск, залізо. Користувацький код сюди не потрапляє (Ring3 + перевірка кожного вказівника в syscall'ах).
+2. root (uid 0) - власник системних файлів (/users.dat 600, /boot.cfg, /settings.cfg, /bin, /etc/pkg). Ядро саме стає root лише для своїх системних записів (fs_become_root).
+3. Адміністратор - звичайний користувач із прапорцем ADMIN (перший створений, uid 1000): через sudo (пароль, кеш 5 хв) отримує права root на одну команду. Адмінські команди: nyxinstall, install, update, remove, install-programs, bootmode, useradd, chown.
+4. Звичайний користувач - лише свої файли й /home/<ім'я> (0700); rwx перевіряє fs.c на кожну дію, програми запускаються від його імені.
+5. Гість / nobody - НЕМА поки (ідея: обліковий запис без пароля і без запису на диск).
+6. Пісочниця - НЕМА поки (ідея: процес без доступу до файлів/мережі взагалі, для неперевірених програм).

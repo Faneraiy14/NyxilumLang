@@ -1,0 +1,77 @@
+## 02.10.2026 — ACPI-вимкнення/перезавантаження (п.17) довершено + GUI, фікс identity-map
+
+Фіча `acpi.c` (reboot 8042, poweroff ACPI S5) уже існувала й була підключена
+в shell (команди `poweroff`/`reboot`, `acpi_init()` у kernel.c), але ROADMAP
+не позначав її зробленою - і правильно, бо вона НЕ працювала.
+
+**РЕАЛЬНИЙ БАГ (знайдено живим QEMU-тестом):** `acpi_init()` відмовлявся -
+serial показував `[ACPI] RSDT-adresa poza identity-map - propuskaiu`. Причина:
+ACPI-таблиці (RSDT/FADT/DSDT) лежать ВИЩЕ наших identity-мапнутих перших 16 МБ
+(на QEMU RSDT ~0x07FExxxx, на залізі часто ще вище), а старий код просто
+відхиляв будь-яку адресу >= 0x1000000 (addr_is_safe/IDENTITY_MAP_LIMIT). Тобто
+ACPI-вимкнення не працювало НІДЕ. Виправлено: `acpi_map_phys(phys, len)` мапить
+потрібні фіз.сторінки на вимогу IDENTITY (virt==phys, через paging_map_page -
+той сам створює таблиці сторінок) перед розіменуванням; спершу 1 сторінка
+(заголовок->довжина), потім уся таблиця (запобіжник 2 МБ). addr_is_safe прибрано.
+
+**GUI:** меню "Пуск" (`desktop.c`) розширено з 4 до 6 пунктів - додано
+"Перезавантажити" (acpi_reboot) і "Вимкнути" (acpi_shutdown); обидві функції
+НЕ повертаються, тож викликаються прямо з handle_menu_click (без вкладеного
+циклу). #include "acpi.h".
+
+**Перевірено живцем:**
+- QEMU `-kernel` (legacy BIOS, текст.shell): після фіксу `[ACPI] Gotovo -
+  PM1a_CNT=0x604 SLP_TYPa=0`; набрав `poweroff` (sendkey) - QEMU реально
+  вимкнувся (процес вийшов); `reboot` - "NyxOS boot OK" двічі (перезавантаж.).
+- ISO/OVMF (UEFI, qemu-system-x86_64, 800x600 робочий стіл): меню "Пуск"
+  рендерить усі 6 пунктів чисто (кирилиця ціла); драйв мишею через HMP
+  (mouse_move - УВАГА: +dy = ВНИЗ у QEMU, а mouse.c робить mouse_y-=dy; PS/2
+  пакет int8, тож великий рух дробити) - клік "Перезавантажити" перезавантажив
+  систему (boot banner x2).
+
+**ЧЕСНЕ ОБМЕЖЕННЯ (UEFI poweroff):** `find_rsdp()` сканує лише легасі-область
+BIOS (EBDA / 0xE0000-0xFFFFF). Під UEFI RSDP там НЕМАЄ (OVMF: `[ACPI] RSDP ne
+znaideno`) - він передається через EFI Configuration Table. Тож на
+UEFI-завантаженні (саме так грузиться ISO на реальному ноуті) `poweroff` поки
+не знаходить ACPI й чесно відмовляється; `reboot` працює скрізь. Справжнє
+UEFI-вимкнення потребує Multiboot2 (RSDP приходить окремим тегом від GRUB) -
+зараз Multiboot1 (multiboot.h), без ACPI-тегів. Окремий майбутній крок.
+
+Коміт `2a2897c` (main), локально. НЕ запушено.
+
+## 2026-10-02 — UEFI-вимкнення (ACPI) через Multiboot2
+
+Проблема: ACPI `poweroff` (S5) працював лише під legacy-BIOS; під UEFI
+`find_rsdp()` не знаходив RSDP (під UEFI його немає в легасі-області BIOS —
+приходить через EFI Configuration Table), тож на реальному ноуті (вантажиться
+UEFI-ISO) вимкнення не спрацьовувало.
+
+Рішення — Multiboot2, мінімальним ризиком (pmm.c/gfx.c НЕ чіпали):
+- `src/boot.s`: доданий ДРУГИЙ заголовок — Multiboot2 (magic 0xE85250D6,
+  framebuffer-тег + end-тег). MB1-заголовок лишився. `_start` спільний
+  (обидва кладуть magic у EAX, info-ptr у EBX).
+- `src/multiboot2.h` (новий): структури MB2-тегів + константи типів
+  (1 cmdline, 6 mmap, 8 framebuffer, 14/15 ACPI RSDP), magic 0x36D76289.
+- `src/kernel.c`: `mb2_to_mbinfo()` — shim, що з MB2-тегів синтезує той самий
+  статичний `multiboot_info_t` (mmap конвертується у MB1-записи quirk size=20,
+  framebuffer-поля копіюються), а RSDP із тега 14/15 копіюється й передається
+  далі. Розрізнення за magic: MB2 (0x36D76289) → shim + `acpi_init_rsdp()`;
+  MB1 (0x2BADB002, `-kernel`) → старий шлях + легасі `acpi_init()`.
+- `src/acpi.c/.h`: `acpi_init()` розділено на `acpi_use_rsdt(rsdt_addr)` +
+  тонкий `acpi_init()` (легасі-скан) + новий `acpi_init_rsdp(rsdp_bytes)`
+  (валідує checksum, читає rsdt_address, далі той самий ланцюг RSDT→FADT→
+  DSDT→\_S5). XSDT поки не читаємо — беремо 32-біт rsdt_address.
+- `make-iso.sh`: `multiboot` → `multiboot2`, доданий `insmod multiboot2`.
+
+Навіщо лишили MB1: `./run.sh` (`-kernel`, швидка розробка) працює далі;
+ISO/GRUB вантажить через `multiboot2` (де є RSDP). Образ валідний для обох
+(`grub-file --is-x86-multiboot` і `--is-x86-multiboot2`).
+
+Перевірено живцем у QEMU:
+- MB1 `-kernel` (legacy): boot OK, `acpi_init` PM1a_CNT=0x604, poweroff/reboot ОК.
+- ISO/OVMF (UEFI, qemu-system-x86_64): serial `[ACPI] RSDP z Multiboot2 tega
+  (UEFI)`, PM1a_CNT=0xB004; робочий стіл 800x600 рендериться (shim працює);
+  клік GUI-меню «Вимкнути» → QEMU РЕАЛЬНО вийшов (вимкнувся), «Перезавантажити»
+  → перезавантажив.
+
+ROADMAP п.17 — зняте «чесне обмеження UEFI».
