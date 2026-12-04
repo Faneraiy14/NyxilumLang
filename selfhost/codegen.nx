@@ -172,6 +172,9 @@ func inReg(t: ptr<Ty>) -> bool {
 
 func tyStr(t: ptr<Ty>) -> ptr<uint8> {
     var k = t.kind
+    if k == K_INT && t.sname != null {
+        return t.sname
+    }
     if k == K_INT {
         if t.signed {
             return cat("int", its(t.size * 8))
@@ -254,6 +257,310 @@ struct Local {
     type: ptr<Ty>
     off: int64
     cst: bool
+}
+
+// ---------- LEARN B2: enum і match ----------
+// Перелік - ціле int64 зі своїм іменем типу (tySame розрізняє за sname: Color не змішати з int64 чи Shape без
+// int64(...)). Варіант E.V - стала N_NUM з s2 = E. match розгортається в if/else ще до кодогенерації
+// (matchLower), тож розподіл регістрів, аналіз return і решта бачать звичайні вузли.
+var cg_enums: ptr<Map> = null      // назва -> ptr<Node> (N_ENUM)
+var cg_enumTys: ptr<Map> = null
+var cg_matchN: int64 = 0
+
+func enumTy(name: ptr<uint8>) -> ptr<Ty> {
+    if cg_enumTys == null {
+        cg_enumTys = mapNew()
+    }
+    var t: ptr<Ty> = asptr(cg_enumTys.get(name, 0))
+    if t == null {
+        t = tyMake(K_INT, 8, true)
+        t.sname = name
+        cg_enumTys.put(name, int64(t))
+    }
+    return t
+}
+
+// номер варіанта v у переліку e (-1 - нема)
+func enumIndex(e: ptr<Node>, v: ptr<uint8>) -> int64 {
+    for i in 0..e.list.len {
+        if strEq(nodeAt(e.list, i).s1, v) {
+            return i
+        }
+    }
+    return 0 - 1
+}
+
+func enumList(e: ptr<Node>) -> ptr<uint8> {
+    var b = strBufNew()
+    for i in 0..e.list.len {
+        if i > 0 {
+            b.add(", ")
+        }
+        b.add(nodeAt(e.list, i).s1)
+    }
+    return b.cstr()
+}
+
+// вузол n стає сталою варіанта (N_NUM, s2 = назва переліку)
+func enumConst(n: ptr<Node>, ename: ptr<uint8>, idx: int64) {
+    n.kind = N_NUM
+    n.s1 = its(idx)
+    n.s2 = ename
+    n.a = asptr(0)
+    n.b = asptr(0)
+    n.flag = 0
+}
+
+// E.V -> стала; помилка, якщо V нема в E
+func enumRef(n: ptr<Node>) -> bool {
+    if n.kind != N_MEMBER || n.a == null || n.a.kind != N_NAME || cg_enums == null || !cg_enums.has(n.a.s1) {
+        return false
+    }
+    var en: ptr<Node> = asptr(cg_enums.get(n.a.s1, 0))
+    var idx = enumIndex(en, n.s2)
+    if idx < 0 {
+        cgErr(cat5("у переліку ", en.s1, " немає «", n.s2, cat3("»; є: ", enumList(en), "")))
+    }
+    enumConst(n, en.s1, idx)
+    return true
+}
+
+// обхід усього дерева: E.V -> сталі, match -> if/else
+func enumLower(n: ptr<Node>) {
+    if n == null {
+        return
+    }
+    if n.line > 0 && n.kind < N_NUM {
+        cg_line = n.line
+        cg_file = n.file
+    }
+    if n.kind == N_ENUM {
+        cgErr(cat3("enum ", n.s1, " - лише на верхньому рівні файлу (не всередині func)"))
+    }
+    if enumRef(n) {
+        return
+    }
+    if n.kind == N_MATCH {
+        matchLower(n)
+        return
+    }
+    enumLower(n.a)
+    enumLower(n.b)
+    enumLower(n.c)
+    if n.list != null {
+        for i in 0..n.list.len {
+            enumLower(nodeAt(n.list, i))
+        }
+    }
+    if n.list2 != null {
+        for i in 0..n.list2.len {
+            enumLower(nodeAt(n.list2, i))
+        }
+    }
+}
+
+func enumSideCheck(op: ptr<uint8>, t: ptr<Ty>, ename: ptr<uint8>) {
+    if !tySame(t, enumTy(ename)) {
+        cgErr(cat6(op, ": ", tyStr(t), " і ", ename, " - різні типи (варіант переліку порівнюють із значенням того самого переліку)"))
+    }
+}
+
+func parseIntText(s: ptr<uint8>) -> int64 {
+    var v: int64 = 0
+    var i: int64 = 0
+    while s[i] >= 48 && s[i] <= 57 {
+        v = v * 10 + int64(s[i] - 48)
+        i = i + 1
+    }
+    return v
+}
+
+func mkNode(kind: int64, line: int64, file: int64) -> ptr<Node> {
+    var n = nodeNew(kind)
+    n.line = line
+    n.file = file
+    return n
+}
+
+// переліки, яким належить варіант із такою назвою (для «Red ->» без «Color.»)
+func enumsWith(v: ptr<uint8>, out: ptr<Vec>) {
+    var i: int64 = 0
+    while i < cg_enums.cap {
+        var sl = cg_enums.slots + i
+        if sl.key != null {
+            var en: ptr<Node> = asptr(sl.val)
+            if enumIndex(en, v) >= 0 {
+                out.pushPtr(asptr(en))
+            }
+        }
+        i = i + 1
+    }
+}
+
+func matchLower(m: ptr<Node>) {
+    cg_line = m.line
+    cg_file = m.file
+    enumLower(m.a)
+    // перелік зразків: Color.Red - явно; Red - якщо такий варіант рівно в одному переліку
+    var en: ptr<Node> = asptr(0)
+    var elseArm: ptr<Node> = asptr(0)
+    for i in 0..m.list.len {
+        var arm = nodeAt(m.list, i)
+        if arm.list == null {
+            if elseArm != null || i != m.list.len - 1 {
+                cg_line = arm.line
+                cgErr("else у match - одна й остання гілка")
+            }
+            elseArm = arm
+            continue
+        }
+        for j in 0..arm.list.len {
+            var p = nodeAt(arm.list, j)
+            var pe: ptr<Node> = asptr(0)
+            if p.kind == N_MEMBER && p.a != null && p.a.kind == N_NAME && cg_enums != null && cg_enums.has(p.a.s1) {
+                pe = asptr(cg_enums.get(p.a.s1, 0))
+            } else if p.kind == N_NAME && cg_enums != null {
+                var cands = vecNew()
+                enumsWith(p.s1, cands)
+                if cands.len > 1 {
+                    cg_line = arm.line
+                    cgErr(cat3("варіант «", p.s1, "» є в кількох переліках - уточни: Назва.варіант"))
+                }
+                if cands.len == 1 {
+                    pe = asptr(cands.get(0))
+                    // Red -> Color.Red
+                    var nm = mkNode(N_NAME, p.line, p.file)
+                    nm.s1 = pe.s1
+                    var vn = p.s1
+                    p.kind = N_MEMBER
+                    p.a = nm
+                    p.s2 = vn
+                    p.s1 = asptr(0)
+                }
+            } else if p.kind == N_STR {
+                cg_line = arm.line
+                cgErr("match по рядках ще немає - порівнюй strEq(a, b) в if")
+            }
+            if pe != null {
+                if en == null {
+                    en = pe
+                } else if en != pe {
+                    cg_line = arm.line
+                    cgErr(cat5("у match змішано переліки ", en.s1, " і ", pe.s1, ""))
+                }
+            }
+        }
+    }
+    // варіанти: усі відомі, без повторів; без else - усі охоплено
+    if en != null {
+        var seen: ptr<uint8> = asptr(alloc(en.list.len + 1))
+        memset(seen, 0, en.list.len + 1)
+        for i in 0..m.list.len {
+            var arm = nodeAt(m.list, i)
+            if arm.list == null {
+                continue
+            }
+            cg_line = arm.line
+            cg_file = arm.file
+            for j in 0..arm.list.len {
+                var p = nodeAt(arm.list, j)
+                if !enumRef(p) {
+                    cgErr(cat3("зразок у match по переліку ", en.s1, " - лише його варіант (Назва чи Перелік.Назва)"))
+                }
+                var idx = parseIntText(p.s1)
+                if seen[idx] != 0 {
+                    cgErr(cat3("варіант ", nodeAt(en.list, idx).s1, " уже є в іншій гілці match"))
+                }
+                seen[idx] = 1
+            }
+        }
+        if elseArm == null {
+            var miss = strBufNew()
+            for i in 0..en.list.len {
+                if seen[i] == 0 {
+                    if miss.len > 0 {
+                        miss.add(", ")
+                    }
+                    miss.add(nodeAt(en.list, i).s1)
+                }
+            }
+            if miss.len > 0 {
+                cg_line = m.line
+                cg_file = m.file
+                cgErr(cat5("match по ", en.s1, " не охоплює: ", miss.cstr(), " - додай гілки або else -> ..."))
+            }
+        }
+        free(seen)
+    } else {
+        for i in 0..m.list.len {
+            var arm = nodeAt(m.list, i)
+            if arm.list != null {
+                for j in 0..arm.list.len {
+                    enumLower(nodeAt(arm.list, j))
+                }
+            }
+        }
+    }
+    for i in 0..m.list.len {
+        enumLower(nodeAt(m.list, i).b)
+    }
+    // { var __mN = вираз; if __mN == a || __mN == b { ... } else if ... else { ... } }
+    cg_matchN = cg_matchN + 1
+    var tmp = cat("__m", its(cg_matchN))
+    var vd = mkNode(N_VAR, m.line, m.file)
+    vd.s1 = tmp
+    vd.a = m.a
+    var exhaustive = en != null && elseArm == null
+    var first: ptr<Node> = asptr(0)
+    var last: ptr<Node> = asptr(0)
+    for i in 0..m.list.len {
+        var arm = nodeAt(m.list, i)
+        if arm.list == null || (exhaustive && i == m.list.len - 1) {
+            // else або остання гілка повного match по переліку - без умови
+            if last == null {
+                first = arm.b
+            } else {
+                last.c = arm.b
+            }
+            break
+        }
+        var cond: ptr<Node> = asptr(0)
+        for j in 0..arm.list.len {
+            var eq = mkNode(N_BIN, arm.line, arm.file)
+            eq.s1 = "=="
+            eq.a = mkNode(N_NAME, arm.line, arm.file)
+            eq.a.s1 = tmp
+            eq.b = nodeAt(arm.list, j)
+            if cond == null {
+                cond = eq
+            } else {
+                var or = mkNode(N_BIN, arm.line, arm.file)
+                or.s1 = "||"
+                or.a = cond
+                or.b = eq
+                cond = or
+            }
+        }
+        var ifn = mkNode(N_IF, arm.line, arm.file)
+        ifn.a = cond
+        ifn.b = arm.b
+        if last == null {
+            first = ifn
+        } else {
+            var wrap = mkNode(N_BLOCK, arm.line, arm.file)
+            wrap.list = vecNew()
+            wrap.list.pushPtr(ifn)
+            last.c = wrap
+        }
+        last = ifn
+    }
+    m.kind = N_BLOCK
+    m.a = asptr(0)
+    m.list = vecNew()
+    m.list.pushPtr(vd)
+    if first != null {
+        m.list.pushPtr(first)
+    }
 }
 
 // LEARN B1: змінити сталу не можна
@@ -602,6 +909,9 @@ func parseTypeP(s: ptr<uint8>, param: bool) -> ptr<Ty> {
             st.sname = s
             return st
         }
+        if cg_enums != null && cg_enums.has(s) {
+            return enumTy(s)
+        }
     }
     var shown = s
     if s == null {
@@ -817,6 +1127,9 @@ func isIntText(e: ptr<Node>) -> bool {
 }
 
 func literalType(e: ptr<Node>) -> ptr<Ty> {
+    if e.kind == N_NUM && e.s2 != null {
+        return enumTy(e.s2)
+    }
     if e.kind == N_NUM && isIntText(e) {
         return T_I64
     }

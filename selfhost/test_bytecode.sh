@@ -17,7 +17,7 @@ if [ -z "$NXC" ]; then
     NXC="$W/nxc"
     "$NX" compile-native selfhost/nxc.nx -o "$NXC" --target linux-x64 >/dev/null || { echo "❌ selfhost/nxc.nx не зібрався"; exit 1; }
 fi
-if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | grep -v '^tests/systems/errors/const_' > "$W/files"; fi
+if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | while IFS= read -r nf; do grep -q '^// friendly-only: C# не знає' "$nf" || printf '%s\n' "$nf"; done > "$W/files"; fi
 n=0; same=0; bad=()
 while IFS= read -r f; do
     n=$((n + 1))
