@@ -16,14 +16,20 @@ PORT=$((40000 + RANDOM % 20000)); fail=0; n=0
 run() {  # назва очікуване сертифікат ключ корінь [аргументи openssl...]
     local name=$1 want=$2 c=$3 k=$4 ca=$5; shift 5
     local extra=(); [ -s "$W/$c.chain" ] && extra=(-cert_chain "$W/$c.chain")
-    openssl s_server -quiet -accept 127.0.0.1:$PORT -cert "$W/$c.leaf" -key "$W/$k.key" "${extra[@]}" -tls1_3 -www "$@" </dev/null >"$W/srv.log" 2>&1 &
-    SP=$!
-    for _ in $(seq 50); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
-    local out; out=$(timeout 20 "$W/tg" localhost $PORT "$W/$ca.pem" 2>&1 | grep -aE "^suite|TLS ERR|^HTTP/1.0 200" | tr '\n' ' ')
-    kill $SP 2>/dev/null; wait $SP 2>/dev/null; SP=""
+    local out="" try
+    # порожній вивід - сервер не встиг піднятися чи порт зайнятий (бувало в CI): ще спроба на іншому порту
+    for try in 1 2 3; do
+        openssl s_server -quiet -accept 127.0.0.1:$PORT -cert "$W/$c.leaf" -key "$W/$k.key" "${extra[@]}" -tls1_3 -www "$@" </dev/null >"$W/srv.log" 2>&1 &
+        SP=$!
+        for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
+        out=$(timeout 20 "$W/tg" localhost $PORT "$W/$ca.pem" 2>&1 | grep -aE "^suite|TLS ERR|^HTTP/1.0 200" | tr '\n' ' ')
+        kill $SP 2>/dev/null; wait $SP 2>/dev/null; SP=""
+        PORT=$((PORT + 1))
+        [ -n "$out" ] && break
+        echo "  ⚠️  $name: порожній вивід (спроба $try), сервер: $(head -c 300 "$W/srv.log" | tr '\n' ' ')"
+    done
     n=$((n + 1))
     if [[ "$out" != *"$want"* ]]; then echo "  ❌ $name: очікувалось «$want», маємо «$out»"; fail=$((fail + 1)); fi
-    PORT=$((PORT + 1))
 }
 ok="HTTP/1.0 200"
 run "RSA-2048"   "suite 4865 $ok" rsa  rsa  root
