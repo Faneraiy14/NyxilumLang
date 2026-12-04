@@ -50,11 +50,149 @@ struct Parser {
     // "<msg> на рядку L, стовпець C" (як у C#) і вихід
     func Parser.fail(msg: ptr<uint8>) {
         var t = self.peek()
+        if __diag_friendly && (strStarts(msg, "Очікується '}'") || strStarts(msg, "Очікується ')'") || strStarts(msg, "Очікується ']'") || (t.kind == TK_PUNCT && t.len == 1 && (t.val[0] == 125 || t.val[0] == 41 || t.val[0] == 93))) {
+            self.unclosed(msg, t)
+        }
         parseFailAt(msg, t.line, t.col, "")
     }
 
+    // LEARN A2: бракує закривальної дужки - показати, ДЕ її відкрито, а не кінець файлу. Дужки до місця
+    // помилки йдуть стеком; «}», що стоїть першою в рядку, закриває ту «{», чий рядок має такий самий
+    // відступ, - усі «{» над нею в стеку лишились незакритими (перша з них і є помилка: напр. if без «}»).
+    func Parser.unclosed(msg: ptr<uint8>, at: ptr<Token>) {
+        var st = vecNew()
+        var bad: ptr<Token> = asptr(0)
+        var i: int64 = 0
+        while i < self.pos && i < self.toks.len {
+            var t: ptr<Token> = asptr(self.toks.get(i))
+            if t.kind == TK_PUNCT && t.len == 1 {
+                var c = int64(t.val[0])
+                if c == 123 || c == 40 || c == 91 {
+                    st.pushPtr(asptr(t))
+                } else if (c == 125 || c == 41 || c == 93) && st.len > 0 {
+                    var k = st.len - 1
+                    var first = i == 0
+                    if !first {
+                        var pt: ptr<Token> = asptr(self.toks.get(i - 1))
+                        first = pt.line < t.line
+                    }
+                    if c == 125 && first {
+                        var ind = diagIndent(__parse_file, t.line)
+                        var j = st.len - 1
+                        while j >= 0 {
+                            var o: ptr<Token> = asptr(st.get(j))
+                            if int64(o.val[0]) == 123 && diagIndent(__parse_file, o.line) == ind {
+                                break
+                            }
+                            j = j - 1
+                        }
+                        if j >= 0 && j < st.len - 1 {
+                            if bad == null {
+                                var q = j + 1
+                                while q < st.len {
+                                    var oq: ptr<Token> = asptr(st.get(q))
+                                    if int64(oq.val[0]) == 123 {
+                                        bad = oq
+                                        break
+                                    }
+                                    q = q + 1
+                                }
+                            }
+                            k = j
+                        }
+                    }
+                    st.len = k
+                }
+            }
+            i = i + 1
+        }
+        var want: int64 = 123
+        if strStarts(msg, "Очікується ')'") {
+            want = 40
+        } else if strStarts(msg, "Очікується ']'") {
+            want = 91
+        } else if !strStarts(msg, "Очікується '}'") {
+            // інша помилка на закривальній дужці: винна найближча відкрита, якщо вона іншого виду
+            // («[1, 2» і далі «}»); якщо збігається - дужки ні до чого, звичайне повідомлення
+            var ac = int64(at.val[0])
+            var tc: int64 = 0
+            if st.len > 0 {
+                var top: ptr<Token> = asptr(st.get(st.len - 1))
+                tc = int64(top.val[0])
+            }
+            if (tc == 123 && ac == 125) || (tc == 40 && ac == 41) || (tc == 91 && ac == 93) {
+                return
+            }
+            // такої відкритої взагалі нема - дужка зайва («print(1))»)
+            var oa: int64 = 123
+            if ac == 41 {
+                oa = 40
+            } else if ac == 93 {
+                oa = 91
+            }
+            var has = false
+            for z in 0..st.len {
+                var oz: ptr<Token> = asptr(st.get(z))
+                if int64(oz.val[0]) == oa {
+                    has = true
+                }
+            }
+            if !has {
+                var ex = strBufNew()
+                ex.add("зайва «")
+                ex.byte(ac)
+                ex.add("» - її ніщо не відкривало, прибери її")
+                diagFailAt(__parse_file, at.line, at.col, ex)
+            }
+            want = tc
+        }
+        if bad == null {
+            var j2 = st.len - 1
+            while j2 >= 0 {
+                var o2: ptr<Token> = asptr(st.get(j2))
+                if int64(o2.val[0]) == want {
+                    bad = o2
+                    break
+                }
+                j2 = j2 - 1
+            }
+        }
+        if bad == null {
+            return
+        }
+        var e = strBufNew()
+        var oc = int64(bad.val[0])
+        e.add("не закрито «")
+        e.byte(int64(oc))
+        e.add("» з рядка ")
+        e.addInt(bad.line)
+        e.add(" - додай «")
+        if oc == 123 {
+            e.add("}")
+        } else if oc == 40 {
+            e.add(")")
+        } else {
+            e.add("]")
+        }
+        e.add("» (помітив на рядку ")
+        e.addInt(at.line)
+        e.add(", стовпець ")
+        e.addInt(at.col)
+        e.add(")")
+        diagFailAt(__parse_file, bad.line, bad.col, e)
+    }
+
     func Parser.consume(kind: int64, msg: ptr<uint8>) -> ptr<Token> {
-        if self.peek().kind == kind {
+        var t = self.peek()
+        if t.kind == kind {
+            // C# дивиться лише на вид токена: «(1 + 2]» проходить. У зрозумілих помилках (nxc) знак
+            // з «Очікується 'X'» має збігтися (повідомлення - завжди «Очікується 'X'...», X - один байт)
+            if __diag_friendly && kind == TK_PUNCT && strStarts(msg, "Очікується '") {
+                var q = strLen("Очікується '")
+                if msg[q + 1] == 39 && (t.len != 1 || t.val[0] != msg[q]) {
+                    self.fail(msg)
+                }
+            }
             return self.advance()
         }
         self.fail(msg)
@@ -835,7 +973,7 @@ struct Parser {
             self.consume(TK_PUNCT, "Очікується ')'")
             return self.postfix(pe)
         }
-        parseFailAt("Невідомий вираз", t.line, t.col, "")
+        self.fail("Невідомий вираз")
         return asptr(0)
     }
 
@@ -943,6 +1081,9 @@ func parseFailAt(msg: ptr<uint8>, line: int64, col: int64, tail: ptr<uint8>) {
     e.add(", стовпець ")
     e.addInt(col)
     e.add(tail)
+    if __diag_friendly {
+        diagFailAt(__parse_file, line, col, e)
+    }
     diagFail("Parse Error: ", e)
 }
 

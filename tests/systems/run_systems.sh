@@ -110,7 +110,8 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
     for f in errors/*.nx; do
-        c=$("$NX" compile-native "$f" -o "$W/ce" --target linux-x64 2>&1); n=$("$W/nxc" "$f" -o "$W/ne.s" --prelude "$PRE" 2>&1)
+        grep -q '^// friendly-only' "$f" && continue
+        c=$("$NX" compile-native "$f" -o "$W/ce" --target linux-x64 2>&1); n=$(NX_DIAG_PLAIN=1 "$W/nxc" "$f" -o "$W/ne.s" --prelude "$PRE" 2>&1)
         cn=$((cn + 1)); [ "$c" = "$n" ] || cbad="$cbad $f"
     done
     # H7: інструменти на Nyx (tools/: форматер, лінтер, менеджер пакетів, REPL) - .s від nxc = C#
