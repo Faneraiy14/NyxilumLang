@@ -1,0 +1,64 @@
+=== 30.09.2026 — Фаза A1: нативний ARM64-бекенд (Android / Linux-телефони) ===
+- `nx compile-native f.nx -o out --target linux-arm64` (= android-arm64) -> статичний AArch64 ELF без libc/VM; ld -static -z max-page-size=16384 (Android 15, 16-KB сторінки). Потрібні aarch64-linux-gnu-as/ld; на ПК перевірка через qemu-aarch64.
+- Native/NativeFrontend.cs (новий, abstract): спільний аналіз (CollectVarsAndTypes, InferExprType, FindFreeVars, структури, sized-int/ptr-хелпери) — база для NativeCodegen (x86) і NativeCodegenArm64. virtual TryFrameBytes (x86 16, ARM64 32). x86-асемблер звірено побайтово до/після на 28 файлах.
+- Native/NativeCodegenArm64.cs: підмножина = x86 --target linux (числа, bool, рядки, масиви, структури+методи, замикання, рекурсія, if/while/break/continue, try/catch/throw, код виходу main). Number у d0, решта у x0; стекові слоти 16 байтів; параметр i за [x29+16+i*16] (лямбда: env на +16, параметри з +32); syscall x8 + svc #0 (write 64, exit 93, brk 214). print_double з 64-бітною цілою частиною (x86 — 32-біт, print(1e10) там досі хибний — відоме обмеження).
+- Nx.cs: невідома --target тепер помилка (раніше мовчки x86).
+- tests/native/*.nx (13) + run_native.sh: VM = x86 = ARM64 побайтово (вивід + код виходу, `// expect-exit: N`); крок у CI (apt binutils-aarch64-linux-gnu qemu-user).
+- Далі: запуск на телефоні автора, потім Android-застосунок (будильник Маяка).
+
+=== 30.09.2026 — ARM64 перевірено на реальному телефоні ===
+Samsung Galaxy A37 (SM-A376B, Android 16, aarch64), запуск через `adb push` у /data/local/tmp + `adb shell`: демо (fib(25), try/catch) і всі 13 tests/native — вивід і коди виходу = VM. Статичний ELF без libc працює на Android без жодних змін.
+
+=== 30.09.2026 — Фаза A2: ARM64-бекенд переписано на динамічні значення ===
+- Причина: Android-застосунок «Маяк» (план: універсальний Java-перекладач + уся логіка на .nx ARM64) потребує рядків/масивів/мап будь-яких значень; статичні типи N3 не масштабуються. x86-бекенд НЕ чіпали (asm 28 файлів побайтово той самий).
+- NativeCodegenArm64.cs (компілятор) + NativeCodegenArm64.Runtime.cs (асм-рантайм, лише "двері": brk-купа, байти рядків, сирі масиви, біти double, syscall'и read/write/exit/nanosleep/clock_gettime/getrandom). Більше НЕ наслідує NativeFrontend (той тепер лише для x86; TryFrameBytes там лишився, для x86 = 16).
+- NaN-boxing: double = число; верхні 16 біт 0xFFF9 спец(null 0/false 1/true 2), FFFA рядок [len][bytes][0], FFFB масив [len][cap][data], FFFC мапа [keysArr][valsArr], FFFD функція [code][env][nparams], FFFE структура [typeid][n][fields]. Виклики: зарезервована ділянка стека 16-байтові слоти, слот0 = env; callee: env [x29+16], param i [x29+32+16i]; результат x0. Методи: self = param0, диспетчеризація за typeid; поля - теж за typeid.
+- Arm64Prelude.nx (EmbeddedResource "NyxilumLang.Native.Arm64Prelude.nx"): stdlib на самій мові через інтринзики __strByte/__arrPush/__dblExp/... ; min/max/pow - ключові слова лексера, тому в прелюдії __min/__max/__pow + PreludeAliases. Друк дробових - Burger&Dybvig на великих цілих base 1e7 (= C# double.ToString(): звичайний запис для -3<=k<=17). Компілюється лише досяжне (ComputeReachable).
+- Семантика як у VM: len/substring/indexOf в UTF-16-одиницях; замикання копіюють; for a..b не включно; main автоматично лише без виконуваного коду верхнього рівня; readLine на EOF -> ""; unary minus = 0-x; removeAt -> null.
+- Nx.cs: для ARM64 ModuleResolver.ResolveImports (import працює).
+- tests/native: 19 (нові `// targets: arm64`, name.in = stdin, name.expected = еталон, де VM має баг). Знайдено баги VM (окрема задача): print масивів/мап = назва C#-типу, contains(масив) = False, break/continue з try не знімає обробник.
+- Нативно ще немає: sin/cos/tan (lib/crypto.nx не компілюється), JSON, файли, HTTP; GC немає.
+
+=== 30.09.2026 — VM: 4 баги, знайдені порівнянням з нативним ARM64-бекендом ===
+1. print/toString/конкатенація/join масивів, мап, структур: VirtualMachine.FormatValue()
+   — формат як у Arm64Prelude.nx: [1, a], {k: v}, <struct Name>. Раніше друкувалась назва C#-типу.
+   print(null) лишився порожнім рядком, як раніше.
+2. contains(масив, x) шукає елемент через ValuesEqual (як indexOf/==), а не ToString() масиву.
+3. break/continue з try всередині циклу: компілятор (_tryDepth, LoopContext.TryDepth,
+   EmitTryEndsForLoopExit) емітить TRY_END для кожного try, з якого вистрибує. return з try
+   уже був коректний (RETURN у VM чистить обробники фрейму) — перевірено.
+4. Вкладений try з тим самим ім'ям змінної catch перепризначав _vars[ім'я] — зовнішній catch
+   читав чужий слот. Тепер перед компіляцією catch-блоку ім'я повертається на свій слот.
+Тести: tests/test_value_to_string.nx, test_contains_array.nx, test_try_loop_exit.nx (окремий
+блок у run_all.sh: код 1, "кінець" рівно раз). Нативні: 14_dynamic.nx повернув print масиву/мапи/
+структури і contains(масив); 17_try_flow.expected видалено (VM тепер еталон), додано кейс вкладеного catch (e).
+
+=== 30.09.2026 — Android: універсальний перекладач (android/, lib/android.nx) ===
+- android/bridge/*.java (NxBridge, ScreenActivity, AlarmReceiver, BootReceiver, SyncJob): запускає .nx ARM64-бінарник з nativeLibraryDir (libnxapp.so, extractNativeLibs), протокол рядками stdin/stdout (EVENT/REPLY -> команди UI_*, CLOCK_ALARM/TIMER/DISMISS, ALARM_SET, STORE_*, HTTP_*, DONE), поля через \t з екрануванням \\ \t \n.
+- android/build-apk.sh: javac(-source 8, bootclasspath android.jar + core-lambda-stubs.jar) -> d8 -> aapt2 link -> zip dex+lib -> zipalign -> apksigner (~/.android/nyx-debug.keystore). --headless = Theme.Translucent.
+- Перевірено на Samsung A37/Android 16: системний Годинник (ACTION_SET_ALARM/SET_TIMER, SKIP_UI) ставиться і з ФОНУ (JobScheduler sync) при заблокованому телефоні, дзвонить крізь DND/режим сну. DISMISS_ALARM Samsung НЕ виконує (лише відкриває список). Власне вікно з фону Android 16 блокує (BAL) - тому AlarmReceiver = full-screen-intent повідомлення. Фон - не частіше ~15 хв; перше відкриття після встановлення обов'язкове; потрібні дозволи ACCESS_NETWORK_STATE (job з мережею), POST_NOTIFICATIONS.
+
+=== 30.09.2026 (вечір) — 32-бітні операнди байткоду, v1.8.2 ===
+- БАГ: операнди інструкцій (адреси JUMP/CALL, індекси констант/змінних) були 16-бітні; програма > ~32 КБ байткоду (бот Маяк) -> адреси "загорталися", VM стрибала в довільний код ("Stack empty", дивні приведення, помилки на нерелевантних рядках).
+- Виправлення: Bytecode.ArgSize = 4, WriteArg/PatchArg (Compiler.cs плейсхолдери Code.Count - ArgSize, TRY_BEGIN - 2*ArgSize); VM ReadArg (4 байти); оптимізатор суперінструкцій (InstrLength, TryReadOperand, довжина IncLocal-шаблону) - через ArgSize.
+- tests/test_big_bytecode.nx: функція на 8000 рядків + цикл/try/замикання після неї; на v1.8.1 падає, тепер проходить. run_all 78/0.
+- Реліз NyxilumNode v1.8.2 (тег -> GitHub Actions збирає linux/win/osx); Mayak Dockerfile NX_VERSION=v1.8.2.
+- Також: native prelude randomInt(a,b) - обидві межі включно, як у VM (tests/native/20_random.nx); lib/android.nx: phoneTzOffset (TZ), notify (NOTIFY), clockShowAlarms (CLOCK_SHOW); lib/telegram.nx: tgUrlButton, tgRemoveButtons.
+- (30.09.2026, пізніше) lib/telegram.nx: tgDeleteMessage (deleteMessage) - для видалення старих навігаційних меню в ботах.
+- (01.10.2026) lib/telegram.nx: tgMessageId(update) - id звичайного повідомлення (бот Маяк видаляє повідомлення з паролем).
+
+== 01.10.2026 — android: сповіщення з адресою, --version-name ==
+- Протокол NOTIFY отримав 4-те поле url: порожнє -> натискання відкриває будильники "Годинника" (як раніше), інакше ACTION_VIEW на адресу. lib/android.nx: notify() шле порожній url, новий notifyUrl(id, title, text, url). PendingIntent тепер з requestCode за id і FLAG_UPDATE_CURRENT (різні сповіщення не перетирають одне одному дію).
+- build-apk.sh: --version-name X.Y (versionName у маніфесті; без нього = --version).
+
+== 01.10.2026 — android: ⚡ постійне з'єднання, точні пробудження ==
+- WsClient.java: мінімальний WebSocket-клієнт (RFC 6455) на java.net/SSLSocket без android.* (перевірено на JVM проти nx httpServer+wsHandler): handshake, текстові кадри, ping->pong, close, маскування клієнтських кадрів.
+- PushService.java: foreground-сервіс (specialUse, канал nx_push IMPORTANCE_MIN «<label> на зв'язку»), URL у SharedPreferences nx_push; цикл підключення (backoff 5->60 с), після підключення подія push "sync"; повідомлення (крім hello/ping) -> NxBridge.runOnce(push, текст); "denied" -> зупинка. startIfEnabled з ScreenActivity (foreground) і BootReceiver.
+- WakeReceiver.java: setExactAndAllowWhileIdle(RTC_WAKEUP) -> подія wake <id>.
+- NxBridge: PUSH_START/PUSH_STOP, WAKE_AT/WAKE_CANCEL, BATTERY_ASK (ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, якщо ще не дозволено), CLOCK_DISMISS_TIMER; runOnce серіалізовано (ONCE_LOCK). Маніфест: FOREGROUND_SERVICE, FOREGROUND_SERVICE_SPECIAL_USE, REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, PushService (PROPERTY_SPECIAL_USE_FGS_SUBTYPE), WakeReceiver.
+- lib/android.nx: pushStart/pushStop/batteryAsk/clockDismissTimer/wakeAt/wakeCancel; події wake і push. Закомічено, не запушено.
+
+== 01.10.2026 (вечір) — android: мить-вікно, невидимий headless ==
+- Overlay.java: з дозволом SYSTEM_ALERT_WINDOW показує вікно 1x1 TYPE_APPLICATION_OVERLAY (NOT_FOCUSABLE|NOT_TOUCHABLE), чекає перший кадр + 250 мс, startActivity, прибирає через 1.5 с -> обходить BAL_BLOCK Android 14+ (BAL_ALLOW_NON_APP_VISIBLE_WINDOW, перевірено на Samsung Android 16). startClock користується ним, якщо дозвіл є. Команди OVERLAY_ASK / OVERLAY_OK; lib/android.nx overlayAsk/overlayOk.
+- "Конверти" CLOCK_ALARM_AT/CLOCK_TIMER_AT/CLOCK_DISMISS_TIMER_AT/CLOCK_AT_CANCEL (setAlarmClock + activity PendingIntent з creator ALLOW_BAL) на Android 16 БЛОКУЮТЬСЯ (balAllowedByPiSender BSP.NONE) - лишені в коді, не використовуються.
+- --headless: маніфест excludeFromRecents=@EXCLUDE_RECENTS@ (build-apk.sh), ScreenActivity для події (крім alarm, і якщо дозвіл на сповіщення вже є) запускає NxBridge.runOnceWith(app, BackgroundScreen, ...) у фоновому потоці і одразу finishAndRemoveTask без анімації; BackgroundScreen - лише toast/openUrl. finishScreen = finishAndRemoveTask. BootReceiver ще й на MY_PACKAGE_REPLACED.
