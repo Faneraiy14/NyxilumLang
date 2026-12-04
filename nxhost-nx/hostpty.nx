@@ -190,18 +190,34 @@ func ptyStartLinux(h: ptr<Pty>, cmd: ptr<uint8>, args: ptr<Vec>, cwd: ptr<uint8>
             return false
         }
         var sb = strBufNew()
+        var keepSlave: int64 = -1
         if macIsMac() {
             // macOS (grantpt/unlockpt/ptsname з libSystem): TIOCPTYGRANT, TIOCPTYUNLK, TIOCPTYGNAME -
             // ім'я slave на кшталт /dev/ttys003 (128 байтів); рантайм XNU пропускає ці коди як є
             var nm: ptr<uint8> = stackbuf(136)
             memset(nm, 0, 136)
-            if syscall(16, m, 536900692, 0) < 0 || syscall(16, m, 536900690, 0) < 0 || syscall(16, m, 1082160211, nm) < 0 || nm[0] == 0 {
-                syscall(3, m)
-                sb.release()
-                err[0] = -1000
-                return false
+            var rc = syscall(16, m, 536900692, 0)
+            if rc >= 0 {
+                rc = syscall(16, m, 536900690, 0)
+            }
+            if rc >= 0 {
+                rc = syscall(16, m, 1082160211, nm)
             }
             nm[127] = 0
+            if rc >= 0 && nm[0] != 0 {
+                // як forkpty: батько тримає slave відкритим, поки дитина не відкриє свій, - інакше read
+                // на master до її open може дати кінець (XNU без TS_CONNECTED), і вивід загубиться
+                keepSlave = syscall(2, nm, 2 | 256 | 524288, 0)   // O_RDWR|O_NOCTTY|O_CLOEXEC
+                if keepSlave < 0 {
+                    rc = keepSlave
+                }
+            }
+            if rc < 0 || nm[0] == 0 {
+                syscall(3, m)
+                sb.release()
+                err[0] = -3000000 + rc
+                return false
+            }
             sb.add(nm)
         } else {
             var zero: ptr<int32> = asptr(stackbuf(8))
@@ -236,6 +252,12 @@ func ptyStartLinux(h: ptr<Pty>, cmd: ptr<uint8>, args: ptr<Vec>, cwd: ptr<uint8>
         err[0] = c.err
         c.release()
         sb.release()
+        if keepSlave >= 0 {
+            // start() повертається після exec дитини - її slave вже відкритий; розмір - ще раз (XNU
+            // може скинути winsize при першому відкритті slave)
+            ptyWinsize(m, cols, rows)
+            syscall(3, keepSlave)
+        }
         if p == null {
             syscall(3, m)
             return false
@@ -300,6 +322,14 @@ func ptyReapOrphans() {
 func ptyPollLinux(h: ptr<Pty>) {
     if h.hasExit || h.proc == null {
         return
+    }
+    if macIsMac() && h.master >= 0 && !h.eof {
+        // XNU: закриття slave (вихід дитини) чекає, поки master дочитає чергу виводу, - без цього
+        // ptyIsRunning лишався б true, доки ніхто не викличе ptyRead. Дочитане віддасть ptyRead
+        if h.pend == null {
+            h.pend = strBufNew()
+        }
+        ptyDrainLinux(h, h.pend)
     }
     if !h.proc.running() {
         h.hasExit = true
