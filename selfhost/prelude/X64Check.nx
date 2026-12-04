@@ -5,8 +5,8 @@
 //     виклик без аргументів не чіпає регістрів викликача, однаково на Linux, Windows і ARM64);
 //   - після main -> __nx_dbg_report() (незвільнені блоки).
 // Блок: заголовок 64 байти + дані. Звільнені блоки лишаються в карантині (до 32 МБ), щоб зловити
-// «після free»; старіші віддаються назад. Пошук блоку за початком - хеш-таблиця; за внутрішньою
-// адресою (p + k) - перебір списків. Після першого spawn перевірки звертань вимикаються (аргументи в
+// «після free»; старіші віддаються назад. Пошук блоку за будь-якою адресою (p і p + k) - індекс
+// сторінок. Після першого spawn перевірки звертань вимикаються (аргументи в
 // глобальних змінних спільні для потоків), alloc/free - і далі з перевірками, під своїм замком.
 // Помилка - «Помилка виконання (файл.nx, рядок N): ...» у stderr і вихід з кодом 1.
 
@@ -23,9 +23,7 @@ var __nx_dbg_last: ptr<int64> = null   // останній знайдений б
 var __nx_dbg_miss: int64 = 0           // останній вказівник, для якого блоку не знайшлося
 var __nx_dbg_lo: int64 = 0             // межі всіх блоків: поза ними - не купа, нічого не шукати
 var __nx_dbg_hi: int64 = 0
-var __nx_dbg_tab: ptr<int64> = null    // хеш: початок даних -> заголовок (1 - видалений)
-var __nx_dbg_cap: int64 = 0
-var __nx_dbg_used: int64 = 0
+var __nx_dbg_pg: ptr<int64> = null     // індекс сторінок: 65536 кошиків
 var __nx_dbg_lock: int32 = 0
 
 // заголовок: [0] стан (1 живий, 2 звільнений), [1] розмір, [2] рядок alloc, [3] файл alloc,
@@ -81,80 +79,69 @@ func __nx_dbg_die() {
     exit(1)
 }
 
-// ---------- хеш-таблиця: початок даних -> заголовок ----------
-func __nx_dbg_slot(key: int64) -> int64 {
-    var h = (key >> 4) * 2654435761
-    return (h ^ (h >> 17)) & (__nx_dbg_cap - 1)
+// ---------- індекс сторінок: (адреса >> 12) -> блоки, що її зачіпають ----------
+// Пошук блоку за будь-якою адресою (і p, і p + k) - кілька порівнянь, а не перебір усіх блоків:
+// інакше звертання через буфер прелюдії (якого немає в списках) щоразу перебирало б тисячі блоків.
+// Вузол: [0] сторінка, [1] заголовок, [2] наступний.
+
+func __nx_dbg_pgAdd(h: ptr<int64>) {
+    if __nx_dbg_pg == null {
+        __nx_dbg_pg = asptr(__nx_alloc(65536 * 8))
+    }
+    var st = int64(h) + 64
+    var pg = st >> 12
+    var last = (st + h[1]) >> 12
+    while pg <= last {
+        var nd: ptr<int64> = asptr(__nx_alloc(24))
+        nd[0] = pg
+        nd[1] = int64(h)
+        nd[2] = __nx_dbg_pg[pg & 65535]
+        __nx_dbg_pg[pg & 65535] = int64(nd)
+        pg = pg + 1
+    }
 }
 
-func __nx_dbg_put(h: ptr<int64>) {
-    if (__nx_dbg_used + 1) * 2 > __nx_dbg_cap {
-        var oldTab = __nx_dbg_tab
-        var oldCap = __nx_dbg_cap
-        __nx_dbg_cap = 1024
-        while __nx_dbg_cap < (__nx_dbg_used + 1) * 4 {
-            __nx_dbg_cap = __nx_dbg_cap * 2
-        }
-        __nx_dbg_tab = asptr(__nx_alloc(__nx_dbg_cap * 8))
-        __nx_dbg_used = 0
-        for i in 0..oldCap {
-            var e = oldTab[i]
-            if e > 1 {
-                __nx_dbg_ins(asptr(e))
+func __nx_dbg_pgDel(h: ptr<int64>) {
+    var st = int64(h) + 64
+    var pg = st >> 12
+    var last = (st + h[1]) >> 12
+    while pg <= last {
+        var prev: ptr<int64> = asptr(0)
+        var nd: ptr<int64> = asptr(__nx_dbg_pg[pg & 65535])
+        while nd != null {
+            var nx: ptr<int64> = asptr(nd[2])
+            if nd[1] == int64(h) {
+                if prev == null {
+                    __nx_dbg_pg[pg & 65535] = int64(nx)
+                } else {
+                    prev[2] = int64(nx)
+                }
+                __nx_release(nd)
+                break
             }
+            prev = nd
+            nd = nx
         }
-        if oldTab != null {
-            __nx_release(oldTab)
-        }
+        pg = pg + 1
     }
-    __nx_dbg_ins(h)
 }
 
-func __nx_dbg_ins(h: ptr<int64>) {
-    var i = __nx_dbg_slot(int64(h) + 64)
-    while __nx_dbg_tab[i] > 1 {
-        i = (i + 1) & (__nx_dbg_cap - 1)
-    }
-    __nx_dbg_tab[i] = int64(h)
-    __nx_dbg_used = __nx_dbg_used + 1
-}
-
-// заголовок блоку, дані якого починаються рівно з p (живого чи звільненого); null - нема
-func __nx_dbg_get(p: int64) -> ptr<int64> {
-    if __nx_dbg_cap == 0 {
+// блок (живий чи звільнений), що містить x - від початку даних до кінця включно; null - нема
+func __nx_dbg_find(x: int64) -> ptr<int64> {
+    if __nx_dbg_pg == null {
         return asptr(0)
     }
-    var i = __nx_dbg_slot(p)
-    while __nx_dbg_tab[i] != 0 {
-        var e = __nx_dbg_tab[i]
-        if e > 1 && e + 64 == p {
-            return asptr(e)
+    var pg = x >> 12
+    var nd: ptr<int64> = asptr(__nx_dbg_pg[pg & 65535])
+    while nd != null {
+        if nd[0] == pg {
+            var h: ptr<int64> = asptr(nd[1])
+            var st = int64(h) + 64
+            if x >= st && x <= st + h[1] {
+                return h
+            }
         }
-        i = (i + 1) & (__nx_dbg_cap - 1)
-    }
-    return asptr(0)
-}
-
-func __nx_dbg_del(h: ptr<int64>) {
-    var i = __nx_dbg_slot(int64(h) + 64)
-    while __nx_dbg_tab[i] != 0 {
-        if __nx_dbg_tab[i] == int64(h) {
-            __nx_dbg_tab[i] = 1
-            return
-        }
-        i = (i + 1) & (__nx_dbg_cap - 1)
-    }
-}
-
-// блок, що містить адресу x (від початку даних до кінця включно), у списку l
-func __nx_dbg_find(l: ptr<int64>, x: int64) -> ptr<int64> {
-    var h = l
-    while h != null {
-        var st = int64(h) + 64
-        if x >= st && x <= st + h[1] {
-            return h
-        }
-        h = asptr(h[5])
+        nd = asptr(nd[2])
     }
     return asptr(0)
 }
@@ -171,13 +158,7 @@ func __nx_dbg_chk() {
     }
     var h = __nx_dbg_last
     if h == null || base < int64(h) + 64 || base > int64(h) + 64 + h[1] {
-        h = __nx_dbg_get(base)
-        if h == null {
-            h = __nx_dbg_find(__nx_dbg_live, base)
-        }
-        if h == null {
-            h = __nx_dbg_find(__nx_dbg_dead, base)
-        }
+        h = __nx_dbg_find(base)
         if h == null {
             __nx_dbg_miss = base
             return
@@ -267,7 +248,7 @@ func __nx_dbg_alloc_l(n: int64) -> ptr<void> {
     if __nx_dbg_miss >= st && __nx_dbg_miss <= st + n {
         __nx_dbg_miss = 0
     }
-    __nx_dbg_put(h)
+    __nx_dbg_pgAdd(h)
     return asptr(st)
 }
 
@@ -309,7 +290,7 @@ func __nx_dbg_bury(h: ptr<int64>) {
         var old = __nx_dbg_dead
         __nx_dbg_dead = asptr(old[5])
         __nx_dbg_deadBytes = __nx_dbg_deadBytes - old[1] - 64
-        __nx_dbg_del(old)
+        __nx_dbg_pgDel(old)
         if __nx_dbg_last == old {
             __nx_dbg_last = asptr(0)
         }
@@ -322,7 +303,17 @@ func __nx_dbg_free_l(p: int64) {
     if p == 0 {
         return
     }
-    var h = __nx_dbg_get(p)
+    var h = __nx_dbg_find(p)
+    if h != null && int64(h) + 64 != p {
+        if h[0] == 1 {
+            __nx_dbg_head()
+            fdWriteStr(2, "free не з початку блоку - передай той самий вказівник, що дав alloc (у ")
+            __nx_dbg_where(h[2], asptr(h[3]))
+            fdWriteStr(2, ")")
+            __nx_dbg_die()
+        }
+        h = asptr(0)
+    }
     if h != null && h[0] == 2 {
         __nx_dbg_head()
         fdWriteStr(2, "free двічі: цей блок уже звільнено в ")
@@ -330,14 +321,6 @@ func __nx_dbg_free_l(p: int64) {
         __nx_dbg_die()
     }
     if h == null {
-        var mid = __nx_dbg_find(__nx_dbg_live, p)
-        if mid != null {
-            __nx_dbg_head()
-            fdWriteStr(2, "free не з початку блоку - передай той самий вказівник, що дав alloc (у ")
-            __nx_dbg_where(mid[2], asptr(mid[3]))
-            fdWriteStr(2, ")")
-            __nx_dbg_die()
-        }
         // не наш блок (виділила прелюдія) - звичайний free
         __nx_release(asptr(p))
         return
@@ -358,7 +341,10 @@ func __nx_dbg_realloc(p: ptr<void>, n: int64, line: int64, file: ptr<uint8>) -> 
     if p == null {
         r = __nx_dbg_alloc_l(n)
     } else {
-        var h = __nx_dbg_get(int64(p))
+        var h = __nx_dbg_find(int64(p))
+        if h != null && int64(h) + 64 != int64(p) {
+            h = asptr(0)
+        }
         if h != null && h[0] == 2 {
             __nx_dbg_head()
             fdWriteStr(2, "realloc звільненого блоку (free у ")

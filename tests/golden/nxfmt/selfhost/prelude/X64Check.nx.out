@@ -1,0 +1,408 @@
+// X64Check.nx - LEARN B6: режим перевірок пам'яті (nxc --check / nx compile-native --check).
+// Додається до прелюдії лише з --check. Кодогенератор у коді програми (не в прелюдії):
+//   - alloc/new/free/realloc -> __nx_dbg_alloc(n, рядок, файл) / __nx_dbg_free(p, ...) / __nx_dbg_realloc(p, n, ...);
+//   - перед кожним p[i] і p.поле -> __nx_dbg_chk() (аргументи - у глобальних __nx_dbg_base/addr/size/line/file:
+//     виклик без аргументів не чіпає регістрів викликача, однаково на Linux, Windows і ARM64);
+//   - після main -> __nx_dbg_report() (незвільнені блоки).
+// Блок: заголовок 64 байти + дані. Звільнені блоки лишаються в карантині (до 32 МБ), щоб зловити
+// «після free»; старіші віддаються назад. Пошук блоку за будь-якою адресою (p і p + k) - індекс
+// сторінок. Після першого spawn перевірки звертань вимикаються (аргументи в
+// глобальних змінних спільні для потоків), alloc/free - і далі з перевірками, під своїм замком.
+// Помилка - «Помилка виконання (файл.nx, рядок N): ...» у stderr і вихід з кодом 1.
+
+var __nx_dbg_base: int64 = 0
+var __nx_dbg_addr: int64 = 0
+var __nx_dbg_size: int64 = 0
+var __nx_dbg_line: int64 = 0
+var __nx_dbg_file: ptr<uint8> = null
+var __nx_dbg_live: ptr<int64> = null   // живі блоки (двозв'язний список, новий - першим)
+var __nx_dbg_dead: ptr<int64> = null   // карантин: найстаріший - першим
+var __nx_dbg_deadTail: ptr<int64> = null
+var __nx_dbg_deadBytes: int64 = 0
+var __nx_dbg_last: ptr<int64> = null   // останній знайдений блок
+var __nx_dbg_miss: int64 = 0           // останній вказівник, для якого блоку не знайшлося
+var __nx_dbg_lo: int64 = 0             // межі всіх блоків: поза ними - не купа, нічого не шукати
+var __nx_dbg_hi: int64 = 0
+var __nx_dbg_pg: ptr<int64> = null     // індекс сторінок: 65536 кошиків
+var __nx_dbg_lock: int32 = 0
+
+// заголовок: [0] стан (1 живий, 2 звільнений), [1] розмір, [2] рядок alloc, [3] файл alloc,
+// [4] попередній, [5] наступний, [6] рядок free, [7] файл free
+
+func __nx_dbg_num(v: int64) {
+    var buf: ptr<uint8> = stackbuf(32)
+    var i: int64 = 31
+    buf[i] = 0
+    var neg = v < 0
+    if neg {
+        v = 0 - v
+    }
+    if v == 0 {
+        i = i - 1
+        buf[i] = 48
+    }
+    while v > 0 {
+        i = i - 1
+        buf[i] = uint8(48 + v % 10)
+        v = v / 10
+    }
+    if neg {
+        i = i - 1
+        buf[i] = 45
+    }
+    fdWriteStr(2, buf + i)
+}
+
+func __nx_dbg_where(line: int64, file: ptr<uint8>) {
+    fdWriteStr(2, "рядку ")
+    __nx_dbg_num(line)
+    if file != null {
+        fdWriteStr(2, " (")
+        fdWriteStr(2, file)
+        fdWriteStr(2, ")")
+    }
+}
+
+func __nx_dbg_head() {
+    fdWriteStr(2, "Помилка виконання (")
+    if __nx_dbg_file != null {
+        fdWriteStr(2, __nx_dbg_file)
+        fdWriteStr(2, ", ")
+    }
+    fdWriteStr(2, "рядок ")
+    __nx_dbg_num(__nx_dbg_line)
+    fdWriteStr(2, "): ")
+}
+
+func __nx_dbg_die() {
+    fdWriteStr(2, "\n")
+    exit(1)
+}
+
+// ---------- індекс сторінок: (адреса >> 12) -> блоки, що її зачіпають ----------
+// Пошук блоку за будь-якою адресою (і p, і p + k) - кілька порівнянь, а не перебір усіх блоків:
+// інакше звертання через буфер прелюдії (якого немає в списках) щоразу перебирало б тисячі блоків.
+// Вузол: [0] сторінка, [1] заголовок, [2] наступний.
+
+func __nx_dbg_pgAdd(h: ptr<int64>) {
+    if __nx_dbg_pg == null {
+        __nx_dbg_pg = asptr(__nx_alloc(65536 * 8))
+    }
+    var st = int64(h) + 64
+    var pg = st >> 12
+    var last = (st + h[1]) >> 12
+    while pg <= last {
+        var nd: ptr<int64> = asptr(__nx_alloc(24))
+        nd[0] = pg
+        nd[1] = int64(h)
+        nd[2] = __nx_dbg_pg[pg & 65535]
+        __nx_dbg_pg[pg & 65535] = int64(nd)
+        pg = pg + 1
+    }
+}
+
+func __nx_dbg_pgDel(h: ptr<int64>) {
+    var st = int64(h) + 64
+    var pg = st >> 12
+    var last = (st + h[1]) >> 12
+    while pg <= last {
+        var prev: ptr<int64> = asptr(0)
+        var nd: ptr<int64> = asptr(__nx_dbg_pg[pg & 65535])
+        while nd != null {
+            var nx: ptr<int64> = asptr(nd[2])
+            if nd[1] == int64(h) {
+                if prev == null {
+                    __nx_dbg_pg[pg & 65535] = int64(nx)
+                } else {
+                    prev[2] = int64(nx)
+                }
+                __nx_release(nd)
+                break
+            }
+            prev = nd
+            nd = nx
+        }
+        pg = pg + 1
+    }
+}
+
+// блок (живий чи звільнений), що містить x - від початку даних до кінця включно; null - нема
+func __nx_dbg_find(x: int64) -> ptr<int64> {
+    if __nx_dbg_pg == null {
+        return asptr(0)
+    }
+    var pg = x >> 12
+    var nd: ptr<int64> = asptr(__nx_dbg_pg[pg & 65535])
+    while nd != null {
+        if nd[0] == pg {
+            var h: ptr<int64> = asptr(nd[1])
+            var st = int64(h) + 64
+            if x >= st && x <= st + h[1] {
+                return h
+            }
+        }
+        nd = asptr(nd[2])
+    }
+    return asptr(0)
+}
+
+func __nx_dbg_chk() {
+    var base = __nx_dbg_base
+    if base == 0 {
+        __nx_dbg_head()
+        fdWriteStr(2, "звертання через null - вказівник дорівнює 0 (його не виділили через alloc/new або вже обнулили)")
+        __nx_dbg_die()
+    }
+    if __nx_threaded || base < __nx_dbg_lo || base > __nx_dbg_hi || base == __nx_dbg_miss {
+        return
+    }
+    var h = __nx_dbg_last
+    if h == null || base < int64(h) + 64 || base > int64(h) + 64 + h[1] {
+        h = __nx_dbg_find(base)
+        if h == null {
+            __nx_dbg_miss = base
+            return
+        }
+        __nx_dbg_last = h
+    }
+    if h[0] == 2 {
+        __nx_dbg_head()
+        fdWriteStr(2, "пам'ять уже звільнено (free у ")
+        __nx_dbg_where(h[6], asptr(h[7]))
+        fdWriteStr(2, ") - після free її не можна ні читати, ні писати")
+        __nx_dbg_die()
+    }
+    var st = int64(h) + 64
+    var a = __nx_dbg_addr
+    if a < st || a + __nx_dbg_size > st + h[1] {
+        __nx_dbg_head()
+        var off = a - st
+        var sz = __nx_dbg_size
+        if sz > 1 && off % sz == 0 && h[1] % sz == 0 {
+            fdWriteStr(2, "вихід за межі: елемент [")
+            __nx_dbg_num(off / sz)
+            fdWriteStr(2, "], а виділено місце на ")
+            __nx_dbg_num(h[1] / sz)
+            fdWriteStr(2, " (це [0]..[")
+            __nx_dbg_num(h[1] / sz - 1)
+            fdWriteStr(2, "])")
+        } else {
+            fdWriteStr(2, "вихід за межі: байт ")
+            __nx_dbg_num(off)
+            if sz > 1 {
+                fdWriteStr(2, "..")
+                __nx_dbg_num(off + sz - 1)
+            }
+            fdWriteStr(2, ", а виділено ")
+            __nx_dbg_num(h[1])
+            fdWriteStr(2, " байт(и)")
+        }
+        fdWriteStr(2, "; пам'ять виділено в ")
+        __nx_dbg_where(h[2], asptr(h[3]))
+        __nx_dbg_die()
+    }
+}
+
+func __nx_dbg_enter(line: int64, file: ptr<uint8>) {
+    if __nx_threaded {
+        __nx_lock(addr(__nx_dbg_lock))
+    }
+    __nx_dbg_line = line
+    __nx_dbg_file = file
+}
+
+func __nx_dbg_leave() {
+    if __nx_threaded {
+        __nx_unlock(addr(__nx_dbg_lock))
+    }
+}
+
+func __nx_dbg_alloc_l(n: int64) -> ptr<void> {
+    if n < 0 {
+        __nx_dbg_head()
+        fdWriteStr(2, "alloc з від'ємним розміром ")
+        __nx_dbg_num(n)
+        __nx_dbg_die()
+    }
+    var h: ptr<int64> = asptr(__nx_alloc(n + 64))
+    if h == null {
+        return asptr(0)
+    }
+    h[0] = 1
+    h[1] = n
+    h[2] = __nx_dbg_line
+    h[3] = int64(__nx_dbg_file)
+    h[4] = 0
+    h[5] = int64(__nx_dbg_live)
+    if __nx_dbg_live != null {
+        __nx_dbg_live[4] = int64(h)
+    }
+    __nx_dbg_live = h
+    var st = int64(h) + 64
+    if __nx_dbg_lo == 0 || st < __nx_dbg_lo {
+        __nx_dbg_lo = st
+    }
+    if st + n > __nx_dbg_hi {
+        __nx_dbg_hi = st + n
+    }
+    if __nx_dbg_miss >= st && __nx_dbg_miss <= st + n {
+        __nx_dbg_miss = 0
+    }
+    __nx_dbg_pgAdd(h)
+    return asptr(st)
+}
+
+func __nx_dbg_alloc(n: int64, line: int64, file: ptr<uint8>) -> ptr<void> {
+    __nx_dbg_enter(line, file)
+    var p = __nx_dbg_alloc_l(n)
+    __nx_dbg_leave()
+    return p
+}
+
+func __nx_dbg_unlink(h: ptr<int64>) {
+    var pv: ptr<int64> = asptr(h[4])
+    var nx: ptr<int64> = asptr(h[5])
+    if pv != null {
+        pv[5] = int64(nx)
+    } else {
+        __nx_dbg_live = nx
+    }
+    if nx != null {
+        nx[4] = int64(pv)
+    }
+}
+
+// звільнений блок - у кінець карантину; понад 32 МБ - найстаріші віддаються назад
+func __nx_dbg_bury(h: ptr<int64>) {
+    h[0] = 2
+    h[6] = __nx_dbg_line
+    h[7] = int64(__nx_dbg_file)
+    h[4] = 0
+    h[5] = 0
+    if __nx_dbg_deadTail != null {
+        __nx_dbg_deadTail[5] = int64(h)
+    } else {
+        __nx_dbg_dead = h
+    }
+    __nx_dbg_deadTail = h
+    __nx_dbg_deadBytes = __nx_dbg_deadBytes + h[1] + 64
+    while __nx_dbg_deadBytes > 33554432 && __nx_dbg_dead != null && __nx_dbg_dead != h {
+        var old = __nx_dbg_dead
+        __nx_dbg_dead = asptr(old[5])
+        __nx_dbg_deadBytes = __nx_dbg_deadBytes - old[1] - 64
+        __nx_dbg_pgDel(old)
+        if __nx_dbg_last == old {
+            __nx_dbg_last = asptr(0)
+        }
+        __nx_release(old)
+    }
+    __nx_dbg_miss = 0
+}
+
+func __nx_dbg_free_l(p: int64) {
+    if p == 0 {
+        return
+    }
+    var h = __nx_dbg_find(p)
+    if h != null && int64(h) + 64 != p {
+        if h[0] == 1 {
+            __nx_dbg_head()
+            fdWriteStr(2, "free не з початку блоку - передай той самий вказівник, що дав alloc (у ")
+            __nx_dbg_where(h[2], asptr(h[3]))
+            fdWriteStr(2, ")")
+            __nx_dbg_die()
+        }
+        h = asptr(0)
+    }
+    if h != null && h[0] == 2 {
+        __nx_dbg_head()
+        fdWriteStr(2, "free двічі: цей блок уже звільнено в ")
+        __nx_dbg_where(h[6], asptr(h[7]))
+        __nx_dbg_die()
+    }
+    if h == null {
+        // не наш блок (виділила прелюдія) - звичайний free
+        __nx_release(asptr(p))
+        return
+    }
+    __nx_dbg_unlink(h)
+    __nx_dbg_bury(h)
+}
+
+func __nx_dbg_free(p: ptr<void>, line: int64, file: ptr<uint8>) {
+    __nx_dbg_enter(line, file)
+    __nx_dbg_free_l(int64(p))
+    __nx_dbg_leave()
+}
+
+func __nx_dbg_realloc(p: ptr<void>, n: int64, line: int64, file: ptr<uint8>) -> ptr<void> {
+    __nx_dbg_enter(line, file)
+    var r: ptr<void> = asptr(0)
+    if p == null {
+        r = __nx_dbg_alloc_l(n)
+    } else {
+        var h = __nx_dbg_find(int64(p))
+        if h != null && int64(h) + 64 != int64(p) {
+            h = asptr(0)
+        }
+        if h != null && h[0] == 2 {
+            __nx_dbg_head()
+            fdWriteStr(2, "realloc звільненого блоку (free у ")
+            __nx_dbg_where(h[6], asptr(h[7]))
+            fdWriteStr(2, ")")
+            __nx_dbg_die()
+        }
+        if h == null {
+            r = __nx_realloc(p, n)
+        } else {
+            r = __nx_dbg_alloc_l(n)
+            if r != null {
+                var keep = h[1]
+                if n < keep {
+                    keep = n
+                }
+                memcpy(r, p, keep)
+                __nx_dbg_unlink(h)
+                __nx_dbg_bury(h)
+            }
+        }
+    }
+    __nx_dbg_leave()
+    return r
+}
+
+// після main: незвільнені блоки (до 10 з місцем alloc)
+func __nx_dbg_report() {
+    if __nx_dbg_live == null {
+        return
+    }
+    var cnt: int64 = 0
+    var bytes: int64 = 0
+    var h = __nx_dbg_live
+    while h != null {
+        cnt = cnt + 1
+        bytes = bytes + h[1]
+        h = asptr(h[5])
+    }
+    fdWriteStr(2, "Витік пам'яті: не звільнено блоків - ")
+    __nx_dbg_num(cnt)
+    fdWriteStr(2, ", байт - ")
+    __nx_dbg_num(bytes)
+    fdWriteStr(2, " (кожному alloc/new - свій free):\n")
+    var shown: int64 = 0
+    h = __nx_dbg_live
+    while h != null && shown < 10 {
+        fdWriteStr(2, "  ")
+        __nx_dbg_num(h[1])
+        fdWriteStr(2, " байт(и) - alloc у ")
+        __nx_dbg_where(h[2], asptr(h[3]))
+        fdWriteStr(2, "\n")
+        shown = shown + 1
+        h = asptr(h[5])
+    }
+    if cnt > shown {
+        fdWriteStr(2, "  ...\n")
+    }
+}
+
+[код 0]

@@ -591,6 +591,132 @@ func enumNameCheck(name: ptr<uint8>, what: ptr<uint8>) {
     }
 }
 
+// ---------- LEARN B6: перевірки пам'яті (--check) ----------
+var cg_check = false
+
+// код програми (не прелюдія й не рантайм перевірок)
+func dbgHere() -> bool {
+    if !cg_check {
+        return false
+    }
+    var fn = diagFileName(cg_file)
+    return fn == null || !strStarts(fn, "прелюдія")
+}
+
+func dbgG(name: ptr<uint8>) -> ptr<uint8> {
+    return cat(globalGet(name).label, "(%rip)")
+}
+
+// місце (рядок, файл) у __nx_dbg_line/__nx_dbg_file; псує %r11
+func dbgLoc() {
+    E(cat3("mov $", its(cg_line), ", %r11"))
+    E(cat("mov %r11, ", dbgG("__nx_dbg_line")))
+    var fn = diagFileName(cg_file)
+    if fn == null {
+        fn = "?"
+    }
+    E(cat3("lea ", stringLabel(fn, strLen(fn)), "(%rip), %r11"))
+    E(cat("mov %r11, ", dbgG("__nx_dbg_file")))
+}
+
+func dbgRegs(push: bool) {
+    var regs = "%rax %rcx %rdx %rsi %rdi %r8 %r9 %r10 %r11 "
+    if !push {
+        regs = "%r11 %r10 %r9 %r8 %rdi %rsi %rdx %rcx %rax "
+    }
+    var st: int64 = 0
+    for q in 0..strLen(regs) {
+        if regs[q] == 32 {
+            if push {
+                E(cat("push ", strNDup(regs + st, q - st)))
+            } else {
+                E(cat("pop ", strNDup(regs + st, q - st)))
+            }
+            st = q + 1
+        }
+    }
+}
+
+// перед звертанням: %rax - адреса, __nx_dbg_base уже записано; усі регістри зберігаються.
+// Швидкий шлях без виклику: вказівник не 0 і поза межами блоків купи (стек, глобальні, рядки)
+func dbgChk(size: int64) {
+    cg_label = cg_label + 1
+    var lcall = cat(".Ldbgc", its(cg_label))
+    var lskip = cat(".Ldbgs", its(cg_label))
+    var ldone = cat(".Ldbgd", its(cg_label))
+    E("push %r10")
+    E("push %r11")
+    E(cat3("mov ", dbgG("__nx_dbg_base"), ", %r11"))
+    E("test %r11, %r11")
+    E(cat("jz ", lcall))
+    E(cat3("mov ", dbgG("__nx_dbg_lo"), ", %r10"))
+    E("cmp %r10, %r11")
+    E(cat("jb ", lskip))
+    E(cat3("mov ", dbgG("__nx_dbg_hi"), ", %r10"))
+    E("cmp %r10, %r11")
+    E(cat("ja ", lskip))
+    L(lcall)
+    E("pop %r11")
+    E("pop %r10")
+    dbgChkCall(size)
+    E(cat("jmp ", ldone))
+    L(lskip)
+    E("pop %r11")
+    E("pop %r10")
+    L(ldone)
+}
+
+func dbgChkCall(size: int64) {
+    dbgRegs(true)
+    E("sub $128, %rsp")
+    for x in 0..8 {
+        E(cat3("movsd %xmm", its(x), cat3(", ", its(x * 16), "(%rsp)")))
+    }
+    cg_depth = cg_depth + 72 + 128
+    E(cat("mov %rax, ", dbgG("__nx_dbg_addr")))
+    if size < 1 {
+        size = 1
+    }
+    E(cat3("mov $", its(size), ", %r11"))
+    E(cat("mov %r11, ", dbgG("__nx_dbg_size")))
+    dbgLoc()
+    callLabel(funcGet("__nx_dbg_chk").label)
+    for x2 in 0..8 {
+        E(cat3("movsd ", its(x2 * 16), cat3("(%rsp), %xmm", its(x2), "")))
+    }
+    E("add $128, %rsp")
+    dbgRegs(false)
+    cg_depth = cg_depth - 72 - 128
+}
+
+// виклик рантайму перевірок fn(аргументи..., рядок, файл) - звичайним викликом (ABI цілі, без глобальних:
+// alloc/free бувають і в потоках)
+func dbgCall(fn: ptr<uint8>, args: ptr<Vec>, ret: ptr<Ty>) -> ptr<Ty> {
+    var all = vecNew()
+    for i in 0..args.len {
+        all.pushPtr(asptr(args.get(i)))
+    }
+    var ln = mkNode(N_NUM, cg_line, cg_file)
+    ln.s1 = its(cg_line)
+    all.pushPtr(ln)
+    var fname = diagFileName(cg_file)
+    if fname == null {
+        fname = "?"
+    }
+    var fs = mkNode(N_STR, cg_line, cg_file)
+    fs.s1 = fname
+    fs.len = strLen(fname)
+    all.pushPtr(fs)
+    var f = funcGet(fn)
+    return emitCall(all, paramTypes(f), f.label, ret, false)
+}
+
+func dbgSizeNode(size: int64) -> ptr<Node> {
+    var n = mkNode(N_NUM, cg_line, cg_file)
+    n.s1 = its(size)
+    return n
+}
+
 // LEARN B1: змінити сталу не можна
 func constAddrErr(name: ptr<uint8>) {
     cgErr(cat3("«", name, "» - стала (const): брати її адресу addr() не можна, бо через вказівник її можна було б змінити"))

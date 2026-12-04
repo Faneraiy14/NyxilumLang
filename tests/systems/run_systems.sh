@@ -7,6 +7,7 @@
 #   gen_java.py - ділення, d2i/f2l, %, float32, зсуви - побітово проти справжньої Java;
 #   errors/*.nx - компіляція має впасти з "// expect-error: текст".
 #   learn/*.nx - нові фішки (LEARN_ROADMAP B), лише nxc: вивід = learn/*.expected.
+#   check/*.nx - nxc --check (B6): текст помилки пам'яті в stderr і код виходу.
 # Запуск: bash tests/systems/run_systems.sh   (NXC=... - інший nxc; NX=... - C#-nx для порівнянь «= C#»,
 #   без нього вони пропускаються; H8: компілює лише nxc, .NET не потрібен)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
@@ -191,6 +192,18 @@ for f in learn/*.nx; do
     if ! out=$(nxc_elf "$f" "$W/$n" 2>&1); then bad "$n" "$out"; continue; fi
     "$W/$n" > "$W/$n.out" 2>&1
     if cmp -s "${f%.nx}.expected" "$W/$n.out"; then ok "$n"; else bad "$n" "$(diff "${f%.nx}.expected" "$W/$n.out")"; fi
+done
+# LEARN B6: nxc --check - помилки пам'яті під час виконання. «// expect-check: текст» - у stderr (порожньо -
+# stderr має бути порожнім), «// expect-exit: код»
+for f in check/*.nx; do
+    n="check_$(basename "${f%.nx}")"
+    if ! out=$("$NXC" "$f" -o "$W/$n" --elf --check --prelude "$PRE" --lib "$LIB" 2>&1); then bad "$n" "$out"; continue; fi
+    "$W/$n" > /dev/null 2> "$W/$n.err"; code=$?
+    want=$(grep -oP '^// expect-check: \K.*' "$f"); wexit=$(grep -oP '^// expect-exit: \K[0-9]+' "$f")
+    if [ "$code" != "${wexit:-0}" ]; then bad "$n" "код $code, чекав ${wexit:-0}: $(head -c 300 "$W/$n.err")"
+    elif [ -z "$want" ] && [ -s "$W/$n.err" ]; then bad "$n" "stderr не порожній: $(head -c 300 "$W/$n.err")"
+    elif [ -n "$want" ] && ! grep -qF "$want" "$W/$n.err"; then bad "$n" "чекав «$want», отримав: $(head -c 300 "$W/$n.err")"
+    else ok "$n"; fi
 done
 echo "======================================"
 echo "Успішно: $pass | Провалено: $fail"
