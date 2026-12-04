@@ -192,6 +192,149 @@ func planRegisters(f: ptr<Func>) {
     }
 }
 
+// ---------- LEARN A3: функція з результатом мусить дійти до return ----------
+// Без цього кінець тіла тихо повертає 0 (як у C#). Перевірка лише в зрозумілому режимі nxc. «Завершує»:
+// return, throw, виклик exit або функції, що сама ніколи не повертається (memo: 1 так, 2 ні, 3 рахується),
+// if з else, де обидві гілки завершують, while true без break усередині.
+var cg_noret: ptr<Map> = null
+
+func termHasBreak(s: ptr<Node>) -> bool {
+    if s == null {
+        return false
+    }
+    var k = s.kind
+    if k == N_BREAK {
+        return true
+    }
+    if k == N_WHILE || k == N_FOR || k == N_FUNC || k == N_LAMBDA {
+        return false
+    }
+    if k == N_BLOCK {
+        for i in 0..s.list.len {
+            if termHasBreak(nodeAt(s.list, i)) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == N_IF || k == N_TRY {
+        return termHasBreak(s.a) || termHasBreak(s.b) || termHasBreak(s.c)
+    }
+    return false
+}
+
+func termIsTrue(e: ptr<Node>) -> bool {
+    return e != null && e.kind == N_BOOL && e.flag == 1
+}
+
+// функція з таким ключем у cg_funcs ніколи не повертається (тіло завжди кінчається exit/throw/...)
+func funcNoret(key: ptr<uint8>) -> bool {
+    if strEq(key, "exit") || strEq(key, "abort") {
+        return true
+    }
+    var f = funcGet(key)
+    if f == null || f.decl == null || f.decl.b == null {
+        return false
+    }
+    if cg_noret == null {
+        cg_noret = mapNew()
+    }
+    var m = cg_noret.get(key, 0)
+    if m != 0 {
+        return m == 1
+    }
+    cg_noret.put(key, 3)
+    var r = termList(f.decl.b.list, false)
+    if r {
+        cg_noret.put(key, 1)
+    } else {
+        cg_noret.put(key, 2)
+    }
+    return r
+}
+
+// виклик, після якого керування не повертається
+func termCall(e: ptr<Node>) -> bool {
+    if e == null {
+        return false
+    }
+    if e.kind == N_CALL {
+        return funcNoret(e.s1)
+    }
+    if e.kind == N_MCALL && e.a != null && e.a.kind == N_NAME && strEq(e.a.s1, "self") && cg_cur != null && cg_cur.owner != null {
+        return funcNoret(cat3(cg_cur.owner, ".", e.s2))
+    }
+    return false
+}
+
+// ret: true - «завершує» з return (тіло функції з результатом); false - «ніколи не повертається»
+func termStmt(s: ptr<Node>, ret: bool) -> bool {
+    if s == null {
+        return false
+    }
+    var k = s.kind
+    if k == N_RETURN {
+        return ret
+    }
+    if k == N_THROW {
+        return true
+    }
+    if k == N_EXPR {
+        return termCall(s.a)
+    }
+    if k == N_BLOCK {
+        return termList(s.list, ret)
+    }
+    if k == N_IF {
+        return s.c != null && termStmt(s.b, ret) && termStmt(s.c, ret)
+    }
+    if k == N_TRY {
+        return termStmt(s.a, ret) && termStmt(s.b, ret)
+    }
+    if k == N_WHILE {
+        // нескінченний цикл: виходить лише через return (для ret - це й треба) або break
+        return termIsTrue(s.a) && !termHasBreak(s.b) && (ret || !termHasReturn(s.b))
+    }
+    return false
+}
+
+func termHasReturn(s: ptr<Node>) -> bool {
+    if s == null {
+        return false
+    }
+    var k = s.kind
+    if k == N_RETURN {
+        return true
+    }
+    if k == N_FUNC || k == N_LAMBDA {
+        return false
+    }
+    if k == N_BLOCK {
+        for i in 0..s.list.len {
+            if termHasReturn(nodeAt(s.list, i)) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == N_IF || k == N_TRY || k == N_WHILE || k == N_FOR {
+        return termHasReturn(s.a) || termHasReturn(s.b) || termHasReturn(s.c)
+    }
+    return false
+}
+
+func termList(l: ptr<Vec>, ret: bool) -> bool {
+    if l == null {
+        return false
+    }
+    for i in 0..l.len {
+        if termStmt(nodeAt(l, i), ret) {
+            return true
+        }
+    }
+    return false
+}
+
 // ---------- функції ----------
 func compileFunc(f: ptr<Func>) {
     cg_cur = f
@@ -249,6 +392,11 @@ func compileFunc(f: ptr<Func>) {
     while i < body.list.len {
         stmt(nodeAt(body.list, i))
         i = i + 1
+    }
+    if __diag_friendly && f.ret.kind != K_VOID && !termList(body.list, true) {
+        cg_line = f.decl.line
+        cg_file = f.decl.file
+        cgErr(cat5("функція ", f.name, " має повертати ", tyStr(f.ret), ", але може дійти до кінця без return - додай return у кінці (або в кожній гілці if/else)"))
     }
     E("xor %eax, %eax")
     E("pxor %xmm0, %xmm0")
