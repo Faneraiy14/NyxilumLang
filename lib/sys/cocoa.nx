@@ -16,7 +16,11 @@
 // назва, як у X11/Win32 бекендах: "a", "Enter", "F5"... з розкладки ANSI за кодом клавіші, не з мовної
 // розкладки), CE_TEXT (text - набраний символ UTF-8), CE_RESIZE (w, h вмісту), CE_CLOSE.
 // mods: біт 0 Shift, 1 Control, 2 Option (Alt), 3 Command. key і text - alloc-рядки, звільняє cwNext
-// при наступному виклику.
+// при наступному виклику. ⌘Q і ⌘W дають CE_CLOSE, ⌘M згортає вікно, ⌘H ховає застосунок.
+// Обмеження: вікно - лише з головного потоку (з spawn cwOpen поверне null) і лише в сесії вікон
+// (не через SSH/launchd - cwAvailable() поверне false, а не впаде); поки тягнуть заголовок чи
+// змінюють розмір, AppKit крутить свій цикл і cwNext чекає (CE_RESIZE - після відпускання);
+// 1 піксель полотна = 1 точка (на Retina масштабується вдвічі).
 
 import "std.nx"
 import "objc.nx"
@@ -64,6 +68,7 @@ var __cw_poolpush: int64 = 0
 var __cw_poolpop: int64 = 0
 var __cw_fn: ptr<int64> = null   // CFDataCreate, CGDataProviderCreateWithCFData, CGImageCreate, CFRelease, CGImageRelease, CGDataProviderRelease
 var __cw_state: int64 = 0
+var __cw_mainnp: int64 = 0    // pthread_main_np
 
 func cwAvailable() -> bool {
     if __cw_state != 0 {
@@ -99,6 +104,16 @@ func cwAvailable() -> bool {
     if cscreate == 0 || srgb == 0 || __cw_poolpush == 0 || __cw_poolpop == 0 || __cw_mode == 0 {
         return false
     }
+    // без сесії вікон (SSH, launchd) [NSApplication sharedApplication] не повертає null, а валить процес
+    var sess = ocDlsym(__cw_cg, "CGSessionCopyCurrentDictionary")
+    if sess == 0 {
+        return false
+    }
+    var sd = ocCall(sess, 0, 0, 0, 0, 0, 0)
+    if sd == 0 {
+        return false
+    }
+    ocCall(__cw_fn[3], sd, 0, 0, 0, 0, 0)
     __cw_cs = ocCall(cscreate, srgb, 0, 0, 0, 0, 0)
     __cw_app = ocSend(ocClass("NSApplication"), "sharedApplication", 0, 0, 0, 0)
     if __cw_cs == 0 || __cw_app == 0 {
@@ -118,8 +133,20 @@ func cwPoolPop(p: int64) {
     ocCall(__cw_poolpop, p, 0, 0, 0, 0, 0)
 }
 
+// true - це головний потік процесу (AppKit працює лише в ньому; NSWindow з іншого - виняток і abort)
+func cwMainThread() -> bool {
+    if !ocInit() {
+        return false
+    }
+    if __cw_mainnp == 0 {
+        __cw_mainnp = ocDlsym(0 - 2, "pthread_main_np")
+    }
+    return __cw_mainnp != 0 && ocCall(__cw_mainnp, 0, 0, 0, 0, 0, 0) != 0
+}
+
 func cwOpen(title: ptr<uint8>, w: int64, h: int64) -> ptr<CWin> {
-    if !cwAvailable() || w <= 0 || h <= 0 {
+    // потік - перед cwAvailable: з потоку spawn не ініціалізувати AppKit узагалі
+    if !cwMainThread() || !cwAvailable() || w <= 0 || h <= 0 {
         return asptr(0)
     }
     var pool = cwPoolPush()
@@ -264,6 +291,21 @@ func cwKeyName(kc: int64) -> ptr<uint8> {
     if kc == 124 { return strNDup("Right", 5) }
     if kc == 125 { return strNDup("Down", 4) }
     if kc == 126 { return strNDup("Up", 2) }
+    // цифровий блок - як цифри й знаки (X11 віддає те саме для KP_0...)
+    var kp = "0123456789"
+    var kpc = "082083084085086087088089091092"
+    for d in 0..10 {
+        var v2 = int64(kpc[d * 3] - 48) * 100 + int64(kpc[d * 3 + 1] - 48) * 10 + int64(kpc[d * 3 + 2] - 48)
+        if v2 == kc {
+            return strNDup(kp + d, 1)
+        }
+    }
+    if kc == 65 { return strNDup(".", 1) }
+    if kc == 67 { return strNDup("*", 1) }
+    if kc == 69 { return strNDup("+", 1) }
+    if kc == 75 { return strNDup("/", 1) }
+    if kc == 78 { return strNDup("-", 1) }
+    if kc == 81 { return strNDup("=", 1) }
     // F1-F12
     var fk = "122120099118096097098100101109103111"
     for i in 0..12 {
@@ -293,6 +335,21 @@ func cwMouseXY(cw: ptr<CWin>, ev: int64, e: ptr<CEv>) {
 func cwKeyEvent(cw: ptr<CWin>, ev: int64, down: bool) {
     var kc = ocSend(ev, "keyCode", 0, 0, 0, 0) & 65535
     var fl = ocSend(ev, "modifierFlags", 0, 0, 0, 0)
+    // ⌘Q / ⌘W - закрити (як кнопка вікна: CE_CLOSE, рішення - за програмою), ⌘M - згорнути, ⌘H - сховати
+    if down && (fl & 1048576) != 0 && (fl & (131072 | 262144 | 524288)) == 0 {
+        if kc == 12 || kc == 13 {
+            cwPush(cw, CE_CLOSE)
+            return
+        }
+        if kc == 46 {
+            ocSend(cw.win, "miniaturize:", 0, 0, 0, 0)
+            return
+        }
+        if kc == 4 {
+            ocSend(__cw_app, "hide:", 0, 0, 0, 0)
+            return
+        }
+    }
     var name = cwKeyName(kc)
     if name != null {
         var kind = CE_KEYUP
@@ -320,15 +377,25 @@ func cwKeyEvent(cw: ptr<CWin>, ev: int64, down: bool) {
 func cwFlags(cw: ptr<CWin>, ev: int64) {
     var kc = ocSend(ev, "keyCode", 0, 0, 0, 0) & 65535
     var fl = ocSend(ev, "modifierFlags", 0, 0, 0, 0)
+    // біти окремо для лівої й правої клавіші (NX_DEVICE...KEYMASK): спільний біт Shift лишається, поки
+    // тримають другу, і відпускання першої не було б видно
     var bit: int64 = 0
-    if kc == 56 || kc == 60 {
-        bit = 131072
-    } else if kc == 59 || kc == 62 {
-        bit = 262144
-    } else if kc == 58 || kc == 61 {
-        bit = 524288
-    } else if kc == 55 || kc == 54 {
-        bit = 1048576
+    if kc == 56 {
+        bit = 2
+    } else if kc == 60 {
+        bit = 4
+    } else if kc == 59 {
+        bit = 1
+    } else if kc == 62 {
+        bit = 8192
+    } else if kc == 58 {
+        bit = 32
+    } else if kc == 61 {
+        bit = 64
+    } else if kc == 55 {
+        bit = 8
+    } else if kc == 54 {
+        bit = 16
     } else if kc == 57 {
         bit = 65536
     }
@@ -375,6 +442,9 @@ func cwTranslate(cw: ptr<CWin>, ev: int64) -> bool {
         var e = cwPush(cw, kind)
         cwMouseXY(cw, ev, e)
         e.mods = cwMods(fl)
+        if kind == CE_DOWN && (e.y < 0 || e.y >= cw.h || e.x < 0 || e.x >= cw.w) {
+            e.kind = 0      // натиск у заголовку вікна - не полотну (AppKit отримає подію)
+        }
         if t == 1 || t == 2 {
             e.button = 1
         } else if t == 3 || t == 4 {
@@ -386,6 +456,9 @@ func cwTranslate(cw: ptr<CWin>, ev: int64) -> bool {
         var m = cwPush(cw, CE_MOVE)
         cwMouseXY(cw, ev, m)
         m.mods = cwMods(fl)
+        if t == 5 && (m.y < 0 || m.y >= cw.h || m.x < 0 || m.x >= cw.w) {
+            m.kind = 0      // рух над заголовком без натиснутої кнопки - не полотну
+        }
     } else if t == 22 {
         ocSend(ev, "scrollingDeltaY", 0, 0, 0, 0)
         var dy = ocRetF(0)
@@ -416,7 +489,8 @@ func cwCheck(cw: ptr<CWin>) {
     if cw.closed {
         return
     }
-    if (ocSend(cw.win, "isVisible", 0, 0, 0, 0) & 255) == 0 && (ocSend(cw.win, "isMiniaturized", 0, 0, 0, 0) & 255) == 0 {
+    // невидиме, не згорнуте і застосунок не схований (⌘H, Dock) - отже, закрите
+    if (ocSend(cw.win, "isVisible", 0, 0, 0, 0) & 255) == 0 && (ocSend(cw.win, "isMiniaturized", 0, 0, 0, 0) & 255) == 0 && (ocSend(__cw_app, "isHidden", 0, 0, 0, 0) & 255) == 0 {
         cw.closed = true
         cwPush(cw, CE_CLOSE)
         return
@@ -488,6 +562,10 @@ func cwNext(cw: ptr<CWin>, ms: int64, out: ptr<CEv>) -> bool {
     }
     var e: ptr<CEv> = asptr(cw.q.get(cw.qh))
     cw.qh = cw.qh + 1
+    if e.kind == 0 {
+        cwFreeEv(e)
+        return cwNext(cw, 0, out)
+    }
     out.kind = e.kind
     out.x = e.x
     out.y = e.y
