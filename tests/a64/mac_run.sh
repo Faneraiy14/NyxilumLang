@@ -49,7 +49,7 @@ rm -rf "$W"
 # nx (nxhost-nx) для macOS ARM64 - мовні тести; nxc для інструментів - Mach-O-обгортка
 chmod +x "$A/nx/nx"
 "$A/nx/nx" --version || fail=1
-o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); echo "$o"
+o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); rc=$?; echo "$o"; echo "mac_surface: код виходу $rc"
 case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1 ;; esac
 T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --macho\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
