@@ -1,0 +1,300 @@
+// nxrepl - REPL мови, те саме, що `nx` без аргументів (RunRepl у Runtime/Nx.cs), побайтово (H7).
+// Системний діалект: лексер, парсер і компілятор байткоду - з nxc (selfhost/, байти .nxb як у C#),
+// виконання - nyxvm на Nyx (nyxvm-nx/, лише імпорт; одна VM на весь сеанс - struct VM з vmNew).
+//
+// Як у C#: кожен рядок компілюється окремо разом з попередніми рядками, що складаються лише з
+// func/struct (priorDecls, через "\n"), з іменами вже встановлених глобальних як knownGlobals
+// (bcKnownGlobals); потім виконується з глобальними попередніх рядків. Помилка (розбору,
+// компіляції чи виконання) - "Error: <текст>", глобальні тоді лишаються як до рядка.
+// C# для кожного рядка робить нову VM з копією значень глобальних; тут VM та сама (купа не
+// звільняється), а відкат на помилці - знімок таблиці глобальних (його значення тримає живими
+// прихована глобальна-масив, щоб збирач не забрав їх під час рядка).
+// Розбір і компіляція - у дочірньому процесі (fork): лексер/парсер/компілятор nxc на помилці
+// роблять exit; назад через канал - байти .nxb або текст помилки.
+import "util.nx"
+import "../nyxvm-nx/vm.nx"
+import "../nyxvm-nx/builtins.nx"
+import "../nyxvm-nx/gc.nx"
+import "../nyxvm-nx/ntrans.nx"
+import "../selfhost/bytecode.nx"
+
+var R_SNAP: ptr<Global> = null      // знімок глобальних перед рядком
+var R_NSNAP: int64 = 0
+var R_HIDDEN: ptr<Str> = null       // ім'я прихованої глобальної (порожнє - ідентифікатор таким не буває)
+
+// імена встановлених глобальних (C#: globals.Keys - лише IsSet)
+func knownGlobals(vm: ptr<VM>) -> ptr<Vec> {
+    var v = vecNew()
+    for g in 0..vm.NGLOBALS {
+        var gl = vm.GLOBALS + g
+        if gl.set != 0 && gl.name != null {
+            v.pushPtr(strTo8(gl.name, asptr(0)))
+        }
+    }
+    return v
+}
+
+// Розбір рядка, розбір line+попередніх оголошень і компіляція - у дочірньому процесі (лексер,
+// парсер і компілятор nxc на помилці роблять exit, а пам'ять не звільняють - батьківський процес
+// так і лишається малим). Повертає байти .nxb (out[0] - 1, якщо рядок лише з func/struct) або
+// null і текст винятку в errOut.
+func build(vm: ptr<VM>, line: ptr<uint8>, n: int64, prior: ptr<StrBuf>, declOut: ptr<int64>, errOut: ptr<ptr<uint8>>) -> ptr<StrBuf> {
+    var fds = stackbuf(8)
+    syscall(22, fds)
+    var pfd: ptr<int32> = asptr(fds)
+    var rd = int64(pfd[0])
+    var wr = int64(pfd[1])
+    var child = toolFork()
+    if child == 0 {
+        fdClose(rd)
+        syscall(33, wr, 1)
+        __diag_fd = 1
+        __diag_head = "Помилка збірки: "
+        var stmts = parseBytes(line, n)
+        var declOnly = stmts.len > 0
+        for i in 0..stmts.len {
+            var k = nodeAt(stmts, i).kind
+            if k != N_FUNC && k != N_STRUCT {
+                declOnly = false
+            }
+        }
+        var comb = strBufNew()
+        comb.addBuf(prior)
+        comb.byte(10)
+        comb.addN(line, n)
+        var prog = parseBytes(comb.data, comb.len)
+        bcKnownGlobals = knownGlobals(vm)
+        bcCompile(prog, asptr(0), asptr(0))
+        var nxb = bcSerialize()
+        var hdr = stackbuf(2)
+        hdr[0] = 1
+        hdr[1] = 0
+        if declOnly {
+            hdr[1] = 1
+        }
+        fdWrite(1, hdr, 2)
+        fdWrite(1, nxb.data, nxb.len)
+        exit(0)
+    }
+    fdClose(wr)
+    var msg = strBufNew()
+    var buf = stackbuf(65536)
+    while true {
+        var r = fdRead(rd, buf, 65536)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            break
+        }
+        msg.addN(buf, r)
+    }
+    fdClose(rd)
+    if toolWait(child) == 0 && msg.len >= 2 && msg.data[0] == 1 {
+        declOut[0] = int64(msg.data[1])
+        return msg
+    }
+    if msg.len > 0 && msg.data[msg.len - 1] == 10 {
+        msg.len = msg.len - 1
+    }
+    var head = "Помилка збірки: "
+    var hl = strLen(head)
+    if msg.len >= hl && memEq(msg.data, head, hl) {
+        errOut[0] = strNDup(msg.data + hl, msg.len - hl)
+    } else {
+        errOut[0] = msg.cstr()
+    }
+    return asptr(0)
+}
+
+func say8(vm: ptr<VM>, s: ptr<uint8>) {
+    writeOutC(vm, s)
+    writeNewline(vm)
+}
+
+func sayError8(vm: ptr<VM>, s: ptr<uint8>) {
+    writeOutC(vm, "Error: ")
+    writeOutC(vm, s)
+    writeNewline(vm)
+}
+
+func isBlank(p: ptr<uint8>, n: int64) -> bool {
+    var k = n
+    while k > 0 {
+        var w = wsBefore(p, 0, k)
+        if w == 0 {
+            return false
+        }
+        k = k - w
+    }
+    return true
+}
+
+// таблицю індексу глобальних - заново з GLOBALS[0..NGLOBALS)
+func reindexGlobals(vm: ptr<VM>) {
+    vm.PERM_MODE = true
+    vm.GLOBAL_INDEX = dictNew(vm)
+    for g in 0..vm.NGLOBALS {
+        var gl = vm.GLOBALS + g
+        if gl.name != null {
+            dictSet(vm, vm.GLOBAL_INDEX, strv(gl.name), intv(g))
+        }
+    }
+    vm.PERM_MODE = false
+}
+
+// знімок глобальних + прихована глобальна з масивом їхніх значень (корінь для збирача)
+func snapshotGlobals(vm: ptr<VM>) {
+    R_NSNAP = vm.NGLOBALS
+    R_SNAP = asptr(alloc(vm.NGLOBALS * 24 + 24))
+    memcpy(R_SNAP, vm.GLOBALS, vm.NGLOBALS * 24)
+    var keep = arrNew(vm, vm.NGLOBALS + 1)
+    for g in 0..vm.NGLOBALS {
+        var gl = vm.GLOBALS + g
+        arrPush(vm, keep, gl.val)
+    }
+    if vm.NGLOBALS == vm.GLOBALS_CAP {
+        vm.GLOBALS_CAP = vm.GLOBALS_CAP * 2 + 16
+        vm.GLOBALS = asptr(realloc(vm.GLOBALS, vm.GLOBALS_CAP * 24))
+    }
+    var h = vm.GLOBALS + vm.NGLOBALS
+    h.name = R_HIDDEN
+    h.val = arrv(keep)
+    h.set = 0
+    vm.NGLOBALS = vm.NGLOBALS + 1
+}
+
+// після рядка: прибрати приховану; ok - лишити лише встановлені (як vm.Globals у C#), інакше - знімок
+func finishGlobals(vm: ptr<VM>, ok: bool) {
+    if !ok {
+        memcpy(vm.GLOBALS, R_SNAP, R_NSNAP * 24)
+        vm.NGLOBALS = R_NSNAP
+    } else {
+        var k: int64 = 0
+        for g in 0..vm.NGLOBALS {
+            var gl = vm.GLOBALS + g
+            if gl.set != 0 && gl.name != R_HIDDEN {
+                if k != g {
+                    memcpy(vm.GLOBALS + k, gl, 24)
+                }
+                k = k + 1
+            }
+        }
+        vm.NGLOBALS = k
+    }
+    free(R_SNAP)
+    R_SNAP = asptr(0)
+    reindexGlobals(vm)
+}
+
+// стан виконання - як щойно створена VM (vmReset у nyxvm-nx/source.nx), але купа й глобальні лишаються
+func resetRun(vm: ptr<VM>) {
+    curFree(vm)
+    vm.CUR_CAP = 0
+    vm.CUR_USED = 0
+    vm.IP = 0
+    vm.SP = 0
+    vm.NCALLS = 0
+    vm.NHANDLERS = 0
+    vm.INVOKE_HFLOOR = 0
+    vm.ERR_IS_THROW = false
+    vm.ERR_VAL = V_NULL
+    vm.ERR_MSG = asptr(0)
+    vm.EXIT_CODE = -1
+    vm.EXITING = false
+    vm.FATAL = false
+    vm.INSN_COUNT = 0
+    vm.NATIVE_DEPTH = 0
+    vm.GC_REQUESTED = false
+    vm.NCORUN = 0
+    vm.YIELD_PENDING = false
+    vm.YIELD_VAL = 0
+    vm.CO_OUT = 0
+    vm.DIRECT_CALL = false
+    vm.SKIP_PUSH = false
+    vm.FMT_DEPTH = 0
+    vm.BOMB = 0
+    vm.NEXTERNS = 0
+    vm.NFILES = 0
+    vm.NFILEMAP = 0
+    vm.SORT_CMP = asptr(0)
+    vm.SORT_FAILED = false
+    vm.JP_STR = asptr(0)
+    vm.RUN_ERR = asptr(0)
+    vm.LOAD_ERR = asptr(0)
+}
+
+func main() -> int32 {
+    var vm = vmNew()
+    natInit()
+    vmInit(vm)
+    R_HIDDEN = strC(vm, "")
+    var lim = envGet("NX_GC_MAX_OBJECTS")
+    if lim != null && lim[0] != 0 {
+        vm.ALLOC_LIMIT = parseInt(lim)
+        if vm.ALLOC_LIMIT < 0 {
+            vm.ALLOC_LIMIT = 0
+        }
+    }
+    say8(vm, "Nx REPL v1.0.0")
+    say8(vm, "Type 'exit()' to quit.")
+    var prior = strBufNew()      // string.Join("\n", priorDecls)
+    var nprior: int64 = 0
+    while true {
+        writeOutC(vm, "> ")
+        var ls = readLineStr(vm)
+        if ls == null {
+            break
+        }
+        var n: int64 = 0
+        var line = strTo8(ls, addr(n))
+        if strEq(line, "exit()") && n == 6 {
+            break
+        }
+        if isBlank(line, n) {
+            continue
+        }
+        var declF: int64 = 0
+        var err: ptr<uint8> = asptr(0)
+        var res = build(vm, line, n, prior, addr(declF), addr(err))
+        if res == null {
+            sayError8(vm, err)
+            continue
+        }
+        var declOnly = declF == 1
+        resetRun(vm)
+        if !loadBytes(vm, res.data + 2, res.len - 2) {
+            writeOutC(vm, "Error: ")
+            writeOutStr(vm, vm.LOAD_ERR)
+            writeNewline(vm)
+            res.release()
+            continue
+        }
+        res.release()
+        snapshotGlobals(vm)
+        var rc = vmRun(vm)
+        if vm.EXITING {
+            flushOut(vm)
+            exit(vm.EXIT_CODE)
+        }
+        if rc != 0 {
+            writeOutC(vm, "Error: ")
+            writeOutStr(vm, vm.RUN_ERR)
+            writeNewline(vm)
+            finishGlobals(vm, false)
+            continue
+        }
+        finishGlobals(vm, true)
+        if declOnly {
+            if nprior > 0 {
+                prior.byte(10)
+            }
+            prior.addN(line, n)
+            nprior = nprior + 1
+        }
+    }
+    flushOut(vm)
+    return 0
+}
+
+[код 0]

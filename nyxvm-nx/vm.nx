@@ -1,0 +1,1905 @@
+// nyxvm на Nyx: інтерпретатор (порт nyxvm/src/vm.c - побайтовий двійник VirtualMachine.cs).
+// Помилки - кодом повернення (false + ERR_MSG), без довгих стрибків: вкладені виклики з
+// вбудованих функцій (sort, mapArr...) просто передають false нагору.
+import "load.nx"
+import "coro.nx"
+import "host.nx"
+import "debug.nx"
+
+// ---------- стек ----------
+func push(vm: ptr<VM>, v: int64) {
+    var sp = vm.SP
+    var st = vm.STACK
+    if sp == vm.STACK_CAP {
+        vm.STACK_CAP = sp * 2
+        st = asptr(realloc(st, sp * 16))
+        vm.STACK = st
+    }
+    st[sp] = v
+    vm.SP = sp + 1
+}
+
+// ---------- кадри ----------
+
+func frameNewInto(vm: ptr<VM>, rec: ptr<CallRec>) {
+    if vm.POOL_N > 0 {
+        vm.POOL_N = vm.POOL_N - 1
+        rec.slots = asptr(vm.POOL_SLOTS[vm.POOL_N])
+        rec.cap = vm.POOL_CAPS[vm.POOL_N]
+    } else {
+        rec.cap = 8
+        rec.slots = asptr(alloc(64))
+        for i in 0..8 {
+            rec.slots[i] = V_UNSET
+        }
+    }
+    rec.used = 0
+}
+
+func frameFree(vm: ptr<VM>, slots: ptr<int64>, cap: int64, used: int64) {
+    if slots == null {
+        return
+    }
+    if cap > 1024 || vm.POOL_N >= 4096 {
+        free(slots)
+        return
+    }
+    for i in 0..used {
+        slots[i] = V_UNSET
+    }
+    if vm.POOL_SLOTS == null {
+        vm.POOL_SLOTS = asptr(alloc(4096 * 8))
+        vm.POOL_CAPS = asptr(alloc(4096 * 8))
+    }
+    vm.POOL_SLOTS[vm.POOL_N] = int64(slots)
+    vm.POOL_CAPS[vm.POOL_N] = cap
+    vm.POOL_N = vm.POOL_N + 1
+}
+
+// новий поточний кадр
+
+func curNew(vm: ptr<VM>) {
+    if vm.TMP_REC == null {
+        vm.TMP_REC = new(CallRec)
+    }
+    frameNewInto(vm, vm.TMP_REC)
+    vm.CUR_SLOTS = vm.TMP_REC.slots
+    vm.CUR_CAP = vm.TMP_REC.cap
+    vm.CUR_USED = 0
+}
+
+func curFree(vm: ptr<VM>) {
+    frameFree(vm, vm.CUR_SLOTS, vm.CUR_CAP, vm.CUR_USED)
+    vm.CUR_SLOTS = asptr(0)
+}
+
+// слотів у кадрі - не більше 65536 (більший номер - зіпсований .nxb)
+func curSet(vm: ptr<VM>, idx: int64, v: int64) {
+    if idx < 0 || idx >= 65536 {
+        return
+    }
+    if idx >= vm.CUR_CAP {
+        var nc = vm.CUR_CAP * 2
+        if nc < idx + 1 {
+            nc = idx + 1
+        }
+        vm.CUR_SLOTS = asptr(realloc(vm.CUR_SLOTS, nc * 8))
+        for i in vm.CUR_CAP..nc {
+            vm.CUR_SLOTS[i] = V_UNSET
+        }
+        vm.CUR_CAP = nc
+    }
+    vm.CUR_SLOTS[idx] = v
+    if idx >= vm.CUR_USED {
+        vm.CUR_USED = idx + 1
+    }
+}
+
+func pushCall(vm: ptr<VM>, addr: int64) -> bool {
+    if vm.NCALLS >= 10000 {
+        return failC(vm, "Перевищено максимальну глибину викликів (10000) — схоже на нескінченну рекурсію без умови виходу.")
+    }
+    if vm.NCALLS == vm.CALLS_CAP {
+        if vm.CALLS_CAP == 0 {
+            vm.CALLS_CAP = 64
+        } else {
+            vm.CALLS_CAP = vm.CALLS_CAP * 2
+        }
+        vm.CALLS = asptr(realloc(vm.CALLS, vm.CALLS_CAP * 32))
+    }
+    var r = vm.CALLS + vm.NCALLS
+    r.retIp = vm.IP
+    r.slots = vm.CUR_SLOTS
+    r.cap = vm.CUR_CAP
+    r.used = vm.CUR_USED
+    vm.NCALLS = vm.NCALLS + 1
+    curNew(vm)
+    vm.IP = addr
+    if vm.PROF_ON {
+        profEnter(vm, addr)
+    }
+    return true
+}
+
+// повернутися до кадру CALLS[NCALLS-1] (поточний звільнити)
+func popFrame(vm: ptr<VM>) {
+    curFree(vm)
+    vm.NCALLS = vm.NCALLS - 1
+    var r = vm.CALLS + vm.NCALLS
+    vm.CUR_SLOTS = r.slots
+    vm.CUR_CAP = r.cap
+    vm.CUR_USED = r.used
+}
+
+// Фаза E7: функція-значення, створене до перезавантаження: іменовану знаходимо за іменем у
+// новій версії, лямбду - ні (її код міг змінитись як завгодно)
+func funcFresh(vm: ptr<VM>, f: ptr<Func>) -> bool {
+    if f.native != null || int64(f.gen) == vm.GEN {
+        return true
+    }
+    var a: int64 = 0
+    if f.name != null && dictGet(vm.FUNC_INDEX, strv(f.name), addr(a)) {
+        f.addr = asInt(a)
+        f.gen = int32(vm.GEN)
+        return true
+    }
+    if f.name != null {
+        return failPSS(vm, "Функції '", f.name, "' після перезавантаження скрипта нема")
+    }
+    return failC(vm, "Лямбда створена в попередній версії скрипта (до перезавантаження) - створіть її заново")
+}
+
+func applyCaptured(vm: ptr<VM>, f: ptr<Func>) {
+    for i in 0..int64(f.ncap) {
+        curSet(vm, f.capSlots[i], f.capVals[i])
+    }
+}
+
+// ---------- рядки джерела, traceback ----------
+func lineAt(vm: ptr<VM>, ip: int64) -> int64 {
+    var i = vm.NLINES - 1
+    while i >= 0 {
+        if vm.LINES[i * 2] <= ip {
+            return vm.LINES[i * 2 + 1]
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+func fileAt(vm: ptr<VM>, ip: int64) -> int64 {
+    var i = vm.NFILEMAP - 1
+    while i >= 0 {
+        if vm.FILEMAP[i * 2] <= ip {
+            return vm.FILEMAP[i * 2 + 1]
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+func putFile(vm: ptr<VM>, b: ptr<SB>, ip: int64) {
+    var f = fileAt(vm, ip)
+    if f > 0 && f < vm.NFILES {
+        sbPutStr(vm, b, asptr(vm.FILES[f]))
+        sbPutc8(vm, b, ": ")
+    }
+}
+
+// "[файл: ]рядок N: "
+func putWhere(vm: ptr<VM>, b: ptr<SB>, ip: int64) {
+    var line = lineAt(vm, ip)
+    if line <= 0 {
+        return
+    }
+    putFile(vm, b, ip)
+    sbPutc8(vm, b, "рядок ")
+    sbPutInt(vm, b, line)
+    sbPutc8(vm, b, ": ")
+}
+
+func functionNameAt(vm: ptr<VM>, ip: int64) -> ptr<Str> {
+    var best: ptr<Str> = asptr(0)
+    var bestAddr: int64 = -1
+    for i in 0..vm.NFUNCS {
+        if vm.FUNC_ADDRS[i] <= ip && vm.FUNC_ADDRS[i] > bestAddr {
+            bestAddr = vm.FUNC_ADDRS[i]
+            best = asptr(vm.FUNC_NAMES[i])
+        }
+    }
+    return best
+}
+
+struct TbFrame {
+    name: ptr<Str>
+    line: int64
+    ip: int64
+    file: int64
+}
+
+func tbEq(a: ptr<TbFrame>, b: ptr<TbFrame>) -> bool {
+    if a.line != b.line || a.file != b.file {
+        return false
+    }
+    if a.name == null || b.name == null {
+        return a.name == b.name
+    }
+    return strEq16(a.name, b.name)
+}
+
+func tbFill(vm: ptr<VM>, t: ptr<TbFrame>, ip: int64) {
+    t.name = functionNameAt(vm, ip)
+    t.line = lineAt(vm, ip)
+    t.ip = ip
+    t.file = fileAt(vm, ip)
+}
+
+func buildTraceback(vm: ptr<VM>, b: ptr<SB>) {
+    if vm.NCALLS == 0 {
+        return
+    }
+    var fr: ptr<TbFrame> = asptr(alloc((vm.NCALLS + 1) * 32))
+    var n: int64 = 0
+    tbFill(vm, fr, vm.IP)
+    if fr.line > 0 {
+        n = 1
+    }
+    var u = new(TbFrame)
+    var i = vm.NCALLS - 1
+    while i >= 0 {
+        var ret = vm.CALLS[i].retIp
+        tbFill(vm, u, ret)
+        if u.line > 0 && !(n > 0 && tbEq(fr + (n - 1), u)) {
+            memcpy(fr + n, u, 32)
+            n = n + 1
+        }
+        i = i - 1
+    }
+    if n > 1 {
+        sbPutc8(vm, b, "Traceback (найглибший виклик — останній):\n")
+        var j = n - 1
+        while j >= 0 {
+            var t = fr + j
+            sbPutc8(vm, b, "  ")
+            putFile(vm, b, t.ip)
+            sbPutc8(vm, b, "рядок ")
+            sbPutInt(vm, b, t.line)
+            sbPutc8(vm, b, ", у ")
+            if t.name != null {
+                sbPutStr(vm, b, t.name)
+            } else {
+                sbPutc8(vm, b, "<основний код>")
+            }
+            sbPutc8(vm, b, "()\n")
+            j = j - 1
+        }
+    }
+    free(u)
+    free(fr)
+}
+
+// ---------- try/catch ----------
+func unwindToHandler(vm: ptr<VM>, err: int64) {
+    vm.NHANDLERS = vm.NHANDLERS - 1
+    var h = vm.HANDLERS + vm.NHANDLERS
+    if vm.SP > h.stackDepth {
+        vm.SP = h.stackDepth
+    }
+    while vm.NCALLS > h.callDepth {
+        popFrame(vm)
+    }
+    if err == V_NULL {
+        curSet(vm, h.varSlot, strv(strNew(vm, 0)))
+    } else {
+        curSet(vm, h.varSlot, err)
+    }
+    vm.IP = h.catchAddr
+}
+
+// значення помилки для catch: кинуте як є, або "рядок N: " + текст
+func errorValue(vm: ptr<VM>) -> int64 {
+    if vm.ERR_IS_THROW {
+        return vm.ERR_VAL
+    }
+    var b = sbNew()
+    putWhere(vm, b, vm.IP)
+    if vm.ERR_MSG != null {
+        sbPutStr(vm, b, vm.ERR_MSG)
+    }
+    return strv(sbDone(vm, b))
+}
+
+// ---------- глобальні ----------
+func globalAt(vm: ptr<VM>, ci: int64) -> ptr<Global> {
+    var inRange = ci >= 0 && ci < vm.NCONSTS
+    if inRange && vm.GLOBAL_CACHE[ci] != 0 {
+        return vm.GLOBALS + (vm.GLOBAL_CACHE[ci] - 1)
+    }
+    var name = V_NULL
+    if inRange {
+        name = vm.CONSTS[ci]
+    }
+    var idx: int64 = 0
+    var gi: int64 = 0
+    if dictGet(vm.GLOBAL_INDEX, name, addr(idx)) {
+        gi = asInt(idx)
+    } else {
+        if vm.NGLOBALS == vm.GLOBALS_CAP {
+            if vm.GLOBALS_CAP == 0 {
+                vm.GLOBALS_CAP = 16
+            } else {
+                vm.GLOBALS_CAP = vm.GLOBALS_CAP * 2
+            }
+            vm.GLOBALS = asptr(realloc(vm.GLOBALS, vm.GLOBALS_CAP * 24))
+        }
+        gi = vm.NGLOBALS
+        vm.NGLOBALS = vm.NGLOBALS + 1
+        var g = vm.GLOBALS + gi
+        if isStr(name) {
+            g.name = vstr(name)
+        } else {
+            g.name = asptr(0)
+        }
+        g.val = V_NULL
+        g.set = 0
+        var saved = vm.PERM_MODE
+        vm.PERM_MODE = true
+        dictSet(vm, vm.GLOBAL_INDEX, name, intv(gi))
+        vm.PERM_MODE = saved
+    }
+    if inRange {
+        vm.GLOBAL_CACHE[ci] = gi + 1
+    }
+    return vm.GLOBALS + gi
+}
+
+// ---------- ввід ----------
+
+func inByte(vm: ptr<VM>) -> int64 {
+    if vm.IN_POS >= vm.IN_LEN {
+        if vm.IN_EOF {
+            return -1
+        }
+        if vm.IN_BUF == null {
+            vm.IN_BUF = asptr(alloc(65536))
+        }
+        var r: int64 = -4
+        while r == -4 {
+            r = fdRead(0, vm.IN_BUF, 65536)
+        }
+        if r <= 0 {
+            vm.IN_EOF = true
+            return -1
+        }
+        vm.IN_LEN = r
+        vm.IN_POS = 0
+    }
+    var c = int64(vm.IN_BUF[vm.IN_POS])
+    vm.IN_POS = vm.IN_POS + 1
+    return c
+}
+
+// Console.ReadLine; null - кінець вводу
+func readLineStr(vm: ptr<VM>) -> ptr<Str> {
+    flushOut(vm)
+    var cap: int64 = 256
+    var n: int64 = 0
+    var buf: ptr<uint8> = asptr(alloc(cap))
+    var any = false
+    while true {
+        var c = inByte(vm)
+        if c < 0 {
+            break
+        }
+        any = true
+        if c == 10 {
+            break
+        }
+        if n + 1 >= cap {
+            cap = cap * 2
+            buf = asptr(realloc(buf, cap))
+        }
+        buf[n] = uint8(c)
+        n = n + 1
+    }
+    if !any {
+        free(buf)
+        return asptr(0)
+    }
+    if n > 0 && buf[n - 1] == 13 {
+        n = n - 1
+    }
+    var s = strFrom8(vm, buf, n)
+    free(buf)
+    return s
+}
+
+func readArg(vm: ptr<VM>) -> int64 {
+    var ip = vm.IP
+    var p: ptr<int32> = asptr(vm.CODE + ip)
+    vm.IP = ip + 4
+    return int64(p[0])
+}
+
+func constAt(vm: ptr<VM>, i: int64) -> int64 {
+    if i >= 0 && i < vm.NCONSTS {
+        return vm.CONSTS[i]
+    }
+    return V_NULL
+}
+
+// ---------- перевантаження операторів ----------
+// тип структури (поле __type) або null-вказівник
+func structType(vm: ptr<VM>, v: int64) -> ptr<Str> {
+    var tv: int64 = 0
+    if !isDict(v) || !dictGetC(vdict(v), "__type", addr(tv)) {
+        return asptr(0)
+    }
+    return netToString(vm, tv)
+}
+
+
+func findMethod(vm: ptr<VM>, t: ptr<Str>, method: ptr<uint8>) -> bool {
+    var b = sbNew()
+    sbPutStr(vm, b, t)
+    sbPutc(vm, b, 46)
+    sbPutc8(vm, b, method)
+    var a: int64 = 0
+    if !dictGet(vm.FUNC_INDEX, strv(sbDone(vm, b)), addr(a)) {
+        return false
+    }
+    vm.FOUND_ADDR = asInt(a)
+    return true
+}
+
+func opFail(vm: ptr<VM>, t: ptr<Str>, op: ptr<uint8>) -> bool {
+    var b = sbNew()
+    sbPutc8(vm, b, "Оператор '")
+    sbPutc8(vm, b, op)
+    sbPutc8(vm, b, "' не визначено для структури '")
+    sbPutStr(vm, b, t)
+    sbPutc8(vm, b, "' (потрібен метод func ")
+    sbPutStr(vm, b, t)
+    sbPutc8(vm, b, ".operator")
+    sbPutc8(vm, b, op)
+    sbPutc8(vm, b, "(o))")
+    return failS(vm, sbDone(vm, b))
+}
+
+// a op b, де хоч один - словник (як StructOp у C#-VM). 1 - поставлено виклик методу,
+// 0 - звичайна семантика, -1 - помилка
+func structOp(vm: ptr<VM>, op: ptr<uint8>, a: int64, b: int64) -> int64 {
+    var ta = structType(vm, a)
+    var tb = structType(vm, b)
+    if ta == null && tb == null {
+        return 0
+    }
+    var eq = op[0] == 61 || op[0] == 33
+    if eq && (a == V_NULL || b == V_NULL) {
+        return 0
+    }
+    var mb = stackbuf(32)
+    memcpy(mb, "operator", 8)
+    var ol = strLen(op)
+    memcpy(mb + 8, op, ol)
+    mb[8 + ol] = 0
+    if ta != null {
+        if findMethod(vm, ta, mb) {
+            push(vm, a)
+            push(vm, b)
+            if !pushCall(vm, vm.FOUND_ADDR) {
+                return -1
+            }
+            return 1
+        }
+        if eq || (op[0] == 43 && isStr(b)) {
+            return 0
+        }
+        opFail(vm, ta, op)
+        return -1
+    }
+    if eq || (op[0] == 43 && isStr(a)) {
+        return 0
+    }
+    if op[0] == 45 && isNumber(a) && numOf(a) == 0.0 {
+        // унарний мінус компілюється як 0 - x
+        if findMethod(vm, tb, "operator neg") {
+            push(vm, b)
+            if !pushCall(vm, vm.FOUND_ADDR) {
+                return -1
+            }
+            return 1
+        }
+        var s = sbNew()
+        sbPutc8(vm, s, "Унарний '-' не визначено для структури '")
+        sbPutStr(vm, s, tb)
+        sbPutc8(vm, s, "' (потрібен метод func ")
+        sbPutStr(vm, s, tb)
+        sbPutc8(vm, s, ".operator-())")
+        failS(vm, sbDone(vm, s))
+        return -1
+    }
+    var s2 = sbNew()
+    sbPutc8(vm, s2, "Оператор '")
+    sbPutc8(vm, s2, op)
+    sbPutc8(vm, s2, "': структура '")
+    sbPutStr(vm, s2, tb)
+    sbPutc8(vm, s2, "' праворуч, а ліворуч - ні; пиши структуру ліворуч (v * 2, а не 2 * v)")
+    failS(vm, sbDone(vm, s2))
+    return -1
+}
+
+// ---------- виклик вбудованої за іменем (CALL_VALUE, колбеки) ----------
+func callNativeByName(vm: ptr<VM>, name: ptr<Str>, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    vm.DIRECT_CALL = false
+    var id = nativeId(vm, name)
+    if id < 0 {
+        return failPSS(vm, "The given key '", name, "' was not present in the dictionary.")
+    }
+    return callNative(vm, id, args, argc, out) && vm.BOMB == 0
+}
+
+// аргументи зі стеку в новий масив (бракує - null, як у C)
+func popArgs(vm: ptr<VM>, argc: int64) -> ptr<int64> {
+    var n = argc
+    if n < 1 {
+        n = 1
+    }
+    var args: ptr<int64> = asptr(alloc(n * 8))
+    var i = argc - 1
+    while i >= 0 {
+        if vm.SP > 0 {
+            vm.SP = vm.SP - 1
+            args[i] = vm.STACK[vm.SP]
+        } else {
+            args[i] = V_NULL
+        }
+        i = i - 1
+    }
+    return args
+}
+
+// - * / % для чисел, структури - operatorX
+func arith(vm: ptr<VM>, opc: int64) -> int64 {
+    // швидкий шлях: два double (те саме, що нижче, без викликів)
+    var fsp = vm.SP
+    if fsp >= 2 {
+        var fa = vm.STACK[fsp - 2]
+        var fb = vm.STACK[fsp - 1]
+        if ((fa >> 48) & 65535) < 65529 && ((fb >> 48) & 65535) < 65529 {
+            var fx = dbl(fa)
+            var fy = dbl(fb)
+            var fr: float64 = 0.0
+            if opc == 4 {
+                fr = fx - fy
+            } else if opc == 5 {
+                fr = fx * fy
+            } else if opc == 6 {
+                fr = fx / fy
+            } else {
+                fr = fx % fy
+            }
+            vm.STACK[fsp - 2] = num(fr)
+            vm.SP = fsp - 1
+            return 0
+        }
+    }
+    if vm.SP < 2 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 2
+    var a = vm.STACK[vm.SP]
+    var b = vm.STACK[vm.SP + 1]
+    var x: float64 = 0.0
+    var y: float64 = 0.0
+    if isDouble(a) && isDouble(b) {
+        x = dbl(a)
+        y = dbl(b)
+    } else {
+        if isDict(a) || isDict(b) {
+            var sym: ptr<uint8> = "-"
+            if opc == 5 {
+                sym = "*"
+            } else if opc == 6 {
+                sym = "/"
+            } else if opc == 7 {
+                sym = "%"
+            }
+            var r = structOp(vm, sym, a, b)
+            if r < 0 {
+                return -1
+            }
+            if r > 0 {
+                return 0
+            }
+        }
+        if !toDouble(vm, b) {
+            return -1
+        }
+        y = vm.CVT_D
+        if !toDouble(vm, a) {
+            return -1
+        }
+        x = vm.CVT_D
+    }
+    if opc == 4 {
+        push(vm, num(x - y))
+    } else if opc == 5 {
+        push(vm, num(x * y))
+    } else if opc == 6 {
+        push(vm, num(x / y))
+    } else {
+        push(vm, num(x % y))
+    }
+    return 0
+}
+
+
+func popNum(vm: ptr<VM>) -> bool {
+    var sp = vm.SP
+    if sp == 0 {
+        return failC(vm, "Stack empty")
+    }
+    sp = sp - 1
+    vm.SP = sp
+    var v = vm.STACK[sp]
+    if isDouble(v) {
+        vm.POPPED_D = dbl(v)
+        return true
+    }
+    if !toDouble(vm, v) {
+        return false
+    }
+    vm.POPPED_D = vm.CVT_D
+    return true
+}
+
+func popBool(vm: ptr<VM>) -> bool {
+    var sp = vm.SP
+    if sp == 0 {
+        return failC(vm, "Stack empty")
+    }
+    sp = sp - 1
+    vm.SP = sp
+    return toBool(vm, vm.STACK[sp])
+}
+
+// LT LTE GT GTE: 10..13
+func compare(vm: ptr<VM>, op: int64) -> int64 {
+    // швидкий шлях: два double (як popNum, popNum нижче)
+    var fsp = vm.SP
+    if fsp >= 2 {
+        var fa = vm.STACK[fsp - 2]
+        var fb = vm.STACK[fsp - 1]
+        if ((fa >> 48) & 65535) < 65529 && ((fb >> 48) & 65535) < 65529 {
+            var fx = dbl(fa)
+            var fy = dbl(fb)
+            var fr = false
+            if op == 10 {
+                fr = fx < fy
+            } else if op == 11 {
+                fr = fx <= fy
+            } else if op == 12 {
+                fr = fx > fy
+            } else {
+                fr = fx >= fy
+            }
+            vm.POPPED_D = fx
+            vm.STACK[fsp - 2] = boolv(fr)
+            vm.SP = fsp - 1
+            return 0
+        }
+    }
+    if vm.SP >= 2 && isStr(vm.STACK[vm.SP - 1]) && isStr(vm.STACK[vm.SP - 2]) {
+        var c = strCmpCp(vstr(vm.STACK[vm.SP - 2]), vstr(vm.STACK[vm.SP - 1]))
+        vm.SP = vm.SP - 2
+        var r = false
+        if op == 10 {
+            r = c < 0
+        } else if op == 11 {
+            r = c <= 0
+        } else if op == 12 {
+            r = c > 0
+        } else {
+            r = c >= 0
+        }
+        push(vm, boolv(r))
+        return 0
+    }
+    if !popNum(vm) {
+        return -1
+    }
+    var y = vm.POPPED_D
+    if !popNum(vm) {
+        return -1
+    }
+    var x = vm.POPPED_D
+    var r2 = false
+    if op == 10 {
+        r2 = x < y
+    } else if op == 11 {
+        r2 = x <= y
+    } else if op == 12 {
+        r2 = x > y
+    } else {
+        r2 = x >= y
+    }
+    push(vm, boolv(r2))
+    return 0
+}
+
+func toI32(x: int64) -> int64 {
+    var v = x & 4294967295
+    if v >= 2147483648 {
+        v = v - 4294967296
+    }
+    return v
+}
+
+func bitop(vm: ptr<VM>, op: int64) -> int64 {
+    if !popNum(vm) {
+        return -1
+    }
+    var bi = satInt(vm.POPPED_D) & 4294967295
+    if !popNum(vm) {
+        return -1
+    }
+    var ai = satInt(vm.POPPED_D) & 4294967295
+    var r: int64 = 0
+    if op == 17 {
+        r = toI32(ai & bi)
+    } else if op == 18 {
+        r = toI32(ai | bi)
+    } else if op == 19 {
+        r = toI32(ai ^ bi)
+    } else if op == 20 {
+        r = toI32(ai << (bi & 31))
+    } else {
+        r = toI32(ai) >> (bi & 31)
+    }
+    push(vm, num(float64(r)))
+    return 0
+}
+
+func readNumberLine(vm: ptr<VM>, isInt: bool) -> int64 {
+    while true {
+        var s = readLineStr(vm)
+        if s == null {
+            if isInt {
+                failC(vm, "Ввід закінчився: readInt() не отримав числа")
+            } else {
+                failC(vm, "Ввід закінчився: readDouble() не отримав числа")
+            }
+            return -1
+        }
+        var p = sdat(s)
+        if isInt {
+            var i0: int64 = 0
+            var n = s.len
+            while i0 < n && isWs16(int64(p[i0])) {
+                i0 = i0 + 1
+            }
+            while n > i0 && isWs16(int64(p[n - 1])) {
+                n = n - 1
+            }
+            var neg = false
+            var ok = i0 < n
+            if ok && (p[i0] == 45 || p[i0] == 43) {
+                neg = p[i0] == 45
+                i0 = i0 + 1
+                ok = i0 < n
+            }
+            var v: int64 = 0
+            var i = i0
+            while ok && i < n {
+                if p[i] < 48 || p[i] > 57 {
+                    ok = false
+                } else {
+                    v = v * 10 + (int64(p[i]) - 48)
+                    if v > 2147483648 {
+                        ok = false
+                    }
+                }
+                i = i + 1
+            }
+            if ok && ((neg && v <= 2147483648) || (!neg && v <= 2147483647)) {
+                if neg {
+                    push(vm, num(fneg(float64(v))))
+                } else {
+                    push(vm, num(float64(v)))
+                }
+                return 0
+            }
+        } else {
+            var bits: int64 = 0
+            if parseNetDouble(s, addr(bits)) {
+                push(vm, num(bitsToFloat64(bits)))
+                return 0
+            }
+        }
+        writeOutC(vm, "Введіть число: ")
+    }
+    return 0
+}
+
+// ---------- одна інструкція: 0 - далі, 1 - кінець програми, -1 - помилка ----------
+func exec(vm: ptr<VM>) -> int64 {
+    var ip0 = vm.IP
+    var op = int64(vm.CODE[ip0])
+    vm.IP = ip0 + 1
+    // гарячі інструкції - без викликів push/readArg/constAt (стан VM - у полях vm, а не в
+    // глобальних, тож кожен виклик дорожчий; див. vmdef.nx)
+    if op == 0 {
+        var cp: ptr<int32> = asptr(vm.CODE + ip0 + 1)
+        var ci = int64(cp[0])
+        vm.IP = ip0 + 5
+        var cv = V_NULL
+        if ci >= 0 && ci < vm.NCONSTS {
+            cv = vm.CONSTS[ci]
+        }
+        var csp = vm.SP
+        if csp < vm.STACK_CAP {
+            vm.STACK[csp] = cv
+            vm.SP = csp + 1
+        } else {
+            push(vm, cv)
+        }
+    } else if op == 1 {
+        var lp: ptr<int32> = asptr(vm.CODE + ip0 + 1)
+        var i = int64(lp[0])
+        vm.IP = ip0 + 5
+        var lv = intv(0)
+        if i >= 0 && i < vm.CUR_CAP {
+            var lx = vm.CUR_SLOTS[i]
+            if lx != V_UNSET {
+                lv = lx
+            }
+        }
+        var lsp = vm.SP
+        if lsp < vm.STACK_CAP {
+            vm.STACK[lsp] = lv
+            vm.SP = lsp + 1
+        } else {
+            push(vm, lv)
+        }
+    } else if op == 2 {
+        var sp2: ptr<int32> = asptr(vm.CODE + ip0 + 1)
+        var i2 = int64(sp2[0])
+        vm.IP = ip0 + 5
+        var ssp = vm.SP
+        if i2 >= 0 && i2 < 65536 && i2 < vm.CUR_CAP && ssp > 0 {
+            ssp = ssp - 1
+            vm.SP = ssp
+            vm.CUR_SLOTS[i2] = vm.STACK[ssp]
+            if i2 >= vm.CUR_USED {
+                vm.CUR_USED = i2 + 1
+            }
+            return 0
+        }
+        if i2 >= 65536 {
+            var b = sbNew()
+            sbPutc8(vm, b, "файл .nxb зіпсований: слот змінної ")
+            sbPutInt(vm, b, i2)
+            failS(vm, sbDone(vm, b))
+            return -1
+        }
+        if vm.SP == 0 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 1
+        curSet(vm, i2, vm.STACK[vm.SP])
+    } else if op == 3 {
+        var asp = vm.SP
+        if asp < 2 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        asp = asp - 2
+        vm.SP = asp
+        var a = vm.STACK[asp]
+        var b2 = vm.STACK[asp + 1]
+        if ((a >> 48) & 65535) < 65529 && ((b2 >> 48) & 65535) < 65529 {
+            vm.STACK[asp] = num(dbl(a) + dbl(b2))
+            vm.SP = asp + 1
+        } else {
+            if isDict(a) || isDict(b2) {
+                var r = structOp(vm, "+", a, b2)
+                if r < 0 {
+                    return -1
+                }
+                if r > 0 {
+                    return 0
+                }
+            }
+            if isStr(a) || isStr(b2) {
+                var t = strConcat(vm, formatValue(vm, a), formatValue(vm, b2))
+                if vm.BOMB != 0 {
+                    return -1
+                }
+                push(vm, strv(t))
+            } else {
+                if !toDouble(vm, a) {
+                    return -1
+                }
+                var x = vm.CVT_D
+                if !toDouble(vm, b2) {
+                    return -1
+                }
+                push(vm, num(x + vm.CVT_D))
+            }
+        }
+    } else if op == 4 {
+        return arith(vm, 4)
+    } else if op == 5 {
+        return arith(vm, 5)
+    } else if op == 6 {
+        return arith(vm, 6)
+    } else if op == 7 {
+        return arith(vm, 7)
+    } else if op == 8 {
+        return opEq(vm, true)
+    } else if op == 9 {
+        return opEq(vm, false)
+    } else if op == 10 {
+        return compare(vm, 10)
+    } else if op == 11 {
+        return compare(vm, 11)
+    } else if op == 12 {
+        return compare(vm, 12)
+    } else if op == 13 {
+        return compare(vm, 13)
+    } else if op == 14 {
+        if !popBool(vm) {
+            return -1
+        }
+        var q = vm.CVT_B
+        if !popBool(vm) {
+            return -1
+        }
+        push(vm, boolv(vm.CVT_B && q))
+    } else if op == 15 {
+        if !popBool(vm) {
+            return -1
+        }
+        var q2 = vm.CVT_B
+        if !popBool(vm) {
+            return -1
+        }
+        push(vm, boolv(vm.CVT_B || q2))
+    } else if op == 16 {
+        if !popBool(vm) {
+            return -1
+        }
+        push(vm, boolv(!vm.CVT_B))
+    } else if op == 17 {
+        return bitop(vm, 17)
+    } else if op == 18 {
+        return bitop(vm, 18)
+    } else if op == 19 {
+        return bitop(vm, 19)
+    } else if op == 20 {
+        return bitop(vm, 20)
+    } else if op == 21 {
+        return bitop(vm, 21)
+    } else if op == 22 {
+        if !popNum(vm) {
+            return -1
+        }
+        push(vm, num(float64(toI32(~satInt(vm.POPPED_D)))))
+    } else if op == 23 {
+        var jp: ptr<int32> = asptr(vm.CODE + ip0 + 1)
+        vm.IP = int64(jp[0])
+    } else if op == 24 {
+        var jfp: ptr<int32> = asptr(vm.CODE + ip0 + 1)
+        var tgt = int64(jfp[0])
+        vm.IP = ip0 + 5
+        var jsp = vm.SP
+        if jsp > 0 {
+            var jv = vm.STACK[jsp - 1]
+            if jv == V_FALSE {
+                vm.SP = jsp - 1
+                vm.CVT_B = false
+                vm.IP = tgt
+                return 0
+            }
+            if jv == V_TRUE {
+                vm.SP = jsp - 1
+                vm.CVT_B = true
+                return 0
+            }
+        }
+        if !popBool(vm) {
+            return -1
+        }
+        if !vm.CVT_B {
+            vm.IP = tgt
+        }
+    } else if op == 25 {
+        var tgt2 = readArg(vm)
+        if !pushCall(vm, tgt2) {
+            return -1
+        }
+    } else if op == 26 {
+        opReturn(vm)
+    } else if op == 27 {
+        if vm.SP == 0 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 1
+        var pv = vm.STACK[vm.SP]
+        if pv != V_NULL {
+            var ps = formatValue(vm, pv)
+            if vm.BOMB != 0 {
+                return -1
+            }
+            writeOutStr(vm, ps)
+        }
+        writeNewline(vm)
+    } else if op == 28 {
+        if !vmAllowed(vm, 2, "readLine") {
+            return -1
+        }
+        var ls = readLineStr(vm)
+        if ls == null {
+            ls = strNew(vm, 0)
+        }
+        push(vm, strv(ls))
+    } else if op == 29 {
+        if !vmAllowed(vm, 2, "readInt") {
+            return -1
+        }
+        return readNumberLine(vm, true)
+    } else if op == 30 {
+        if !vmAllowed(vm, 2, "readDouble") {
+            return -1
+        }
+        return readNumberLine(vm, false)
+    } else if op == 49 {
+        if vm.SP == 0 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 1
+        var lv = vm.STACK[vm.SP]
+        if isArr(lv) {
+            push(vm, num(float64(varr(lv).len)))
+        } else if isStr(lv) {
+            push(vm, num(float64(vstr(lv).len)))
+        } else if isDict(lv) {
+            push(vm, num(float64(dictSize(vdict(lv)))))
+        } else {
+            push(vm, num(0.0))
+        }
+    } else if op == 50 {
+        var n = readArg(vm)
+        if n < 0 || n > vm.SP {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        var arr = arrNew(vm, n)
+        memcpy(arr.items, vm.STACK + (vm.SP - n), n * 8)
+        arr.len = n
+        vm.SP = vm.SP - n
+        if !recordAlloc(vm) {
+            return -1
+        }
+        push(vm, arrv(arr))
+    } else if op == 51 {
+        return opArrayGet(vm)
+    } else if op == 52 {
+        return opArraySet(vm)
+    } else if op == 53 {
+        return opStructNew(vm)
+    } else if op == 54 {
+        return opStructGet(vm)
+    } else if op == 55 {
+        return opStructSet(vm)
+    } else if op == 56 {
+        return opCallNative(vm)
+    } else if op == 57 {
+        return opCallMethod(vm)
+    } else if op == 58 {
+        var ca = readArg(vm)
+        var slot = readArg(vm)
+        if slot >= 65536 {
+            var b3 = sbNew()
+            sbPutc8(vm, b3, "файл .nxb зіпсований: слот змінної ")
+            sbPutInt(vm, b3, slot)
+            failS(vm, sbDone(vm, b3))
+            return -1
+        }
+        if vm.NHANDLERS == vm.HANDLERS_CAP {
+            if vm.HANDLERS_CAP == 0 {
+                vm.HANDLERS_CAP = 16
+            } else {
+                vm.HANDLERS_CAP = vm.HANDLERS_CAP * 2
+            }
+            vm.HANDLERS = asptr(realloc(vm.HANDLERS, vm.HANDLERS_CAP * 32))
+        }
+        var h = vm.HANDLERS + vm.NHANDLERS
+        h.catchAddr = ca
+        h.varSlot = slot
+        h.stackDepth = vm.SP
+        h.callDepth = vm.NCALLS
+        vm.NHANDLERS = vm.NHANDLERS + 1
+    } else if op == 59 {
+        if vm.NHANDLERS > 0 {
+            vm.NHANDLERS = vm.NHANDLERS - 1
+        }
+    } else if op == 60 {
+        var tv = V_NULL
+        if vm.SP > 0 {
+            vm.SP = vm.SP - 1
+            tv = vm.STACK[vm.SP]
+        } else {
+            tv = strv(strC(vm, "помилка"))
+        }
+        if vm.NHANDLERS > hfloor(vm) {
+            unwindToHandler(vm, tv)
+            return 0
+        }
+        var ts = netToString(vm, tv)
+        if ts == null {
+            ts = strC(vm, "помилка")
+        }
+        failS(vm, ts)
+        return -1
+    } else if op == 61 {
+        return opMakeClosure(vm)
+    } else if op == 62 {
+        return opCallValue(vm)
+    } else if op == 63 {
+        var g = globalAt(vm, readArg(vm))
+        if g.set != 0 {
+            push(vm, g.val)
+        } else {
+            push(vm, intv(0))
+        }
+    } else if op == 64 {
+        var g2 = globalAt(vm, readArg(vm))
+        if vm.SP == 0 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 1
+        g2.val = vm.STACK[vm.SP]
+        g2.set = 1
+    } else if op == 65 {
+        if vm.SP > 0 {
+            vm.SP = vm.SP - 1
+        }
+    } else if op == 66 {
+        return 1
+    } else if op == 67 {
+        var g3 = globalAt(vm, readArg(vm))
+        var t3 = readArg(vm)
+        if g3.set != 0 {
+            vm.IP = t3
+        }
+    } else {
+        return execOld(vm, op)
+    }
+    return 0
+}
+
+// історичні опкоди (компілятор їх не видає, але C nyxvm виконує)
+func execOld(vm: ptr<VM>, op: int64) -> int64 {
+    if op >= 31 && op <= 34 {
+        var b = sbNew()
+        sbPutc8(vm, b, "Опкод ")
+        sbPutInt(vm, b, op)
+        sbPutc8(vm, b, " (історичний файловий) nyxvm не підтримує")
+        failS(vm, sbDone(vm, b))
+        return -1
+    }
+    if op == 46 {
+        if vm.SP == 0 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 1
+        var s = netToString(vm, vm.STACK[vm.SP])
+        if s == null {
+            s = strC(vm, "null")
+        }
+        push(vm, strv(s))
+        return 0
+    }
+    if op == 47 {
+        if vm.SP == 0 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 1
+        if !truncToInt(vm, vm.STACK[vm.SP]) {
+            return -1
+        }
+        push(vm, num(float64(vm.CVT_I)))
+        return 0
+    }
+    if op == 48 {
+        if vm.SP == 0 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 1
+        if !toDouble(vm, vm.STACK[vm.SP]) {
+            return -1
+        }
+        push(vm, num(vm.CVT_D))
+        return 0
+    }
+    if op >= 35 && op <= 45 {
+        // математика: та сама, що вбудовані функції
+        if op == 37 || op == 44 || op == 45 {
+            if !popNum(vm) {
+                return -1
+            }
+            var y = vm.POPPED_D
+            if !popNum(vm) {
+                return -1
+            }
+            var x = vm.POPPED_D
+            var r: float64 = 0.0
+            if op == 37 {
+                r = mPow(vm, x, y)
+            } else if op == 44 {
+                r = netMax(x, y)
+            } else {
+                r = netMin(x, y)
+            }
+            push(vm, num(r))
+            return 0
+        }
+        if !popNum(vm) {
+            return -1
+        }
+        var x1 = vm.POPPED_D
+        var r1: float64 = 0.0
+        if op == 35 {
+            r1 = sqrt(x1)
+        } else if op == 36 {
+            r1 = mAbs(x1)
+        } else if op == 38 {
+            r1 = mSin(vm, x1)
+        } else if op == 39 {
+            r1 = mCos(vm, x1)
+        } else if op == 40 {
+            r1 = mTan(vm, x1)
+        } else if op == 41 {
+            r1 = mRint(x1)
+        } else if op == 42 {
+            r1 = mFloor(x1)
+        } else {
+            r1 = mCeil(x1)
+        }
+        push(vm, num(r1))
+        return 0
+    }
+    var b2 = sbNew()
+    sbPutc8(vm, b2, "Невідомий опкод ")
+    sbPutInt(vm, b2, op)
+    failS(vm, sbDone(vm, b2))
+    return -1
+}
+
+func opEq(vm: ptr<VM>, isEq: bool) -> int64 {
+    if vm.SP < 2 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 2
+    var a = vm.STACK[vm.SP]
+    var b = vm.STACK[vm.SP + 1]
+    if isDict(a) || isDict(b) {
+        var sym: ptr<uint8> = "!="
+        if isEq {
+            sym = "=="
+        }
+        var r = structOp(vm, sym, a, b)
+        if r < 0 {
+            return -1
+        }
+        if r > 0 {
+            return 0
+        }
+    }
+    push(vm, boolv(valuesEqual(a, b) == isEq))
+    return 0
+}
+
+func opReturn(vm: ptr<VM>) {
+    if vm.NCALLS > 0 {
+        var r = V_NULL
+        if vm.SP > 0 {
+            vm.SP = vm.SP - 1
+            r = vm.STACK[vm.SP]
+        }
+        while vm.NHANDLERS > 0 && vm.HANDLERS[vm.NHANDLERS - 1].callDepth >= vm.NCALLS {
+            vm.NHANDLERS = vm.NHANDLERS - 1
+        }
+        if vm.PROF_ON {
+            profLeave(vm)
+        }
+        vm.IP = vm.CALLS[vm.NCALLS - 1].retIp
+        popFrame(vm)
+        push(vm, r)
+        if vm.NCORUN > 0 && vm.NCALLS == vm.CORUNS[vm.NCORUN - 1].baseCalls {
+            coroFinish(vm)
+        }
+    }
+}
+
+func opArrayGet(vm: ptr<VM>) -> int64 {
+    if vm.SP == 0 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 1
+    if !truncToInt(vm, vm.STACK[vm.SP]) {
+        return -1
+    }
+    var idx = vm.CVT_I
+    if vm.SP == 0 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 1
+    var a = vm.STACK[vm.SP]
+    if isStr(a) {
+        var s = vstr(a)
+        if idx < 0 || idx >= s.len {
+            failIdx(vm, " поза межами рядка (довжина ", idx, s.len)
+            return -1
+        }
+        push(vm, strv(strFrom16(vm, asptr(int64(sdat(s)) + idx * 2), 1)))
+        return 0
+    }
+    if !isArr(a) {
+        failC(vm, "Спроба звернутися до елемента масиву, але значення зліва - null або не масив.")
+        return -1
+    }
+    var arr = varr(a)
+    if idx < 0 || idx >= arr.len {
+        failIdx(vm, " поза межами масиву (довжина ", idx, arr.len)
+        return -1
+    }
+    push(vm, arr.items[idx])
+    return 0
+}
+
+func opArraySet(vm: ptr<VM>) -> int64 {
+    if vm.SP < 2 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 2
+    var c = vm.STACK[vm.SP + 1]
+    if !truncToInt(vm, vm.STACK[vm.SP]) {
+        return -1
+    }
+    var idx = vm.CVT_I
+    if vm.SP == 0 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 1
+    var a = vm.STACK[vm.SP]
+    if !isArr(a) {
+        failC(vm, "Спроба присвоїти елемент масиву, але значення зліва - null або не масив.")
+        return -1
+    }
+    var arr = varr(a)
+    if idx < 0 || idx >= arr.len {
+        failIdx(vm, " поза межами масиву (довжина ", idx, arr.len)
+        return -1
+    }
+    gcBarrier(vm, arr)
+    arr.items[idx] = c
+    return 0
+}
+
+func opStructNew(vm: ptr<VM>) -> int64 {
+    var n = readArg(vm)
+    var d = dictNew(vm)
+    for i in 0..n {
+        if vm.SP < 2 {
+            failC(vm, "Stack empty")
+            return -1
+        }
+        vm.SP = vm.SP - 2
+        var a = vm.STACK[vm.SP]
+        var b = vm.STACK[vm.SP + 1]
+        if !isStr(a) {
+            failCast(vm, a, "System.String")
+            return -1
+        }
+        dictSet(vm, d, a, b)
+    }
+    if !recordAlloc(vm) {
+        return -1
+    }
+    push(vm, mkptr(65534, d))
+    return 0
+}
+
+func opStructGet(vm: ptr<VM>) -> int64 {
+    if vm.SP < 2 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 2
+    var a = vm.STACK[vm.SP]
+    var b = vm.STACK[vm.SP + 1]
+    if !isStr(b) {
+        failCast(vm, b, "System.String")
+        return -1
+    }
+    if !isDict(a) {
+        failPSS(vm, "Спроба звернутися до поля '", vstr(b), "', але значення зліва - null або не структура.")
+        return -1
+    }
+    var c: int64 = 0
+    if !dictGet(vdict(a), b, addr(c)) {
+        failPSS(vm, "У структурі немає поля '", vstr(b), "'.")
+        return -1
+    }
+    push(vm, c)
+    return 0
+}
+
+func opStructSet(vm: ptr<VM>) -> int64 {
+    if vm.SP < 3 {
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 3
+    var a = vm.STACK[vm.SP]
+    var b = vm.STACK[vm.SP + 1]
+    var c = vm.STACK[vm.SP + 2]
+    if !isStr(b) {
+        failCast(vm, b, "System.String")
+        return -1
+    }
+    if !isDict(a) {
+        failPSS(vm, "Спроба присвоїти поле '", vstr(b), "', але значення зліва - null або не структура.")
+        return -1
+    }
+    dictSet(vm, vdict(a), b, c)
+    return 0
+}
+
+func corruptArgc(vm: ptr<VM>, argc: int64) -> int64 {
+    var b = sbNew()
+    sbPutc8(vm, b, "файл .nxb зіпсований: ")
+    sbPutInt(vm, b, argc)
+    sbPutc8(vm, b, " аргументів виклику")
+    failS(vm, sbDone(vm, b))
+    return -1
+}
+
+func opCallNative(vm: ptr<VM>) -> int64 {
+    var ni = readArg(vm)
+    var argc = readArg(vm)
+    if argc < 0 || argc > vm.SP + 256 {
+        return corruptArgc(vm, argc)
+    }
+    var args = popArgs(vm, argc)
+    var id: int64 = -1
+    if ni >= 0 && ni < vm.NCONSTS && vm.NATIVE_CACHE[ni] != 0 {
+        id = vm.NATIVE_CACHE[ni] - 1
+    } else {
+        var name = constAt(vm, ni)
+        if !isStr(name) {
+            free(args)
+            failCast(vm, name, "System.String")
+            return -1
+        }
+        id = nativeId(vm, vstr(name))
+        if id < 0 {
+            free(args)
+            failPSS(vm, "Функція '", vstr(name), "' недоступна в nyxvm (її має надати програма-господар)")
+            return -1
+        }
+        if ni >= 0 && ni < vm.NCONSTS {
+            vm.NATIVE_CACHE[ni] = id + 1
+        }
+    }
+    var r = V_NULL
+    vm.NATIVE_DEPTH = vm.NATIVE_DEPTH + 1
+    vm.DIRECT_CALL = true
+    var ok = callNative(vm, id, args, argc, addr(r))
+    vm.DIRECT_CALL = false
+    vm.NATIVE_DEPTH = vm.NATIVE_DEPTH - 1
+    free(args)
+    if !ok || vm.BOMB != 0 {
+        return -1
+    }
+    if vm.SKIP_PUSH {
+        vm.SKIP_PUSH = false
+    } else {
+        push(vm, r)
+    }
+    return 0
+}
+
+func opCallMethod(vm: ptr<VM>) -> int64 {
+    var ni = readArg(vm)
+    var argc = readArg(vm)
+    var mname = constAt(vm, ni)
+    if !isStr(mname) {
+        failCast(vm, mname, "System.String")
+        return -1
+    }
+    if argc < 0 || argc >= vm.SP {
+        failC(vm, "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')")
+        return -1
+    }
+    var obj = vm.STACK[vm.SP - 1 - argc]
+    var tv: int64 = 0
+    if isDict(obj) && dictGetC(vdict(obj), "__type", addr(tv)) {
+        var tn = netToString(vm, tv)
+        if tn == null {
+            failC(vm, "Object reference not set to an instance of an object.")
+            return -1
+        }
+        var b = sbNew()
+        sbPutStr(vm, b, tn)
+        sbPutc(vm, b, 46)
+        sbPutStr(vm, b, vstr(mname))
+        var full = sbDone(vm, b)
+        var a: int64 = 0
+        if !dictGet(vm.FUNC_INDEX, strv(full), addr(a)) {
+            var m = sbNew()
+            sbPutc8(vm, m, "Метод '")
+            sbPutStr(vm, m, vstr(mname))
+            sbPutc8(vm, m, "' не знайдено у структурі '")
+            sbPutStr(vm, m, tn)
+            sbPutc8(vm, m, "'")
+            failS(vm, sbDone(vm, m))
+            return -1
+        }
+        if !pushCall(vm, asInt(a)) {
+            return -1
+        }
+        return 0
+    }
+    if isHost(obj) {
+        // об'єкт програми-господаря: метод - C-функція, argv[0] - сам об'єкт
+        var hargs: ptr<int64> = asptr(alloc(argc * 8 + 8))
+        memcpy(hargs, vm.STACK + vm.SP - 1 - argc, argc * 8 + 8)
+        vm.SP = vm.SP - argc - 1
+        var hr = V_NULL
+        vm.NATIVE_DEPTH = vm.NATIVE_DEPTH + 1
+        var hok = hostMethod(vm, obj, vstr(mname), hargs, argc + 1, addr(hr))
+        vm.NATIVE_DEPTH = vm.NATIVE_DEPTH - 1
+        free(hargs)
+        if !hok {
+            return -1
+        }
+        push(vm, hr)
+        return 0
+    }
+    failPSS(vm, "Спроба виклику методу '", vstr(mname), "' на об'єкті, що не є структурою")
+    return -1
+}
+
+// rint: заокруглення до найближчого, при рівності - до парного (nearbyint у C)
+func mRint(x: float64) -> float64 {
+    if x != x {
+        return x
+    }
+    var ax = mAbs(x)
+    if ax >= 4503599627370496.0 {
+        return x
+    }
+    var r = ax + 4503599627370496.0 - 4503599627370496.0
+    if float64Bits(x) < 0 {
+        return fneg(r)
+    }
+    return r
+}
+
+func opMakeClosure(vm: ptr<VM>) -> int64 {
+    var a = readArg(vm)
+    var si = readArg(vm)
+    var lst = constAt(vm, si)
+    var f: ptr<Func> = asptr(gcNew(vm, 4, 48))
+    f.addr = a
+    f.gen = int32(vm.GEN)
+    if isArr(lst) {
+        var sl = varr(lst)
+        f.capSlots = asptr(alloc((sl.len + 1) * 8))
+        f.capVals = asptr(alloc((sl.len + 1) * 8))
+        gcAccount(vm, (sl.len + 1) * 16)
+        for i in 0..sl.len {
+            if !toDouble(vm, sl.items[i]) {
+                return -1
+            }
+            var d = mRint(vm.CVT_D)
+            if !(d > -2147483648.5 && d < 2147483647.5) {
+                failC(vm, "Value was either too large or too small for an Int32.")
+                return -1
+            }
+            var slot = int64(d)
+            if slot >= 0 && slot < vm.CUR_CAP && vm.CUR_SLOTS[slot] != V_UNSET {
+                var v = vm.CUR_SLOTS[slot]
+                var k: int64 = 0
+                while k < int64(f.ncap) && f.capSlots[k] != slot {
+                    k = k + 1
+                }
+                f.capSlots[k] = slot
+                f.capVals[k] = v
+                if k == int64(f.ncap) {
+                    f.ncap = f.ncap + 1
+                }
+            }
+        }
+    }
+    gcBarrier(vm, f)
+    push(vm, mkptr(65533, f))
+    return 0
+}
+
+func opCallValue(vm: ptr<VM>) -> int64 {
+    var argc = readArg(vm)
+    if argc < 0 || argc > vm.SP + 256 {
+        return corruptArgc(vm, argc)
+    }
+    var args = popArgs(vm, argc)
+    if vm.SP == 0 {
+        free(args)
+        failC(vm, "Stack empty")
+        return -1
+    }
+    vm.SP = vm.SP - 1
+    var fv = vm.STACK[vm.SP]
+    if !isFunc(fv) {
+        free(args)
+        failCast(vm, fv, "NyxilumLang.Runtime.NxFunctionRef")
+        return -1
+    }
+    var f = vfunc(fv)
+    if f.native != null {
+        var r = V_NULL
+        vm.NATIVE_DEPTH = vm.NATIVE_DEPTH + 1
+        var ok = callNativeByName(vm, f.native, args, argc, addr(r))
+        vm.NATIVE_DEPTH = vm.NATIVE_DEPTH - 1
+        free(args)
+        if !ok {
+            return -1
+        }
+        push(vm, r)
+        return 0
+    }
+    if f.gen != int32(vm.GEN) && !funcFresh(vm, f) {
+        free(args)
+        return -1
+    }
+    if !pushCall(vm, f.addr) {
+        free(args)
+        return -1
+    }
+    applyCaptured(vm, f)
+    for i in 0..argc {
+        push(vm, args[i])
+    }
+    free(args)
+    return 0
+}
+
+// ---------- крок: помилка при активному try - одразу до обробника ----------
+// 0 - далі, 1 - кінець, 2 - помилка
+func step(vm: ptr<VM>) -> int64 {
+    if vm.IP < 0 || vm.IP >= vm.CODE_LEN {
+        failC(vm, "Index was outside the bounds of the array.")
+    } else if vm.GUARD && !guardOk(vm) {
+    } else {
+        var r = exec(vm)
+        if r >= 0 {
+            if vm.YIELD_PENDING {
+                coroSuspend(vm)
+            }
+            return r
+        }
+    }
+    return stepFail(vm)
+}
+
+// хвіст step після помилки інструкції
+func stepFail(vm: ptr<VM>) -> int64 {
+    if vm.BOMB != 0 {
+        bombFail(vm)
+    }
+    if vm.EXITING {
+        return 2
+    }
+    while true {
+        // помилку ліміту try/catch мода не ловить
+        if !vm.FATAL && vm.NHANDLERS > hfloor(vm) {
+            unwindToHandler(vm, errorValue(vm))
+            return 0
+        }
+        if vm.NCORUN == 0 || vm.NATIVE_DEPTH != vm.CORUNS[vm.NCORUN - 1].nativeBase {
+            return 2
+        }
+        if coroFail(vm) {
+            return 2
+        }
+    }
+    return 2
+}
+
+func limitFail(vm: ptr<VM>, s: ptr<Str>) -> bool {
+    failS(vm, s)
+    vm.FATAL = true
+    return false
+}
+
+func memLimitFail(vm: ptr<VM>) -> bool {
+    var b = sbNew()
+    sbPutc8(vm, b, "мод зупинено: пам'ять понад ліміт програми (")
+    sbPutInt(vm, b, vm.MEM_LIMIT)
+    sbPutc8(vm, b, " байт)")
+    return limitFail(vm, sbDone(vm, b))
+}
+
+// ліміти перед інструкцією; false - мод зупинено
+func guardOk(vm: ptr<VM>) -> bool {
+    if vm.INSN_LIMIT > 0 {
+        vm.INSN_COUNT = vm.INSN_COUNT + 1
+        if vm.INSN_COUNT > vm.INSN_LIMIT {
+            var b = sbNew()
+            sbPutc8(vm, b, "мод зупинено: понад ")
+            sbPutInt(vm, b, vm.INSN_LIMIT)
+            sbPutc8(vm, b, " інструкцій за один виклик (ліміт програми) - нескінченний цикл?")
+            return limitFail(vm, sbDone(vm, b))
+        }
+    }
+    if vm.MEM_LIMIT > 0 && vm.HEAP_BYTES > vm.MEM_LIMIT {
+        // на безпечній точці спершу повне збирання; у колбеку - межа 2x
+        if vm.NATIVE_DEPTH == 0 {
+            gcCollect(vm)
+            if vm.HEAP_BYTES > vm.MEM_LIMIT {
+                return memLimitFail(vm)
+            }
+        } else if vm.HEAP_BYTES > vm.MEM_LIMIT * 2 {
+            return memLimitFail(vm)
+        }
+    }
+    return true
+}
+
+func bombFail(vm: ptr<VM>) {
+    var k = vm.BOMB
+    vm.BOMB = 0
+    if k == 1 {
+        memLimitFail(vm)
+    } else if k == 2 {
+        failC(vm, "Рядок задовгий (понад 536870912 символів)")
+    } else {
+        failC(vm, "Занадто глибока вкладеність даних (понад 2000 рівнів) - масив чи мапа містить сам себе?")
+    }
+}
+
+// виклик функції-значення з вбудованої (sort, mapArr...): свій цикл кроків
+func vmInvoke(vm: ptr<VM>, f: ptr<Func>, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+    if f.native != null {
+        return callNativeByName(vm, f.native, args, argc, out)
+    }
+    if f.gen != int32(vm.GEN) && !funcFresh(vm, f) {
+        return false
+    }
+    if vm.NATIVE_DEPTH > 200 {
+        return failC(vm, "Занадто глибока вкладеність колбеків вбудованих функцій (понад 200) - рекурсія крізь sort/mapArr/filter?")
+    }
+    var saved = vm.IP
+    var target = vm.NCALLS
+    var savedFloor = vm.INVOKE_HFLOOR
+    if !pushCall(vm, f.addr) {
+        return false
+    }
+    applyCaptured(vm, f)
+    for i in 0..argc {
+        push(vm, args[i])
+    }
+    vm.INVOKE_HFLOOR = vm.NHANDLERS
+    while vm.NCALLS > target {
+        var r = step(vm)
+        if r == 1 {
+            break
+        }
+        if r == 2 {
+            vm.INVOKE_HFLOOR = savedFloor
+            return false
+        }
+    }
+    vm.INVOKE_HFLOOR = savedFloor
+    if vm.SP > 0 {
+        vm.SP = vm.SP - 1
+        out[0] = vm.STACK[vm.SP]
+    } else {
+        out[0] = V_NULL
+    }
+    vm.IP = saved
+    return true
+}
+
+// ---------- запуск програми ----------
+
+func vmInit(vm: ptr<VM>) {
+    vm.STACK_CAP = 256
+    vm.STACK = asptr(alloc(vm.STACK_CAP * 8))
+    vm.PERM_MODE = true
+    vm.GLOBAL_INDEX = dictNew(vm)
+    vm.PERM_MODE = false
+    vm.ERR_VAL = V_NULL
+}
+
+func vmRun(vm: ptr<VM>) -> int64 {
+    vmBegin(vm)
+    return vmSlice(vm, -1)
+}
+
+// початок виконання завантаженої програми (vmRun = vmBegin + vmSlice до кінця)
+func vmBegin(vm: ptr<VM>) {
+    vm.IP = 0
+    curNew(vm)
+    curSet(vm, 0, V_VMOBJ)
+    curSet(vm, 1, V_NATOBJ)
+}
+
+// виконати до n інструкцій (n < 0 - до кінця): 0 - програма скінчилась, 1 - помилка (RUN_ERR),
+// -1 - ще не скінчилась (наступний vmSlice продовжить). Так можна по черзі крутити кілька VM.
+func vmSlice(vm: ptr<VM>, n: int64) -> int64 {
+    var left = n
+    while vm.IP < vm.CODE_LEN {
+        if left == 0 {
+            return -1
+        }
+        left = left - 1
+        if vm.HEAP_BYTES >= vm.GC_TRIGGER || vm.GC_REQUESTED || vm.GC_FORCE {
+            gcSafePoint(vm)
+        }
+        // step без зайвого виклику (той самий порядок перевірок)
+        var r: int64 = 0
+        if vm.IP >= 0 && !vm.GUARD {
+            r = exec(vm)
+            if r >= 0 {
+                if vm.YIELD_PENDING {
+                    coroSuspend(vm)
+                }
+            } else {
+                r = stepFail(vm)
+            }
+        } else {
+            // тіло корутини - без зупинок (як у C#: там воно йде окремим циклом без хука)
+            if vm.DBG && vm.NCORUN == 0 {
+                dbgPoint(vm)
+            }
+            r = step(vm)
+        }
+        if r == 1 {
+            break
+        }
+        if r == 2 {
+            if vm.EXITING {
+                break
+            }
+            var b = sbNew()
+            buildTraceback(vm, b)
+            putWhere(vm, b, vm.IP)
+            if vm.ERR_MSG != null {
+                sbPutStr(vm, b, vm.ERR_MSG)
+            }
+            vm.RUN_ERR = sbDone(vm, b)
+            flushOut(vm)
+            return 1
+        }
+    }
+    flushOut(vm)
+    return 0
+}

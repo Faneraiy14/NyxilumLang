@@ -1,0 +1,485 @@
+// macho.nx - запис виконуваного Mach-O для macOS на ARM64 (Етап 3, ARM64 крок 5).
+// Код - той самий AArch64, що для Linux (asm_a64.nx після перекладу x86_a64.nx), інше лише
+// обгортка й виклики ОС (рантайм __nx_sys для XNU - у x86_a64.nx).
+// Статичних Mach-O ядро macOS на ARM64 не запускає, тому файл - «динамічний» без жодного
+// імпорту: LC_LOAD_DYLINKER (/usr/lib/dyld) + LC_LOAD_DYLIB (libSystem) + LC_MAIN; ОС - сирі
+// svc #0x80. PIE обов'язковий: кожна .quad мітка (фіксап abs64) описана rebase-опкодом
+// LC_DYLD_INFO_ONLY, а сталі (.rodata) лежать у __DATA разом із даними, бо в __TEXT rebase
+// не можна. Підпис - ad-hoc («linker-signed», як у ld64): CodeDirectory з SHA-256 кожної
+// сторінки 4 КБ; без підпису ядро ARM64 файл не запускає.
+// Розкладка: __PAGEZERO (4 ГБ), __TEXT з 0x100000000 (заголовок + __text), __DATA (__const,
+// __data), __LINKEDIT (rebase, порожня таблиця символів, підпис). Сегменти - по 16 КБ.
+import "asm_a64.nx"
+
+var MO_PAGE: int64 = 16384
+
+// ---- SHA-256 (FIPS 180-4) ----
+var mo_k: ptr<int64> = null
+
+func moShaInit() {
+    if mo_k != null {
+        return
+    }
+    var ks = "1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221 3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580 3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986 2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895 666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037 2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344 430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779 1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298 "
+    mo_k = asptr(alloc(64 * 8))
+    var p: int64 = 0
+    for i in 0..64 {
+        var v: int64 = 0
+        while ks[p] != 32 {
+            v = v * 10 + int64(ks[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        mo_k[i] = v
+    }
+}
+
+func moRotr(x: int64, n: int64) -> int64 {
+    return ((x >> n) | (x << (32 - n))) & 4294967295
+}
+
+func moShaBlock(h: ptr<int64>, b: ptr<uint8>) {
+    var w: ptr<int64> = asptr(alloc(64 * 8))
+    for i in 0..16 {
+        w[i] = (int64(b[i * 4]) << 24) | (int64(b[i * 4 + 1]) << 16) | (int64(b[i * 4 + 2]) << 8) | int64(b[i * 4 + 3])
+    }
+    for i in 16..64 {
+        var s0 = moRotr(w[i - 15], 7) ^ moRotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+        var s1 = moRotr(w[i - 2], 17) ^ moRotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 4294967295
+    }
+    var a = h[0]
+    var bb = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var hh = h[7]
+    for i in 0..64 {
+        var t1 = (hh + (moRotr(e, 6) ^ moRotr(e, 11) ^ moRotr(e, 25)) + ((e & f) ^ ((e ^ 4294967295) & g)) + mo_k[i] + w[i]) & 4294967295
+        var t2 = ((moRotr(a, 2) ^ moRotr(a, 13) ^ moRotr(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c))) & 4294967295
+        hh = g
+        g = f
+        f = e
+        e = (d + t1) & 4294967295
+        d = c
+        c = bb
+        bb = a
+        a = (t1 + t2) & 4294967295
+    }
+    h[0] = (h[0] + a) & 4294967295
+    h[1] = (h[1] + bb) & 4294967295
+    h[2] = (h[2] + c) & 4294967295
+    h[3] = (h[3] + d) & 4294967295
+    h[4] = (h[4] + e) & 4294967295
+    h[5] = (h[5] + f) & 4294967295
+    h[6] = (h[6] + g) & 4294967295
+    h[7] = (h[7] + hh) & 4294967295
+    free(asptr(w))
+}
+
+// SHA-256 від data[0..n) -> 32 байти в out
+func moSha256(data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    moShaInit()
+    var h: ptr<int64> = asptr(alloc(8 * 8))
+    var iv = "1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225 "
+    var p: int64 = 0
+    for i in 0..8 {
+        var v: int64 = 0
+        while iv[p] != 32 {
+            v = v * 10 + int64(iv[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        h[i] = v
+    }
+    var full = n / 64
+    for i in 0..full {
+        moShaBlock(h, data + i * 64)
+    }
+    var tail: ptr<uint8> = asptr(alloc(128))
+    var r = n - full * 64
+    for i in 0..128 {
+        tail[i] = uint8(0)
+    }
+    for i in 0..r {
+        tail[i] = data[full * 64 + i]
+    }
+    tail[r] = uint8(128)
+    var tl: int64 = 64
+    if r >= 56 {
+        tl = 128
+    }
+    var bits = n * 8
+    for i in 0..8 {
+        tail[tl - 1 - i] = uint8((bits >> (i * 8)) & 255)
+    }
+    moShaBlock(h, tail)
+    if tl == 128 {
+        moShaBlock(h, tail + 64)
+    }
+    for i in 0..8 {
+        out[i * 4] = uint8((h[i] >> 24) & 255)
+        out[i * 4 + 1] = uint8((h[i] >> 16) & 255)
+        out[i * 4 + 2] = uint8((h[i] >> 8) & 255)
+        out[i * 4 + 3] = uint8(h[i] & 255)
+    }
+    free(asptr(tail))
+    free(asptr(h))
+}
+
+// ім'я для підпису: базове ім'я вихідного файлу
+func moIdent(path: ptr<uint8>) -> ptr<uint8> {
+    var n = strLen(path)
+    var st: int64 = 0
+    for i in 0..n {
+        if path[i] == 47 {
+            st = i + 1
+        }
+    }
+    if st >= n {
+        return "a.out"
+    }
+    return path + st
+}
+
+// ---- запис ----
+func moBe32(sb: ptr<StrBuf>, v: int64) {
+    sb.byte((v >> 24) & 255)
+    sb.byte((v >> 16) & 255)
+    sb.byte((v >> 8) & 255)
+    sb.byte(v & 255)
+}
+
+func moBe64(sb: ptr<StrBuf>, v: int64) {
+    moBe32(sb, v >> 32)
+    moBe32(sb, v & 4294967295)
+}
+
+// ім'я фіксованої довжини 16 (segname/sectname)
+func moName(sb: ptr<StrBuf>, s: ptr<uint8>) {
+    var n = strLen(s)
+    sb.add(s)
+    for i in n..16 {
+        sb.byte(0)
+    }
+}
+
+// права й кількість секцій наступного moSeg, прапорці наступної moSect (насіння nxc - до 6 параметрів)
+var mo_prot: int64 = 0
+var mo_nsect: int64 = 0
+var mo_sflags: int64 = 0
+
+func moSeg(sb: ptr<StrBuf>, name: ptr<uint8>, vm: int64, vmsize: int64, off: int64, fsize: int64) {
+    var prot = mo_prot
+    var nsect = mo_nsect
+    put32(sb, 25)                  // LC_SEGMENT_64
+    put32(sb, 72 + 80 * nsect)
+    moName(sb, name)
+    put64(sb, vm)
+    put64(sb, vmsize)
+    put64(sb, off)
+    put64(sb, fsize)
+    put32(sb, prot)
+    put32(sb, prot)
+    put32(sb, nsect)
+    put32(sb, 0)
+}
+
+func moSect(sb: ptr<StrBuf>, name: ptr<uint8>, seg: ptr<uint8>, addr: int64, size: int64, off: int64) {
+    var flags = mo_sflags
+    moName(sb, name)
+    moName(sb, seg)
+    put64(sb, addr)
+    put64(sb, size)
+    put32(sb, off)
+    put32(sb, 12)                  // вирівнювання 2^12 (секції - з межі 4 КБ)
+    put32(sb, 0)
+    put32(sb, 0)
+    put32(sb, flags)
+    put32(sb, 0)
+    put32(sb, 0)
+    put32(sb, 0)
+}
+
+func moStrCmd(sb: ptr<StrBuf>, cmd: int64, head: int64, s: ptr<uint8>) -> int64 {
+    var n = strLen(s) + 1
+    var size = (head + n + 7) / 8 * 8
+    put32(sb, cmd)
+    put32(sb, size)
+    put32(sb, head)
+    return size
+}
+
+func moUleb(sb: ptr<StrBuf>, v0: int64) {
+    var v = v0
+    while true {
+        var b = v & 127
+        v = v >> 7
+        if v == 0 {
+            sb.byte(b)
+            return
+        }
+        sb.byte(b | 128)
+    }
+}
+
+func moAlign(v: int64, a: int64) -> int64 {
+    return (v + a - 1) / a * a
+}
+
+// асемблер AArch64 -> Mach-O MH_EXECUTE для macOS ARM64 (ident - ім'я в підписі)
+func assembleMachoA64(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>, ident: ptr<uint8>) -> ptr<StrBuf> {
+    a64Pass(text, n, listing)
+    var tx: ptr<StrBuf> = asptr(as_secs.get(AS_TEXT))
+    var ro: ptr<StrBuf> = asptr(as_secs.get(AS_RODATA))
+    var da: ptr<StrBuf> = asptr(as_secs.get(AS_DATA))
+    var base: int64 = 4294967296
+    // заголовок + команди: 32 + 72 (PAGEZERO) + 152 (__TEXT) + 232 (__DATA) + 72 (__LINKEDIT)
+    // + 48 + 24 + 80 + 32 + 24 + 24 + 24 + 56 + 16 = 888 - вміщається в 4 КБ до __text
+    var textOff: int64 = 4096
+    var textEnd = textOff + tx.len
+    var textSize = moAlign(textEnd, MO_PAGE)
+    var dataOff = textSize
+    var roOff = dataOff
+    var daOff = moAlign(roOff + ro.len, 4096)
+    var dataSize = moAlign(daOff + da.len - dataOff, MO_PAGE)
+    if dataSize == 0 {
+        dataSize = MO_PAGE
+    }
+    var linkOff = dataOff + dataSize
+    as_base[AS_TEXT] = base + textOff
+    as_base[AS_RODATA] = base + roOff
+    as_base[AS_DATA] = base + daOff
+    a64Fixups()
+    // rebase: кожен abs64 (у __DATA - сегмент 2)
+    var rb = strBufNew()
+    rb.byte(17)                    // REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER
+    for f in 0..as_fix.len {
+        var fx: ptr<Fixup> = asptr(as_fix.get(f))
+        if fx.kind != 2 {
+            continue
+        }
+        if fx.sec == AS_TEXT {
+            as_line = fx.line
+            asFail("Mach-O: адреса мітки (.quad) у коді - rebase у __TEXT неможливий", fx.a)
+        }
+        rb.byte(34)                // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | сегмент 2
+        moUleb(rb, as_base[fx.sec] + fx.pos - (base + dataOff))
+        rb.byte(81)                // REBASE_OPCODE_DO_REBASE_IMM_TIMES | 1
+    }
+    rb.byte(0)
+    while rb.len % 8 != 0 {
+        rb.byte(0)
+    }
+    // bind: слоти __nx_imp_ІМ'Я (у __DATA) <- _ІМ'Я з libSystem (ordinal 1)
+    var bd = strBufNew()
+    bd.byte(17)                    // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | 1
+    bd.byte(81)                    // BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER
+    var imps = "pthread_create pthread_detach dlopen dlsym "
+    var ip: int64 = 0
+    while imps[ip] != 0 {
+        var ie = ip
+        while imps[ie] != 32 {
+            ie = ie + 1
+        }
+        var nm = strNDup(imps + ip, ie - ip)
+        var lab = cat("__nx_imp_", nm)
+        if as_labels.has(lab) {
+            bd.byte(64)            // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM
+            bd.byte(95)            // '_'
+            bd.add(nm)
+            bd.byte(0)
+            bd.byte(114)           // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | сегмент 2
+            moUleb(bd, labelAddr(lab, 0) - (base + dataOff))
+            bd.byte(144)           // BIND_OPCODE_DO_BIND
+        }
+        ip = ie + 1
+    }
+    bd.byte(0)
+    while bd.len % 8 != 0 {
+        bd.byte(0)
+    }
+    var bindOff = linkOff + rb.len
+    var strOff = bindOff + bd.len
+    var strSize: int64 = 8
+    var sigOff = moAlign(strOff + strSize, 16)
+    var identLen = strLen(ident) + 1
+    var nPages = (sigOff + 4095) / 4096
+    var cdLen = 88 + identLen + 32 * nPages
+    var sigLen = 12 + 8 + cdLen
+    var linkSize = sigOff + sigLen - linkOff
+    var entry = labelAddr("_start", 0) - base
+    // ---- заголовок і команди ----
+    var lc = strBufNew()
+    var ncmds: int64 = 0
+    mo_prot = 0
+    mo_nsect = 0
+    moSeg(lc, "__PAGEZERO", 0, base, 0, 0)
+    mo_prot = 5
+    mo_nsect = 1
+    moSeg(lc, "__TEXT", base, textSize, 0, textSize)
+    mo_sflags = 2147484672         // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    moSect(lc, "__text", "__TEXT", base + textOff, tx.len, textOff)
+    mo_prot = 3
+    mo_nsect = 2
+    moSeg(lc, "__DATA", base + dataOff, dataSize, dataOff, dataSize)
+    mo_sflags = 0
+    moSect(lc, "__const", "__DATA", base + roOff, ro.len, roOff)
+    moSect(lc, "__data", "__DATA", base + daOff, da.len, daOff)
+    mo_prot = 1
+    mo_nsect = 0
+    moSeg(lc, "__LINKEDIT", base + linkOff, moAlign(linkSize, MO_PAGE), linkOff, linkSize)
+    ncmds = 4
+    // LC_DYLD_INFO_ONLY
+    put32(lc, 2147483682)
+    put32(lc, 48)
+    put32(lc, linkOff)
+    put32(lc, rb.len)
+    put32(lc, bindOff)
+    put32(lc, bd.len)
+    for z in 0..6 {
+        put32(lc, 0)
+    }
+    // LC_SYMTAB (порожня, рядки - 8 нулів) і LC_DYSYMTAB
+    put32(lc, 2)
+    put32(lc, 24)
+    put32(lc, strOff)
+    put32(lc, 0)
+    put32(lc, strOff)
+    put32(lc, strSize)
+    put32(lc, 11)
+    put32(lc, 80)
+    for z in 0..18 {
+        put32(lc, 0)
+    }
+    // LC_LOAD_DYLINKER
+    var dl: ptr<uint8> = "/usr/lib/dyld"
+    var sz1 = moStrCmd(lc, 14, 12, dl)
+    lc.add(dl)
+    for z in (12 + strLen(dl))..sz1 {
+        lc.byte(0)
+    }
+    // LC_UUID - з SHA-256 коду (відтворюваний)
+    var hsh: ptr<uint8> = asptr(alloc(32))
+    moSha256(tx.data, tx.len, hsh)
+    put32(lc, 27)
+    put32(lc, 24)
+    for i in 0..16 {
+        lc.byte(int64(hsh[i]))
+    }
+    free(asptr(hsh))
+    // LC_BUILD_VERSION: macOS, мінімум і SDK 11.0
+    put32(lc, 50)
+    put32(lc, 24)
+    put32(lc, 1)
+    put32(lc, 720896)
+    put32(lc, 720896)
+    put32(lc, 0)
+    // LC_MAIN
+    put32(lc, 2147483688)
+    put32(lc, 24)
+    put64(lc, entry)
+    put64(lc, 67108864)   // stacksize 64 МБ (x86_a64: справжній sp = x28 - 56 МБ)
+    // LC_LOAD_DYLIB libSystem
+    var ls: ptr<uint8> = "/usr/lib/libSystem.B.dylib"
+    var sz2 = (24 + strLen(ls) + 1 + 7) / 8 * 8
+    put32(lc, 12)
+    put32(lc, sz2)
+    put32(lc, 24)
+    put32(lc, 2)
+    put32(lc, 85943299)            // 1311.100.3
+    put32(lc, 65536)
+    lc.add(ls)
+    for z in (24 + strLen(ls))..sz2 {
+        lc.byte(0)
+    }
+    // LC_CODE_SIGNATURE
+    put32(lc, 29)
+    put32(lc, 16)
+    put32(lc, sigOff)
+    put32(lc, sigLen)
+    ncmds = ncmds + 9
+    var out = strBufNew()
+    put32(out, 4277009103)         // MH_MAGIC_64
+    put32(out, 16777228)           // CPU_TYPE_ARM64
+    put32(out, 0)
+    put32(out, 2)                  // MH_EXECUTE
+    put32(out, ncmds)
+    put32(out, lc.len)
+    put32(out, 2097284)            // MH_DYLDLINK | MH_TWOLEVEL | MH_PIE (імпорти - bind з libSystem)
+    put32(out, 0)
+    out.addBuf(lc)
+    if out.len > textOff {
+        asFail("Mach-O: заголовок не вміщається перед __text", "")
+    }
+    while out.len < textOff {
+        out.byte(0)
+    }
+    out.addBuf(tx)
+    while out.len < roOff {
+        out.byte(0)
+    }
+    out.addBuf(ro)
+    while out.len < daOff {
+        out.byte(0)
+    }
+    out.addBuf(da)
+    while out.len < linkOff {
+        out.byte(0)
+    }
+    out.addBuf(rb)
+    out.addBuf(bd)
+    for z in 0..strSize {
+        out.byte(0)
+    }
+    while out.len < sigOff {
+        out.byte(0)
+    }
+    // ---- підпис: SuperBlob { CodeDirectory } (big-endian) ----
+    var sg = strBufNew()
+    moBe32(sg, 4208856256)         // CSMAGIC_EMBEDDED_SIGNATURE 0xfade0cc0
+    moBe32(sg, sigLen)
+    moBe32(sg, 1)
+    moBe32(sg, 0)                  // CSSLOT_CODEDIRECTORY
+    moBe32(sg, 20)
+    moBe32(sg, 4208856066)         // CSMAGIC_CODEDIRECTORY 0xfade0c02
+    moBe32(sg, cdLen)
+    moBe32(sg, 132096)             // версія 0x20400
+    moBe32(sg, 131074)             // CS_ADHOC | CS_LINKER_SIGNED
+    moBe32(sg, 88 + identLen)      // hashOffset
+    moBe32(sg, 88)                 // identOffset
+    moBe32(sg, 0)                  // nSpecialSlots
+    moBe32(sg, nPages)
+    moBe32(sg, sigOff)             // codeLimit
+    sg.byte(32)                    // hashSize
+    sg.byte(2)                     // CS_HASHTYPE_SHA256
+    sg.byte(0)                     // platform
+    sg.byte(12)                    // сторінка 4 КБ
+    moBe32(sg, 0)                  // spare2
+    moBe32(sg, 0)                  // scatterOffset
+    moBe32(sg, 0)                  // teamOffset
+    moBe32(sg, 0)                  // spare3
+    moBe64(sg, 0)                  // codeLimit64
+    moBe64(sg, 0)                  // execSegBase
+    moBe64(sg, textSize)           // execSegLimit
+    moBe64(sg, 1)                  // CS_EXECSEG_MAIN_BINARY
+    sg.add(ident)
+    sg.byte(0)
+    var ph: ptr<uint8> = asptr(alloc(32))
+    for pg in 0..nPages {
+        var st = pg * 4096
+        var ln: int64 = 4096
+        if st + ln > sigOff {
+            ln = sigOff - st
+        }
+        moSha256(out.data + st, ln, ph)
+        for i in 0..32 {
+            sg.byte(int64(ph[i]))
+        }
+    }
+    free(asptr(ph))
+    out.addBuf(sg)
+    return out
+}

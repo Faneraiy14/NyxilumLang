@@ -1,0 +1,694 @@
+// nyxvm на Nyx: трансцендентні функції - sin cos tan asin acos atan atan2 exp log pow.
+// C-версія бере їх з libm (glibc), C#-VM - теж. Свої реалізації, без чужого коду: усе рахується
+// в арифметиці «подвійний double» (double-double, ~106 біт) і лише наприкінці заокруглюється до
+// double - тобто результат правильно заокруглений, як і в glibc майже завжди (розбіжність
+// можлива лише там, де сама glibc не дає правильного заокруглення, і для субнормальних
+// результатів exp/pow). Зведення аргументу sin/cos/tan - через pi/2 у трьох double; точне
+// для |x| < 2^20 (більші аргументи - менш точно, див. звіт H6).
+import "nmath.nx"
+
+
+// |a| >= |b|
+func qts(vm: ptr<VM>, a: float64, b: float64) {
+    var s = a + b
+    vm.RL = b - (s - a)
+    vm.RH = s
+}
+
+func tws(vm: ptr<VM>, a: float64, b: float64) {
+    var s = a + b
+    var bb = s - a
+    vm.RL = (a - (s - bb)) + (b - bb)
+    vm.RH = s
+}
+
+func splitD(vm: ptr<VM>, a: float64) {
+    var c = 134217729.0 * a
+    vm.SH = c - (c - a)
+    vm.SL = a - vm.SH
+}
+
+func twp(vm: ptr<VM>, a: float64, b: float64) {
+    var p = a * b
+    splitD(vm, a)
+    var ah = vm.SH
+    var al = vm.SL
+    splitD(vm, b)
+    vm.RL = ((ah * vm.SH - p) + ah * vm.SL + al * vm.SH) + al * vm.SL
+    vm.RH = p
+}
+
+func ddAdd(vm: ptr<VM>, ah: float64, al: float64, bh: float64, bl: float64) {
+    tws(vm, ah, bh)
+    var s = vm.RH
+    var e = vm.RL
+    tws(vm, al, bl)
+    var t = vm.RH
+    var f = vm.RL
+    e = e + t
+    qts(vm, s, e)
+    e = vm.RL + f
+    qts(vm, vm.RH, e)
+}
+
+func ddMul(vm: ptr<VM>, ah: float64, al: float64, bh: float64, bl: float64) {
+    twp(vm, ah, bh)
+    var p = vm.RH
+    var e = vm.RL + (ah * bl + al * bh)
+    qts(vm, p, e)
+}
+
+func ddDiv(vm: ptr<VM>, ah: float64, al: float64, bh: float64, bl: float64) {
+    var q1 = ah / bh
+    ddMul(vm, q1, 0.0, bh, bl)
+    ddAdd(vm, ah, al, fneg(vm.RH), fneg(vm.RL))
+    var rh = vm.RH
+    var rl = vm.RL
+    var q2 = rh / bh
+    ddMul(vm, q2, 0.0, bh, bl)
+    ddAdd(vm, rh, rl, fneg(vm.RH), fneg(vm.RL))
+    var q3 = vm.RH / bh
+    qts(vm, q1, q2)
+    ddAdd(vm, vm.RH, vm.RL, q3, 0.0)
+}
+
+func ddSqrt(vm: ptr<VM>, ah: float64, al: float64) {
+    if ah <= 0.0 {
+        vm.RH = 0.0
+        vm.RL = 0.0
+        return
+    }
+    var s = sqrt(ah)
+    twp(vm, s, s)
+    ddAdd(vm, ah, al, fneg(vm.RH), fneg(vm.RL))
+    var c = vm.RH / (2.0 * s)
+    qts(vm, s, c)
+}
+
+// ---------- сталі ----------
+var MT_READY: bool = false
+var INVF_H: ptr<float64> = null
+var INVF_L: ptr<float64> = null
+var INVO_H: ptr<float64> = null
+var INVO_L: ptr<float64> = null
+var PI_H: float64 = 3.141592653589793
+var PI_L: float64 = 1.2246467991473532e-16
+var PI_L2: float64 = -2.9947698097183397e-33
+var PIO2_H: float64 = 1.5707963267948966
+var PIO2_L: float64 = 6.123233995736766e-17
+var PIO2_L2: float64 = -1.4973849048591698e-33
+var LN2_H: float64 = 0.6931471805599453
+var LN2_L: float64 = 2.3190468138462996e-17
+var LN2_L2: float64 = 5.707708438416212e-34
+
+func mtInit(vm: ptr<VM>) {
+    if MT_READY {
+        return
+    }
+    INVF_H = asptr(alloc(40 * 8))
+    INVF_L = asptr(alloc(40 * 8))
+    INVO_H = asptr(alloc(40 * 8))
+    INVO_L = asptr(alloc(40 * 8))
+    var fh = 1.0
+    var fl = 0.0
+    INVF_H[0] = 1.0
+    INVF_L[0] = 0.0
+    for n in 1..40 {
+        ddDiv(vm, fh, fl, float64(n), 0.0)
+        fh = vm.RH
+        fl = vm.RL
+        INVF_H[n] = fh
+        INVF_L[n] = fl
+    }
+    for j in 0..40 {
+        ddDiv(vm, 1.0, 0.0, float64(2 * j + 1), 0.0)
+        INVO_H[j] = vm.RH
+        INVO_L[j] = vm.RL
+    }
+    MT_READY = true   // наприкінці: інший потік не побачить напівготових таблиць
+}
+
+func pow2(k: int64) -> float64 {
+    return bitsToFloat64((k + 1023) << 52)
+}
+
+// v * 2^k (k у межах -2100..2100)
+func scaleK(v: float64, k: int64) -> float64 {
+    var r = v
+    var kk = k
+    while kk > 1000 {
+        r = r * pow2(1000)
+        kk = kk - 1000
+    }
+    while kk < -1000 {
+        r = r * pow2(-1000)
+        kk = kk + 1000
+    }
+    return r * pow2(kk)
+}
+
+// (h + l) * 2^k з одним заокругленням і для субнормального результату: рахуємо в одиницях
+// 2^-1074 (там це звичайне число), заокруглюємо до цілого (половина - до парного), множимо назад
+func scaleDD(h: float64, l: float64, k: int64) -> float64 {
+    var r = scaleK(h + l, k)
+    if mAbs(r) >= 2.2250738585072014e-308 || h == 0.0 {
+        return r
+    }
+    var wh = scaleK(h, k + 1074)
+    var wl = scaleK(l, k + 1074)
+    var n = mRint(wh)
+    var d = (wh - n) + wl
+    if d > 0.5 {
+        n = n + 1.0
+    } else if d < -0.5 {
+        n = n - 1.0
+    } else if d == 0.5 || d == -0.5 {
+        // точна рівновіддаленість: до парного
+        var cand = n + 1.0
+        if d < 0.0 {
+            cand = n - 1.0
+        }
+        if mFloor(cand / 2.0) * 2.0 == cand {
+            n = cand
+        }
+    }
+    return n * 4.9406564584124654e-324
+}
+
+// ---------- exp ----------
+// exp(xh + xl) = 2^EXP_K * (RH + RL)
+
+func expDD(vm: ptr<VM>, xh: float64, xl: float64) {
+    mtInit(vm)
+    var k = mRint(xh * 1.4426950408889634)
+    twp(vm, k, LN2_H)
+    var ph = vm.RH
+    var pl = vm.RL
+    ddAdd(vm, xh, xl, fneg(ph), fneg(pl))
+    var rh = vm.RH
+    var rl = vm.RL
+    twp(vm, k, LN2_L)
+    var qh = vm.RH
+    var ql = vm.RL + k * LN2_L2
+    ddAdd(vm, rh, rl, fneg(qh), fneg(ql))
+    rh = vm.RH / 256.0
+    rl = vm.RL / 256.0
+    // ряд Тейлора (Горнер)
+    var sh = INVF_H[16]
+    var sl = INVF_L[16]
+    var n: int64 = 15
+    while n >= 0 {
+        ddMul(vm, sh, sl, rh, rl)
+        ddAdd(vm, vm.RH, vm.RL, INVF_H[n], INVF_L[n])
+        sh = vm.RH
+        sl = vm.RL
+        n = n - 1
+    }
+    for i in 0..8 {
+        ddMul(vm, sh, sl, sh, sl)
+        sh = vm.RH
+        sl = vm.RL
+    }
+    vm.RH = sh
+    vm.RL = sl
+    vm.EXP_K = int64(k)
+}
+
+func mExp(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x {
+        return x
+    }
+    if x > 709.782712893384 {
+        return 1.0 / 0.0
+    }
+    if x < -745.1332191019412 {
+        return 0.0
+    }
+    if x == 0.0 {
+        return 1.0
+    }
+    expDD(vm, x, 0.0)
+    return scaleDD(vm.RH, vm.RL, vm.EXP_K)
+}
+
+// ---------- log ----------
+// log(x) для скінченного x > 0 -> RH + RL
+func logDD(vm: ptr<VM>, x: float64) {
+    mtInit(vm)
+    var bits = float64Bits(x)
+    var e: int64 = 0
+    var ex = (bits >> 52) & 2047
+    if ex == 0 {
+        x = x * 18014398509481984.0
+        bits = float64Bits(x)
+        ex = (bits >> 52) & 2047
+        e = -54
+    }
+    e = e + ex - 1023
+    var m = bitsToFloat64((bits & 4503599627370495) | (1023 << 52))
+    if m > 1.4142135623730951 {
+        m = m / 2.0
+        e = e + 1
+    }
+    tws(vm, m, 1.0)
+    ddDiv(vm, m - 1.0, 0.0, vm.RH, vm.RL)
+    var sh = vm.RH
+    var sl = vm.RL
+    ddMul(vm, sh, sl, sh, sl)
+    var s2h = vm.RH
+    var s2l = vm.RL
+    var th = INVO_H[30]
+    var tl = INVO_L[30]
+    var j: int64 = 29
+    while j >= 0 {
+        ddMul(vm, th, tl, s2h, s2l)
+        ddAdd(vm, vm.RH, vm.RL, INVO_H[j], INVO_L[j])
+        th = vm.RH
+        tl = vm.RL
+        j = j - 1
+    }
+    ddMul(vm, th, tl, sh, sl)
+    var lh = vm.RH * 2.0
+    var ll = vm.RL * 2.0
+    var fe = float64(e)
+    twp(vm, fe, LN2_H)
+    var eh = vm.RH
+    var el = vm.RL + fe * LN2_L + fe * LN2_L2
+    ddAdd(vm, eh, el, lh, ll)
+}
+
+func mLog(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x {
+        return x
+    }
+    if x < 0.0 {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return -1.0 / 0.0
+    }
+    if x == 1.0 / 0.0 {
+        return x
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    logDD(vm, x)
+    return vm.RH + vm.RL
+}
+
+// ---------- pow ----------
+func isIntD(y: float64) -> bool {
+    return mFloor(y) == y && mAbs(y) < 1.0 / 0.0
+}
+
+func isOddInt(y: float64) -> bool {
+    if !isIntD(y) {
+        return false
+    }
+    if mAbs(y) >= 9007199254740992.0 {
+        return false
+    }
+    return (int64(y) & 1) == 1
+}
+
+func mPow(vm: ptr<VM>, x: float64, y: float64) -> float64 {
+    var inf = 1.0 / 0.0
+    if y == 0.0 {
+        return 1.0
+    }
+    if x == 1.0 {
+        return 1.0
+    }
+    if x != x || y != y {
+        return 0.0 / 0.0
+    }
+    if y == inf || y == -inf {
+        var ax = mAbs(x)
+        if ax == 1.0 {
+            return 1.0
+        }
+        if (ax < 1.0) == (y < 0.0) {
+            return inf
+        }
+        return 0.0
+    }
+    var negRes = false
+    if x == 0.0 {
+        var odd = isOddInt(y)
+        var neg0 = float64Bits(x) < 0
+        if y < 0.0 {
+            if odd && neg0 {
+                return -inf
+            }
+            return inf
+        }
+        if odd && neg0 {
+            return fneg(0.0)
+        }
+        return 0.0
+    }
+    if x == inf || x == -inf {
+        var oddi = isOddInt(y)
+        if x < 0.0 && oddi {
+            if y < 0.0 {
+                return fneg(0.0)
+            }
+            return -inf
+        }
+        if y < 0.0 {
+            return 0.0
+        }
+        return inf
+    }
+    if x < 0.0 {
+        if !isIntD(y) {
+            return 0.0 / 0.0
+        }
+        negRes = isOddInt(y)
+        x = fneg(x)
+    }
+    logDD(vm, x)
+    ddMul(vm, vm.RH, vm.RL, y, 0.0)
+    var th = vm.RH
+    var tl = vm.RL
+    var r: float64 = 0.0
+    if th > 709.79 {
+        r = inf
+    } else if th < -745.2 {
+        r = 0.0
+    } else {
+        expDD(vm, th, tl)
+        r = scaleDD(vm.RH, vm.RL, vm.EXP_K)
+    }
+    if negRes {
+        return fneg(r)
+    }
+    return r
+}
+
+// ---------- sin, cos, tan ----------
+// x -> k (квадрант) і r = x - k*pi/2 (RH + RL)
+
+func reduce(vm: ptr<VM>, x: float64) {
+    if mAbs(x) <= 0.7853981633974483 {
+        vm.RED_K = 0
+        vm.RH = x
+        vm.RL = 0.0
+        return
+    }
+    var k = mRint(x * 0.6366197723675814)
+    twp(vm, k, PIO2_H)
+    var ah = vm.RH
+    var al = vm.RL
+    ddAdd(vm, x, 0.0, fneg(ah), fneg(al))
+    var rh = vm.RH
+    var rl = vm.RL
+    twp(vm, k, PIO2_L)
+    var bh = vm.RH
+    var bl = vm.RL + k * PIO2_L2
+    ddAdd(vm, rh, rl, fneg(bh), fneg(bl))
+    vm.RED_K = int64(k) & 3
+}
+
+// sin і cos малого r (|r| <= ~pi/4) -> SINH/SINL, COSH/COSL
+
+func sinCosDD(vm: ptr<VM>, rh: float64, rl: float64) {
+    mtInit(vm)
+    ddMul(vm, rh, rl, rh, rl)
+    var r2h = vm.RH
+    var r2l = vm.RL
+    // sin: r * sum (-1)^j r^2j / (2j+1)!   (Горнер з коефіцієнтами зі знаком)
+    var sh = fneg(INVF_H[27])
+    var sl = fneg(INVF_L[27])
+    var j: int64 = 12
+    while j >= 0 {
+        ddMul(vm, sh, sl, r2h, r2l)
+        if (j & 1) == 1 {
+            ddAdd(vm, vm.RH, vm.RL, fneg(INVF_H[2 * j + 1]), fneg(INVF_L[2 * j + 1]))
+        } else {
+            ddAdd(vm, vm.RH, vm.RL, INVF_H[2 * j + 1], INVF_L[2 * j + 1])
+        }
+        sh = vm.RH
+        sl = vm.RL
+        j = j - 1
+    }
+    ddMul(vm, sh, sl, rh, rl)
+    vm.SIN_H = vm.RH
+    vm.SIN_L = vm.RL
+    // cos: sum (-1)^i r^2i / (2i)!
+    var oh = INVF_H[28]
+    var ol = INVF_L[28]
+    var i: int64 = 13
+    while i >= 0 {
+        ddMul(vm, oh, ol, r2h, r2l)
+        if (i & 1) == 1 {
+            ddAdd(vm, vm.RH, vm.RL, fneg(INVF_H[2 * i]), fneg(INVF_L[2 * i]))
+        } else {
+            ddAdd(vm, vm.RH, vm.RL, INVF_H[2 * i], INVF_L[2 * i])
+        }
+        oh = vm.RH
+        ol = vm.RL
+        i = i - 1
+    }
+    vm.COS_H = oh
+    vm.COS_L = ol
+}
+
+func mSin(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return x
+    }
+    reduce(vm, x)
+    sinCosDD(vm, vm.RH, vm.RL)
+    if vm.RED_K == 0 {
+        return vm.SIN_H + vm.SIN_L
+    }
+    if vm.RED_K == 1 {
+        return vm.COS_H + vm.COS_L
+    }
+    if vm.RED_K == 2 {
+        return fneg(vm.SIN_H + vm.SIN_L)
+    }
+    return fneg(vm.COS_H + vm.COS_L)
+}
+
+func mCos(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+        return 0.0 / 0.0
+    }
+    reduce(vm, x)
+    sinCosDD(vm, vm.RH, vm.RL)
+    if vm.RED_K == 0 {
+        return vm.COS_H + vm.COS_L
+    }
+    if vm.RED_K == 1 {
+        return fneg(vm.SIN_H + vm.SIN_L)
+    }
+    if vm.RED_K == 2 {
+        return fneg(vm.COS_H + vm.COS_L)
+    }
+    return vm.SIN_H + vm.SIN_L
+}
+
+func mTan(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+        return 0.0 / 0.0
+    }
+    if x == 0.0 {
+        return x
+    }
+    reduce(vm, x)
+    sinCosDD(vm, vm.RH, vm.RL)
+    if (vm.RED_K & 1) == 0 {
+        ddDiv(vm, vm.SIN_H, vm.SIN_L, vm.COS_H, vm.COS_L)
+        return vm.RH + vm.RL
+    }
+    ddDiv(vm, vm.COS_H, vm.COS_L, vm.SIN_H, vm.SIN_L)
+    return fneg(vm.RH + vm.RL)
+}
+
+// ---------- atan, atan2, asin, acos ----------
+// atan(th + tl) -> RH + RL
+func atanDD(vm: ptr<VM>, th: float64, tl: float64) {
+    mtInit(vm)
+    var neg = th < 0.0
+    var ah = th
+    var al = tl
+    if neg {
+        ah = fneg(th)
+        al = fneg(tl)
+    }
+    var big = ah > 1.0
+    if big {
+        ddDiv(vm, 1.0, 0.0, ah, al)
+        ah = vm.RH
+        al = vm.RL
+    }
+    // зменшення: atan(t) = 2 atan(t / (1 + sqrt(1 + t^2)))
+    var mul = 1.0
+    while ah > 0.1 {
+        ddMul(vm, ah, al, ah, al)
+        ddAdd(vm, vm.RH, vm.RL, 1.0, 0.0)
+        ddSqrt(vm, vm.RH, vm.RL)
+        ddAdd(vm, vm.RH, vm.RL, 1.0, 0.0)
+        ddDiv(vm, ah, al, vm.RH, vm.RL)
+        ah = vm.RH
+        al = vm.RL
+        mul = mul * 2.0
+    }
+    ddMul(vm, ah, al, ah, al)
+    var t2h = vm.RH
+    var t2l = vm.RL
+    var sh = INVO_H[20]
+    var sl = INVO_L[20]
+    var j: int64 = 19
+    while j >= 0 {
+        ddMul(vm, sh, sl, t2h, t2l)
+        if (j & 1) == 1 {
+            ddAdd(vm, vm.RH, vm.RL, fneg(INVO_H[j]), fneg(INVO_L[j]))
+        } else {
+            ddAdd(vm, vm.RH, vm.RL, INVO_H[j], INVO_L[j])
+        }
+        sh = vm.RH
+        sl = vm.RL
+        j = j - 1
+    }
+    ddMul(vm, sh, sl, ah, al)
+    var rh = vm.RH * mul
+    var rl = vm.RL * mul
+    if big {
+        ddAdd(vm, PIO2_H, PIO2_L, fneg(rh), fneg(rl))
+        rh = vm.RH
+        rl = vm.RL + PIO2_L2
+        qts(vm, rh, rl)
+        rh = vm.RH
+        rl = vm.RL
+    }
+    if neg {
+        rh = fneg(rh)
+        rl = fneg(rl)
+    }
+    vm.RH = rh
+    vm.RL = rl
+}
+
+func mAtan(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x || x == 0.0 {
+        return x
+    }
+    if x == 1.0 / 0.0 {
+        return PIO2_H
+    }
+    if x == -1.0 / 0.0 {
+        return fneg(PIO2_H)
+    }
+    atanDD(vm, x, 0.0)
+    return vm.RH + vm.RL
+}
+
+func withSign(v: float64, negative: bool) -> float64 {
+    if negative {
+        return fneg(v)
+    }
+    return v
+}
+
+func mAtan2(vm: ptr<VM>, y: float64, x: float64) -> float64 {
+    var inf = 1.0 / 0.0
+    if x != x || y != y {
+        return 0.0 / 0.0
+    }
+    var yneg = float64Bits(y) < 0
+    var xneg = float64Bits(x) < 0
+    if y == 0.0 {
+        if !xneg {
+            return y
+        }
+        return withSign(PI_H, yneg)
+    }
+    if x == 0.0 {
+        return withSign(PIO2_H, yneg)
+    }
+    if y == inf || y == -inf {
+        if x == inf {
+            return withSign(0.7853981633974483, yneg)
+        }
+        if x == -inf {
+            return withSign(2.356194490192345, yneg)
+        }
+        return withSign(PIO2_H, yneg)
+    }
+    if x == inf {
+        return withSign(0.0, yneg)
+    }
+    if x == -inf {
+        return withSign(PI_H, yneg)
+    }
+    ddDiv(vm, y, 0.0, x, 0.0)
+    atanDD(vm, vm.RH, vm.RL)
+    if xneg {
+        var rh = vm.RH
+        var rl = vm.RL
+        if yneg {
+            ddAdd(vm, rh, rl, fneg(PI_H), fneg(PI_L))
+            rh = vm.RH
+            rl = vm.RL - PI_L2
+        } else {
+            ddAdd(vm, rh, rl, PI_H, PI_L)
+            rh = vm.RH
+            rl = vm.RL + PI_L2
+        }
+        qts(vm, rh, rl)
+    }
+    return vm.RH + vm.RL
+}
+
+func mAsin(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x || x == 0.0 {
+        return x
+    }
+    var ax = mAbs(x)
+    if ax > 1.0 {
+        return 0.0 / 0.0
+    }
+    if ax == 1.0 {
+        return withSign(PIO2_H, x < 0.0)
+    }
+    tws(vm, 1.0, fneg(x))
+    var ah = vm.RH
+    var al = vm.RL
+    tws(vm, 1.0, x)
+    ddMul(vm, ah, al, vm.RH, vm.RL)
+    ddSqrt(vm, vm.RH, vm.RL)
+    ddDiv(vm, x, 0.0, vm.RH, vm.RL)
+    atanDD(vm, vm.RH, vm.RL)
+    return vm.RH + vm.RL
+}
+
+func mAcos(vm: ptr<VM>, x: float64) -> float64 {
+    if x != x {
+        return x
+    }
+    var ax = mAbs(x)
+    if ax > 1.0 {
+        return 0.0 / 0.0
+    }
+    if x == 1.0 {
+        return 0.0
+    }
+    if x == -1.0 {
+        return PI_H
+    }
+    tws(vm, 1.0, fneg(x))
+    var ah = vm.RH
+    var al = vm.RL
+    tws(vm, 1.0, x)
+    ddDiv(vm, ah, al, vm.RH, vm.RL)
+    ddSqrt(vm, vm.RH, vm.RL)
+    atanDD(vm, vm.RH, vm.RL)
+    return (vm.RH + vm.RL) * 2.0
+}

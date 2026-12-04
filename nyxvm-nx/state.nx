@@ -1,0 +1,294 @@
+// nyxvm на Nyx: типи стану VM (сам стан - struct VM, vmdef.nx), помилки, перетворення, вивід.
+import "value.nx"
+
+// ---------- виконання ----------
+
+
+struct CallRec {
+    retIp: int64
+    slots: ptr<int64>
+    cap: int64
+    used: int64
+}
+
+struct Handler {
+    catchAddr: int64
+    varSlot: int64
+    stackDepth: int64
+    callDepth: int64
+}
+
+struct Global {
+    name: ptr<Str>
+    val: int64
+    set: int64
+}
+
+// ---------- помилки: функції повертають false, текст - у ERR_MSG ----------
+func failS(vm: ptr<VM>, s: ptr<Str>) -> bool {
+    vm.ERR_MSG = s
+    vm.ERR_IS_THROW = false
+    return false
+}
+
+func failC(vm: ptr<VM>, m: ptr<uint8>) -> bool {
+    return failS(vm, strC(vm, m))
+}
+
+// префікс + рядок + суфікс
+func failPSS(vm: ptr<VM>, pre: ptr<uint8>, s: ptr<Str>, suf: ptr<uint8>) -> bool {
+    var b = sbNew()
+    sbPutc8(vm, b, pre)
+    sbPutStr(vm, b, s)
+    sbPutc8(vm, b, suf)
+    return failS(vm, sbDone(vm, b))
+}
+
+func failCast(vm: ptr<VM>, v: int64, target: ptr<uint8>) -> bool {
+    if v == V_NULL || v == V_UNSET {
+        return failC(vm, "Object reference not set to an instance of an object.")
+    }
+    var b = sbNew()
+    sbPutc8(vm, b, "Unable to cast object of type '")
+    sbPutc8(vm, b, netTypeName(v))
+    sbPutc8(vm, b, "' to type '")
+    sbPutc8(vm, b, target)
+    sbPutc8(vm, b, "'.")
+    return failS(vm, sbDone(vm, b))
+}
+
+// "Індекс N поза межами масиву (довжина M)."
+func failIdx(vm: ptr<VM>, what: ptr<uint8>, idx: int64, len: int64) -> bool {
+    var b = sbNew()
+    sbPutc8(vm, b, "Індекс ")
+    sbPutInt(vm, b, idx)
+    sbPutc8(vm, b, what)
+    sbPutInt(vm, b, len)
+    sbPutc8(vm, b, ").")
+    return failS(vm, sbDone(vm, b))
+}
+
+// пісочниця: false + помилка, якщо програма не дала дозволу
+func vmAllowed(vm: ptr<VM>, flag: int64, fn: ptr<uint8>) -> bool {
+    if (vm.ALLOW & flag) != 0 {
+        return true
+    }
+    var what: ptr<uint8> = "завершення процесу"
+    var perm: ptr<uint8> = "NYX_ALLOW_EXIT"
+    if flag == 1 {
+        what = "файлів"
+        perm = "NYX_ALLOW_FILES"
+    } else if flag == 2 {
+        what = "вводу (stdin)"
+        perm = "NYX_ALLOW_STDIN"
+    }
+    var b = sbNew()
+    sbPutc8(vm, b, fn)
+    sbPutc8(vm, b, ": мод не має доступу до ")
+    sbPutc8(vm, b, what)
+    sbPutc8(vm, b, " - програма не дала дозволу (")
+    sbPutc8(vm, b, perm)
+    sbPutc8(vm, b, ")")
+    return failS(vm, sbDone(vm, b))
+}
+
+// ---------- перетворення (Convert.* у .NET) ----------
+
+// Convert.ToDouble -> CVT_D
+func toDouble(vm: ptr<VM>, v: int64) -> bool {
+    if isDouble(v) {
+        vm.CVT_D = dbl(v)
+        return true
+    }
+    if isInt(v) {
+        vm.CVT_D = float64(asInt(v))
+        return true
+    }
+    if isBool(v) {
+        if v == V_TRUE {
+            vm.CVT_D = 1.0
+        } else {
+            vm.CVT_D = 0.0
+        }
+        return true
+    }
+    if v == V_NULL {
+        vm.CVT_D = 0.0
+        return true
+    }
+    if isStr(v) {
+        var bits: int64 = 0
+        if parseNetDouble(vstr(v), addr(bits)) {
+            vm.CVT_D = bitsToFloat64(bits)
+            return true
+        }
+        return failPSS(vm, "The input string '", vstr(v), "' was not in a correct format.")
+    }
+    return failCast(vm, v, "System.IConvertible")
+}
+
+func wsOrNul(c: int64) -> bool {
+    return c == 0 || c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160
+}
+
+
+func matchWord(p: ptr<uint16>, a: int64, b: int64, w: ptr<uint8>) -> bool {
+    var n = strLen(w)
+    if b - a != n {
+        return false
+    }
+    for i in 0..n {
+        var c = int64(p[a + i])
+        if c >= 65 && c <= 90 {
+            c = c + 32
+        }
+        if c != int64(w[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Convert.ToBoolean -> CVT_B
+func toBool(vm: ptr<VM>, v: int64) -> bool {
+    if v == V_TRUE {
+        vm.CVT_B = true
+        return true
+    }
+    if v == V_FALSE {
+        vm.CVT_B = false
+        return true
+    }
+    if isDouble(v) {
+        var d = dbl(v)
+        vm.CVT_B = d != 0.0 || d != d
+        return true
+    }
+    if isInt(v) {
+        vm.CVT_B = asInt(v) != 0
+        return true
+    }
+    if v == V_NULL {
+        vm.CVT_B = false
+        return true
+    }
+    if isStr(v) {
+        var s = vstr(v)
+        var p = sdat(s)
+        var a: int64 = 0
+        var b = s.len
+        while a < b && wsOrNul(int64(p[a])) {
+            a = a + 1
+        }
+        while b > a && wsOrNul(int64(p[b - 1])) {
+            b = b - 1
+        }
+        if matchWord(p, a, b, "false") {
+            vm.CVT_B = false
+            return true
+        }
+        if matchWord(p, a, b, "true") {
+            vm.CVT_B = true
+            return true
+        }
+        return failPSS(vm, "String '", s, "' was not recognized as a valid Boolean.")
+    }
+    return failCast(vm, v, "System.IConvertible")
+}
+
+// (int)double у .NET 9+: насичення, NaN -> 0
+func satInt(d: float64) -> int64 {
+    if d != d {
+        return 0
+    }
+    if d >= 2147483647.0 {
+        return 2147483647
+    }
+    if d <= -2147483648.0 {
+        return -2147483648
+    }
+    return int64(d)
+}
+
+
+func truncToInt(vm: ptr<VM>, v: int64) -> bool {
+    if !toDouble(vm, v) {
+        return false
+    }
+    vm.CVT_I = satInt(vm.CVT_D)
+    return true
+}
+
+// NxGc.RecordAllocation: ліміт перевіряється раз на 256 виділень
+func recordAlloc(vm: ptr<VM>) -> bool {
+    vm.ALLOCATED = vm.ALLOCATED + 1
+    vm.SINCE_CHECK = vm.SINCE_CHECK + 1
+    if vm.SINCE_CHECK < 256 {
+        return true
+    }
+    vm.SINCE_CHECK = 0
+    if vm.ALLOC_LIMIT > 0 && vm.ALLOCATED > vm.ALLOC_LIMIT {
+        var b = sbNew()
+        sbPutc8(vm, b, "GC ліміт перевищено: виділено ")
+        sbPutInt(vm, b, vm.ALLOCATED)
+        sbPutc8(vm, b, " об'єктів, ліміт ")
+        sbPutInt(vm, b, vm.ALLOC_LIMIT)
+        return failS(vm, sbDone(vm, b))
+    }
+    return true
+}
+
+// ---------- вивід (буфер stdout) ----------
+
+func flushOut(vm: ptr<VM>) {
+    if vm.OUTLEN > 0 {
+        fdWrite(vm.OUT_FD, vm.OUTBUF, vm.OUTLEN)
+        vm.OUTLEN = 0
+    }
+}
+
+func writeOut(vm: ptr<VM>, p: ptr<uint8>, n: int64) {
+    if vm.OUTBUF == null {
+        vm.OUTBUF = asptr(alloc(65536))
+    }
+    if n > 65536 - vm.OUTLEN {
+        flushOut(vm)
+        if n > 65536 {
+            fdWrite(vm.OUT_FD, p, n)
+            return
+        }
+    }
+    memcpy(vm.OUTBUF + vm.OUTLEN, p, n)
+    vm.OUTLEN = vm.OUTLEN + n
+}
+
+func writeOutStr(vm: ptr<VM>, s: ptr<Str>) {
+    if s.len * 3 <= 65536 {
+        if vm.OUTBUF == null {
+            vm.OUTBUF = asptr(alloc(65536))
+        }
+        if s.len * 3 > 65536 - vm.OUTLEN {
+            flushOut(vm)
+        }
+        vm.OUTLEN = vm.OUTLEN + utf16To8(sdat(s), s.len, vm.OUTBUF + vm.OUTLEN)
+        return
+    }
+    var n: int64 = 0
+    var u = strTo8(s, addr(n))
+    writeOut(vm, u, n)
+    free(u)
+}
+
+// кінець рядка print і "Runtime Error" - як Environment.NewLine у .NET (на Windows \r\n);
+// \n усередині тексту пишеться як є
+func writeNewline(vm: ptr<VM>) {
+    if isWindows() {
+        writeOut(vm, "\r\n", 2)
+    } else {
+        writeOut(vm, "\n", 1)
+    }
+}
+
+func writeOutC(vm: ptr<VM>, s: ptr<uint8>) {
+    writeOut(vm, s, strLen(s))
+}

@@ -1,0 +1,39 @@
+#!/bin/bash
+# tls_evil.sh - sys/tls проти зловмисного сервера (tls_evil.py): кожна знахідка ШІ-аудиту
+# 30.11.2026 стала регресійним сценарієм. Очікування - правильна відмова (або успіх для
+# легітимних випадків). Запуск: bash tests/systems/tls_evil.sh   (NXC=...)
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
+HERE="$(pwd)"; ROOT="$(cd ../.. && pwd)"
+. "$ROOT/tests/common.sh"
+export NX_LIB="$ROOT/lib" NX_PATH="${NX_PATH:-$ROOT/lib}"
+python3 -c "import cryptography" 2>/dev/null || { echo "⚠️  пакета cryptography немає - tls_evil пропущено"; exit 0; }
+W="$(mktemp -d)"; SP=""; trap '[ -n "$SP" ] && kill $SP 2>/dev/null; rm -rf "$W"' EXIT
+nxc_elf tls_get.nx "$W/tg" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ tls_get.nx не скомпілювався"; exit 1; }
+python3 tls_pki.py "$W" >/dev/null || exit 1
+(cd "$W" && python3 "$HERE/tls_evil_pki_ip.py" && python3 "$HERE/tls_evil_pki_nc.py") >/dev/null || exit 1
+PORT=$((40000 + RANDOM % 20000)); fail=0; n=0
+run() {  # назва очікуване сценарій лист корінь хост
+    local name=$1 want=$2 scen=$3 leaf=$4 ca=$5 host=$6
+    (cd "$W" && exec timeout 60 python3 "$HERE/tls_evil.py" $PORT $scen . $leaf >"$W/srv.log" 2>&1) &
+    SP=$!
+    for _ in $(seq 100); do grep -q READY "$W/srv.log" 2>/dev/null && break; sleep 0.1; done
+    local out; out=$(timeout 30 "$W/tg" 127.0.0.1 $PORT "$W/$ca" "" $host 2>&1 | head -c 2000 | grep -aE "^suite|TLS ERR|hello" | tr '\n' ' ')
+    kill $SP 2>/dev/null; wait $SP 2>/dev/null; SP=""
+    n=$((n + 1)); PORT=$((PORT + 1))
+    if [[ "$out" != *"$want"* ]]; then echo "  ❌ $name: очікувалось «$want», маємо «$out»"; fail=$((fail + 1)); fi
+}
+run "звичайний"                   "hello" normal "" root.pem localhost
+run "close_notify замість SH"     "TLS ERR сервер закрив" plain_close "" root.pem localhost
+run "close_notify після EE"       "TLS ERR сервер закрив" enc_close_after_ee "" root.pem localhost
+run "CCS після рукостискання"     "TLS ERR неочікуваний ChangeCipherSpec" ccs_after "" root.pem localhost
+run "HRR з тією ж групою"         "TLS ERR HelloRetryRequest просить" hrr_same "" root.pem localhost
+run "HRR без змін"                "TLS ERR HelloRetryRequest нічого" hrr_empty "" root.pem localhost
+run "завелика підкладка"          "TLS ERR очікувався зашифрований" bigpad "" root.pem localhost
+run "KeyUpdate request=7"         "TLS ERR зіпсований KeyUpdate" ku_bad "" root.pem localhost
+run "затоплення KeyUpdate"        "TLS ERR зіпсований KeyUpdate" keyupdate_flood "" root.pem localhost
+run "IP у iPAddress SAN"          "hello" normal ipsan aroot.pem 127.0.0.1
+run "IP лише в dNSName"           "TLS ERR сертифікат не для цього імені" normal ipdns aroot.pem 127.0.0.1
+run "шаблон *.0.0.1 для IP"       "TLS ERR сертифікат не для цього імені" normal ipwild aroot.pem 127.0.0.1
+run "CA з nameConstraints"        "TLS ERR ланцюжок не веде" normal nc ncroot.pem localhost
+if [ $fail -ne 0 ]; then echo "❌ TLS проти зловмисного сервера: $fail з $n"; exit 1; fi
+echo "✅ TLS проти зловмисного сервера: $n сценаріїв (усі знахідки ШІ-аудиту закриті)"

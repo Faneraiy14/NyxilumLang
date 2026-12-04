@@ -1,0 +1,257 @@
+// nyxvm на Nyx: запуск з тексту .nx (Фаза E8; порт nyxvm/src/source.c).
+//
+// Компілятор мови, написаний самою мовою (тека compiler/), вшито як байткод
+// (compiler_blob.nx, генерує gen_compiler_blob.py). У C-версії його виконує окрема внутрішня
+// VM; тут компілятор працює в тій самій VM (struct VM, vmdef.nx), що потім виконає програму, а
+// vmReset повертає її у стан «щойно створена»: купа звільнена, кадри, глобальні, помилки,
+// корутини - з нуля. Файли компілятор бачить лише через nyxHostRead/nyxHostExists і лише за
+// віртуальними шляхами (blob.nx): /mod/... - тека вхідного файлу, /lib/... - вшита бібліотека.
+// Байти .nxb - ті самі, що дає `nx build --bytecode` (C#).
+import "vm.nx"
+import "builtins.nx"
+import "gc.nx"
+import "compiler_blob.nx"
+
+
+func compFail(vm: ptr<VM>, pre: ptr<uint8>, s: ptr<Str>) -> bool {
+    var b = sbNew()
+    sbPutc8(vm, b, pre)
+    if s != null {
+        sbPutStr(vm, b, s)
+    }
+    vm.COMP_ERR = sbDone(vm, b)
+    return false
+}
+
+// функція скрипта за іменем з господаря (nyx_call / vm_api_call у C): результат - у CALL_OUT.
+// Збирач працює на безпечних точках, як у головному циклі: аргументи вже на стеку VM.
+
+func scriptCall(vm: ptr<VM>, name: ptr<uint8>, args: ptr<int64>, argc: int64) -> bool {
+    vm.CALL_OUT = V_NULL
+    var a: int64 = 0
+    if !dictGetC(vm.FUNC_INDEX, name, addr(a)) {
+        var b = sbNew()
+        sbPutc8(vm, b, "функції '")
+        sbPutc8(vm, b, name)
+        sbPutc8(vm, b, "' у скрипті нема")
+        vm.RUN_ERR = sbDone(vm, b)
+        return false
+    }
+    var savedIp = vm.IP
+    var savedSp = vm.SP
+    var savedNh = vm.NHANDLERS
+    var target = vm.NCALLS
+    vm.IP = -1   // кадр, викликаний з господаря, - без рядка у traceback
+    var ok = pushCall(vm, asInt(a))
+    if ok {
+        for i in 0..argc {
+            push(vm, args[i])
+        }
+        while vm.NCALLS > target {
+            if vm.HEAP_BYTES >= vm.GC_TRIGGER || vm.GC_REQUESTED || vm.GC_FORCE {
+                gcSafePoint(vm)
+            }
+            var r = step(vm)
+            if r == 1 {
+                break
+            }
+            if r == 2 {
+                ok = false
+                break
+            }
+        }
+        if ok && vm.SP > savedSp {
+            vm.SP = vm.SP - 1
+            vm.CALL_OUT = vm.STACK[vm.SP]
+        }
+    }
+    if !ok {
+        var eb = sbNew()
+        if vm.EXITING {
+            sbPutc8(vm, eb, "скрипт викликав exit()")
+        } else {
+            buildTraceback(vm, eb)
+            putWhere(vm, eb, vm.IP)
+            if vm.ERR_MSG != null {
+                sbPutStr(vm, eb, vm.ERR_MSG)
+            }
+        }
+        vm.RUN_ERR = sbDone(vm, eb)
+    }
+    vm.SP = savedSp
+    vm.NHANDLERS = savedNh
+    vm.IP = savedIp
+    flushOut(vm)
+    return ok
+}
+
+// VM - як щойно створена (після роботи компілятора). Постійні об'єкти (константи компілятора)
+// лишаються до кінця процесу - сотні кілобайтів.
+func vmReset(vm: ptr<VM>) {
+    gcFreeAll(vm)
+    vm.HEAP_BYTES = 0
+    vm.GC_FREED = 0
+    vm.GC_CYCLES = 0
+    vm.GC_STEPS = 0
+    vm.GC_FALLBACKS = 0
+    vm.GC_ASSISTS = 0
+    vm.GC_PEAK = 0
+    vm.GC_MAXPAUSE = 0
+    vm.GC_TOTAL = 0
+    vm.GC_OVER = 0
+    vm.ALLOCATED = 0
+    vm.SINCE_CHECK = 0
+    curFree(vm)
+    vm.CUR_CAP = 0
+    vm.CUR_USED = 0
+    vm.IP = 0
+    vm.SP = 0
+    vm.NCALLS = 0
+    vm.NHANDLERS = 0
+    vm.INVOKE_HFLOOR = 0
+    vm.NGLOBALS = 0
+    vm.PERM_MODE = true
+    vm.GLOBAL_INDEX = dictNew(vm)
+    vm.PERM_MODE = false
+    vm.ERR_IS_THROW = false
+    vm.ERR_VAL = V_NULL
+    vm.ERR_MSG = asptr(0)
+    vm.EXIT_CODE = -1
+    vm.EXITING = false
+    vm.FATAL = false
+    vm.INSN_COUNT = 0
+    vm.NATIVE_DEPTH = 0
+    vm.GC_REQUESTED = false
+    vm.NCORUN = 0
+    vm.YIELD_PENDING = false
+    vm.YIELD_VAL = 0
+    vm.CO_OUT = 0
+    vm.DIRECT_CALL = false
+    vm.SKIP_PUSH = false
+    vm.FMT_DEPTH = 0
+    vm.BOMB = 0
+    vm.NEXTERNS = 0
+    vm.NFILES = 0
+    vm.NFILEMAP = 0
+    vm.SORT_CMP = asptr(0)
+    vm.SORT_FAILED = false
+    vm.JP_STR = asptr(0)
+    vm.RUN_ERR = asptr(0)
+    vm.LOAD_ERR = asptr(0)
+}
+
+// текст файлу path -> COMP_OUT/COMP_LEN (nyx_compile_file). false - помилка в COMP_ERR;
+// після помилки VM не скинута (CLI тоді завершується).
+func compileFile(vm: ptr<VM>, path: ptr<uint8>) -> bool {
+    var len: int64 = 0
+    var src = fileReadAll(path, addr(len))
+    if src == null {
+        var b = sbNew()
+        sbPutc8(vm, b, "не вдалося відкрити файл '")
+        sbPutc8(vm, b, path)
+        sbPutc8(vm, b, "'")
+        vm.COMP_ERR = sbDone(vm, b)
+        return false
+    }
+    var pl = strLen(path)
+    var base: int64 = 0
+    for i in 0..pl {
+        if path[i] == 47 || path[i] == 92 {
+            base = i + 1
+        }
+    }
+    vm.HOST_ROOT = strNDup(path, base)
+    return compileText(vm, src, len, path + base, pl - base)
+}
+
+// текст src (alloc; звільняє сам) -> COMP_OUT/COMP_LEN; name - ім'я файлу для /mod/ім'я.
+// Тека мода - HOST_ROOT (null - лише вшита бібліотека, як nyx_load_source у C).
+func compileText(vm: ptr<VM>, src: ptr<uint8>, len: int64, name8: ptr<uint8>, nameLen: int64) -> bool {
+    __nx_lock(addr(PROC_LOCK))   // вшиті файли - спільні для всіх VM процесу
+    blobLoad()
+    __nx_unlock(addr(PROC_LOCK))
+    // компілятор - як окрема VM у C: без дозволів і лімітів мода
+    var sAllow = vm.ALLOW
+    var sInsn = vm.INSN_LIMIT
+    var sMem = vm.MEM_LIMIT
+    var sGuard = vm.GUARD
+    var sAlloc = vm.ALLOC_LIMIT
+    vm.ALLOW = 0
+    vm.INSN_LIMIT = 0
+    vm.MEM_LIMIT = 0
+    vm.GUARD = false
+    vm.ALLOC_LIMIT = 0
+    vm.HOST_ON = true
+    if !loadBytes(vm, EMB_NXB, EMB_NXB_LEN) {
+        return compFail(vm, "вшитий компілятор не запустився: ", vm.LOAD_ERR)
+    }
+    if vmRun(vm) != 0 {
+        return compFail(vm, "вшитий компілятор не запустився: ", vm.RUN_ERR)
+    }
+    var args: ptr<int64> = asptr(alloc(48))
+    args[0] = strv(decodeText(vm, src, len))
+    free(src)
+    var ok = false
+    if vm.HOST_FS {
+        // nyx_compile_file_fs: path, stdLibDir, nxPath, sep, cwd - справжні шляхи (POSIX)
+        args[1] = strv(strC(vm, vm.FS_PATH))
+        if vm.FS_STDLIB == null {
+            args[2] = strv(strC(vm, "/:nyxvm-lib/"))
+        } else {
+            args[2] = strv(strC(vm, vm.FS_STDLIB))
+        }
+        if vm.FS_NXPATH == null || vm.FS_NXPATH[0] == 0 {
+            args[3] = V_NULL
+        } else {
+            args[3] = strv(strC(vm, vm.FS_NXPATH))
+        }
+        // роздільник NX_PATH: на Windows ";" (у шляхах є "C:")
+        if isWindows() {
+            args[4] = strv(strC(vm, ";"))
+        } else {
+            args[4] = strv(strC(vm, ":"))
+        }
+        args[5] = strv(strC(vm, vm.FS_CWD))
+        ok = scriptCall(vm, "nyxEmbedCompileFs", args, 6)
+    } else {
+        var vb = sbNew()
+        sbPutc8(vm, vb, "/mod/")
+        var name = strFrom8(vm, name8, nameLen)
+        sbPutStr(vm, vb, name)
+        args[1] = strv(sbDone(vm, vb))
+        ok = scriptCall(vm, "nyxEmbedCompile", args, 2)
+    }
+    free(args)
+    if !ok {
+        return compFail(vm, "вшитий компілятор: ", vm.RUN_ERR)
+    }
+    var r = vm.CALL_OUT
+    if isStr(r) {
+        vm.COMP_ERR = vstr(r)
+        return false
+    }
+    if !isArr(r) {
+        return compFail(vm, "вшитий компілятор повернув не масив байтів", asptr(0))
+    }
+    var a = varr(r)
+    vm.COMP_LEN = a.len
+    vm.COMP_OUT = asptr(alloc(a.len + 1))
+    for k in 0..a.len {
+        var v = a.items[k]
+        var x: int64 = 0
+        if isInt(v) {
+            x = asInt(v)
+        } else if isDouble(v) {
+            x = int64(dbl(v))
+        }
+        vm.COMP_OUT[k] = uint8(x & 255)
+    }
+    vm.HOST_ON = false
+    vmReset(vm)
+    vm.ALLOW = sAllow
+    vm.INSN_LIMIT = sInsn
+    vm.MEM_LIMIT = sMem
+    vm.GUARD = sGuard
+    vm.ALLOC_LIMIT = sAlloc
+    return true
+}

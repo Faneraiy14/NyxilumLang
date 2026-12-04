@@ -1,0 +1,1116 @@
+// hostpty.nx - псевдотермінал у новому nx (Етап 3, для Nx IDE): ptyStart, ptyRead, ptyWrite,
+// ptyResize, ptyIsRunning, ptyExitCode, ptyKill. Порт src/NyxilumLang/Runtime/Modules/PtyModule.cs.
+// Процес думає, що працює у справжньому терміналі: bash показує запрошувач, ls фарбує вивід, vim і
+// top малюють на весь екран, Ctrl+C зупиняє програму.
+//   macOS   - те саме, але slave - /dev/ttysNNN (TIOCPTYGNAME); TIOCSWINSZ/TIOCSCTTY перекладає рантайм XNU
+//   Linux   - /dev/ptmx (master) і /dev/pts/N; дитина - lib/sys/proc.nx з ptySlave (setsid, slave -
+//             керівний термінал). Без фонового потоку: ptyRead дочитує все, що є в master зараз
+//             (поки його не читають, дитина чекає на повному буфері терміналу - як у справжньому).
+//   Windows - ConPTY (CreatePseudoConsole, Windows 10 1809+); вивід - PeekNamedPipe + ReadFile.
+// Вивід віддається як UTF-8; обірваний на межі читання символ чекає наступного ptyRead, невалідні
+// байти - U+FFFD (як Decoder у C#).
+
+import "../nyxvm-nx/api.nx"
+import "../lib/sys/proc.nx"
+import "../lib/sys/macos.nx"
+import "hostutil.nx"
+
+struct Pty {
+    pid: int64
+    master: int64        // Linux: fd master (-1 - закрито)
+    proc: ptr<Proc>      // Linux: дитина (код виходу - через proc.running())
+    hasExit: bool
+    exitCode: int64
+    closed: bool
+    eof: bool            // вивід скінчився (EIO / труба закрита)
+    tail: ptr<uint8>     // незавершений символ UTF-8 з минулого читання (до 3 байтів)
+    tailLen: int64
+    pend: ptr<StrBuf>    // дочитане перед ptyKill - віддається наступному ptyRead
+    // Windows
+    hpc: int64           // HPCON
+    hproc: int64
+    inW: int64
+    outR: int64
+}
+
+func ptyClamp(v: int64) -> int64 {
+    if v < 2 {
+        return 2
+    }
+    if v > 1000 {
+        return 1000
+    }
+    return v
+}
+
+// (int)d у C#: усічення; не число - типове
+func ptyIntOpt(vm: ptr<VM>, v: int64, def: int64) -> int64 {
+    if nyx_type(v) != T_NUMBER {
+        return def
+    }
+    return cint(nyx_to_number(v))
+}
+
+func ptyGet(vm: ptr<VM>, v: int64) -> ptr<Pty> {
+    var h: ptr<Pty> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "PtyHandle")))
+    if h != null {
+        return h
+    }
+    if nyx_type(v) == T_NULL {
+        nyx_raise(vm, "Object reference not set to an instance of an object.")
+    } else {
+        hRaise3(vm, "Unable to cast object of type '", hnTypeName(v), "' to type 'PtyHandle'.")
+    }
+    return asptr(0)
+}
+
+func ptyWinsize(fd: int64, cols: int64, rows: int64) {
+    if isWindows() {
+        return
+    } else {
+        var ws: ptr<uint16> = asptr(stackbuf(8))
+        ws[0] = uint16(rows)
+        ws[1] = uint16(cols)
+        ws[2] = 0
+        ws[3] = 0
+        syscall(16, fd, 21524, ws)   // TIOCSWINSZ
+    }
+}
+
+func ptyRepl(out: ptr<StrBuf>) {
+    out.byte(239)
+    out.byte(191)
+    out.byte(189)
+}
+
+// ---- UTF-8: повні символи з буфера; невалідне - U+FFFD; обірваний хвіст - у h.tail ----
+func ptyDecode(h: ptr<Pty>, data: ptr<uint8>, n: int64, flush: bool, out: ptr<StrBuf>) {
+    var b = strBufNew()
+    if h.tailLen > 0 {
+        b.addN(h.tail, h.tailLen)
+        h.tailLen = 0
+    }
+    b.addN(data, n)
+    var p = b.cstr()
+    var len = b.len
+    var i: int64 = 0
+    while i < len {
+        var c = int64(p[i])
+        var need: int64 = 0
+        var minCp: int64 = 0
+        if c < 128 {
+            out.byte(c)
+            i = i + 1
+            continue
+        } else if c >= 194 && c <= 223 {
+            need = 1
+            minCp = 128
+        } else if c >= 224 && c <= 239 {
+            need = 2
+            minCp = 2048
+        } else if c >= 240 && c <= 244 {
+            need = 3
+            minCp = 65536
+        } else {
+            ptyRepl(out)
+            i = i + 1
+            continue
+        }
+        // скільки продовжувальних байтів є
+        // другий байт для E0/ED/F0/F4 - вужчий діапазон; поза ним провідний байт сам - U+FFFD (як .NET)
+        var lo2: int64 = 128
+        var hi2: int64 = 191
+        if c == 224 {
+            lo2 = 160
+        } else if c == 237 {
+            hi2 = 159
+        } else if c == 240 {
+            lo2 = 144
+        } else if c == 244 {
+            hi2 = 143
+        }
+        if i + 1 < len {
+            var d2 = int64(p[i + 1])
+            if d2 < lo2 || d2 > hi2 {
+                ptyRepl(out)
+                i = i + 1
+                continue
+            }
+        }
+        var k: int64 = 1
+        var cp = c & (63 >> need)
+        var bad = false
+        while k <= need && i + k < len {
+            var d = int64(p[i + k])
+            if (d & 192) != 128 {
+                bad = true
+                break
+            }
+            cp = (cp << 6) | (d & 63)
+            k = k + 1
+        }
+        if !bad && k <= need {
+            // обірвано на межі буфера
+            if flush {
+                ptyRepl(out)
+                i = len
+            } else {
+                h.tailLen = len - i
+                memcpy(h.tail, p + i, h.tailLen)
+                i = len
+            }
+            continue
+        }
+        if bad {
+            // провідний байт і правильні продовжувальні до поганого - один U+FFFD (як .NET)
+            ptyRepl(out)
+            i = i + k
+            continue
+        }
+        if cp < minCp || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            ptyRepl(out)
+            i = i + 1
+            continue
+        }
+        out.addN(p + i, need + 1)
+        i = i + need + 1
+    }
+    b.release()
+}
+
+// ---- Linux ----
+
+func ptyStartLinux(h: ptr<Pty>, cmd: ptr<uint8>, args: ptr<Vec>, cwd: ptr<uint8>, ekeys: ptr<Vec>, evals: ptr<Vec>, cols: int64, rows: int64, err: ptr<int64>) -> bool {
+    if isWindows() {
+        return false
+    } else {
+        var m = syscall(2, "/dev/ptmx", 2 | 256 | 524288 | 2048, 0)   // O_RDWR|O_NOCTTY|O_CLOEXEC|O_NONBLOCK
+        if m < 0 {
+            err[0] = -3000000 + m
+            return false
+        }
+        var sb = strBufNew()
+        var keepSlave: int64 = -1
+        if macIsMac() {
+            // macOS (grantpt/unlockpt/ptsname з libSystem): TIOCPTYGRANT, TIOCPTYUNLK, TIOCPTYGNAME -
+            // ім'я slave на кшталт /dev/ttys003 (128 байтів); рантайм XNU пропускає ці коди як є
+            var nm: ptr<uint8> = stackbuf(136)
+            memset(nm, 0, 136)
+            var rc = syscall(16, m, 536900692, 0)
+            if rc >= 0 {
+                rc = syscall(16, m, 536900690, 0)
+            }
+            if rc >= 0 {
+                rc = syscall(16, m, 1082160211, nm)
+            }
+            nm[127] = 0
+            if rc >= 0 && nm[0] != 0 {
+                // як forkpty: батько тримає slave відкритим, поки дитина не відкриє свій, - інакше read
+                // на master до її open може дати кінець (XNU без TS_CONNECTED), і вивід загубиться
+                keepSlave = syscall(2, nm, 2 | 256 | 524288, 0)   // O_RDWR|O_NOCTTY|O_CLOEXEC
+                if keepSlave < 0 {
+                    rc = keepSlave
+                }
+            }
+            if rc < 0 || nm[0] == 0 {
+                syscall(3, m)
+                sb.release()
+                err[0] = -3000000 + rc
+                return false
+            }
+            sb.add(nm)
+        } else {
+            var zero: ptr<int32> = asptr(stackbuf(8))
+            zero[0] = 0
+            var n: ptr<uint32> = asptr(stackbuf(8))
+            if syscall(16, m, 1074025521, zero) < 0 || syscall(16, m, 2147767344, n) < 0 {   // TIOCSPTLCK, TIOCGPTN
+                syscall(3, m)
+                sb.release()
+                err[0] = -1000
+                return false
+            }
+            sb.add("/dev/pts/")
+            sb.addInt(int64(n[0]))
+        }
+        ptyWinsize(m, cols, rows)
+        var c = procNew(cmd)
+        for i in 0..args.len {
+            c.arg(asptr(args.data[i]))
+        }
+        for i in 0..ekeys.len {
+            c.env(asptr(ekeys.data[i]), asptr(evals.data[i]))
+        }
+        if cwd != null {
+            c.dir(cwd)
+        }
+        c.stdin(PROC_INHERIT)
+        c.stdout(PROC_INHERIT)
+        c.stderr(PROC_INHERIT)
+        c.ptySlave = sb.cstr()
+        var p = c.start()
+        c.ptySlave = asptr(0)
+        err[0] = c.err
+        c.release()
+        sb.release()
+        if keepSlave >= 0 {
+            // start() повертається після exec дитини - її slave вже відкритий; розмір - ще раз (XNU
+            // може скинути winsize при першому відкритті slave)
+            ptyWinsize(m, cols, rows)
+            syscall(3, keepSlave)
+        }
+        if p == null {
+            syscall(3, m)
+            return false
+        }
+        h.proc = p
+        h.pid = p.pid
+        h.master = m
+        return true
+    }
+    return false
+}
+
+// усе, що зараз є в master
+func ptyDrainLinux(h: ptr<Pty>, out: ptr<StrBuf>) {
+    if isWindows() {
+        return
+    } else {
+        if h.master < 0 || h.eof {
+            return
+        }
+        var buf: ptr<uint8> = asptr(alloc(16384))
+        while true {
+            var r = syscall(0, h.master, buf, 16384)
+            if r > 0 {
+                ptyDecode(h, buf, r, false, out)
+                continue
+            }
+            if r == -4 {
+                continue
+            }
+            if r == -11 {
+                break      // поки нема
+            }
+            // EIO - усі процеси закрили slave; 0 - кінець
+            h.eof = true
+            ptyDecode(h, buf, 0, true, out)
+            break
+        }
+        free(buf)
+    }
+}
+
+var PTY_ORPHANS: ptr<Vec> = null
+
+func ptyReapOrphans() {
+    if PTY_ORPHANS == null {
+        return
+    }
+    var i: int64 = 0
+    while i < PTY_ORPHANS.len {
+        var p: ptr<Proc> = asptr(PTY_ORPHANS.data[i])
+        if !p.running() {
+            p.release()
+            PTY_ORPHANS.data[i] = PTY_ORPHANS.data[PTY_ORPHANS.len - 1]
+            PTY_ORPHANS.len = PTY_ORPHANS.len - 1
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+func ptyPollLinux(h: ptr<Pty>) {
+    if h.hasExit || h.proc == null {
+        return
+    }
+    if macIsMac() && h.master >= 0 && !h.eof {
+        // XNU: закриття slave (вихід дитини) чекає, поки master дочитає чергу виводу, - без цього
+        // ptyIsRunning лишався б true, доки ніхто не викличе ptyRead. Дочитане віддасть ptyRead
+        if h.pend == null {
+            h.pend = strBufNew()
+        }
+        ptyDrainLinux(h, h.pend)
+    }
+    if !h.proc.running() {
+        h.hasExit = true
+        h.exitCode = h.proc.code
+    }
+}
+
+// ---- Windows (ConPTY) ----
+
+// правила лапок CommandLineToArgvW (Quote у C#)
+func ptyQuote(b: ptr<StrBuf>, a: ptr<uint8>) {
+    var plain = a[0] != 0
+    var i: int64 = 0
+    while a[i] != 0 {
+        if a[i] == 32 || a[i] == 9 || a[i] == 34 {
+            plain = false
+        }
+        i = i + 1
+    }
+    if plain {
+        b.add(a)
+        return
+    }
+    b.byte(34)
+    var bs: int64 = 0
+    i = 0
+    while a[i] != 0 {
+        var ch = a[i]
+        if ch == 92 {
+            bs = bs + 1
+        } else if ch == 34 {
+            for k in 0..(bs * 2 + 1) {
+                b.byte(92)
+            }
+            b.byte(34)
+            bs = 0
+        } else {
+            for k in 0..bs {
+                b.byte(92)
+            }
+            bs = 0
+            b.byte(int64(ch))
+        }
+        i = i + 1
+    }
+    for k in 0..(bs * 2) {
+        b.byte(92)
+    }
+    b.byte(34)
+}
+
+func ptyStartWin(h: ptr<Pty>, cmd: ptr<uint8>, args: ptr<Vec>, cwd: ptr<uint8>, ekeys: ptr<Vec>, evals: ptr<Vec>, cols: int64, rows: int64, err: ptr<int64>) -> bool {
+    if isWindows() {
+        var hs: ptr<int64> = asptr(stackbuf(32))
+        if (wincall("CreatePipe", hs, hs + 1, 0, 0) & 4294967295) == 0 {
+            err[0] = -1001
+            return false
+        }
+        if (wincall("CreatePipe", hs + 2, hs + 3, 0, 0) & 4294967295) == 0 {
+            wincall("CloseHandle", hs[0])
+            wincall("CloseHandle", hs[1])
+            err[0] = -1001
+            return false
+        }
+        var inRead = hs[0]
+        var inWrite = hs[1]
+        var outRead = hs[2]
+        var outWrite = hs[3]
+        var pcOut: ptr<int64> = asptr(stackbuf(8))
+        var coord = (rows << 16) | (cols & 65535)
+        var hr = wincall("CreatePseudoConsole", coord, inRead, outWrite, 0, pcOut) & 4294967295
+        wincall("CloseHandle", inRead)
+        wincall("CloseHandle", outWrite)
+        if hr != 0 {
+            wincall("CloseHandle", inWrite)
+            wincall("CloseHandle", outRead)
+            err[0] = 0 - 2000000 - hr
+            return false
+        }
+        var pc = pcOut[0]
+        var sizeP: ptr<int64> = asptr(stackbuf(8))
+        sizeP[0] = 0
+        wincall("InitializeProcThreadAttributeList", 0, 1, 0, sizeP)
+        var attr: ptr<uint8> = asptr(alloc(sizeP[0] + 16))
+        // середовище: наше + зміни, відсортоване без урахування регістру (як у C#), UTF-16
+        var env = ptyEnvBlockWin(ekeys, evals)
+        var inited = (wincall("InitializeProcThreadAttributeList", attr, 1, 0, sizeP) & 4294967295) != 0
+        var ok = inited
+        if ok {
+            ok = (wincall("UpdateProcThreadAttribute", attr, 0, 131094, pc, 8, 0, 0) & 4294967295) != 0
+        }
+        if !ok {
+            if inited {
+                wincall("DeleteProcThreadAttributeList", attr)
+            }
+            free(attr)
+            free(env)
+            wincall("ClosePseudoConsole", pc)
+            wincall("CloseHandle", inWrite)
+            wincall("CloseHandle", outRead)
+            err[0] = -1002
+            return false
+        }
+        // STARTUPINFOEXW: 104 + 8 (lpAttributeList)
+        var si: ptr<uint8> = asptr(alloc(112))
+        memset(si, 0, 112)
+        var si32: ptr<int32> = asptr(si)
+        si32[0] = 112
+        si32[15] = 256               // dwFlags = STARTF_USESTDHANDLES (зсув 60)
+        var si64: ptr<int64> = asptr(si)
+        si64[13] = int64(attr)       // lpAttributeList (зсув 104)
+        var cl = strBufNew()
+        ptyQuote(cl, cmd)
+        for i in 0..args.len {
+            cl.byte(32)
+            ptyQuote(cl, asptr(args.data[i]))
+        }
+        var wcl = __nx_wide(cl.cstr())
+        cl.release()
+        var wcwd: ptr<uint16> = asptr(0)
+        if cwd != null {
+            wcwd = __nx_wpath(cwd)
+        }
+        var pi: ptr<int64> = asptr(stackbuf(24))
+        var cr = wincall("CreateProcessW", 0, wcl, 0, 0, 0, 525312, env, wcwd, si, pi) & 4294967295   // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+        var lastErr = wincall("GetLastError") & 4294967295
+        wincall("DeleteProcThreadAttributeList", attr)
+        free(attr)
+        free(si)
+        free(env)
+        free(wcl)
+        if wcwd != null {
+            free(wcwd)
+        }
+        if cr == 0 {
+            wincall("ClosePseudoConsole", pc)
+            wincall("CloseHandle", inWrite)
+            wincall("CloseHandle", outRead)
+            err[0] = 0 - lastErr
+            return false
+        }
+        wincall("CloseHandle", pi[1])
+        h.hproc = pi[0]
+        var pid32: ptr<uint32> = asptr(pi + 2)
+        h.pid = int64(pid32[0])
+        h.hpc = pc
+        h.inW = inWrite
+        h.outR = outRead
+        return true
+    }
+    return false
+}
+
+// блок середовища Windows: успадковане + зміни (ключ без урахування регістру), сортування як
+// StringComparer.OrdinalIgnoreCase (за верхнім регістром UTF-16)
+func ptyEnvBlockWin(ekeys: ptr<Vec>, evals: ptr<Vec>) -> ptr<uint16> {
+    if isWindows() {
+        var keys = vecNew()
+        var vals = vecNew()
+        var blk: ptr<uint16> = asptr(wincall("GetEnvironmentStringsW"))
+        var p = blk
+        while p[0] != 0 {
+            var n: int64 = 0
+            while p[n] != 0 {
+                n = n + 1
+            }
+            var s = __nx_utf8(p)
+            // "=C:=..." - службові змінні Windows: ключ починається з '='
+            var eq: int64 = 1
+            while s[eq] != 0 && s[eq] != 61 {
+                eq = eq + 1
+            }
+            if s[eq] == 61 {
+                s[eq] = 0
+                ptyEnvPut(keys, vals, s, s + eq + 1)
+            }
+            free(s)
+            p = p + (n + 1)
+        }
+        wincall("FreeEnvironmentStringsW", blk)
+        for i in 0..ekeys.len {
+            ptyEnvPut(keys, vals, asptr(ekeys.data[i]), asptr(evals.data[i]))
+        }
+        // сортування вставками за верхнім регістром ASCII (решта - за байтами)
+        var nk = keys.len
+        for i in 1..nk {
+            var j = i
+            while j > 0 && ptyCmpCI(asptr(keys.data[j - 1]), asptr(keys.data[j])) > 0 {
+                var tk = keys.data[j]
+                keys.data[j] = keys.data[j - 1]
+                keys.data[j - 1] = tk
+                var tv = vals.data[j]
+                vals.data[j] = vals.data[j - 1]
+                vals.data[j - 1] = tv
+                j = j - 1
+            }
+        }
+        // UTF-16: кожен рядок - окремо з нулем, у кінці ще нуль
+        var total: int64 = 1
+        var parts = vecNew()
+        for i in 0..nk {
+            var kv = strBufNew()
+            kv.add(asptr(keys.data[i]))
+            kv.byte(61)
+            kv.add(asptr(vals.data[i]))
+            var w = __nx_wide(kv.cstr())
+            kv.release()
+            var wl: int64 = 0
+            while w[wl] != 0 {
+                wl = wl + 1
+            }
+            parts.push(int64(w))
+            total = total + wl + 1
+        }
+        var out: ptr<uint16> = asptr(alloc(total * 2 + 2))
+        var o: int64 = 0
+        for i in 0..parts.len {
+            var w2: ptr<uint16> = asptr(parts.data[i])
+            var q: int64 = 0
+            while w2[q] != 0 {
+                out[o] = w2[q]
+                o = o + 1
+                q = q + 1
+            }
+            out[o] = 0
+            o = o + 1
+            free(w2)
+        }
+        out[o] = 0
+        parts.release()
+        for i in 0..keys.len {
+            free(asptr(keys.data[i]))
+            free(asptr(vals.data[i]))
+        }
+        keys.release()
+        vals.release()
+        return out
+    }
+    return asptr(0)
+}
+
+func ptyUp(c: int64) -> int64 {
+    if c >= 97 && c <= 122 {
+        return c - 32
+    }
+    return c
+}
+
+func ptyCmpCI(a: ptr<uint8>, b: ptr<uint8>) -> int64 {
+    var i: int64 = 0
+    while true {
+        var x = ptyUp(int64(a[i]))
+        var y = ptyUp(int64(b[i]))
+        if x != y {
+            return x - y
+        }
+        if x == 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+func ptyEnvPut(keys: ptr<Vec>, vals: ptr<Vec>, k: ptr<uint8>, v: ptr<uint8>) {
+    var useCI = isWindows()
+    for i in 0..keys.len {
+        var same = false
+        if useCI {
+            same = ptyCmpCI(asptr(keys.data[i]), k) == 0
+        } else {
+            same = strEq(asptr(keys.data[i]), k)
+        }
+        if same {
+            free(asptr(vals.data[i]))
+            vals.data[i] = int64(hDup(v))
+            return
+        }
+    }
+    keys.push(int64(hDup(k)))
+    vals.push(int64(hDup(v)))
+}
+
+func ptyDrainWin(h: ptr<Pty>, out: ptr<StrBuf>) {
+    if isWindows() {
+        if h.outR == 0 || h.eof {
+            return
+        }
+        var buf: ptr<uint8> = asptr(alloc(16384))
+        var avail: ptr<uint32> = asptr(stackbuf(8))
+        var got: ptr<uint32> = asptr(stackbuf(8))
+        while true {
+            avail[0] = 0
+            if (wincall("PeekNamedPipe", h.outR, 0, 0, 0, avail, 0) & 4294967295) == 0 {
+                // труба закрита - вивід скінчився
+                h.eof = true
+                ptyDecode(h, buf, 0, true, out)
+                break
+            }
+            if avail[0] == 0 {
+                break
+            }
+            var want = int64(avail[0])
+            if want > 16384 {
+                want = 16384
+            }
+            got[0] = 0
+            if (wincall("ReadFile", h.outR, buf, want, got, 0) & 4294967295) == 0 || got[0] == 0 {
+                h.eof = true
+                ptyDecode(h, buf, 0, true, out)
+                break
+            }
+            ptyDecode(h, buf, int64(got[0]), false, out)
+        }
+        free(buf)
+    }
+}
+
+// ClosePseudoConsole чекає, поки вивід дочитають (старі Windows) - у фоновому потоці, як у C#
+struct PtyCloser {
+    hpc: int64
+    inW: int64
+    outR: int64
+    done: int64
+}
+
+// потоки закриття: join - коли вже завершились (звільняє Thread, TLS і handle)
+var PTY_CLOSERS: ptr<Vec> = null
+var PTY_CLOSER_JOBS: ptr<Vec> = null
+
+func ptyReapClosers() {
+    if PTY_CLOSERS == null {
+        return
+    }
+    var i: int64 = 0
+    while i < PTY_CLOSERS.len {
+        var c: ptr<PtyCloser> = asptr(PTY_CLOSER_JOBS.data[i])
+        if atomicAdd(addr(c.done), 0) != 0 {
+            join(asptr(PTY_CLOSERS.data[i]))
+            free(c)
+            var last = PTY_CLOSERS.len - 1
+            PTY_CLOSERS.data[i] = PTY_CLOSERS.data[last]
+            PTY_CLOSER_JOBS.data[i] = PTY_CLOSER_JOBS.data[last]
+            PTY_CLOSERS.len = last
+            PTY_CLOSER_JOBS.len = last
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+func ptyCloserRun(arg: ptr<void>) -> int64 {
+    if isWindows() {
+        var c: ptr<PtyCloser> = asptr(arg)
+        wincall("ClosePseudoConsole", c.hpc)
+        wincall("CloseHandle", c.inW)
+        atomicAdd(addr(c.done), 1)
+    }
+    return 0
+}
+
+func ptyCloseWin(h: ptr<Pty>) {
+    if h.closed {
+        return
+    }
+    h.closed = true
+    if isWindows() {
+        var c: ptr<PtyCloser> = asptr(alloc(sizeof(PtyCloser)))
+        c.hpc = h.hpc
+        c.inW = h.inW
+        h.inW = 0
+        h.hpc = 0
+        // потік не чекаємо (join): ClosePseudoConsole може тривати, поки дитина дописує
+        ptyReapClosers()
+        c.done = 0
+        var t = spawn(funcaddr(ptyCloserRun), c)
+        if t == null {
+            ptyCloserRun(c)
+            free(c)
+        } else {
+            if PTY_CLOSERS == null {
+                PTY_CLOSERS = vecNew()
+                PTY_CLOSER_JOBS = vecNew()
+            }
+            PTY_CLOSERS.push(int64(t))
+            PTY_CLOSER_JOBS.push(int64(c))
+        }
+    }
+}
+
+func ptyPollWin(h: ptr<Pty>) {
+    if isWindows() {
+        if h.hasExit || h.hproc == 0 {
+            return
+        }
+        var code: ptr<uint32> = asptr(stackbuf(8))
+        if (wincall("GetExitCodeProcess", h.hproc, code) & 4294967295) == 0 || code[0] == 259 {
+            return
+        }
+        h.hasExit = true
+        h.exitCode = int64(code[0])
+        ptyCloseWin(h)
+    }
+}
+
+// ---- спільне ----
+
+func ptyPoll(h: ptr<Pty>) {
+    if isWindows() {
+        ptyPollWin(h)
+    } else {
+        ptyReapOrphans()
+        ptyPollLinux(h)
+    }
+}
+
+func ptyFinalize(p: ptr<void>, ud: ptr<void>) {
+    var h: ptr<Pty> = asptr(p)
+    if isWindows() {
+        ptyCloseWin(h)
+        if h.outR != 0 {
+            wincall("CloseHandle", h.outR)
+        }
+        if h.hproc != 0 {
+            wincall("CloseHandle", h.hproc)
+        }
+    } else {
+        if h.master >= 0 {
+            syscall(3, h.master)
+        }
+        if h.proc != null {
+            ptyPollLinux(h)
+            if h.hasExit {
+                h.proc.release()
+            } else {
+                // хендл втрачено, а процес живий: SIGHUP групі (як закрите вікно терміналу) і
+                // забрати пізніше (ptyReapOrphans) - без зомбі в довгоживучій IDE
+                syscall(62, 0 - h.pid, 1)
+                if PTY_ORPHANS == null {
+                    PTY_ORPHANS = vecNew()
+                }
+                PTY_ORPHANS.push(int64(h.proc))
+            }
+        }
+    }
+    if h.pend != null {
+        h.pend.release()
+    }
+    free(h.tail)
+    free(h)
+}
+
+func ptyStrList(vm: ptr<VM>, arr: int64) -> ptr<Vec> {
+    var v = vecNew()
+    if nyx_type(arr) == T_ARRAY {
+        var n = int64(nyx_array_len(arr))
+        for i in 0..n {
+            v.push(int64(hStr(vm, nyx_array_get(arr, int32(i)))))
+        }
+    }
+    return v
+}
+
+func ptyFreeList(v: ptr<Vec>) {
+    for i in 0..v.len {
+        free(asptr(v.data[i]))
+    }
+    v.release()
+}
+
+func n_ptyStart(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    if nyx_type(argv[0]) == T_NULL {
+        return hRaise(vm, "ptyStart: порожня команда")
+    }
+    ptyReapOrphans()
+    var cmd = hStr(vm, argv[0])
+    var args = vecNew()
+    if argc > 1 {
+        args.release()
+        args = ptyStrList(vm, argv[1])
+    }
+    var cwd: ptr<uint8> = asptr(0)
+    var cols: int64 = 80
+    var rows: int64 = 24
+    var ekeys = vecNew()
+    var evals = vecNew()
+    ptyEnvPut(ekeys, evals, "TERM", "xterm-256color")
+    ptyEnvPut(ekeys, evals, "COLORTERM", "truecolor")
+    var ppid = hInt(pid())
+    ptyEnvPut(ekeys, evals, "NX_PARENT_PID", ppid)
+    free(ppid)
+    if argc > 2 && nyx_type(argv[2]) == T_MAP {
+        var o = argv[2]
+        var v: int64 = 0
+        if nyx_field_get(vm, o, "cwd", addr(v)) != 0 && nyx_type(v) != T_NULL {
+            cwd = hStr(vm, v)
+        }
+        if nyx_field_get(vm, o, "cols", addr(v)) != 0 {
+            cols = ptyClamp(ptyIntOpt(vm, v, 80))
+        }
+        if nyx_field_get(vm, o, "rows", addr(v)) != 0 {
+            rows = ptyClamp(ptyIntOpt(vm, v, 24))
+        }
+        if nyx_field_get(vm, o, "env", addr(v)) != 0 && nyx_type(v) == T_MAP {
+            var keys = nyx_map_keys(vm, v)
+            var n = int64(nyx_array_len(keys))
+            for i in 0..n {
+                var k = hStr(vm, nyx_array_get(keys, int32(i)))
+                var val: int64 = nyx_null()
+                nyx_field_get(vm, v, k, addr(val))
+                var vs = hStr(vm, val)
+                ptyEnvPut(ekeys, evals, k, vs)
+                free(k)
+                free(vs)
+            }
+        }
+    }
+    var rc: int32 = 0
+    var h: ptr<Pty> = asptr(0)
+    if cwd != null && hKind(cwd) != 2 {
+        var m = hCat3("ptyStart: теки '", cwd, "' нема")
+        rc = hRaise(vm, m)
+        free(m)
+    } else {
+        h = asptr(alloc(sizeof(Pty)))
+        memset(h, 0, sizeof(Pty))
+        h.master = -1
+        h.tail = asptr(alloc(8))
+        var err: int64 = 0
+        var ok = false
+        if isWindows() {
+            ok = ptyStartWin(h, cmd, args, cwd, ekeys, evals, cols, rows, addr(err))
+        } else {
+            ok = ptyStartLinux(h, cmd, args, cwd, ekeys, evals, cols, rows, addr(err))
+        }
+        if !ok {
+            free(h.tail)
+            free(h)
+            h = asptr(0)
+            var msg = strBufNew()
+            if err <= -3000000 && err > -4000000 {
+                msg.add("ptyStart: posix_openpt не вдався (")
+                msg.addInt(0 - (err + 3000000))
+                msg.add(")")
+            } else if err == -1000 {
+                msg.add("ptyStart: не вдалося підготувати псевдотермінал")
+            } else if err == -1001 {
+                msg.add("ptyStart: CreatePipe не вдався")
+            } else if err == -1002 {
+                msg.add("ptyStart: не вдалося налаштувати псевдоконсоль")
+            } else if err <= -2000000 {
+                msg.add("ptyStart: псевдоконсоль потребує Windows 10 1809 або новішої (помилка ")
+                var hrv = 0 - err - 2000000
+                if hrv >= 2147483648 {
+                    hrv = hrv - 4294967296      // HRESULT - знакове int, як у C#
+                }
+                msg.addInt(hrv)
+                msg.add(")")
+            } else {
+                msg.add("Не вдалося запустити '")
+                msg.add(cmd)
+                msg.add("' (помилка ")
+                msg.addInt(0 - err)
+                msg.add(")")
+            }
+            rc = hRaise(vm, msg.cstr())
+            msg.release()
+        }
+    }
+    free(cmd)
+    if cwd != null {
+        free(cwd)
+    }
+    ptyFreeList(args)
+    ptyFreeList(ekeys)
+    ptyFreeList(evals)
+    if h == null {
+        return rc
+    }
+    ret[0] = nyx_object(vm, nyx_class_find(vm, "PtyHandle"), h)
+    return 0
+}
+
+func n_ptyRead(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = ptyGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    var out = strBufNew()
+    if h.pend != null {
+        out.addN(h.pend.cstr(), h.pend.len)
+        h.pend.release()
+        h.pend = asptr(0)
+    }
+    if isWindows() {
+        ptyDrainWin(h, out)
+    } else {
+        ptyDrainLinux(h, out)
+    }
+    ret[0] = nyx_string_n(vm, out.cstr(), out.len)
+    out.release()
+    return 0
+}
+
+func n_ptyWrite(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var h = ptyGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    // з довжиною: NUL усередині тексту - теж байт
+    var n: int64 = 0
+    var t: ptr<uint8> = asptr(0)
+    if nyx_type(argv[1]) == T_STRING {
+        var cl: int64 = 0
+        var cs = nyx_string_chars(argv[1], addr(cl))
+        t = asptr(alloc(cl * 3 + 1))
+        n = utf16To8(cs, cl, t)
+        t[n] = 0
+    } else {
+        t = hStr(vm, argv[1])
+        n = strLen(t)
+    }
+    if !h.closed && n > 0 {
+        if isWindows() {
+            var wr: ptr<uint32> = asptr(stackbuf(8))
+            wincall("WriteFile", h.inW, t, n, wr, 0)
+        } else {
+            var off: int64 = 0
+            while off < n && h.master >= 0 {
+                var w = syscall(1, h.master, t + off, n - off)
+                if w == -4 {
+                    continue
+                }
+                if w == -11 {
+                    // master неблокуючий: дочекатися місця (дитина читає)
+                    var pb: ptr<uint8> = asptr(stackbuf(8))
+                    var pf: ptr<int32> = asptr(pb)
+                    var pe: ptr<int16> = asptr(pb + 4)
+                    pf[0] = int32(h.master)
+                    pe[0] = 4
+                    pe[1] = 0
+                    syscall(7, pb, 1, 100)
+                    continue
+                }
+                if w < 0 {
+                    break
+                }
+                off = off + w
+            }
+        }
+    }
+    free(t)
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_ptyResize(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var h = ptyGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    var cols = ptyClamp(ptyIntOpt(vm, argv[1], 80))
+    var rows = ptyClamp(ptyIntOpt(vm, argv[2], 24))
+    if !h.closed {
+        if isWindows() {
+            wincall("ResizePseudoConsole", h.hpc, (rows << 16) | (cols & 65535))
+        } else {
+            ptyWinsize(h.master, cols, rows)
+        }
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_ptyIsRunning(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = ptyGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    ptyPoll(h)
+    ret[0] = nyx_bool(int32(!h.hasExit))
+    return 0
+}
+
+func n_ptyExitCode(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = ptyGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    ptyPoll(h)
+    if h.hasExit {
+        ret[0] = nyx_number(float64(h.exitCode))
+    } else {
+        ret[0] = nyx_null()
+    }
+    return 0
+}
+
+func n_ptyKill(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = ptyGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    ret[0] = nyx_null()
+    ptyPoll(h)
+    if h.hasExit {
+        return 0
+    }
+    if isWindows() {
+        wincall("TerminateProcess", h.hproc, 1)
+        var i: int64 = 0
+        while i < 50 && !h.hasExit {
+            sleepMs(10)
+            ptyPoll(h)
+            i = i + 1
+        }
+        ptyCloseWin(h)
+    } else {
+        // як закриття вікна терміналу: SIGHUP усій групі сесії
+        syscall(62, 0 - h.pid, 1)
+        var j: int64 = 0
+        while j < 20 && !h.hasExit {
+            sleepMs(10)
+            ptyPoll(h)
+            j = j + 1
+        }
+        if !h.hasExit {
+            syscall(62, 0 - h.pid, 9)
+            syscall(62, h.pid, 9)
+            var k: int64 = 0
+            while k < 50 && !h.hasExit {
+                sleepMs(10)
+                ptyPoll(h)
+                k = k + 1
+            }
+        }
+        h.closed = true
+        if h.master >= 0 {
+            // нечитаний вивід не губиться (у C# його збирає фоновий читач)
+            if h.pend == null {
+                h.pend = strBufNew()
+            }
+            ptyDrainLinux(h, h.pend)
+            if h.tailLen > 0 {
+                ptyDecode(h, h.tail, 0, true, h.pend)   // обірваний символ - U+FFFD, як у C#
+            }
+            syscall(3, h.master)
+            h.master = -1
+        }
+    }
+    return 0
+}
+
+func registerPty(vm: ptr<VM>) {
+    nyx_class_new(vm, "PtyHandle", funcaddr(ptyFinalize), asptr(0))
+    hReg(vm, "ptyStart", -1, funcaddr(n_ptyStart))
+    hReg(vm, "ptyRead", -1, funcaddr(n_ptyRead))
+    hReg(vm, "ptyWrite", -1, funcaddr(n_ptyWrite))
+    hReg(vm, "ptyResize", -1, funcaddr(n_ptyResize))
+    hReg(vm, "ptyIsRunning", -1, funcaddr(n_ptyIsRunning))
+    hReg(vm, "ptyExitCode", -1, funcaddr(n_ptyExitCode))
+    hReg(vm, "ptyKill", -1, funcaddr(n_ptyKill))
+}

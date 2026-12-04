@@ -1,0 +1,1637 @@
+// sys/json - JSON для системного режиму x86-64 (H4.1): import "sys/json"
+//
+//   var err = new(JsonError)
+//   var v = jsonParse("{\"a\": [1, 2.5, \"три\"], \"b\": null}", err)
+//   if v == null { print(jsonErrorText(err)) }          // текст, рядок, стовпець, позиція
+//   print(v.get("a").at(2).asStr())                     // три
+//   print(v.get("a").size())                            // 3
+//   var o = jsonObj()                                   // побудова з коду
+//   o.set("ім'я", jsonStr("Nyx"))
+//   o.set("n", jsonInt(42))
+//   var arr = jsonArr()
+//   arr.push(jsonNum(0.5))
+//   o.set("список", arr)
+//   print(jsonWrite(o))                                 // {"ім'я":"Nyx","n":42,"список":[0.5]}
+//   print(jsonWritePretty(o, 2))                        // з відступами
+//   jsonFree(o)                                         // рекурсивно (і v теж)
+//
+// Значення - ptr<Json> з kind: JSON_NULL, JSON_BOOL, JSON_NUM (float64), JSON_INT (int64 - лише
+// побудоване з коду jsonInt; розбір завжди дає JSON_NUM, як і динамічна мова), JSON_STR, JSON_ARR,
+// JSON_OBJ. Об'єкт пам'ятає порядок ключів; set наявного ключа замінює значення на тому ж місці
+// (так само й дубль ключа в тексті - перемагає останнє значення, місце - першого). Від 8 ключів
+// об'єкт тримає хеш-індекс (get - O(1)). Рядки - байти UTF-8 з нулем у кінці (asStr) і довжиною
+// (strLen() / slen - рядок може містити \u0000).
+//
+// Сумісність з динамічною мовою (toJson / fromJson у C#-VM, Runtime/NxJson.cs) - перевіряє
+// tests/systems/json_cross.sh. Однаково: запис компактний без пробілів, порядок ключів, числа
+// (float64, найкоротший запис, що читається назад: 0.1, 1E+17, 1E-05, -0, Infinity для
+// переповнення 1e400), екранування " \ \n \r \t, решта символів (і не-ASCII) - як є, \uXXXX і
+// сурогатні пари при розборі, самотня половинка пари - U+FFFD.
+// Різниця (свідомо):
+// - Розбір строгий, за RFC 8259: C# приймає й те, що JSON не є - зайве після значення ("1 2"),
+//   незакритий рядок, сирі керівні символи в рядку, невідомі \x, +1 / .5 / 01 / 1., пробіли
+//   Unicode поза рядками; тут це помилки з позицією. Глибина вкладеності - до 1000.
+// - Запис керівних символів U+0000-U+001F, крім \n \r \t: тут \b, \f, \u00XX (валідний JSON),
+//   C# пише їх сирими.
+// - jsonInt: ціле int64 пишеться точно (як long у C#); у динамічній мові таке значення - double.
+// - Байти, що не є правильним UTF-8, проходять як є (C# замінює їх на U+FFFD ще при читанні тексту).
+// - Відступи (jsonWritePretty) - як JSON.stringify(v, null, n) у JavaScript; у C# такого нема.
+
+var JSON_NULL: int64 = 0
+var JSON_BOOL: int64 = 1
+var JSON_NUM: int64 = 2
+var JSON_INT: int64 = 3
+var JSON_STR: int64 = 4
+var JSON_ARR: int64 = 5
+var JSON_OBJ: int64 = 6
+
+struct JsonError {
+    msg: ptr<uint8>      // що не так (рядок-константа)
+    pos: int64           // зсув у байтах від початку тексту
+    line: int64          // з 1
+    col: int64           // з 1, у символах UTF-8
+}
+
+struct Json {
+    kind: int64
+    b: bool
+    num: float64
+    ival: int64
+    str: ptr<uint8>      // JSON_STR: байти з нулем у кінці
+    slen: int64
+    items: ptr<int64>    // JSON_ARR / JSON_OBJ: значення (ptr<Json>)
+    keys: ptr<int64>     // JSON_OBJ: ключі (ptr<Json> з kind JSON_STR)
+    len: int64
+    cap: int64
+    index: ptr<int64>    // JSON_OBJ від 8 ключів: хеш-таблиця номер+1 (0 - порожньо)
+    icap: int64
+
+    func Json.isNull() -> bool {
+        return self.kind == JSON_NULL
+    }
+
+    func Json.isBool() -> bool {
+        return self.kind == JSON_BOOL
+    }
+
+    // число (JSON_NUM або JSON_INT)
+    func Json.isNum() -> bool {
+        return self.kind == JSON_NUM || self.kind == JSON_INT
+    }
+
+    func Json.isStr() -> bool {
+        return self.kind == JSON_STR
+    }
+
+    func Json.isArr() -> bool {
+        return self.kind == JSON_ARR
+    }
+
+    func Json.isObj() -> bool {
+        return self.kind == JSON_OBJ
+    }
+
+    func Json.asBool() -> bool {
+        return self.kind == JSON_BOOL && self.b
+    }
+
+    // число як float64 (не число - 0)
+    func Json.asNum() -> float64 {
+        if self.kind == JSON_INT {
+            return float64(self.ival)
+        }
+        if self.kind == JSON_NUM {
+            return self.num
+        }
+        return 0.0
+    }
+
+    // число як int64 (дробове обрізається; не число - 0)
+    func Json.asInt() -> int64 {
+        if self.kind == JSON_INT {
+            return self.ival
+        }
+        if self.kind == JSON_NUM {
+            return int64(self.num)
+        }
+        return 0
+    }
+
+    // рядок (null, якщо не рядок)
+    func Json.asStr() -> ptr<uint8> {
+        if self.kind == JSON_STR {
+            return self.str
+        }
+        return asptr(0)
+    }
+
+    // кількість елементів масиву / ключів об'єкта (інше - 0)
+    func Json.size() -> int64 {
+        if self.kind == JSON_ARR || self.kind == JSON_OBJ {
+            return self.len
+        }
+        return 0
+    }
+
+    // елемент масиву (чи значення об'єкта) номер i; null - поза межами
+    func Json.at(i: int64) -> ptr<Json> {
+        if (self.kind != JSON_ARR && self.kind != JSON_OBJ) || i < 0 || i >= self.len {
+            return asptr(0)
+        }
+        return asptr(self.items[i])
+    }
+
+    // ключ номер i об'єкта (null - поза межами)
+    func Json.keyAt(i: int64) -> ptr<uint8> {
+        if self.kind != JSON_OBJ || i < 0 || i >= self.len {
+            return asptr(0)
+        }
+        var k: ptr<Json> = asptr(self.keys[i])
+        return k.str
+    }
+
+    // номер ключа (n байтів) або -1
+    func Json.findN(k: ptr<uint8>, n: int64) -> int64 {
+        if self.kind != JSON_OBJ {
+            return -1
+        }
+        if self.index != null {
+            var mask = self.icap - 1
+            var h = __json_hash(k, n) & mask
+            while self.index[h] != 0 {
+                var j = self.index[h] - 1
+                var kj: ptr<Json> = asptr(self.keys[j])
+                if kj.slen == n && __json_memeq(kj.str, k, n) {
+                    return j
+                }
+                h = (h + 1) & mask
+            }
+            return -1
+        }
+        var i: int64 = 0
+        while i < self.len {
+            var ki: ptr<Json> = asptr(self.keys[i])
+            if ki.slen == n && __json_memeq(ki.str, k, n) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // значення за ключем або null
+    func Json.get(k: ptr<uint8>) -> ptr<Json> {
+        var i = self.findN(k, strLen(k))
+        if i < 0 {
+            return asptr(0)
+        }
+        return asptr(self.items[i])
+    }
+
+    func Json.has(k: ptr<uint8>) -> bool {
+        return self.findN(k, strLen(k)) >= 0
+    }
+
+    // зручні: значення за ключем потрібного типу або def
+    func Json.getStr(k: ptr<uint8>, def: ptr<uint8>) -> ptr<uint8> {
+        var v = self.get(k)
+        if v == null || v.kind != JSON_STR {
+            return def
+        }
+        return v.str
+    }
+
+    func Json.getNum(k: ptr<uint8>, def: float64) -> float64 {
+        var v = self.get(k)
+        if v == null || !v.isNum() {
+            return def
+        }
+        return v.asNum()
+    }
+
+    func Json.getInt(k: ptr<uint8>, def: int64) -> int64 {
+        var v = self.get(k)
+        if v == null || !v.isNum() {
+            return def
+        }
+        return v.asInt()
+    }
+
+    func Json.getBool(k: ptr<uint8>, def: bool) -> bool {
+        var v = self.get(k)
+        if v == null || v.kind != JSON_BOOL {
+            return def
+        }
+        return v.b
+    }
+
+    func Json.__grow() {
+        if self.len < self.cap {
+            return
+        }
+        var c = self.cap * 2
+        if c < 4 {
+            c = 4
+        }
+        self.items = asptr(realloc(self.items, c * 8))
+        if self.kind == JSON_OBJ {
+            self.keys = asptr(realloc(self.keys, c * 8))
+        }
+        self.cap = c
+    }
+
+    // додати в кінець масиву (значення переходить у власність масиву)
+    func Json.push(v: ptr<Json>) {
+        if self.kind != JSON_ARR {
+            return
+        }
+        self.__grow()
+        self.items[self.len] = int64(v)
+        self.len = self.len + 1
+    }
+
+    func Json.__reindex() {
+        if self.index != null {
+            free(self.index)
+            self.index = asptr(0)
+        }
+        if self.len < 8 {
+            return
+        }
+        var c: int64 = 16
+        while c < self.len * 2 {
+            c = c * 2
+        }
+        self.icap = c
+        self.index = asptr(alloc(c * 8))
+        memset(self.index, 0, c * 8)
+        var i: int64 = 0
+        while i < self.len {
+            self.__indexAdd(i)
+            i = i + 1
+        }
+    }
+
+    func Json.__indexAdd(i: int64) {
+        var k: ptr<Json> = asptr(self.keys[i])
+        var mask = self.icap - 1
+        var h = __json_hash(k.str, k.slen) & mask
+        while self.index[h] != 0 {
+            h = (h + 1) & mask
+        }
+        self.index[h] = i + 1
+    }
+
+    // задати значення за ключем (n байтів): наявний ключ - заміна на тому ж місці (старе
+    // значення звільняється), новий - у кінець
+    func Json.setN(k: ptr<uint8>, n: int64, v: ptr<Json>) {
+        if self.kind != JSON_OBJ {
+            return
+        }
+        var i = self.findN(k, n)
+        if i >= 0 {
+            jsonFree(asptr(self.items[i]))
+            self.items[i] = int64(v)
+            return
+        }
+        self.__grow()
+        self.keys[self.len] = int64(jsonStrN(k, n))
+        self.items[self.len] = int64(v)
+        self.len = self.len + 1
+        if self.index == null || self.len * 2 > self.icap {
+            self.__reindex()
+        } else {
+            self.__indexAdd(self.len - 1)
+        }
+    }
+
+    func Json.set(k: ptr<uint8>, v: ptr<Json>) {
+        self.setN(k, strLen(k), v)
+    }
+
+    // прибрати ключ (значення звільняється); false - не було
+    func Json.remove(k: ptr<uint8>) -> bool {
+        var i = self.findN(k, strLen(k))
+        if i < 0 {
+            return false
+        }
+        jsonFree(asptr(self.keys[i]))
+        jsonFree(asptr(self.items[i]))
+        var j = i
+        while j + 1 < self.len {
+            self.keys[j] = self.keys[j + 1]
+            self.items[j] = self.items[j + 1]
+            j = j + 1
+        }
+        self.len = self.len - 1
+        self.__reindex()
+        return true
+    }
+}
+
+// ---------- побудова ----------
+func __json_new(kind: int64) -> ptr<Json> {
+    var v = new(Json)
+    v.kind = kind
+    return v
+}
+
+func jsonNull() -> ptr<Json> {
+    return __json_new(JSON_NULL)
+}
+
+func jsonBool(b: bool) -> ptr<Json> {
+    var v = __json_new(JSON_BOOL)
+    v.b = b
+    return v
+}
+
+func jsonNum(x: float64) -> ptr<Json> {
+    var v = __json_new(JSON_NUM)
+    v.num = x
+    return v
+}
+
+func jsonInt(i: int64) -> ptr<Json> {
+    var v = __json_new(JSON_INT)
+    v.ival = i
+    return v
+}
+
+// рядок з n байтів (копія)
+func jsonStrN(p: ptr<uint8>, n: int64) -> ptr<Json> {
+    var v = __json_new(JSON_STR)
+    v.str = asptr(alloc(n + 1))
+    memcpy(v.str, p, n)
+    v.str[n] = 0
+    v.slen = n
+    return v
+}
+
+func jsonStr(s: ptr<uint8>) -> ptr<Json> {
+    return jsonStrN(s, strLen(s))
+}
+
+func jsonArr() -> ptr<Json> {
+    return __json_new(JSON_ARR)
+}
+
+func jsonObj() -> ptr<Json> {
+    return __json_new(JSON_OBJ)
+}
+
+// звільнити значення з усім вмістом (null - нічого)
+func jsonFree(v: ptr<Json>) {
+    if v == null {
+        return
+    }
+    if v.kind == JSON_STR {
+        free(v.str)
+    }
+    if v.kind == JSON_ARR || v.kind == JSON_OBJ {
+        var i: int64 = 0
+        while i < v.len {
+            jsonFree(asptr(v.items[i]))
+            if v.kind == JSON_OBJ {
+                jsonFree(asptr(v.keys[i]))
+            }
+            i = i + 1
+        }
+        free(v.items)
+        free(v.keys)
+        free(v.index)
+    }
+    free(v)
+}
+
+func __json_hash(p: ptr<uint8>, n: int64) -> int64 {
+    var h: int64 = 0 - 3750763034362895579
+    var i: int64 = 0
+    while i < n {
+        h = h ^ int64(p[i])
+        h = h * 1099511628211
+        i = i + 1
+    }
+    return h ^ (h >> 29)
+}
+
+func __json_memeq(a: ptr<uint8>, b: ptr<uint8>, n: int64) -> bool {
+    var i: int64 = 0
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ---------- буфер запису ----------
+struct JsonBuf {
+    data: ptr<uint8>
+    len: int64
+    cap: int64
+
+    func JsonBuf.addN(p: ptr<uint8>, n: int64) {
+        var need = self.len + n + 1
+        if need > self.cap {
+            var c = self.cap * 2
+            if c < need {
+                c = need
+            }
+            if c < 64 {
+                c = 64
+            }
+            self.data = asptr(realloc(self.data, c))
+            self.cap = c
+        }
+        memcpy(self.data + self.len, p, n)
+        self.len = self.len + n
+        self.data[self.len] = 0
+    }
+
+    func JsonBuf.byte(b: int64) {
+        var t = stackbuf(8)
+        t[0] = uint8(b)
+        self.addN(t, 1)
+    }
+
+    func JsonBuf.add(s: ptr<uint8>) {
+        self.addN(s, strLen(s))
+    }
+}
+
+// ---------- запис ----------
+// компактний текст (alloc; звільняти free)
+func jsonWrite(v: ptr<Json>) -> ptr<uint8> {
+    return jsonWritePretty(v, 0)
+}
+
+// з відступом indent пробілів на рівень (0 - компактно, як jsonWrite)
+func jsonWritePretty(v: ptr<Json>, indent: int64) -> ptr<uint8> {
+    var b = new(JsonBuf)
+    b.addN("", 0)
+    __json_write(b, v, indent, 0)
+    var r = b.data
+    free(b)
+    return r
+}
+
+func __json_nl(b: ptr<JsonBuf>, indent: int64, depth: int64) {
+    b.byte(10)
+    var n = indent * depth
+    while n > 0 {
+        b.byte(32)
+        n = n - 1
+    }
+}
+
+func __json_write(b: ptr<JsonBuf>, v: ptr<Json>, indent: int64, depth: int64) {
+    if v == null || v.kind == JSON_NULL {
+        b.add("null")
+    } else if v.kind == JSON_BOOL {
+        if v.b {
+            b.add("true")
+        } else {
+            b.add("false")
+        }
+    } else if v.kind == JSON_NUM {
+        __json_fmt_num(b, v.num)
+    } else if v.kind == JSON_INT {
+        var t = stackbuf(32)
+        var n = fmtInt(t, v.ival)
+        b.addN(t, n)
+    } else if v.kind == JSON_STR {
+        __json_write_str(b, v.str, v.slen)
+    } else if v.kind == JSON_ARR || v.kind == JSON_OBJ {
+        var obj = v.kind == JSON_OBJ
+        if obj {
+            b.byte(123)
+        } else {
+            b.byte(91)
+        }
+        var i: int64 = 0
+        while i < v.len {
+            if i > 0 {
+                b.byte(44)
+            }
+            if indent > 0 {
+                __json_nl(b, indent, depth + 1)
+            }
+            if obj {
+                var k: ptr<Json> = asptr(v.keys[i])
+                __json_write_str(b, k.str, k.slen)
+                b.byte(58)
+                if indent > 0 {
+                    b.byte(32)
+                }
+            }
+            __json_write(b, asptr(v.items[i]), indent, depth + 1)
+            i = i + 1
+        }
+        if indent > 0 && v.len > 0 {
+            __json_nl(b, indent, depth)
+        }
+        if obj {
+            b.byte(125)
+        } else {
+            b.byte(93)
+        }
+    }
+}
+
+func __json_write_str(b: ptr<JsonBuf>, s: ptr<uint8>, n: int64) {
+    b.byte(34)
+    var st: int64 = 0
+    var i: int64 = 0
+    while i < n {
+        var c = int64(s[i])
+        if c == 34 || c == 92 || c < 32 {
+            b.addN(s + st, i - st)
+            if c == 34 {
+                b.add("\\\"")
+            } else if c == 92 {
+                b.add("\\\\")
+            } else if c == 10 {
+                b.add("\\n")
+            } else if c == 13 {
+                b.add("\\r")
+            } else if c == 9 {
+                b.add("\\t")
+            } else if c == 8 {
+                b.add("\\b")
+            } else if c == 12 {
+                b.add("\\f")
+            } else {
+                b.add("\\u00")
+                b.byte(__json_hexdig(c >> 4))
+                b.byte(__json_hexdig(c & 15))
+            }
+            st = i + 1
+        }
+        i = i + 1
+    }
+    b.addN(s + st, n - st)
+    b.byte(34)
+}
+
+func __json_hexdig(d: int64) -> int64 {
+    if d < 10 {
+        return 48 + d
+    }
+    return 87 + d
+}
+
+// Число - як double.ToString() у .NET (і print у VM): найкоротші цифри, що читаються назад у те саме
+// число (Burger & Dybvig, великі числа - __big_* з прелюдії), звичайний запис для 10^-5 < |x| < 10^17,
+// інакше 1E+17 / 1E-05.
+func __json_fmt_num(b: ptr<JsonBuf>, x: float64) {
+    var bits = float64Bits(x)
+    var ex = (bits >> 52) & 2047
+    var f = bits & 4503599627370495
+    var neg = bits < 0
+    if ex == 2047 {
+        if f != 0 {
+            b.add("NaN")
+            return
+        }
+        if neg {
+            b.byte(45)
+        }
+        b.add("Infinity")
+        return
+    }
+    if neg {
+        b.byte(45)
+    }
+    if ex == 0 && f == 0 {
+        b.byte(48)
+        return
+    }
+    var t = stackbuf(32)
+    var hidden: int64 = 4503599627370496
+    var e: int64 = 1 - 1023 - 52
+    if ex > 0 {
+        f = f + hidden
+        e = ex - 1023 - 52
+    }
+    // цілі до 10^15 - одразу
+    if e >= 0 && e <= 10 {
+        var v = f << e
+        if v < 1000000000000000 {
+            b.addN(t, fmtInt(t, v))
+            return
+        }
+    }
+    if e < 0 && e > -60 {
+        if (f & ((1 << (0 - e)) - 1)) == 0 {
+            b.addN(t, fmtInt(t, f >> (0 - e)))
+            return
+        }
+    }
+    var st: ptr<int64> = asptr(stackbuf(3200))
+    var r = st
+    var s = st + 65
+    var mp = st + 130
+    var mm = st + 195
+    var t1 = st + 260
+    var t2 = st + 325
+    var even = f % 2 == 0
+    if e >= 0 {
+        __big_set(mp, 1)
+        __big_mulpow2(mp, e)
+        __big_copy(mm, mp)
+        if f != hidden {
+            __big_set(r, f)
+            __big_mulpow2(r, e)
+            __big_mul(r, 2)
+            __big_set(s, 2)
+        } else {
+            __big_set(r, f)
+            __big_mulpow2(r, e + 1)
+            __big_mul(r, 2)
+            __big_set(s, 4)
+            __big_mul(mp, 2)
+        }
+    } else {
+        if ex <= 1 || f != hidden {
+            __big_set(r, f)
+            __big_mul(r, 2)
+            __big_set(s, 1)
+            __big_mulpow2(s, 1 - e)
+            __big_set(mp, 1)
+            __big_set(mm, 1)
+        } else {
+            __big_set(r, f)
+            __big_mul(r, 4)
+            __big_set(s, 1)
+            __big_mulpow2(s, 2 - e)
+            __big_set(mp, 2)
+            __big_set(mm, 1)
+        }
+    }
+    var kf = float64(e + 52) * 0.30102999566398114
+    var k = int64(kf)
+    if float64(k) > kf {
+        k = k - 1
+    }
+    if k >= 0 {
+        __big_mulpow10(s, k)
+    } else {
+        __big_mulpow10(r, 0 - k)
+        __big_mulpow10(mp, 0 - k)
+        __big_mulpow10(mm, 0 - k)
+    }
+    while true {
+        __big_add(t1, r, mp)
+        if !__bd_reach(t1, s, even) {
+            break
+        }
+        __big_mul(s, 10)
+        k = k + 1
+    }
+    while true {
+        __big_add(t1, r, mp)
+        __big_mul(t1, 10)
+        if __bd_reach(t1, s, even) {
+            break
+        }
+        __big_mul(r, 10)
+        __big_mul(mp, 10)
+        __big_mul(mm, 10)
+        k = k - 1
+    }
+    var dg = stackbuf(32)
+    var nd: int64 = 0
+    while true {
+        __big_mul(r, 10)
+        __big_mul(mp, 10)
+        __big_mul(mm, 10)
+        var d: int64 = 0
+        while __big_cmp(r, s) >= 0 {
+            __big_sub(r, s)
+            d = d + 1
+        }
+        var c1 = __big_cmp(r, mm)
+        var low = c1 < 0
+        if even {
+            low = c1 <= 0
+        }
+        __big_add(t1, r, mp)
+        var high = __bd_reach(t1, s, even)
+        if !low && !high {
+            dg[nd] = uint8(d)
+            nd = nd + 1
+        } else {
+            if low && !high {
+                dg[nd] = uint8(d)
+            } else if !low && high {
+                dg[nd] = uint8(d + 1)
+            } else {
+                __big_copy(t2, r)
+                __big_mul(t2, 2)
+                var c2 = __big_cmp(t2, s)
+                if c2 < 0 || (c2 == 0 && d % 2 == 0) {
+                    dg[nd] = uint8(d)
+                } else {
+                    dg[nd] = uint8(d + 1)
+                }
+            }
+            nd = nd + 1
+            break
+        }
+    }
+    __json_fmt_digits(b, dg, nd, k)
+}
+
+// цифри 0.d1d2... * 10^k: звичайний запис для -3 <= k <= 17, інакше 1E+18, 5E-05
+func __json_fmt_digits(b: ptr<JsonBuf>, dg: ptr<uint8>, n: int64, k: int64) {
+    if k > 17 || k < -3 {
+        b.byte(int64(dg[0]) + 48)
+        if n > 1 {
+            b.byte(46)
+            for i in 1..n {
+                b.byte(int64(dg[i]) + 48)
+            }
+        }
+        b.byte(69)
+        var ee = k - 1
+        if ee < 0 {
+            b.byte(45)
+            ee = 0 - ee
+        } else {
+            b.byte(43)
+        }
+        if ee >= 100 {
+            b.byte(ee / 100 + 48)
+        }
+        b.byte(ee / 10 % 10 + 48)
+        b.byte(ee % 10 + 48)
+    } else if k <= 0 {
+        b.add("0.")
+        for i in 0..0 - k {
+            b.byte(48)
+        }
+        for i in 0..n {
+            b.byte(int64(dg[i]) + 48)
+        }
+    } else if k < n {
+        for i in 0..n {
+            if i == k {
+                b.byte(46)
+            }
+            b.byte(int64(dg[i]) + 48)
+        }
+    } else {
+        for i in 0..n {
+            b.byte(int64(dg[i]) + 48)
+        }
+        for i in n..k {
+            b.byte(48)
+        }
+    }
+}
+
+// ---------- розбір ----------
+struct JsonParser {
+    s: ptr<uint8>
+    n: int64
+    p: int64
+    depth: int64
+    err: ptr<JsonError>
+    failed: bool
+    tmp: ptr<JsonBuf>    // байти поточного рядка
+}
+
+// розібрати текст (нуль у кінці); null - помилка (подробиці в err, якщо err не null)
+func jsonParse(text: ptr<uint8>, err: ptr<JsonError>) -> ptr<Json> {
+    return jsonParseN(text, strLen(text), err)
+}
+
+func jsonParseN(text: ptr<uint8>, n: int64, err: ptr<JsonError>) -> ptr<Json> {
+    var ps = new(JsonParser)
+    ps.s = text
+    ps.n = n
+    ps.err = err
+    ps.tmp = new(JsonBuf)
+    ps.tmp.addN("", 0)
+    __json_ws(ps)
+    var v = __json_value(ps)
+    if !ps.failed {
+        __json_ws(ps)
+        if ps.p < ps.n {
+            __json_fail(ps, "зайві символи після значення")
+        }
+    }
+    if ps.failed {
+        jsonFree(v)
+        v = asptr(0)
+    } else if err != null {
+        err.msg = asptr(0)
+        err.pos = -1
+        err.line = 0
+        err.col = 0
+    }
+    free(ps.tmp.data)
+    free(ps.tmp)
+    free(ps)
+    return v
+}
+
+// "JSON: <що> (рядок L, стовпець C)" (alloc)
+func jsonErrorText(err: ptr<JsonError>) -> ptr<uint8> {
+    var b = new(JsonBuf)
+    var t = stackbuf(32)
+    b.add("JSON: ")
+    if err.msg == null {
+        b.add("немає помилки")
+    } else {
+        b.add(err.msg)
+        b.add(" (рядок ")
+        b.addN(t, fmtInt(t, err.line))
+        b.add(", стовпець ")
+        b.addN(t, fmtInt(t, err.col))
+        b.add(")")
+    }
+    var r = b.data
+    free(b)
+    return r
+}
+
+func __json_fail(ps: ptr<JsonParser>, msg: ptr<uint8>) {
+    if ps.failed {
+        return
+    }
+    ps.failed = true
+    var e = ps.err
+    if e == null {
+        return
+    }
+    var pos = ps.p
+    if pos > ps.n {
+        pos = ps.n
+    }
+    e.msg = msg
+    e.pos = pos
+    var line: int64 = 1
+    var col: int64 = 1
+    var i: int64 = 0
+    while i < pos {
+        var c = ps.s[i]
+        if c == 10 {
+            line = line + 1
+            col = 1
+        } else if (c & 192) != 128 {
+            col = col + 1
+        }
+        i = i + 1
+    }
+    e.line = line
+    e.col = col
+}
+
+func __json_ws(ps: ptr<JsonParser>) {
+    while ps.p < ps.n {
+        var c = ps.s[ps.p]
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            return
+        }
+        ps.p = ps.p + 1
+    }
+}
+
+// слово true/false/null
+func __json_word(ps: ptr<JsonParser>, w: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while w[i] != 0 {
+        if ps.p + i >= ps.n || ps.s[ps.p + i] != w[i] {
+            ps.p = ps.p + i
+            if ps.p >= ps.n {
+                __json_fail(ps, "неочікуваний кінець тексту")
+            } else {
+                __json_fail(ps, "неочікуваний символ")
+            }
+            return false
+        }
+        i = i + 1
+    }
+    ps.p = ps.p + i
+    return true
+}
+
+func __json_value(ps: ptr<JsonParser>) -> ptr<Json> {
+    if ps.p >= ps.n {
+        __json_fail(ps, "неочікуваний кінець тексту")
+        return asptr(0)
+    }
+    var c = int64(ps.s[ps.p])
+    if c == 123 {
+        return __json_object(ps)
+    }
+    if c == 91 {
+        return __json_array(ps)
+    }
+    if c == 34 {
+        if !__json_string(ps) {
+            return asptr(0)
+        }
+        return jsonStrN(ps.tmp.data, ps.tmp.len)
+    }
+    if c == 116 {
+        if __json_word(ps, "true") {
+            return jsonBool(true)
+        }
+        return asptr(0)
+    }
+    if c == 102 {
+        if __json_word(ps, "false") {
+            return jsonBool(false)
+        }
+        return asptr(0)
+    }
+    if c == 110 {
+        if __json_word(ps, "null") {
+            return jsonNull()
+        }
+        return asptr(0)
+    }
+    if c == 45 || (c >= 48 && c <= 57) {
+        return __json_number(ps)
+    }
+    __json_fail(ps, "неочікуваний символ")
+    return asptr(0)
+}
+
+func __json_enter(ps: ptr<JsonParser>) -> bool {
+    ps.depth = ps.depth + 1
+    if ps.depth > 1000 {
+        __json_fail(ps, "завелика вкладеність (понад 1000)")
+        return false
+    }
+    return true
+}
+
+func __json_array(ps: ptr<JsonParser>) -> ptr<Json> {
+    if !__json_enter(ps) {
+        return asptr(0)
+    }
+    ps.p = ps.p + 1
+    var a = jsonArr()
+    __json_ws(ps)
+    if ps.p < ps.n && ps.s[ps.p] == 93 {
+        ps.p = ps.p + 1
+        ps.depth = ps.depth - 1
+        return a
+    }
+    while true {
+        __json_ws(ps)
+        var v = __json_value(ps)
+        if ps.failed {
+            jsonFree(v)
+            return a
+        }
+        a.push(v)
+        __json_ws(ps)
+        if ps.p >= ps.n {
+            __json_fail(ps, "неочікуваний кінець тексту: очікувалось ',' або ']'")
+            return a
+        }
+        var c = ps.s[ps.p]
+        ps.p = ps.p + 1
+        if c == 93 {
+            break
+        }
+        if c != 44 {
+            ps.p = ps.p - 1
+            __json_fail(ps, "очікувалось ',' або ']' у масиві")
+            return a
+        }
+    }
+    ps.depth = ps.depth - 1
+    return a
+}
+
+func __json_object(ps: ptr<JsonParser>) -> ptr<Json> {
+    if !__json_enter(ps) {
+        return asptr(0)
+    }
+    ps.p = ps.p + 1
+    var o = jsonObj()
+    __json_ws(ps)
+    if ps.p < ps.n && ps.s[ps.p] == 125 {
+        ps.p = ps.p + 1
+        ps.depth = ps.depth - 1
+        return o
+    }
+    while true {
+        __json_ws(ps)
+        if ps.p >= ps.n {
+            __json_fail(ps, "неочікуваний кінець тексту: очікувався ключ")
+            return o
+        }
+        if ps.s[ps.p] != 34 {
+            __json_fail(ps, "очікувався ключ-рядок у лапках")
+            return o
+        }
+        if !__json_string(ps) {
+            return o
+        }
+        var key = jsonStrN(ps.tmp.data, ps.tmp.len)
+        __json_ws(ps)
+        if ps.p >= ps.n {
+            jsonFree(key)
+            __json_fail(ps, "неочікуваний кінець тексту: очікувалось ':'")
+            return o
+        }
+        if ps.s[ps.p] != 58 {
+            jsonFree(key)
+            __json_fail(ps, "очікувалось ':' після ключа")
+            return o
+        }
+        ps.p = ps.p + 1
+        __json_ws(ps)
+        var v = __json_value(ps)
+        if ps.failed {
+            jsonFree(key)
+            jsonFree(v)
+            return o
+        }
+        o.setN(key.str, key.slen, v)
+        jsonFree(key)
+        __json_ws(ps)
+        if ps.p >= ps.n {
+            __json_fail(ps, "неочікуваний кінець тексту: очікувалось ',' або '}'")
+            return o
+        }
+        var c = ps.s[ps.p]
+        ps.p = ps.p + 1
+        if c == 125 {
+            break
+        }
+        if c != 44 {
+            ps.p = ps.p - 1
+            __json_fail(ps, "очікувалось ',' або '}' в об'єкті")
+            return o
+        }
+    }
+    ps.depth = ps.depth - 1
+    return o
+}
+
+// 4 шістнадцяткові цифри з позиції i; -1 - не цифри
+func __json_hex4(ps: ptr<JsonParser>, i: int64) -> int64 {
+    if i + 4 > ps.n {
+        return -1
+    }
+    var v: int64 = 0
+    for k in 0..4 {
+        var c = int64(ps.s[i + k])
+        var d: int64 = -1
+        if c >= 48 && c <= 57 {
+            d = c - 48
+        } else if c >= 97 && c <= 102 {
+            d = c - 87
+        } else if c >= 65 && c <= 70 {
+            d = c - 55
+        }
+        if d < 0 {
+            return -1
+        }
+        v = v * 16 + d
+    }
+    return v
+}
+
+func __json_utf8(b: ptr<JsonBuf>, cp: int64) {
+    if cp < 128 {
+        b.byte(cp)
+    } else if cp < 2048 {
+        b.byte(192 | (cp >> 6))
+        b.byte(128 | (cp & 63))
+    } else if cp < 65536 {
+        b.byte(224 | (cp >> 12))
+        b.byte(128 | ((cp >> 6) & 63))
+        b.byte(128 | (cp & 63))
+    } else {
+        b.byte(240 | (cp >> 18))
+        b.byte(128 | ((cp >> 12) & 63))
+        b.byte(128 | ((cp >> 6) & 63))
+        b.byte(128 | (cp & 63))
+    }
+}
+
+// рядок у лапках з позиції p -> ps.tmp (байти без нуля в довжині); false - помилка
+func __json_string(ps: ptr<JsonParser>) -> bool {
+    var b = ps.tmp
+    b.len = 0
+    ps.p = ps.p + 1
+    while true {
+        // звичайні байти - шматком
+        var st = ps.p
+        while ps.p < ps.n {
+            var c0 = ps.s[ps.p]
+            if c0 == 34 || c0 == 92 || c0 < 32 {
+                break
+            }
+            ps.p = ps.p + 1
+        }
+        b.addN(ps.s + st, ps.p - st)
+        if ps.p >= ps.n {
+            __json_fail(ps, "незакритий рядок")
+            return false
+        }
+        var c = int64(ps.s[ps.p])
+        if c == 34 {
+            ps.p = ps.p + 1
+            return true
+        }
+        if c < 32 {
+            __json_fail(ps, "керівний символ у рядку (треба \\n, \\t, \\u00XX)")
+            return false
+        }
+        // \
+        if ps.p + 1 >= ps.n {
+            ps.p = ps.p + 1
+            __json_fail(ps, "незакритий рядок")
+            return false
+        }
+        var e = int64(ps.s[ps.p + 1])
+        if e == 34 || e == 92 || e == 47 {
+            b.byte(e)
+        } else if e == 98 {
+            b.byte(8)
+        } else if e == 102 {
+            b.byte(12)
+        } else if e == 110 {
+            b.byte(10)
+        } else if e == 114 {
+            b.byte(13)
+        } else if e == 116 {
+            b.byte(9)
+        } else if e == 117 {
+            var cp = __json_hex4(ps, ps.p + 2)
+            if cp < 0 {
+                __json_fail(ps, "хибна послідовність \\u (треба 4 шістнадцяткові цифри)")
+                return false
+            }
+            ps.p = ps.p + 6
+            if cp >= 55296 && cp <= 56319 {
+                // старша половина пари: далі має бути \u молодшої
+                var lo: int64 = -1
+                if ps.p + 1 < ps.n && ps.s[ps.p] == 92 && ps.s[ps.p + 1] == 117 {
+                    lo = __json_hex4(ps, ps.p + 2)
+                }
+                if lo >= 56320 && lo <= 57343 {
+                    ps.p = ps.p + 6
+                    __json_utf8(b, 65536 + ((cp - 55296) << 10) + (lo - 56320))
+                } else {
+                    __json_utf8(b, 65533)
+                }
+            } else if cp >= 56320 && cp <= 57343 {
+                __json_utf8(b, 65533)
+            } else {
+                __json_utf8(b, cp)
+            }
+            continue
+        } else {
+            __json_fail(ps, "невідома послідовність \\ у рядку")
+            return false
+        }
+        ps.p = ps.p + 2
+    }
+    return false
+}
+
+var __json_pow10: ptr<float64> = null
+
+func __json_number(ps: ptr<JsonParser>) -> ptr<Json> {
+    var s = ps.s
+    var st = ps.p
+    var neg = false
+    if s[ps.p] == 45 {
+        neg = true
+        ps.p = ps.p + 1
+    }
+    // ціла частина: 0 або [1-9][0-9]*
+    if ps.p >= ps.n || s[ps.p] < 48 || s[ps.p] > 57 {
+        __json_fail(ps, "хибне число: після '-' має бути цифра")
+        return asptr(0)
+    }
+    var mant: int64 = 0      // перші до 18 значущих цифр (без переповнення int64)
+    var nsig: int64 = 0      // значущих цифр усього (без нулів спереду)
+    var e10: int64 = 0       // показник для mant
+    if s[ps.p] == 48 {
+        ps.p = ps.p + 1
+        if ps.p < ps.n && s[ps.p] >= 48 && s[ps.p] <= 57 {
+            __json_fail(ps, "хибне число: зайвий 0 на початку")
+            return asptr(0)
+        }
+    } else {
+        while ps.p < ps.n && s[ps.p] >= 48 && s[ps.p] <= 57 {
+            if nsig < 18 {
+                mant = mant * 10 + int64(s[ps.p]) - 48
+            } else {
+                e10 = e10 + 1
+            }
+            nsig = nsig + 1
+            ps.p = ps.p + 1
+        }
+    }
+    if ps.p < ps.n && s[ps.p] == 46 {
+        ps.p = ps.p + 1
+        if ps.p >= ps.n || s[ps.p] < 48 || s[ps.p] > 57 {
+            __json_fail(ps, "хибне число: після '.' має бути цифра")
+            return asptr(0)
+        }
+        while ps.p < ps.n && s[ps.p] >= 48 && s[ps.p] <= 57 {
+            var d = int64(s[ps.p]) - 48
+            if nsig == 0 && d == 0 {
+                e10 = e10 - 1
+            } else {
+                if nsig < 18 {
+                    mant = mant * 10 + d
+                    e10 = e10 - 1
+                }
+                nsig = nsig + 1
+            }
+            ps.p = ps.p + 1
+        }
+    }
+    if ps.p < ps.n && (s[ps.p] == 101 || s[ps.p] == 69) {
+        ps.p = ps.p + 1
+        var eneg = false
+        if ps.p < ps.n && (s[ps.p] == 43 || s[ps.p] == 45) {
+            eneg = s[ps.p] == 45
+            ps.p = ps.p + 1
+        }
+        if ps.p >= ps.n || s[ps.p] < 48 || s[ps.p] > 57 {
+            __json_fail(ps, "хибне число: у показнику має бути цифра")
+            return asptr(0)
+        }
+        var ev: int64 = 0
+        while ps.p < ps.n && s[ps.p] >= 48 && s[ps.p] <= 57 {
+            if ev < 100000000 {
+                ev = ev * 10 + int64(s[ps.p]) - 48
+            }
+            ps.p = ps.p + 1
+        }
+        if eneg {
+            e10 = e10 - ev
+        } else {
+            e10 = e10 + ev
+        }
+    }
+    var bits: int64 = 0
+    if nsig == 0 {
+        bits = 0
+    } else if nsig <= 18 && mant < 9007199254740992 && e10 >= -22 && e10 <= 22 {
+        // швидкий шлях (Клінгер): і ціле, і 10^|e| точні в float64 - одна операція округлює правильно
+        if __json_pow10 == null {
+            var t: ptr<float64> = asptr(alloc(23 * 8))
+            var pw = 1.0
+            for i in 0..23 {
+                t[i] = pw
+                pw = pw * 10.0
+            }
+            __json_pow10 = t
+        }
+        var x = float64(mant)
+        if e10 >= 0 {
+            x = x * __json_pow10[e10]
+        } else {
+            x = x / __json_pow10[0 - e10]
+        }
+        bits = float64Bits(x)
+    } else {
+        // точно (великі цілі): текст без знака
+        var from = st
+        if neg {
+            from = from + 1
+        }
+        bits = __json_parse_slow(s + from, ps.p - from)
+    }
+    if neg {
+        bits = bits | (1 << 63)
+    }
+    return jsonNum(bitsToFloat64(bits))
+}
+
+// ---------- точний розбір дробового (повільний шлях) ----------
+// Як parseDoubleBits у selfhost/numparse.nx (= double.Parse у C#): найближче float64, при рівності -
+// парне. Великі цілі - 32-бітні «цифри» (молодші спершу); проміжні звільняються.
+struct JsonBig {
+    d: ptr<int64>
+    n: int64
+    cap: int64
+}
+
+func __jbig_new(cap: int64) -> ptr<JsonBig> {
+    var b = new(JsonBig)
+    b.cap = cap
+    b.d = asptr(alloc(cap * 8))
+    return b
+}
+
+func __jbig_free(b: ptr<JsonBig>) {
+    free(b.d)
+    free(b)
+}
+
+func __jbig_trim(b: ptr<JsonBig>) {
+    while b.n > 0 && b.d[b.n - 1] == 0 {
+        b.n = b.n - 1
+    }
+}
+
+func __jbig_copy(a: ptr<JsonBig>, cap: int64) -> ptr<JsonBig> {
+    var c = cap
+    if c < a.n + 1 {
+        c = a.n + 1
+    }
+    var b = __jbig_new(c)
+    memcpy(b.d, a.d, a.n * 8)
+    b.n = a.n
+    return b
+}
+
+// b = b * m + add; місця має вистачати
+func __jbig_muladd(b: ptr<JsonBig>, m: int64, add: int64) {
+    var carry = add
+    var i: int64 = 0
+    while i < b.n {
+        var v = b.d[i] * m + carry
+        b.d[i] = v & 4294967295
+        carry = int64(uint64(v) >> 32)
+        i = i + 1
+    }
+    if carry != 0 {
+        b.d[b.n] = carry
+        b.n = b.n + 1
+    }
+}
+
+func __jbig_bits(b: ptr<JsonBig>) -> int64 {
+    if b.n == 0 {
+        return 0
+    }
+    var top = b.d[b.n - 1]
+    var k: int64 = 0
+    while top != 0 {
+        k = k + 1
+        top = top >> 1
+    }
+    return (b.n - 1) * 32 + k
+}
+
+func __jbig_shl(a: ptr<JsonBig>, s: int64) -> ptr<JsonBig> {
+    var w = s / 32
+    var r = s % 32
+    var b = __jbig_new(a.n + w + 2)
+    var i: int64 = 0
+    while i < a.n {
+        var v = a.d[i] << r
+        b.d[i + w] = b.d[i + w] | (v & 4294967295)
+        b.d[i + w + 1] = b.d[i + w + 1] | (v >> 32)
+        i = i + 1
+    }
+    b.n = a.n + w + 2
+    __jbig_trim(b)
+    return b
+}
+
+func __jbig_bit(a: ptr<JsonBig>, k: int64) -> int64 {
+    var w = k / 32
+    if w >= a.n {
+        return 0
+    }
+    return (a.d[w] >> (k % 32)) & 1
+}
+
+func __jbig_cmp(a: ptr<JsonBig>, b: ptr<JsonBig>) -> int64 {
+    if a.n != b.n {
+        if a.n < b.n {
+            return -1
+        }
+        return 1
+    }
+    var i = a.n - 1
+    while i >= 0 {
+        if a.d[i] != b.d[i] {
+            if a.d[i] < b.d[i] {
+                return -1
+            }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+func __jbig_sub(a: ptr<JsonBig>, b: ptr<JsonBig>) {
+    var borrow: int64 = 0
+    var i: int64 = 0
+    while i < a.n {
+        var bv: int64 = 0
+        if i < b.n {
+            bv = b.d[i]
+        }
+        var v = a.d[i] - bv - borrow
+        if v < 0 {
+            v = v + 4294967296
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        a.d[i] = v
+        i = i + 1
+    }
+    __jbig_trim(a)
+}
+
+// floor(num / den) (вміщається в 64 біти), залишок - у num
+func __jbig_divq(num: ptr<JsonBig>, den: ptr<JsonBig>) -> int64 {
+    var q: int64 = 0
+    var s = __jbig_bits(num) - __jbig_bits(den)
+    while s >= 0 {
+        var t = __jbig_shl(den, s)
+        q = q << 1
+        if __jbig_cmp(num, t) >= 0 {
+            __jbig_sub(num, t)
+            q = q | 1
+        }
+        __jbig_free(t)
+        s = s - 1
+    }
+    return q
+}
+
+func __jbig_make(q: int64, e2: int64) -> int64 {
+    var qq = q
+    var ee = e2
+    while qq >= 9007199254740992 {
+        qq = qq >> 1
+        ee = ee + 1
+    }
+    var exp = ee + 52 + 1023
+    if exp >= 2047 {
+        return 9218868437227405312
+    }
+    if exp <= 0 {
+        return 0
+    }
+    return (exp << 52) | (qq - 4503599627370496)
+}
+
+// біти float64 для тексту "цифри[.цифри][e[+-]цифри]" довжини len (уже перевіреного)
+func __json_parse_slow(s: ptr<uint8>, len: int64) -> int64 {
+    var num = __jbig_new(len / 9 + 4)
+    var e10: int64 = 0
+    var sig: int64 = 0
+    var seenDot = false
+    var i: int64 = 0
+    while i < len {
+        var c = int64(s[i])
+        if c == 101 || c == 69 {
+            var eneg = false
+            var ev: int64 = 0
+            i = i + 1
+            if i < len && (s[i] == 43 || s[i] == 45) {
+                eneg = s[i] == 45
+                i = i + 1
+            }
+            while i < len {
+                if ev < 100000000 {
+                    ev = ev * 10 + int64(s[i]) - 48
+                }
+                i = i + 1
+            }
+            if eneg {
+                e10 = e10 - ev
+            } else {
+                e10 = e10 + ev
+            }
+            break
+        } else if c == 46 {
+            seenDot = true
+        } else {
+            __jbig_muladd(num, 10, c - 48)
+            if seenDot {
+                e10 = e10 - 1
+            }
+            if sig > 0 || c != 48 {
+                sig = sig + 1
+            }
+        }
+        i = i + 1
+    }
+    __jbig_trim(num)
+    if num.n == 0 {
+        __jbig_free(num)
+        return 0
+    }
+    // значення ~ 10^(sig + e10): далеко за межами float64 - одразу 0 або нескінченність
+    if sig + e10 < -330 {
+        __jbig_free(num)
+        return 0
+    }
+    if sig + e10 > 330 {
+        __jbig_free(num)
+        return 9218868437227405312
+    }
+    var res: int64 = 0
+    if e10 >= 0 {
+        var big = __jbig_copy(num, num.n + e10 / 9 + 4)
+        var k: int64 = 0
+        while k < e10 {
+            __jbig_muladd(big, 10, 0)
+            k = k + 1
+        }
+        var bits = __jbig_bits(big)
+        if bits <= 53 {
+            var v: int64 = 0
+            var j = big.n - 1
+            while j >= 0 {
+                v = (v << 32) | big.d[j]
+                j = j - 1
+            }
+            res = __jbig_make(v << (53 - bits), bits - 53)
+        } else {
+            var sh = bits - 53
+            var q: int64 = 0
+            var b2 = bits - 1
+            while b2 >= sh {
+                q = (q << 1) | __jbig_bit(big, b2)
+                b2 = b2 - 1
+            }
+            var half = __jbig_bit(big, sh - 1)
+            var rest = false
+            var t: int64 = 0
+            while t < sh - 1 {
+                if __jbig_bit(big, t) != 0 {
+                    rest = true
+                }
+                t = t + 1
+            }
+            if half != 0 && (rest || (q & 1) != 0) {
+                q = q + 1
+            }
+            res = __jbig_make(q, sh)
+        }
+        __jbig_free(big)
+        __jbig_free(num)
+        return res
+    }
+    // num / 10^-e10: q = floor(num * 2^k / den) з 53 бітами
+    var den = __jbig_new(len / 9 + 4 + (0 - e10) / 9)
+    den.d[0] = 1
+    den.n = 1
+    var k2: int64 = 0
+    while k2 < 0 - e10 {
+        __jbig_muladd(den, 10, 0)
+        k2 = k2 + 1
+    }
+    var kk = 53 + __jbig_bits(den) - __jbig_bits(num)
+    if kk > 1074 {
+        kk = 1074
+    }
+    while true {
+        var scaled: ptr<JsonBig> = asptr(0)
+        var dd = den
+        if kk >= 0 {
+            scaled = __jbig_shl(num, kk)
+        } else {
+            scaled = __jbig_copy(num, num.n + 1)
+            dd = __jbig_shl(den, 0 - kk)
+        }
+        var q2 = __jbig_divq(scaled, dd)
+        var done = false
+        if q2 >= 9007199254740992 {
+            kk = kk - 1
+        } else if q2 < 4503599627370496 && kk < 1074 {
+            kk = kk + 1
+        } else {
+            var twice = __jbig_shl(scaled, 1)
+            var c2 = __jbig_cmp(twice, dd)
+            __jbig_free(twice)
+            if c2 > 0 || (c2 == 0 && (q2 & 1) != 0) {
+                q2 = q2 + 1
+            }
+            if kk == 1074 && q2 <= 4503599627370496 {
+                res = q2
+            } else {
+                res = __jbig_make(q2, 0 - kk)
+            }
+            done = true
+        }
+        __jbig_free(scaled)
+        if dd != den {
+            __jbig_free(dd)
+        }
+        if done {
+            break
+        }
+    }
+    __jbig_free(den)
+    __jbig_free(num)
+    return res
+}

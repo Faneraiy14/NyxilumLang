@@ -1,0 +1,274 @@
+// nyxvm на самій мові Nyx (H6, SELFHOST_ROADMAP.md): nyxvm програма.nxb або nyxvm програма.nx
+// (.nx компілює вшитий компілятор, Фаза E8; nyxvm --build a.nx -o a.nxb - лише компіляція,
+// байти як у `nx build --bytecode`).
+// Поведінка як у C-версії (nyxvm/tools/nyxvm_main.c) і `nx програма.nxb`: вивід програми в
+// stdout, необроблена помилка - "Runtime Error: ..." і код 1, exit(n) - код n.
+// NX_GC_MAX_OBJECTS - ліміт виділень (як у nx); NX_GC_STRESS=1 - повне збирання на кожній
+// безпечній точці, 2 - крихітний крок інкрементального збирача (тести збирача, gc.nx);
+// NX_GC_BUDGET_US - бюджет кроку збирача; NX_GC_STATS=1 / NX_GC_TRACE=1 - облік у stderr.
+//
+// Збирання: nx compile-native nyxvm-nx/nyxvm.nx -o nyxvm-nx --target linux-x64
+//       або nxc nyxvm-nx/nyxvm.nx -o nyxvm-nx --elf
+// Модулі: value (значення, рядки, словники, форматування чисел), state (стан VM, помилки,
+// перетворення), load (.nxb), vm (цикл виконання), coro (корутини), builtins (вбудовані),
+// nmath/ntrans (математика), gc (збирач), host (C-функції й об'єкти господаря - порожньо в CLI).
+// C API для вбудовування - api.nx (+ share.nx), бібліотекою: build_lib.sh, тести - api_test.sh.
+import "vm.nx"
+import "builtins.nx"
+import "gc.nx"
+import "ntrans.nx"
+import "source.nx"
+
+func runtimeError(vm: ptr<VM>, s: ptr<Str>) {
+    writeOutC(vm, "Runtime Error: ")
+    writeOutStr(vm, s)
+    writeNewline(vm)
+    flushOut(vm)
+}
+
+func usage() -> int32 {
+    fdWriteStr(2, "Використання: nyxvm [--sandbox] [--profile] [--max-insn N] [--max-mem БАЙТИ] програма.nxb|програма.nx\n             nyxvm --build програма.nx -o програма.nxb\n")
+    return 2
+}
+
+// ---------- --profile: таблиця профайлера (prof.nx) у stderr, як nyx_profile_report ----------
+// число вправо в полі w
+func padNum(b: ptr<StrBuf>, txt: ptr<uint8>, n: int64, w: int64) {
+    for i in n..w {
+        b.byte(32)
+    }
+    b.addN(txt, n)
+}
+
+// нс -> "мс" з трьома знаками (%.3f)
+func putMs(b: ptr<StrBuf>, ns: int64, w: int64) {
+    var us = (ns + 500) / 1000
+    var t = strBufNew()
+    t.addInt(us / 1000)
+    t.byte(46)
+    var f = us % 1000
+    t.byte(48 + f / 100)
+    t.byte(48 + (f / 10) % 10)
+    t.byte(48 + f % 10)
+    padNum(b, t.data, t.len, w)
+    t.release()
+}
+
+func profReport(vm: ptr<VM>) {
+    var n = vm.PROF_NFNS
+    // за власним часом (спадання), за рівного - за адресою
+    var ord: ptr<int64> = asptr(alloc(n * 8 + 8))
+    for i in 0..n {
+        var j = i
+        while j > 0 {
+            var p = vm.PROF_FNS + ord[j - 1]
+            var q = vm.PROF_FNS + i
+            if p.selfNs > q.selfNs || (p.selfNs == q.selfNs && p.addr < q.addr) {
+                break
+            }
+            ord[j] = ord[j - 1]
+            j = j - 1
+        }
+        ord[j] = i
+    }
+    var b = strBufNew()
+    b.add("Профіль: ")
+    putMs(b, vm.PROF_T1 - vm.PROF_T0, 0)
+    b.add(" мс, функцій ")
+    b.addInt(n)
+    b.add(" (власний - без викликаних функцій скрипта)\n")
+    b.add("  власний, мс   усього, мс     викликів  функція\n")
+    for k in 0..n {
+        var f = vm.PROF_FNS + ord[k]
+        b.add("  ")
+        putMs(b, f.selfNs, 12)
+        b.byte(32)
+        putMs(b, f.totalNs, 12)
+        b.byte(32)
+        var t = strBufNew()
+        t.addInt(f.calls)
+        padNum(b, t.data, t.len, 12)
+        t.release()
+        b.add("  ")
+        var named = false
+        for m in 0..vm.NFUNCS {
+            if !named && vm.FUNC_ADDRS[m] == f.addr {
+                var u = strTo8(asptr(vm.FUNC_NAMES[m]), asptr(0))
+                b.add(u)
+                free(u)
+                named = true
+            }
+        }
+        if !named {
+            b.add("<лямбда, рядок ")
+            b.addInt(lineAt(vm, f.addr))
+            b.add(">")
+        }
+        b.byte(10)
+    }
+    fdWrite(2, b.data, b.len)
+    b.release()
+    free(ord)
+}
+
+// число з одним знаком після крапки: v - у десятих
+func putTenths(b: ptr<StrBuf>, v: int64) {
+    b.addInt(v / 10)
+    b.byte(46)
+    b.byte(48 + v % 10)
+}
+
+// NX_GC_STATS=1: підсумок збирача в stderr (формат C-версії)
+func gcStatsReport(vm: ptr<VM>) {
+    if vm.HEAP_BYTES > vm.GC_PEAK {
+        vm.GC_PEAK = vm.HEAP_BYTES
+    }
+    var b = strBufNew()
+    b.add("[gc] купа ")
+    b.addInt(vm.HEAP_BYTES)
+    b.add(" Б, пік ")
+    b.addInt(vm.GC_PEAK)
+    b.add(" Б, циклів ")
+    b.addInt(vm.GC_CYCLES)
+    b.add(", кроків ")
+    b.addInt(vm.GC_STEPS)
+    b.add(", звільнено ")
+    b.addInt(vm.GC_FREED)
+    b.add(", без бюджету ")
+    b.addInt(vm.GC_FALLBACKS)
+    b.add(", макс. пауза ")
+    putTenths(b, (vm.GC_MAXPAUSE + 50) / 100)
+    b.add(" мкс (довших за бюджет: ")
+    b.addInt(vm.GC_OVER)
+    b.add(", з них через борг: ")
+    b.addInt(vm.GC_ASSISTS)
+    b.add("), усього ")
+    putTenths(b, (vm.GC_TOTAL + 50000) / 100000)
+    b.add(" мс\n")
+    fdWrite(2, b.data, b.len)
+    b.release()
+}
+
+// nyxvm --build a.nx -o a.nxb
+func buildMain(vm: ptr<VM>) -> int32 {
+    natInit()
+    vmInit(vm)
+    if !compileFile(vm, arg(2)) {
+        writeOutC(vm, "Помилка збірки: ")
+        writeOutStr(vm, vm.COMP_ERR)
+        writeNewline(vm)
+        flushOut(vm)
+        return 1
+    }
+    if fileWriteAll(arg(4), vm.COMP_OUT, vm.COMP_LEN) != vm.COMP_LEN {
+        fdWriteStr(2, "не вдалося записати ")
+        fdWriteStr(2, arg(4))
+        fdWriteStr(2, "\n")
+        return 1
+    }
+    return 0
+}
+
+func main() -> int32 {
+    var vm = vmNew()
+    if argCount() == 5 && strEq(arg(1), "--build") && strEq(arg(3), "-o") {
+        return buildMain(vm)
+    }
+    var a: int64 = 1
+    var profile = false
+    while a < argCount() {
+        var o = arg(a)
+        if !(o[0] == 45 && o[1] == 45) {
+            break
+        }
+        if strEq(o, "--sandbox") {
+            vm.ALLOW = 0
+        } else if strEq(o, "--profile") {
+            profile = true
+        } else if strEq(o, "--max-insn") && a + 1 < argCount() {
+            a = a + 1
+            vm.INSN_LIMIT = parseInt(arg(a))
+        } else if strEq(o, "--max-mem") && a + 1 < argCount() {
+            a = a + 1
+            vm.MEM_LIMIT = parseInt(arg(a))
+        } else {
+            fdWriteStr(2, "Невідомий параметр: ")
+            fdWriteStr(2, o)
+            fdWriteStr(2, "\n")
+            return 2
+        }
+        a = a + 1
+    }
+    if a >= argCount() {
+        return usage()
+    }
+    if vm.INSN_LIMIT < 0 {
+        vm.INSN_LIMIT = 0
+    }
+    if vm.MEM_LIMIT < 0 {
+        vm.MEM_LIMIT = 0
+    }
+    vm.GUARD = vm.INSN_LIMIT > 0 || vm.MEM_LIMIT > 0 || vm.DBG
+    var path = arg(a)
+    natInit()
+    vmInit(vm)
+    var lim = envGet("NX_GC_MAX_OBJECTS")
+    if lim != null && lim[0] != 0 {
+        vm.ALLOC_LIMIT = parseInt(lim)
+        if vm.ALLOC_LIMIT < 0 {
+            vm.ALLOC_LIMIT = 0
+        }
+    }
+    var bud = envGet("NX_GC_BUDGET_US")
+    if bud != null && bud[0] != 0 {
+        vm.GC_BUDGET = parseInt(bud) * 1000
+    }
+    var tr = envGet("NX_GC_TRACE")
+    vm.GC_TRACE = tr != null && tr[0] == 49
+    var st = envGet("NX_GC_STRESS")
+    if st != null && (st[0] == 49 || st[0] == 50) {
+        vm.GC_STRESS = st[0] == 49
+        vm.GC_STRESS2 = st[0] == 50
+        vm.GC_FORCE = true
+    }
+    var pl = strLen(path)
+    if pl > 3 && path[pl - 3] == 46 && path[pl - 2] == 110 && path[pl - 1] == 120 {
+        if !compileFile(vm, path) {
+            runtimeError(vm, vm.COMP_ERR)
+            return 1
+        }
+        if !loadBytes(vm, vm.COMP_OUT, vm.COMP_LEN) {
+            runtimeError(vm, vm.LOAD_ERR)
+            return 1
+        }
+    } else if !loadFile(vm, path) {
+        runtimeError(vm, vm.LOAD_ERR)
+        return 1
+    }
+    if profile {
+        profStart(vm)
+    }
+    var rc = vmRun(vm)
+    if profile {
+        profStop(vm)
+        flushOut(vm)
+        profReport(vm)
+    }
+    var gs = envGet("NX_GC_STATS")
+    if gs != null && gs[0] == 49 {
+        flushOut(vm)
+        gcStatsReport(vm)
+    }
+    if rc != 0 {
+        runtimeError(vm, vm.RUN_ERR)
+        if vm.FATAL {
+            return 3
+        }
+        return 1
+    }
+    flushOut(vm)
+    if vm.EXITING {
+        return int32(vm.EXIT_CODE)
+    }
+    return 0
+}

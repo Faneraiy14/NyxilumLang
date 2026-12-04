@@ -1,0 +1,311 @@
+// lib/args.nx — розбір аргументів командного рядка (Етап 3, SELFHOST_ROADMAP.md).
+// Два способи:
+//   argsParse(scriptArgs())                - без опису: --x=v, --x (true), --no-x (false), -abc (a, b, c = true)
+//   argsParseSpec(scriptArgs(), опис)      - з описом параметрів (argsOpt): типи, значення окремим
+//                                            аргументом (--out file, -o file), типові значення, помилки
+// Результат - мапа: параметри за довгою назвою, позиційні аргументи - масив під ключем "_".
+// «--» завершує параметри: усе після нього - позиційні. «-» сам по собі - позиційний (часто stdin).
+// Аргумент, що починається з «-», - завжди параметр (як getopt): від'ємне число чи «-x» як позиційний
+// передавай після «--», а як значення - через «=» (--n=-5) або окремо після параметра (-n -5).
+// Помилки (невідомий параметр, бракує значення, не ціле) - throw з текстом для людини; --help
+// окремо не обробляється: додай argsOpt("help", "h", "bool", null, "ця довідка") і виведи argsHelp.
+
+func _argsIsOpt(a) {
+    return len(a) > 1 && substring(a, 0, 1) == "-"
+}
+
+// лише ASCII-цифра (порівнянням, а не indexOf: у C#-реалізації indexOf залежить від культури
+// і знаходить «٣» у "0123456789")
+func _argsIsDigit(c) {
+    var d = "0123456789"
+    var k = 0
+    while k < 10 {
+        if c == substring(d, k, 1) {
+            return true
+        }
+        k = k + 1
+    }
+    return false
+}
+
+// ціле з рядка (лише цифри з необов'язковим знаком) або null; число поза межами toInt - теж null
+// (toInt насичується: 99999999999 мовчки стало б 2147483647)
+func _argsInt(s) {
+    var i = 0
+    var neg = false
+    if len(s) > 0 && (substring(s, 0, 1) == "-" || substring(s, 0, 1) == "+") {
+        neg = substring(s, 0, 1) == "-"
+        i = 1
+    }
+    if i >= len(s) {
+        return null
+    }
+    var j = i
+    while j < len(s) {
+        if !_argsIsDigit(substring(s, j, 1)) {
+            return null
+        }
+        j = j + 1
+    }
+    // без провідних нулів - для перевірки, що число не обрізалось
+    while i < len(s) - 1 && substring(s, i, 1) == "0" {
+        i = i + 1
+    }
+    var digits = substring(s, i, len(s) - i)
+    if len(digits) > 19 {
+        return null
+    }
+    var n = toInt(s)
+    var want = digits
+    if neg && digits != "0" {
+        want = "-" + digits
+    }
+    if toString(n) != want {
+        return null
+    }
+    return n
+}
+
+func argsParse(argv) {
+    var res = newMap()
+    var pos = []
+    var i = 0
+    var rest = false
+    while i < len(argv) {
+        var a = argv[i]
+        if rest || !_argsIsOpt(a) {
+            append(pos, a)
+        } else if a == "--" {
+            rest = true
+        } else if startsWith(a, "--") {
+            var eq = indexOf(a, "=")
+            if eq > 2 {
+                mapSet(res, substring(a, 2, eq - 2), substring(a, eq + 1, len(a) - eq - 1))
+            } else if startsWith(a, "--no-") && len(a) > 5 {
+                mapSet(res, substring(a, 5, len(a) - 5), false)
+            } else {
+                mapSet(res, substring(a, 2, len(a) - 2), true)
+            }
+        } else {
+            var k = 1
+            while k < len(a) {
+                mapSet(res, substring(a, k, 1), true)
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    mapSet(res, "_", pos)
+    return res
+}
+
+// опис одного параметра: назва (довга, без --), коротка (одна літера без - або ""),
+// тип: "bool" | "string" | "int" | "list" (повторюваний рядок), типове значення, підказка
+func argsOpt(name, short, kind, def, help) {
+    if kind != "bool" && kind != "string" && kind != "int" && kind != "list" {
+        throw "argsOpt: невідомий тип «" + kind + "» (bool, string, int, list)"
+    }
+    if short == null {
+        short = ""
+    }
+    if help == null {
+        help = ""
+    }
+    if name == "" || name == "_" {
+        throw "argsOpt: назва не може бути порожньою чи «_» (там позиційні аргументи)"
+    }
+    if len(short) > 1 {
+        throw "argsOpt: коротка назва - одна літера або \"\", а не «" + short + "»"
+    }
+    if kind == "list" && def != null && typeOf(def) != "array" {
+        throw "argsOpt: типове значення для list - масив або null"
+    }
+    var o = newMap()
+    mapSet(o, "name", name)
+    mapSet(o, "short", short)
+    mapSet(o, "kind", kind)
+    mapSet(o, "def", def)
+    mapSet(o, "help", help)
+    return o
+}
+
+func _argsFind(spec, key, isShort) {
+    var i = 0
+    while i < len(spec) {
+        var o = spec[i]
+        if isShort && mapGet(o, "short") == key {
+            return o
+        }
+        if !isShort && mapGet(o, "name") == key {
+            return o
+        }
+        i = i + 1
+    }
+    return null
+}
+
+// значення параметра o з рядка v (shown - як параметр записано в командному рядку, для помилок)
+func _argsSet(res, o, v, shown) {
+    var kind = mapGet(o, "kind")
+    var name = mapGet(o, "name")
+    if kind == "int" {
+        var n = _argsInt(v)
+        if n == null {
+            throw "параметр " + shown + ": очікувалось ціле число, а не «" + v + "»"
+        }
+        mapSet(res, name, n)
+    } else if kind == "list" {
+        append(mapGet(res, name), v)
+    } else {
+        mapSet(res, name, v)
+    }
+}
+
+func argsParseSpec(argv, spec) {
+    var res = newMap()
+    var i = 0
+    while i < len(spec) {
+        var o = spec[i]
+        if mapGet(o, "kind") == "list" {
+            var d = mapGet(o, "def")
+            if d == null {
+                d = []
+            }
+            mapSet(res, mapGet(o, "name"), slice(d, 0, len(d)))
+        } else if mapGet(o, "kind") == "bool" && mapGet(o, "def") == null {
+            mapSet(res, mapGet(o, "name"), false)
+        } else {
+            mapSet(res, mapGet(o, "name"), mapGet(o, "def"))
+        }
+        i = i + 1
+    }
+    var pos = []
+    var rest = false
+    i = 0
+    while i < len(argv) {
+        var a = argv[i]
+        if rest || !_argsIsOpt(a) {
+            append(pos, a)
+        } else if a == "--" {
+            rest = true
+        } else if startsWith(a, "--") {
+            var key = substring(a, 2, len(a) - 2)
+            var val = null
+            var eq = indexOf(key, "=")
+            if eq >= 0 {
+                val = substring(key, eq + 1, len(key) - eq - 1)
+                key = substring(key, 0, eq)
+            }
+            var o = _argsFind(spec, key, false)
+            var neg = false
+            if o == null && startsWith(key, "no-") {
+                o = _argsFind(spec, substring(key, 3, len(key) - 3), false)
+                if o != null && mapGet(o, "kind") == "bool" {
+                    neg = true
+                } else {
+                    o = null
+                }
+            }
+            if o == null {
+                throw "невідомий параметр: --" + key
+            }
+            if mapGet(o, "kind") == "bool" {
+                if val != null {
+                    throw "параметр --" + key + " не приймає значення"
+                }
+                mapSet(res, mapGet(o, "name"), !neg)
+            } else {
+                if val == null {
+                    if i + 1 >= len(argv) {
+                        throw "параметр --" + key + ": бракує значення"
+                    }
+                    i = i + 1
+                    val = argv[i]
+                }
+                _argsSet(res, o, val, "--" + key)
+            }
+        } else {
+            // -abc: прапорці підряд; -o file або -ofile - значення для небулевого
+            var k = 1
+            while k < len(a) {
+                var c = substring(a, k, 1)
+                var o = _argsFind(spec, c, true)
+                if o == null {
+                    throw "невідомий параметр: -" + c
+                }
+                if mapGet(o, "kind") == "bool" {
+                    mapSet(res, mapGet(o, "name"), true)
+                    k = k + 1
+                } else {
+                    var val = substring(a, k + 1, len(a) - k - 1)
+                    if val == "" {
+                        if i + 1 >= len(argv) {
+                            throw "параметр -" + c + ": бракує значення"
+                        }
+                        i = i + 1
+                        val = argv[i]
+                    }
+                    _argsSet(res, o, val, "-" + c)
+                    k = len(a)
+                }
+            }
+        }
+        i = i + 1
+    }
+    mapSet(res, "_", pos)
+    return res
+}
+
+// текст довідки: рядок usage, потім по рядку на параметр
+func argsHelp(spec, usage) {
+    var lines = [usage, "", "Параметри:"]
+    var heads = []
+    var w = 0
+    var i = 0
+    while i < len(spec) {
+        var o = spec[i]
+        var h = "  "
+        if mapGet(o, "short") != "" {
+            h = h + "-" + mapGet(o, "short") + ", "
+        } else {
+            h = h + "    "
+        }
+        h = h + "--" + mapGet(o, "name")
+        var kind = mapGet(o, "kind")
+        if kind == "int" {
+            h = h + " N"
+        } else if kind == "string" || kind == "list" {
+            h = h + " ЗНАЧЕННЯ"
+        }
+        append(heads, h)
+        if len(h) > w {
+            w = len(h)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < len(spec) {
+        var o = spec[i]
+        var h = heads[i]
+        while len(h) < w + 2 {
+            h = h + " "
+        }
+        var line = h + mapGet(o, "help")
+        var d = mapGet(o, "def")
+        var kind = mapGet(o, "kind")
+        if d != null && kind != "bool" && kind != "list" {
+            line = line + " (типово " + toString(d) + ")"
+        }
+        if kind == "list" {
+            line = line + " (можна кілька разів)"
+        }
+        if kind == "bool" && d == true {
+            line = line + " (типово увімкнено; вимкнути: --no-" + mapGet(o, "name") + ")"
+        }
+        append(lines, line)
+        i = i + 1
+    }
+    return join(lines, "\n")
+}
+
+[код 0]

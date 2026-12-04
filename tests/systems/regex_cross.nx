@@ -1,0 +1,254 @@
+// Перехресна перевірка sys/regex (regex_cross.sh), бік системного режиму.
+//   regex_cross hex файл  - випадки regex_fuzz_gen.py (UTF-16 у hex); вивід - як у
+//                           tests/nxhost/regex_fuzz.c (усі збіги з групами, заміна, помилка шаблону)
+//   regex_cross json файл - рядки [шаблон, вхід, заміна] у JSON; вивід - як у regex_cross_cs.nx
+//                           (regexTest/regexMatch/regexFindAll/regexReplace динамічної мови)
+import "sys/json"
+import "sys/regex"
+
+func hexDigit(c: int64) -> int64 {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return c - 87
+}
+
+// n hex-цифр з p -> UTF-16 у out; кількість одиниць
+func decHex(p: ptr<uint8>, n: int64, out: ptr<uint16>) -> int64 {
+    var k: int64 = 0
+    var i: int64 = 0
+    while i + 4 <= n {
+        var v = (hexDigit(int64(p[i])) << 12) | (hexDigit(int64(p[i + 1])) << 8) | (hexDigit(int64(p[i + 2])) << 4) | hexDigit(int64(p[i + 3]))
+        out[k] = uint16(v)
+        k = k + 1
+        i = i + 4
+    }
+    return k
+}
+
+func hex4(b: ptr<StrBuf>, v: int64) {
+    var digits = "0123456789ABCDEF"
+    b.byte(int64(digits[(v >> 12) & 15]))
+    b.byte(int64(digits[(v >> 8) & 15]))
+    b.byte(int64(digits[(v >> 4) & 15]))
+    b.byte(int64(digits[v & 15]))
+}
+
+// повідомлення без переносів рядка (як regex_fuzz.c)
+func addFlat(b: ptr<StrBuf>, s: ptr<uint8>) {
+    var i: int64 = 0
+    while s[i] != 0 {
+        if s[i] == 10 {
+            b.byte(32)
+        } else {
+            b.byte(int64(s[i]))
+        }
+        i = i + 1
+    }
+}
+
+func flush(o: ptr<StrBuf>) {
+    fdWrite(1, o.data, o.len)
+    o.clear()
+}
+
+func runHex(data: ptr<uint8>, n: int64) {
+    var o = strBufNew()
+    var mb = strBufNew()
+    var err = new(RegexError)
+    var pat: ptr<uint16> = asptr(alloc(n * 2 + 8))
+    var inp: ptr<uint16> = asptr(alloc(n * 2 + 8))
+    var rep: ptr<uint16> = asptr(alloc(n * 2 + 8))
+    var i: int64 = 0
+    while i < n {
+        var st = i
+        while i < n && data[i] != 10 {
+            i = i + 1
+        }
+        var e = i
+        i = i + 1
+        while e > st && data[e - 1] == 13 {
+            e = e - 1
+        }
+        var t1 = st
+        while t1 < e && data[t1] != 9 {
+            t1 = t1 + 1
+        }
+        var t2 = t1 + 1
+        while t2 < e && data[t2] != 9 {
+            t2 = t2 + 1
+        }
+        if t2 >= e {
+            continue
+        }
+        var np = decHex(data + st, t1 - st, pat)
+        var ni = decHex(data + t1 + 1, t2 - t1 - 1, inp)
+        var nr = decHex(data + t2 + 1, e - t2 - 1, rep)
+        var re = regexCompile16(pat, np, err)
+        if re == null {
+            o.add("E:")
+            addFlat(o, err.msg)
+            o.byte(10)
+        } else {
+            var g = re.groups()
+            var caps: ptr<int64> = asptr(alloc(g * 16))
+            mb.clear()
+            mb.add("M:")
+            var pos: int64 = 0
+            var prevlen: int64 = -1
+            var r: int64 = 0
+            while true {
+                var from = pos
+                if prevlen == 0 {
+                    if pos == ni {
+                        break
+                    }
+                    from = pos + 1
+                }
+                r = regexExec16(re, inp, ni, from, pos, caps)
+                if r <= 0 {
+                    break
+                }
+                mb.addInt(caps[0])
+                mb.byte(44)
+                mb.addInt(caps[1] - caps[0])
+                var k: int64 = 1
+                while k < g {
+                    if caps[2 * k] >= 0 {
+                        mb.byte(91)
+                        mb.addInt(caps[2 * k])
+                        mb.byte(44)
+                        mb.addInt(caps[2 * k + 1] - caps[2 * k])
+                        mb.byte(93)
+                    } else {
+                        mb.add("[-]")
+                    }
+                    k = k + 1
+                }
+                mb.byte(32)
+                pos = caps[1]
+                prevlen = caps[1] - caps[0]
+            }
+            if r < 0 {
+                o.add("TIMEOUT\n")
+            } else {
+                var ob = new(RegexBuf16)
+                var rr = regexReplace16(re, inp, ni, rep, nr, ob)
+                o.addBuf(mb)
+                o.add(" R:")
+                if rr == 0 {
+                    var k: int64 = 0
+                    while k < ob.n {
+                        hex4(o, int64(ob.s[k]))
+                        k = k + 1
+                    }
+                } else if rr == -2 {
+                    o.add("E:")
+                    o.add(ob.msg)
+                } else {
+                    o.add("TIMEOUT")
+                }
+                o.byte(10)
+                ob.release()
+            }
+            free(caps)
+            regexFree(re)
+        }
+        if o.len > 65536 {
+            flush(o)
+        }
+    }
+    flush(o)
+}
+
+func runJson(data: ptr<uint8>, n: int64) {
+    var o = strBufNew()
+    var err = new(RegexError)
+    var jerr = new(JsonError)
+    var i: int64 = 0
+    while i < n {
+        var st = i
+        while i < n && data[i] != 10 {
+            i = i + 1
+        }
+        var v = jsonParseN(data + st, i - st, jerr)
+        i = i + 1
+        if v == null {
+            continue
+        }
+        var jp = v.at(0)
+        var ji = v.at(1)
+        var jr = v.at(2)
+        var re = regexCompileN(jp.str, jp.slen, err)
+        if re == null {
+            o.add("E:")
+            o.add(err.msg)
+            o.byte(10)
+        } else {
+            // regexTest
+            o.add("T:")
+            o.addInt(regexTestN(re, ji.str, ji.slen, err))
+            o.byte(10)
+            // regexMatch і regexFindAll - з одного обходу
+            var sc = regexScanN(re, ji.str, ji.slen)
+            var cnt: int64 = 0
+            var all = strBufNew()
+            var r = sc.next()
+            o.add("M:")
+            if r == 1 {
+                sc.groupTo(0, o)
+            } else {
+                o.add("-")
+            }
+            o.byte(10)
+            while r == 1 {
+                cnt = cnt + 1
+                all.byte(124)
+                sc.groupTo(0, all)
+                r = sc.next()
+            }
+            o.add("A:")
+            o.addInt(cnt)
+            o.addBuf(all)
+            o.byte(10)
+            all.release()
+            sc.release()
+            // regexReplace
+            var rb = strBufNew()
+            if regexReplaceN(re, ji.str, ji.slen, jr.str, rb, err) == 0 {
+                o.add("R:")
+                o.addBuf(rb)
+            } else {
+                o.add("E:")
+                o.add(err.msg)
+            }
+            o.byte(10)
+            rb.release()
+            regexFree(re)
+        }
+        o.add("#=#=#\n")
+        jsonFree(v)
+        if o.len > 65536 {
+            flush(o)
+        }
+    }
+    flush(o)
+}
+
+func main() -> int32 {
+    var n: int64 = 0
+    var data = fileReadAll(arg(2), addr(n))
+    if data == null {
+        print("не прочитано файл")
+        return 1
+    }
+    if strEq(arg(1), "hex") {
+        runHex(data, n)
+    } else {
+        runJson(data, n)
+    }
+    return 0
+}

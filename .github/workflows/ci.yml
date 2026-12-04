@@ -1,0 +1,1053 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # H8 крок 9: живий еталон C# (csharp-reference*) - щопонеділка і вручну (Actions -> CI -> Run workflow)
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+jobs:
+  # H8 крок 9: C#-реалізація (src/) заморожена (тег cs-final) - живе порівняння з нею
+  # лише за розкладом і вручну. Основна перевірка без .NET - jobs linux, no-dotnet, windows.
+  csharp-reference:
+    defaults:
+      run:
+        shell: bash   # явний bash = -eo pipefail: інакше «скрипт | tail -1» ховає провал
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Кросплатформна частина мови (усе, крім GUI/2D/3D-графіки на
+    # Windows Forms) — саме те, що реально перевіряє tests/run_all.sh:
+    # graphics/http_server-тести там пропускаються на будь-якій ОС.
+    runs-on: ubuntu-latest
+    # Справжні БД для tests/test_postgres.nx і tests/test_mysql.nx (драйвери
+    # lib/postgres.nx, lib/mysql.nx - чиста NyxilumLang поверх tcp*). Живуть
+    # лише на час job. Postgres 16 - SCRAM-SHA-256 за замовчуванням; MySQL
+    # 8.4 - caching_sha2_password, перший вхід через TLS (?ssl=true).
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: nxpass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: nxpass
+          MYSQL_DATABASE: nxtest
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pnxpass --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: NyxilumLang
+
+      # NyxilumLang.csproj посилається на NyxilumDb (сестринський репозиторій)
+      # через ProjectReference з ВІДНОСНИМ шляхом "../../../NyxilumDb/...",
+      # розрахованим на те, що обидва репо лежать поруч на диску (як у
+      # локального розробника). Явний path: на ОБОХ checkout-кроках —
+      # єдиний спосіб відтворити це на раннері: тоді обидва репо стають
+      # справжніми сусідами під $GITHUB_WORKSPACE, а не одне вкладене в
+      # інше (звідси "../../../" рахує рівно 3 рівні вгору коректно).
+      - uses: actions/checkout@v4
+        with:
+          repository: Faneraiy14/NyxilumDb
+          path: NyxilumDb
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # EnableWindowsTargeting потрібен навіть для збірки лише net10.0:
+      # csproj мультитаргетить net10.0-windows;net10.0, і без цього
+      # прапорця restore падає на "To build a project targeting Windows
+      # on this operating system, set the EnableWindowsTargeting property
+      # to true" ще до того, як дійде до конкретного -f net10.0.
+      - name: Build (net10.0)
+        working-directory: NyxilumLang
+        run: dotnet build src/NyxilumLang -f net10.0 -p:EnableWindowsTargeting=true --configuration Release
+
+      - name: Run test suite
+        working-directory: NyxilumLang
+        # Абсолютний шлях обов'язковий: run_all.sh сам робить cd у tests/
+        # перед тим, як перевірити $NX_EXE — відносний шлях звідти вже
+        # вказував би не туди.
+        env:
+          NX_TEST_PG_URL: postgres://postgres:nxpass@127.0.0.1:5432/postgres
+          NX_TEST_MYSQL_URL: mysql://root:nxpass@127.0.0.1:3306/nxtest?ssl=true
+        run: NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" bash tests/run_all.sh
+
+
+      # Байткод у файл (EMBED_ROADMAP.md, E1): кожен тест з .nx і з .nxb -
+      # вивід і код виходу побайтово однакові.
+      - name: Run bytecode file tests (.nx = .nxb)
+        working-directory: NyxilumLang
+        env:
+          NX_TEST_PG_URL: postgres://postgres:nxpass@127.0.0.1:5432/postgres
+          NX_TEST_MYSQL_URL: mysql://root:nxpass@127.0.0.1:3306/nxtest?ssl=true
+        run: NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" bash tests/run_bytecode_equiv.sh
+
+      # spawn() з 40 воркерами двадцять разів поспіль: колись ~25% запусків
+      # падали "Internal CLR error" (OSR у RunFunction на багатьох потоках)
+      - name: Concurrency stress (20 runs)
+        working-directory: NyxilumLang/tests
+        run: |
+          for i in $(seq 1 20); do
+            NX_NO_CACHE=1 timeout 60 ../src/NyxilumLang/bin/Release/net10.0/Nx stress_concurrency.nx > /tmp/sc.out 2>&1 || { echo "запуск $i впав:"; cat /tmp/sc.out; exit 1; }
+            grep -q "стрес-тест конкурентності пройдено" /tmp/sc.out || { cat /tmp/sc.out; exit 1; }
+          done
+          echo "20 з 20"
+
+      # nyxvm (EMBED_ROADMAP.md, E2): VM на чистому C11 - збірка GCC і Clang
+      # (попередження = помилка), потім кожен тест зі списку tests/nyxvm/
+      # побайтово проти C#-VM.
+      - name: Build nyxvm (GCC, Clang)
+        working-directory: NyxilumLang/nyxvm
+        run: |
+          cmake -S . -B build-gcc -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+          cmake --build build-gcc
+          cmake -S . -B build-clang -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+          cmake --build build-clang
+
+      - name: nyxvm = C#-VM (GCC, Clang)
+        working-directory: NyxilumLang
+        run: |
+          NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/run_nyxvm.sh
+          NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NYXVM="$(pwd)/nyxvm/build-clang/nyxvm" bash tests/nyxvm/run_nyxvm.sh
+
+      # Збирач nyxvm (E3): режими-«катування» під ASan/UBSan - повний цикл
+      # (1) або крихітний інкрементальний крок (2) на кожній безпечній точці:
+      # забутий корінь чи бар'єр одразу дає use-after-free. Далі - стрес-тест:
+      # пам'ять стала, паузи в межах бюджету.
+      - name: nyxvm GC torture (ASan/UBSan) + stress
+        working-directory: NyxilumLang
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          gcc -std=c11 -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -o /tmp/nyxvm-asan nyxvm/src/*.c nyxvm/tools/nyxvm_main.c -lm
+          export NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx"
+          NX_GC_STRESS=2 NX_TIMEOUT=300 NYXVM=/tmp/nyxvm-asan bash tests/nyxvm/run_nyxvm.sh
+          NX_GC_STRESS=1 NX_TIMEOUT=300 NYXVM=/tmp/nyxvm-asan bash tests/nyxvm/run_nyxvm.sh
+          ITER_LONG=2000000 NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/gc_stress.sh
+          # під навантаженням CPU (2 x ядер) з бюджетом 50 мкс - тримає допомога збирачу
+          GC_LOAD=$(( $(nproc) * 2 )) NX_GC_BUDGET_US=50 ITER_LONG=1000000 NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/gc_stress.sh
+
+      # C API (E4): тест API під ASan/UBSan (з пошуком витоків), звичайний
+      # і з крихітним кроком збирача на кожній точці; далі приклад - вікно
+      # з кубом під Xvfb (скрипт малює через extern-функції й об'єкт програми).
+      # Компілятор мови на самій мові (E8), вшитий у nyxvm: вшитий байткод
+      # актуальний, компілятор збирає сам себе в той самий .nxb, байти .nxb =
+      # C# на всіх .nx репозиторію, тести запускаються з тексту .nx, C API.
+      - name: nyxvm built-in compiler (E8)
+        working-directory: NyxilumLang
+        run: |
+          export NX_NO_CACHE=1 NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx"
+          python3 nyxvm/tools/gen_compiler_blob.py --check
+          python3 nyxvm/tools/gen_compiler_blob.py --nyxvm "$(pwd)/nyxvm/build-gcc/nyxvm" --check
+          NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash compiler/test_e2e.sh
+          SOURCE=1 NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/run_nyxvm.sh
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/nyxvm-asan-src nyxvm/src/*.c nyxvm/tools/nyxvm_main.c -lm
+          NX_GC_STRESS=2 NX_TIMEOUT=300 SOURCE=1 NYXVM=/tmp/nyxvm-asan-src bash tests/nyxvm/run_nyxvm.sh
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/source_test tests/nyxvm/source/source_test.c nyxvm/src/*.c -lm
+          ASAN_OPTIONS=detect_leaks=1 /tmp/source_test tests/nyxvm/source /tmp
+          ./nyxvm/build-clang/nyxvm-source-test tests/nyxvm/source /tmp
+
+      # H3 (SELFHOST_ROADMAP): nx-next - nx на nyxvm (тека nxhost/). Збірка GCC
+      # (попередження = помилка), потім кожен тест мови з run_all.sh - вивід і
+      # код виходу побайтово як у C#-nx; чого nx-next ще не вміє - «не
+      # підтримано», а падіння чи нова розбіжність - червоне.
+      - name: Build nx-next (GCC)
+        working-directory: NyxilumLang/nxhost
+        run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build
+
+      - name: nx-next = nx (C#)
+        working-directory: NyxilumLang
+        # драйвери lib/postgres.nx і lib/mysql.nx (TCP + TLS nx-next) - проти сервісів
+        env:
+          NX_TEST_PG_URL: postgres://postgres:nxpass@127.0.0.1:5432/postgres
+          NX_TEST_MYSQL_URL: mysql://root:nxpass@127.0.0.1:3306/nxtest?ssl=true
+        run: NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NEXT="$(pwd)/nxhost/build/nx-next" bash nxhost/run_compare.sh
+
+      # БД і zip nx-next: крос-сумісність з C# (записав один - прочитав інший,
+      # пошкоджені файли бази, архіви в обидва боки) і фазинг inflate/zip
+      - name: nx-next db + zip
+        working-directory: NyxilumLang
+        run: |
+          export NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NEXT="$(pwd)/nxhost/build/nx-next"
+          bash tests/nxhost/db_cross.sh
+          bash tests/nxhost/zip_cross.sh
+          bash tests/nxhost/zip_fuzz.sh 60
+
+      # мережа nx-next: сервер x клієнт у 4 поєднаннях C#/nx-next (HTTP, WS,
+      # tcp*) + TLS проти openssl s_server; усе на localhost
+      - name: nx-next net
+        working-directory: NyxilumLang
+        run: NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NEXT="$(pwd)/nxhost/build/nx-next" bash tests/nxhost/net_cross.sh
+
+      # spawn/канали nx-next: 20 прогонів поспіль = C#-nx, і збірка під TSan
+      - name: nx-next concurrency (20 runs + TSan)
+        working-directory: NyxilumLang/tests
+        run: |
+          NX="$(pwd)/../src/NyxilumLang/bin/Release/net10.0/Nx"; export NX_NO_CACHE=1
+          (cd ../nxhost && cmake -S . -B build-tsan -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS="-fsanitize=thread -O1" -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread && cmake --build build-tsan)
+          for t in test_concurrency.nx stress_concurrency.nx; do
+            "$NX" $t > /tmp/cs.out 2>&1 || true
+            for i in $(seq 1 20); do
+              ../nxhost/build/nx-next $t > /tmp/nn.out 2>&1 || true
+              cmp -s /tmp/cs.out /tmp/nn.out || { echo "$t: запуск $i різниться"; diff /tmp/cs.out /tmp/nn.out | head; exit 1; }
+            done
+            setarch -R ../nxhost/build-tsan/nx-next $t > /tmp/ts.out 2>&1 || { cat /tmp/ts.out | head -40; exit 1; }
+            echo "$t: 20 з 20 = C#, TSan чисто"
+          done
+
+      # regex nx-next (nxhost/regex.c) = .NET: набір випадків (і під ASan/UBSan)
+      # та диференційний фазинг проти System.Text.RegularExpressions
+      - name: nx-next regex = .NET
+        working-directory: NyxilumLang
+        run: |
+          export NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx"
+          bash tests/nxhost/run_regex.sh
+          SANITIZE=1 bash tests/nxhost/run_regex.sh
+          bash tests/nxhost/regex_fuzz.sh
+
+      # SELFHOST_ROADMAP Q3: диференційні тести (випадкові програми - C#-VM і
+      # nyxvm, з .nx і .nxb, вивід побайтово однаковий) і короткий фазинг
+      # nyxvm libFuzzer'ом (байти .nxb і текст .nx не валять процес).
+      # H2: nxc --bytecode дає ті самі байти .nxb (або той самий текст
+      # помилки), що C#, на кожному .nx репо; .nxb від nxc працюють у nyxvm.
+      - name: nxc --bytecode = C# (H2)
+        working-directory: NyxilumLang
+        run: NX_NO_CACHE=1 NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" bash selfhost/test_bytecode.sh
+
+      - name: Differential + fuzz (Q3)
+        working-directory: NyxilumLang
+        run: |
+          export NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx"
+          NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/fuzz/run_diff.sh 150
+          bash tests/fuzz/run_fuzz.sh 60
+
+      - name: nyxvm C API + sandbox + reload + cube example (Linux)
+        working-directory: NyxilumLang
+        run: |
+          sudo apt-get update && sudo apt-get install -y libx11-dev xvfb
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc   # .nxb - від nxc (H8), не C#
+          nxb tests/nyxvm/api/api_test.nx /tmp/api.nxb
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/api_test tests/nyxvm/api/api_test.c nyxvm/src/*.c -lm
+          ASAN_OPTIONS=detect_leaks=1 /tmp/api_test /tmp/api.nxb
+          ASAN_OPTIONS=detect_leaks=1 /tmp/api_test /tmp/api.nxb stress
+          ./nyxvm/build-clang/nyxvm-api-test /tmp/api.nxb
+          # пісочниця (E6): «злі» моди - програма жива, моди зупинені; стек 1 МБ, як на Windows
+          nxb tests/nyxvm/sandbox/моди.nx /tmp/mods.nxb
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/sandbox_test tests/nyxvm/sandbox/sandbox_test.c nyxvm/src/*.c -lm
+          (ulimit -s 1024; ASAN_OPTIONS=detect_leaks=1 /tmp/sandbox_test /tmp/mods.nxb)
+          ./nyxvm/build-clang/nyxvm-sandbox-test /tmp/mods.nxb
+          # гаряче перезавантаження (E7): v1 -> зіпсований -> v2 -> v1, стан цілий
+          for v in v1 v2 v3_bad_extern; do nxb tests/nyxvm/reload/$v.nx /tmp/$v.nxb; done
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/reload_test tests/nyxvm/reload/reload_test.c nyxvm/src/*.c -lm
+          ASAN_OPTIONS=detect_leaks=1 /tmp/reload_test /tmp/v1.nxb /tmp/v2.nxb /tmp/v3_bad_extern.nxb
+          ASAN_OPTIONS=detect_leaks=1 /tmp/reload_test /tmp/v1.nxb /tmp/v2.nxb /tmp/v3_bad_extern.nxb stress
+          ./nyxvm/build-clang/nyxvm-reload-test /tmp/v1.nxb /tmp/v2.nxb /tmp/v3_bad_extern.nxb
+          # потоки (H3.2): кілька VM у різних потоках - ASan і ThreadSanitizer
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/threads_test tests/nyxvm/threads/threads_test.c nyxvm/src/*.c -lm -pthread
+          ASAN_OPTIONS=detect_leaks=1 /tmp/threads_test tests/nyxvm/threads
+          clang -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=thread -Inyxvm/include -o /tmp/threads_tsan tests/nyxvm/threads/threads_test.c nyxvm/src/*.c -lm -pthread
+          setarch -R /tmp/threads_tsan tests/nyxvm/threads 8 2
+          ./nyxvm/build-clang/nyxvm-threads-test tests/nyxvm/threads
+          cd embed-examples/cube
+          NX_PATH=api nxb кубик.nx cube.nxb
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+          cmake --build build
+          xvfb-run -a -s "-screen 0 800x600x24" ./build/cube --frames 120 cube.nxb
+          # зміна скрипта під час роботи видна за секунду (E7)
+          CUBE="$(pwd)/build/cube" XVFB=1 bash reload_check.sh
+
+      # Нативні бекенди: кожен tests/native/*.nx виконується у VM, у x86-
+      # і ARM64-бінарнику (останній - через qemu-aarch64), вивід і код
+      # виходу мають збігатися побайтово. as/ld для i386 уже є на раннері.
+      - name: Install ARM64 toolchain
+        run: sudo apt-get update && sudo apt-get install -y binutils-aarch64-linux-gnu qemu-user
+
+      - name: Run native backend tests (VM = x86 = ARM64)
+        working-directory: NyxilumLang
+        run: NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" bash tests/native/run_native.sh
+      # Етап 3, ARM64 крок 1: асемблер AArch64 у nxc (asm_a64.nx) - кодування як у GNU as,
+      # статичний ELF ARM64 запускається в qemu-aarch64
+      - name: nxc AArch64 assembler (asm_a64.nx vs GNU as, qemu-aarch64)
+        working-directory: NyxilumLang
+        run: bash tests/a64/asm_check.sh
+      # ARM64 крок 2: nxc компілює для AArch64 (x86_a64.nx) - системні тести в qemu, самозбирання nxc
+      - name: nxc --arch arm64 (systems in qemu-aarch64, nxc self-host on ARM64)
+        working-directory: NyxilumLang
+        run: bash tests/a64/systems_check.sh
+      # ARM64 крок 4: nx (nxhost-nx) для linux-arm64 - мовні тести в qemu-aarch64 (перевірка швидкості
+      # pbkdf2 у test_chacha20 під емуляцією не має сенсу - пропуск)
+      - name: nx for linux-arm64 (language tests in qemu-aarch64)
+        working-directory: NyxilumLang
+        run: |
+          set -o pipefail
+          bash nxhost-nx/build.sh /tmp/nxa64 --elf-arm64
+          printf '#!/bin/sh\nexec qemu-aarch64 /tmp/nxa64/nx "$@"\n' > /tmp/nxa64/nxq && chmod +x /tmp/nxa64/nxq
+          NX_NEXT=/tmp/nxa64/nxq NX_EXTRA_SKIP=test_chacha20.nx bash tests/run_all.sh | tail -3
+
+      # Системний бекенд x86-64 (SYSTEMS_ROADMAP.md, S1): вивід програм, зшивка з C
+      # через System V ABI і вся ціла арифметика побайтово проти gcc.
+      - name: Run systems backend tests (x86-64 vs C)
+        working-directory: NyxilumLang
+        run: NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" bash tests/systems/run_systems.sh
+
+      # H4.1: бібліотека системного режиму lib/sys - JSON проти toJson/fromJson
+      # C#-nx (тисячі текстів, зокрема хибних), HTTP/WebSocket проти curl і C#-nx
+      - name: lib/sys cross (JSON, HTTP, WebSocket)
+        working-directory: NyxilumLang
+        run: |
+          export NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NO_CACHE=1
+          bash tests/systems/json_cross.sh
+          bash tests/systems/sys_net_cross.sh
+
+      # H4.2: regex проти .NET Regex і nxhost/regex.c (купа C# обмежена - див. regex_cross.sh),
+      # zip/deflate проти ZipFile .NET, unzip, Python zipfile і Info-ZIP
+      - name: lib/sys cross (regex, zip, deflate)
+        working-directory: NyxilumLang
+        run: |
+          export NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NO_CACHE=1
+          bash tests/systems/regex_cross.sh
+          bash tests/systems/zip_sys_cross.sh
+
+      # H4.3 (свій TLS, крок 1): примітиви проти OpenSSL як еталона - ЛИШЕ в тестах
+      # (Python cryptography/hashlib); у мові OpenSSL немає. Вектори стандартів - у NN_sys_*.nx.
+      - name: TLS primitives vs OpenSSL (SHA-2/HMAC/HKDF, X25519, AEAD, RSA, ECDSA, Ed25519, X.509, TLS 1.3)
+        working-directory: NyxilumLang
+        run: |
+          export NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NO_CACHE=1
+          python3 -c "import cryptography" 2>/dev/null || pip install --user --break-system-packages cryptography
+          bash tests/systems/sha2_cross.sh
+          bash tests/systems/x25519_cross.sh
+          bash tests/systems/aead_cross.sh
+          bash tests/systems/rsa_cross.sh
+          bash tests/systems/x509_cross.sh
+          bash tests/systems/sig_cross.sh
+          bash tests/systems/tls_cross.sh
+          bash tests/systems/tls_evil.sh
+
+      # H5: Windows-ціль nxc. Тут (Linux) - nxc1.exe і .exe тестів власним асемблером (PE32+);
+      # запускає їх справжня Windows у job windows-nxc.
+      - name: Windows target - build nxc1.exe and test .exe (PE)
+        working-directory: NyxilumLang
+        run: |
+          export NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NO_CACHE=1 NX_LIB="$(pwd)/lib" NX_PATH="$(pwd)/lib"
+          # прелюдія Windows = згенерована з Linux-прелюдії
+          python3 selfhost/prelude/mkwinprelude.py selfhost/prelude/X64Prelude.nx /tmp/w.nx
+          cmp /tmp/w.nx selfhost/prelude/X64WinPrelude.nx || { echo "X64WinPrelude.nx застаріла - запусти mkwinprelude.py"; exit 1; }
+          mkdir -p /tmp/winart
+          "$NX" compile-native selfhost/nxc.nx -o /tmp/nxc --target linux-x64
+          /tmp/nxc selfhost/nxc.nx -o /tmp/winart/nxc1.exe --pe --target windows-x64
+          "$NX" compile-native selfhost/nxc.nx -o /tmp/winart/nxc_cs.s --target windows-x64
+          for f in tests/systems/[0-9][0-9]_*.nx; do
+            b=$(basename "$f" .nx)
+            [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
+            "$NX" compile-native "$f" -o /tmp/$b.cs.s --target windows-x64 >/dev/null
+            /tmp/nxc "$f" -o /tmp/$b.s --target windows-x64
+            grep -vx "    # acquire" /tmp/$b.s | cmp - /tmp/$b.cs.s || { echo "$b: .s від nxc != C#"; exit 1; }
+            /tmp/nxc --asm /tmp/$b.s -o /tmp/winart/$b.exe --pe
+            cp tests/systems/$b.expected /tmp/winart/
+            [ -f tests/systems/$b.win.expected ] && cp tests/systems/$b.win.expected /tmp/winart/$b.expected
+          done
+          ls /tmp/winart | wc -l
+
+      # H6: nyxvm на Nyx (nyxvm-nx/, зібрана nxc) = C nyxvm побайтово на тестах nyxvm,
+      # випадкових програмах і зіпсованих .nxb
+      - name: nyxvm-nx (H6) vs C nyxvm
+        working-directory: NyxilumLang
+        run: |
+          set -o pipefail
+          export NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NO_CACHE=1 NX_LIB="$(pwd)/lib" NX_PATH="$(pwd)/lib"
+          BUILD=nxc ALL=1 GEN=30 MUTATE=100 bash nyxvm-nx/run_equiv.sh > /tmp/h6.log || { tail -30 /tmp/h6.log; exit 1; }
+          tail -1 /tmp/h6.log
+          # як заміна C nyxvm у її власних скриптах: .nx через вшитий компілятор, стрес збирача
+          "$NX" compile-native nyxvm-nx/nyxvm.nx -o /tmp/nyxvm-nx --target linux-x64
+          NYXVM=/tmp/nyxvm-nx SOURCE=1 bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NYXVM=/tmp/nyxvm-nx NX_GC_STRESS=2 bash tests/nyxvm/run_nyxvm.sh | tail -1
+          SOURCE=1 BUILDS=1 bash nyxvm-nx/run_equiv.sh > /tmp/h6s.log || { tail -30 /tmp/h6s.log; exit 1; }
+          tail -1 /tmp/h6s.log
+          # кілька VM в одному процесі: по черзі шматками і в потоках
+          bash nyxvm-nx/multi_test.sh | tail -1
+          # C API (nyxvm.h): C-тести господаря з libnyxvm-nx.a = з C nyxvm
+          bash nyxvm-nx/api_test.sh | tail -1
+          # nx-next (nxhost) з libnyxvm-nx.a = з C nyxvm (без мережевих/БД крос-тестів)
+          CROSS=0 bash nyxvm-nx/nxhost_test.sh | tail -1
+
+      # H7: інструменти на Nyx = C# (форматер; решта - tools/*_cross.sh локально)
+      - name: tools (H7) nxfmt vs nx format
+        working-directory: NyxilumLang
+        run: |
+          set -o pipefail
+          export NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NO_CACHE=1 NX_LIB="$(pwd)/lib" NX_PATH="$(pwd)/lib"
+          "$NX" compile-native selfhost/nxc.nx -o /tmp/nxc-h7 --target linux-x64
+          NXC=/tmp/nxc-h7 bash tools/nxfmt_cross.sh | tail -2
+
+      # C#-специфічне (JIT, NX_SANDBOX, nx ast, полотно, pty) - є лише в C#
+      - name: C#-only checks
+        working-directory: NyxilumLang
+        run: NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" bash tests/csharp_only/run.sh
+
+      # чесність золота: перегенерувати частину tests/golden/ з живого C# - файли не мають змінитись
+      - name: Golden = live C# (regenerate, git diff)
+        working-directory: NyxilumLang
+        run: |
+          export NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx" NX_NO_CACHE=1 NX_GOLDEN_WRITE=1
+          NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash nxhost/run_compare.sh | tail -1
+          NXC=/tmp/nxc-h7 bash tools/nxlint_cross.sh | tail -1
+          # KNOWN_DIFF run_compare (процес, диск, час) - змінюються від запуску до запуску
+          X=(':!tests/golden/compare/test_runtime.nx.out' ':!tests/golden/compare/test_os_process_disk.nx.out' ':!tests/golden/compare/complex_demo.nx.out')
+          git status --short -- tests/golden "${X[@]}"
+          git diff --exit-code --stat -- tests/golden "${X[@]}"
+
+
+  # H8 крок 9: основна перевірка Linux БЕЗ .NET (dotnet з раннера видаляється): живі Postgres/MySQL,
+  # санітайзери, TSan, C API, кубик. Еталон C# - золото tests/golden/. Решта без .NET - у no-dotnet.
+  linux:
+    defaults:
+      run:
+        shell: bash   # явний bash = -eo pipefail: інакше «скрипт | tail -1» ховає провал
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: nxpass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: nxpass
+          MYSQL_DATABASE: nxtest
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pnxpass --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      NX_NO_CS: '1'
+      NX_NO_CACHE: '1'
+      NX_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remove .NET, tools
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/bin/dotnet "$HOME/.dotnet"
+          if command -v dotnet; then echo "dotnet досі є"; exit 1; fi
+          sudo apt-get update && sudo apt-get install -y libx11-dev xvfb
+          python3 -c "import cryptography" 2>/dev/null || pip install --user --break-system-packages cryptography
+      - name: nxc from seed
+        run: ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc && echo "nxc = $NXC"
+
+      - name: Build nyxvm (GCC, Clang)
+        working-directory: nyxvm
+        run: |
+          cmake -S . -B build-gcc -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+          cmake --build build-gcc
+          cmake -S . -B build-clang -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+          cmake --build build-clang
+
+      - name: nyxvm = C# golden (GCC, Clang; .nxb and .nx)
+        run: |
+          NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/run_nyxvm.sh
+          NYXVM="$(pwd)/nyxvm/build-clang/nyxvm" bash tests/nyxvm/run_nyxvm.sh
+          SOURCE=1 NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/run_nyxvm.sh
+          python3 nyxvm/tools/gen_compiler_blob.py --check
+          python3 nyxvm/tools/gen_compiler_blob.py --nyxvm "$(pwd)/nyxvm/build-gcc/nyxvm" --check
+
+      - name: nyxvm GC torture (ASan/UBSan) + stress
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/nyxvm-asan nyxvm/src/*.c nyxvm/tools/nyxvm_main.c -lm
+          NX_GC_STRESS=2 NX_TIMEOUT=300 NYXVM=/tmp/nyxvm-asan bash tests/nyxvm/run_nyxvm.sh
+          NX_GC_STRESS=1 NX_TIMEOUT=300 NYXVM=/tmp/nyxvm-asan bash tests/nyxvm/run_nyxvm.sh
+          NX_GC_STRESS=2 NX_TIMEOUT=300 SOURCE=1 NYXVM=/tmp/nyxvm-asan bash tests/nyxvm/run_nyxvm.sh
+          ITER_LONG=2000000 NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/gc_stress.sh
+          GC_LOAD=$(( $(nproc) * 2 )) NX_GC_BUDGET_US=50 ITER_LONG=1000000 NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" bash tests/nyxvm/gc_stress.sh
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/source_test tests/nyxvm/source/source_test.c nyxvm/src/*.c -lm
+          ASAN_OPTIONS=detect_leaks=1 /tmp/source_test tests/nyxvm/source /tmp
+          ./nyxvm/build-clang/nyxvm-source-test tests/nyxvm/source /tmp
+
+      - name: Build nx-next (GCC)
+        working-directory: nxhost
+        run: |
+          cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build
+
+      # мовні тести на nx-next з живими БД: lib/postgres.nx і lib/mysql.nx (TCP + TLS nx-next)
+      # золото C# записане без БД (тести «пропущено»), тому run_compare - без URL, а з живими БД - run_all
+      - name: nx-next language tests + Postgres/MySQL (run_all, compare = C# golden)
+        env:
+          NX_NEXT: ${{ github.workspace }}/nxhost/build/nx-next
+        run: |
+          bash nxhost/run_compare.sh
+          NX_TEST_PG_URL=postgres://postgres:nxpass@127.0.0.1:5432/postgres NX_TEST_MYSQL_URL='mysql://root:nxpass@127.0.0.1:3306/nxtest?ssl=true' bash tests/run_all.sh
+
+      - name: nx-next db + zip + net + regex
+        env:
+          NX_NEXT: ${{ github.workspace }}/nxhost/build/nx-next
+        run: |
+          bash tests/nxhost/db_cross.sh
+          bash tests/nxhost/zip_cross.sh
+          bash tests/nxhost/zip_fuzz.sh 60
+          bash tests/nxhost/net_cross.sh
+          bash tests/nxhost/run_regex.sh
+          SANITIZE=1 bash tests/nxhost/run_regex.sh
+          bash tests/nxhost/regex_fuzz.sh
+
+      # spawn/канали nx-next: 20 прогонів поспіль дають той самий вивід (= золото C# - у run_compare), і TSan
+      - name: nx-next concurrency (20 runs + TSan)
+        working-directory: tests
+        run: |
+          (cd ../nxhost && cmake -S . -B build-tsan -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS="-fsanitize=thread -O1" -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread && cmake --build build-tsan)
+          for t in test_concurrency.nx stress_concurrency.nx; do
+            ../nxhost/build/nx-next $t > /tmp/first.out 2>&1 || true
+            for i in $(seq 1 20); do
+              ../nxhost/build/nx-next $t > /tmp/nn.out 2>&1 || true
+              cmp -s /tmp/first.out /tmp/nn.out || { echo "$t: запуск $i різниться"; diff /tmp/first.out /tmp/nn.out | head; exit 1; }
+            done
+            setarch -R ../nxhost/build-tsan/nx-next $t > /tmp/ts.out 2>&1 || { cat /tmp/ts.out | head -40; exit 1; }
+            echo "$t: 20 з 20 однаково, TSan чисто"
+          done
+          grep -q "стрес-тест конкурентності пройдено" /tmp/first.out
+
+      - name: Differential + fuzz (Q3)
+        run: |
+          NYXVM="$(pwd)/nyxvm/build-gcc/nyxvm" NX_NEXT="$(pwd)/nxhost/build/nx-next" bash tests/fuzz/run_diff.sh 150
+          bash tests/fuzz/run_fuzz.sh 60
+
+      - name: nyxvm C API + sandbox + reload + cube example (Linux)
+        run: |
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc   # .nxb - від nxc (H8), не C#
+          nxb tests/nyxvm/api/api_test.nx /tmp/api.nxb
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/api_test tests/nyxvm/api/api_test.c nyxvm/src/*.c -lm
+          ASAN_OPTIONS=detect_leaks=1 /tmp/api_test /tmp/api.nxb
+          ASAN_OPTIONS=detect_leaks=1 /tmp/api_test /tmp/api.nxb stress
+          ./nyxvm/build-clang/nyxvm-api-test /tmp/api.nxb
+          # пісочниця (E6): «злі» моди - програма жива, моди зупинені; стек 1 МБ, як на Windows
+          nxb tests/nyxvm/sandbox/моди.nx /tmp/mods.nxb
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/sandbox_test tests/nyxvm/sandbox/sandbox_test.c nyxvm/src/*.c -lm
+          (ulimit -s 1024; ASAN_OPTIONS=detect_leaks=1 /tmp/sandbox_test /tmp/mods.nxb)
+          ./nyxvm/build-clang/nyxvm-sandbox-test /tmp/mods.nxb
+          # гаряче перезавантаження (E7): v1 -> зіпсований -> v2 -> v1, стан цілий
+          for v in v1 v2 v3_bad_extern; do nxb tests/nyxvm/reload/$v.nx /tmp/$v.nxb; done
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/reload_test tests/nyxvm/reload/reload_test.c nyxvm/src/*.c -lm
+          ASAN_OPTIONS=detect_leaks=1 /tmp/reload_test /tmp/v1.nxb /tmp/v2.nxb /tmp/v3_bad_extern.nxb
+          ASAN_OPTIONS=detect_leaks=1 /tmp/reload_test /tmp/v1.nxb /tmp/v2.nxb /tmp/v3_bad_extern.nxb stress
+          ./nyxvm/build-clang/nyxvm-reload-test /tmp/v1.nxb /tmp/v2.nxb /tmp/v3_bad_extern.nxb
+          # потоки (H3.2): кілька VM у різних потоках - ASan і ThreadSanitizer
+          gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined -Inyxvm/include -o /tmp/threads_test tests/nyxvm/threads/threads_test.c nyxvm/src/*.c -lm -pthread
+          ASAN_OPTIONS=detect_leaks=1 /tmp/threads_test tests/nyxvm/threads
+          clang -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=thread -Inyxvm/include -o /tmp/threads_tsan tests/nyxvm/threads/threads_test.c nyxvm/src/*.c -lm -pthread
+          setarch -R /tmp/threads_tsan tests/nyxvm/threads 8 2
+          ./nyxvm/build-clang/nyxvm-threads-test tests/nyxvm/threads
+          cd embed-examples/cube
+          NX_PATH=api nxb кубик.nx cube.nxb
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+          cmake --build build
+          xvfb-run -a -s "-screen 0 800x600x24" ./build/cube --frames 120 cube.nxb
+          # зміна скрипта під час роботи видна за секунду (E7)
+          CUBE="$(pwd)/build/cube" XVFB=1 bash reload_check.sh
+
+      - name: lib/sys cross (JSON, HTTP, WebSocket, regex, zip)
+        env:
+          NX_NEXT: ${{ github.workspace }}/nxhost/build/nx-next
+        run: |
+          bash tests/systems/json_cross.sh
+          bash tests/systems/sys_net_cross.sh
+          bash tests/systems/regex_cross.sh
+          bash tests/systems/zip_sys_cross.sh
+
+      # nyxvm-nx як заміна C nyxvm у її власних скриптах (решта H6 - у no-dotnet)
+      - name: nyxvm-nx as nyxvm (source, GC stress, nyxvm --build)
+        run: |
+          set -o pipefail
+          ROOT="$(pwd)"; . tests/common.sh
+          nxc_elf nyxvm-nx/nyxvm.nx /tmp/nyxvm-nx >/dev/null
+          NYXVM=/tmp/nyxvm-nx SOURCE=1 bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NYXVM=/tmp/nyxvm-nx NX_GC_STRESS=2 bash tests/nyxvm/run_nyxvm.sh | tail -1
+          SOURCE=1 BUILDS=1 bash nyxvm-nx/run_equiv.sh > /tmp/h6s.log || { tail -30 /tmp/h6s.log; exit 1; }
+          tail -1 /tmp/h6s.log
+
+  # H8 крок 6: усе, що вже не потребує .NET, - у чистому контейнері, де dotnet НЕМАЄ.
+  # nxc - з насіння (tests/common.sh), еталони C# - заморожене золото tests/golden/.
+  no-dotnet:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    defaults:
+      run:
+        shell: bash   # у контейнері типово sh - без pipefail і без bash-скриптів у кроках
+    env:
+      NX_NO_CACHE: "1"
+      NX_HEADLESS: "1"
+    steps:
+      - name: Tools (no .NET)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git gcc clang make cmake binutils bc libx11-dev python3 python3-cryptography openssl tzdata unzip time xvfb
+          if command -v dotnet; then echo "dotnet у контейнері не має бути"; exit 1; fi
+      - uses: actions/checkout@v4
+      - name: nxc from seed
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc && echo "NXC=$NXC"
+      - name: Two frontends - E8 (nx-next) = nxc --bytecode (H8 step 5)
+        run: |
+          cmake -S nxhost -B nxhost/build -DCMAKE_BUILD_TYPE=Release && cmake --build nxhost/build -j4
+          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash selfhost/test_frontends.sh | tail -4
+      - name: System dialect (nxc) + OpenSSL cross-checks
+        run: |
+          set -o pipefail
+          bash tests/systems/run_systems.sh | tail -3
+          for s in aead_cross sha2_cross x25519_cross rsa_cross sig_cross x509_cross tls_cross tls_evil; do
+            out=$(bash tests/systems/$s.sh 2>&1) || { echo "$out" | tail -40; exit 1; }
+            echo "$out" | tail -1
+          done
+      - name: nyxvm vs C# golden, GC, differential
+        run: |
+          set -o pipefail
+          cc -std=c11 -O2 -Inyxvm/include -o /tmp/nyxvm nyxvm/src/*.c nyxvm/tools/nyxvm_main.c -lm
+          python3 nyxvm/tools/gen_compiler_blob.py --check
+          python3 nyxvm-nx/gen_compiler_blob.py --check
+          python3 nxhost-nx/gen_fonts.py --check
+          NYXVM=/tmp/nyxvm bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NYXVM=/tmp/nyxvm SOURCE=1 bash tests/nyxvm/run_nyxvm.sh | tail -1
+          # gc_stress - у test-linux (у контейнері паузи збирача довші: критерій «<=1% понад бюджет» нестабільний)
+          NYXVM=/tmp/nyxvm NX_NEXT="$(pwd)/nxhost/build/nx-next" bash tests/fuzz/run_diff.sh 100
+      - name: nyxvm-nx (H6) without .NET
+        run: |
+          set -o pipefail
+          ALL=1 GEN=30 MUTATE=100 bash nyxvm-nx/run_equiv.sh > /tmp/h6.log || { tail -30 /tmp/h6.log; exit 1; }
+          tail -1 /tmp/h6.log
+          bash nyxvm-nx/multi_test.sh | tail -1
+          bash nyxvm-nx/api_test.sh | tail -1
+          CROSS=0 bash nyxvm-nx/nxhost_test.sh | tail -1
+      - name: nxhost-nx - nx on the language itself (Stage 2)
+        run: |
+          set -o pipefail
+          bash nxhost-nx/build.sh /tmp/hn
+          ln -sfn "$(pwd)/lib" /tmp/hn/lib
+          NX_NEXT=/tmp/hn/nx bash nxhost/run_compare.sh | tail -2
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/osfs_test.sh | tail -1
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/timecrypto_test.sh | tail -1
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/proc_test.sh | tail -1
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/zip_test.sh | tail -1
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/regex_diff.sh | tail -1
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/db_test.sh | tail -1
+          NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/leak_test.sh | tail -1
+          NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/x11_check.sh | tail -1
+          NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/stage_check.sh
+          NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/pty_check.sh
+          NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/debug_check.sh
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/net_test.sh | tail -1
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/sandbox_test.sh | tail -1
+          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/conc_test.sh | tail -1
+      - name: Language tests on nx-next (run_all) + C# golden (compare, tools) (H8 steps 7-8)
+        run: |
+          set -o pipefail
+          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash tests/run_all.sh | tail -3
+          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash nxhost/run_compare.sh | tail -2
+          for t in nxfmt nxlint nxrepl nxpkg nxcheck; do bash tools/${t}_cross.sh | tail -1; done
+      - name: Windows target - nxc1.exe and system tests as .exe (for windows-nxc)
+        run: |
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc
+          python3 selfhost/prelude/mkwinprelude.py selfhost/prelude/X64Prelude.nx /tmp/w.nx
+          cmp /tmp/w.nx selfhost/prelude/X64WinPrelude.nx || { echo "X64WinPrelude.nx застаріла - запусти mkwinprelude.py"; exit 1; }
+          mkdir -p /tmp/winart
+          "$NXC" selfhost/nxc.nx -o /tmp/winart/nxc1.exe --pe --target windows-x64
+          "$NXC" selfhost/nxc.nx -o /tmp/winart/nxc_ref.s --target windows-x64
+          for f in tests/systems/[0-9][0-9]_*.nx; do
+            b=$(basename "$f" .nx)
+            [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
+            "$NXC" "$f" -o /tmp/$b.s --target windows-x64
+            "$NXC" --asm /tmp/$b.s -o /tmp/winart/$b.exe --pe
+            cp tests/systems/$b.expected /tmp/winart/
+            [ -f tests/systems/$b.win.expected ] && cp tests/systems/$b.win.expected /tmp/winart/$b.expected
+          done
+          # інструменти нового nx для Windows (nxfmt... nxc) - для job windows (H8 крок 9b/11)
+          sh tools/build_tools.sh /tmp/winart/tools --pe
+          # новий nx на самій мові як PE (Етап 2, крок 2.6): nxhost-nx/build.sh --pe -> winart/nx/nx.exe
+          bash nxhost-nx/build.sh /tmp/winart/nx --pe
+          ls /tmp/winart | wc -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-pe-nxc
+          path: /tmp/winart
+      # ARM64 крок 2 (3.19): nxc --arch arm64 і nx для linux-arm64 - для job linux-arm64 (справжній ARM)
+      - name: ARM64 target - nxc, system tests and nx for linux-arm64 (for linux-arm64)
+        run: bash tests/a64/arm_build.sh /tmp/a64art
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a64-nxc
+          path: /tmp/a64art
+      # ARM64 крок 5: Mach-O для macOS ARM64 (nxc --macho) - для job macos-arm64
+      - name: macOS ARM64 target - Mach-O nxc and system tests (for macos-arm64)
+        run: bash tests/a64/mac_build.sh /tmp/macart
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-nxc
+          path: /tmp/macart
+
+  # H5: справжня Windows запускає .exe, які записав власний асемблер nxc на Linux, і nxc.exe
+  # збирає сам себе (стадії 1 = 2 = 3, .s = Linux-nxc). Без .NET, без MSVC - лише kernel32.
+  # Артефакт - з job no-dotnet (H8 крок 6).
+  windows-nxc:
+    needs: no-dotnet
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-pe-nxc
+          path: winart
+      - name: nxc.exe builds itself on Windows; system tests on Windows
+        shell: bash
+        run: |
+          export NX_NO_CACHE=1 NX_TEST_VAR=значення
+          ./winart/nxc1.exe selfhost/nxc.nx -o nxc2.exe --pe --target windows-x64
+          ./nxc2.exe selfhost/nxc.nx -o nxc3.exe --pe --target windows-x64
+          ./nxc3.exe selfhost/nxc.nx -o nxc3.s --target windows-x64
+          cmp winart/nxc1.exe nxc2.exe && cmp nxc2.exe nxc3.exe && echo "стадії 1 = 2 = 3"
+          tr -d '\r' < nxc3.s > nxc3n.s
+          cmp nxc3n.s winart/nxc_ref.s && echo ".s = .s від Linux-nxc"
+          fail=0; n=0
+          for e in winart/[0-9][0-9]_*.exe; do
+            b=$(basename "$e" .exe); n=$((n + 1))
+            want=$(grep -oP '^// expect-exit: \K[0-9]+' tests/systems/$b.nx || true); want=${want:-0}
+            set +e; out=$(cd winart && ./$b.exe "перший аргумент" two 2>&1); code=$?; set -e
+            out=$(printf '%s' "$out" | tr -d '\r')
+            if [ "$code" != "$want" ]; then echo "РІЗНЕ: $b - код виходу $code, очікувався $want"; fail=1
+            elif [ "$out" == "$(tr -d '\r' < winart/$b.expected)" ]; then echo "ok $b"; else echo "РІЗНЕ: $b"; diff <(echo "$out") <(tr -d '\r' < winart/$b.expected) | head -10 || true; fail=1; fi
+          done
+          echo "тестів: $n"
+          exit $fail
+
+  # ARM64 крок 2 (3.19): справжній ARM (не qemu) запускає ELF ARM64, які записав nxc на Linux x86-64:
+  # nxc збирає сам себе (стадії 1 = 2 = 3, .s = x86-nxc), системні тести, nx - мовні тести нативно
+  # (тут перевіряються і порядок пам'яті, і швидкість - qemu-user їх не показує).
+  linux-arm64:
+    needs: no-dotnet
+    runs-on: ubuntu-24.04-arm
+    env:
+      NX_NO_CACHE: '1'
+      NX_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: a64-nxc
+          path: a64art
+      - name: nxc builds itself on ARM64; system tests; nx language tests (native ARM64)
+        run: bash tests/a64/arm_run.sh a64art
+
+  # ARM64 крок 5: справжній macOS на Apple Silicon запускає Mach-O, які записав nxc на Linux
+  # (підпис ad-hoc, виклики ОС - сирі svc #0x80): nxc збирає сам себе, системні тести.
+  macos-arm64:
+    needs: no-dotnet
+    runs-on: macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-nxc
+          path: macart
+      - name: Mach-O from nxc runs on macOS ARM64; nxc builds itself; system tests
+        run: bash tests/a64/mac_run.sh macart
+
+  # H8 крок 9b: Windows без .NET - nyxvm і nx-next (MSVC) проти золота C#, C API, кубик, підкоманди
+  # нового nx. .nxb робить nxc.exe з артефакту job no-dotnet (зібраний Linux-nxc).
+  windows:
+    needs: no-dotnet
+    runs-on: windows-latest
+    env:
+      NX_NO_CS: '1'
+      NX_NO_CACHE: '1'
+      NX_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-pe-nxc
+          path: winart
+      - name: Build nyxvm (MSVC)
+        working-directory: nyxvm
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release
+      - name: nyxvm = C# golden (MSVC)
+        shell: bash
+        run: |
+          export NXC="$(pwd)/winart/nxc1.exe"
+          export NX_GOLDEN_DUMP="$(pwd)/golden-dump"
+          NYXVM="$(pwd)/nyxvm/build/Release/nyxvm.exe" bash tests/nyxvm/run_nyxvm.sh
+          SOURCE=1 NYXVM="$(pwd)/nyxvm/build/Release/nyxvm.exe" bash tests/nyxvm/run_nyxvm.sh
+      # розбіжні виводи nyxvm на Windows - щоб записати tests/golden/nyxvm/КЛЮЧ.win.out (математика CRT MSVC)
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: golden-dump-windows
+          path: golden-dump
+          if-no-files-found: ignore
+      - name: nyxvm C API + sandbox + reload + cube example (MSVC)
+        shell: bash
+        run: |
+          export NXC="$(pwd)/winart/nxc1.exe"
+          ROOT="$(pwd)"; . tests/common.sh
+          nxb tests/nyxvm/api/api_test.nx api.nxb
+          ./nyxvm/build/Release/nyxvm-api-test.exe api.nxb
+          nxb tests/nyxvm/sandbox/моди.nx mods.nxb
+          ./nyxvm/build/Release/nyxvm-sandbox-test.exe mods.nxb
+          for v in v1 v2 v3_bad_extern; do nxb tests/nyxvm/reload/$v.nx $v.nxb; done
+          ./nyxvm/build/Release/nyxvm-reload-test.exe v1.nxb v2.nxb v3_bad_extern.nxb
+          ./nyxvm/build/Release/nyxvm-source-test.exe tests/nyxvm/source "$(pwd -W)"
+          ./nyxvm/build/Release/nyxvm-threads-test.exe tests/nyxvm/threads
+          cd embed-examples/cube
+          NX_PATH=api nxb кубик.nx cube.nxb
+          cmake -S . -B build
+          cmake --build build --config Release
+          ./build/Release/cube.exe --frames 120 cube.nxb
+          CUBE="$(pwd)/build/Release/cube.exe" bash reload_check.sh
+      - name: Build nx-next (MSVC)
+        working-directory: nxhost
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release
+      # вибрані тести мови - вивід = золото C# (tests/golden/compare/, записане на Linux з TZ=UTC)
+      - name: nx-next = C# golden (MSVC, selected tests)
+        working-directory: tests
+        shell: bash
+        run: |
+          NEXT="$(pwd)/../nxhost/build/Release/nx-next.exe"
+          export TZ=UTC
+          fail=0
+          for t in test_date.nx test_process.nx test_timestamp_number.nx test_exit.nx test_throw_uncaught.nx test_bytes_crypto.nx test_chacha20.nx test_bytecode_cache.nx test_concurrency.nx test_nyxilumdb.nx test_archive.nx; do
+            c=0; "$NEXT" "$t" < /dev/null > nn.out 2>&1 || c=$?
+            { tr -d '\r' < nn.out; echo "[код $c]"; } > nn.txt
+            if cmp -s nn.txt "golden/compare/$t.out"; then echo "однаково: $t"; else echo "РІЗНЕ: $t (код $c)"; diff "golden/compare/$t.out" nn.txt | head -20 || true; fail=1; fi
+          done
+          rm -f nn.out nn.txt
+          exit $fail
+      # Етап 2, крок 2.6: nx.exe, написаний на самій мові (nxhost-nx, PE від nxc) - ті самі тести проти
+      # золота C#. Відмінності ОС (CRLF, шляхи) знімає фільтр у скрипті. Перший прогін на справжній
+      # Windows (02.12.2026): 84 однаково, 0 падінь - блокує job.
+      - name: nxhost-nx nx.exe = C# golden (language tests)
+        shell: bash
+        run: |
+          export NX_WIN="$(pwd)/winart/nx/nx.exe"
+          bash tests/nxhost/win_compare.sh
+      # Етап 3, крок 3.14: вікно Win32 нового nx на справжньому робочому столі (віконна процедура nx
+      # через трамплін nxc, WM_PAINT, два вікна підряд); події з введенням - win32_wine_check.sh локально
+      - name: nxhost-nx nx.exe - Win32 window smoke
+        shell: bash
+        run: |
+          cd tests/nxhost
+          out=$(env -u NX_HEADLESS timeout 120 ../../winart/nx/nx.exe win32_smoke.nx | tr -d '\r')
+          echo "$out"
+          want=$(printf '%s\n' "Вікно ґ: кадрів > 10 - True, відкрите до кінця - True, після закриття - False" "Друге: кадрів > 10 - True, відкрите до кінця - True, після закриття - False" ok)
+          [ "$out" = "$want" ]
+      # Етап 3, крок 3.16: псевдотермінал нового nx (ConPTY) - для терміналу Nx IDE
+      - name: nxhost-nx nx.exe - ptyStart (ConPTY)
+        shell: bash
+        run: |
+          cd tests/nxhost
+          out=$(timeout 120 ../../winart/nx/nx.exe pty_win.nx | tr -d '\r')
+          echo "$out"
+          want=$(printf '%s\n' "вивід: True" "код: 5" "ввід: True" "після kill: False 1")
+          [ "$out" = "$want" ]
+      # Етап 3, крок 3.17: налагоджувач NX_DEBUG у новому nx (Nx IDE) - події як у C#
+      - name: nxhost-nx nx.exe - debugger (NX_DEBUG)
+        shell: bash
+        run: NX_NEXT_NX="$PWD/winart/nx/nx.exe" bash tests/nxhost/debug_check.sh
+      # підкоманди нового nx: інструменти з артефакту (PE від nxc) у tools/ поруч із nx-next.exe
+      - name: nx subcommands (check, ast, compile-native)
+        shell: bash
+        run: |
+          cp -r winart/tools nxhost/build/Release/tools
+          N="$(pwd)/nxhost/build/Release/nx-next.exe"
+          "$N" --version
+          [ "$("$N" check tests/test_ast_dump.nx | tr -d '\r')" = OK ]
+          "$N" ast tests/test_ast_dump.nx | grep -q '"type":"FunctionDecl","line":7,"attributes":{"name":"f"}'
+          # format/lint/REPL/install на Windows - коли tools/util.nx перейде на wincall (TODO)
+          "$N" compile-native tests/systems/01_basics.nx -o hello.exe
+          c=0; ./hello.exe || c=$?
+          [ $c = 3 ] || { echo "код $c, а 01_basics.nx чекає 3 (expect-exit)"; exit 1; }
+          echo "підкоманди nx на Windows - OK"
+
+  # H8 крок 12: macOS - у релізі лише nx (nxc не пише Mach-O); збирається й проходить вибрані тести проти золота
+  # Intel-раннер: на macOS arm64 у GitHub бувають «capacity constraints» (job не дістає раннер)
+  macos:
+    defaults:
+      run:
+        shell: bash   # явний bash = -eo pipefail: інакше «скрипт | tail -1» ховає провал
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build nx-next (clang)
+        working-directory: nxhost
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-Wall -Wextra"
+          cmake --build build
+      - name: nx-next = C# golden (selected tests)
+        working-directory: tests
+        run: |
+          NEXT="$(pwd)/../nxhost/build/nx-next"
+          export TZ=UTC
+          fail=0
+          for t in test_exit.nx test_throw_uncaught.nx test_bytes_crypto.nx test_chacha20.nx test_concurrency.nx test_nyxilumdb.nx test_archive.nx test_date.nx test_timestamp_number.nx test_process.nx test_maps.nx test_closures.nx test_string_interpolation.nx test_json_unicode_escape.nx; do
+            c=0; "$NEXT" "$t" < /dev/null > nn.out 2>&1 || c=$?
+            { cat nn.out; echo "[код $c]"; } > nn.txt
+            if cmp -s nn.txt "golden/compare/$t.out"; then echo "однаково: $t"; else echo "РІЗНЕ: $t (код $c)"; diff "golden/compare/$t.out" nn.txt | head -20 || true; fail=1; fi
+          done
+          rm -f nn.out nn.txt
+          exit $fail
+      # як у релізі: nx знаходить lib/ і tools/ поруч із собою (шлях до себе - _NSGetExecutablePath)
+      - name: lib/ and tools/ next to nx
+        run: |
+          mkdir -p /tmp/nxrel/tools && cp nxhost/build/nx-next /tmp/nxrel/nx && cp -R lib /tmp/nxrel/lib && cp tools/update-self.nx /tmp/nxrel/tools/
+          cd /tmp && printf 'import "strings"\nprint(capitalize("nx"))\n' > h.nx
+          [ "$(/tmp/nxrel/nx h.nx)" = "Nx" ]
+          ln -sf /tmp/nxrel/nx /tmp/nx-link && [ "$(/tmp/nx-link h.nx)" = "Nx" ]
+          /tmp/nxrel/nx update-self --check || true
+          echo "lib/ і tools/ знайдено"
+
+  # H8 крок 9: C#-реалізація на Windows (WinForms, ConPTY, живе порівняння) - лише за розкладом і вручну
+  build-windows:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Окрема перевірка, що WinForms-гілка (#if WINDOWS: guiWindow,
+    # createCanvas тощо) досі компілюється — run_all.sh її не зачіпає,
+    # бо ці тести пропускаються на всіх ОС однаково.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: NyxilumLang
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Faneraiy14/NyxilumDb
+          path: NyxilumDb
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build (net10.0-windows)
+        working-directory: NyxilumLang
+        run: dotnet build src/NyxilumLang -f net10.0-windows --configuration Release
+
+      # Псевдотермінал (ConPTY) - лише на справжньому Windows і перевіриш
+      - name: PTY test (ConPTY)
+        working-directory: NyxilumLang
+        shell: bash
+        run: |
+          dotnet build src/NyxilumLang -f net10.0 --configuration Release
+          src/NyxilumLang/bin/Release/net10.0/Nx.exe tests/test_pty.nx
+
+      # nyxvm, зібрана MSVC, проти C#-VM на Windows
+      - name: Build nyxvm (MSVC)
+        working-directory: NyxilumLang/nyxvm
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release
+
+      - name: nyxvm = C#-VM (MSVC)
+        working-directory: NyxilumLang
+        shell: bash
+        run: |
+          NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx.exe" NYXVM="$(pwd)/nyxvm/build/Release/nyxvm.exe" bash tests/nyxvm/run_nyxvm.sh
+          SOURCE=1 NX_EXE="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx.exe" NYXVM="$(pwd)/nyxvm/build/Release/nyxvm.exe" bash tests/nyxvm/run_nyxvm.sh
+
+      # C API (E4) і приклад - справжнє вікно Win32 з кубом
+      - name: nyxvm C API + sandbox + reload + cube example (MSVC)
+        working-directory: NyxilumLang
+        shell: bash
+        run: |
+          NX="$(pwd)/src/NyxilumLang/bin/Release/net10.0/Nx.exe"
+          "$NX" build --bytecode tests/nyxvm/api/api_test.nx -o api.nxb
+          ./nyxvm/build/Release/nyxvm-api-test.exe api.nxb
+          "$NX" build --bytecode tests/nyxvm/sandbox/моди.nx -o mods.nxb
+          ./nyxvm/build/Release/nyxvm-sandbox-test.exe mods.nxb
+          for v in v1 v2 v3_bad_extern; do "$NX" build --bytecode tests/nyxvm/reload/$v.nx -o $v.nxb; done
+          ./nyxvm/build/Release/nyxvm-reload-test.exe v1.nxb v2.nxb v3_bad_extern.nxb
+          ./nyxvm/build/Release/nyxvm-source-test.exe tests/nyxvm/source "$(pwd -W)"
+          ./nyxvm/build/Release/nyxvm-threads-test.exe tests/nyxvm/threads
+          cd embed-examples/cube
+          NX_PATH=api "$NX" build --bytecode кубик.nx -o cube.nxb
+          cmake -S . -B build
+          cmake --build build --config Release
+          ./build/Release/cube.exe --frames 120 cube.nxb
+          NX="$NX" CUBE="$(pwd)/build/Release/cube.exe" bash reload_check.sh
+
+      # H3: nx-next (nx на nyxvm), зібраний MSVC - Win32-гілка nxhost/
+      # (файли, процеси, час, wmain/UTF-8); кілька тестів мови - як у C#-nx
+      - name: Build nx-next (MSVC)
+        working-directory: NyxilumLang/nxhost
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release
+
+      - name: nx-next = nx (MSVC, вибрані тести)
+        working-directory: NyxilumLang/tests
+        shell: bash
+        run: |
+          NX="$(pwd)/../src/NyxilumLang/bin/Release/net10.0/Nx.exe"
+          NEXT="$(pwd)/../nxhost/build/Release/nx-next.exe"
+          export NX_NO_CACHE=1
+          fail=0
+          for t in test_date.nx test_process.nx test_timestamp_number.nx test_exit.nx test_throw_uncaught.nx test_bytes_crypto.nx test_chacha20.nx test_bytecode_cache.nx test_concurrency.nx test_nyxilumdb.nx test_archive.nx; do
+            # shell bash у Actions - з -e: ненульовий код тесту (напр. throw)
+            # не має обривати крок, тож код ловимо через ||
+            c1=0; "$NX" "$t" < /dev/null > cs.out 2>&1 || c1=$?
+            c2=0; "$NEXT" "$t" < /dev/null > nn.out 2>&1 || c2=$?
+            if [ $c1 -eq $c2 ] && cmp -s cs.out nn.out; then echo "однаково: $t"; else echo "РІЗНЕ: $t (коди $c1 / $c2)"; diff cs.out nn.out | head -20 || true; fail=1; fi
+          done
+          rm -f cs.out nn.out
+          exit $fail
+
+  # H1 (SELFHOST_ROADMAP): компілятор nxc збирається без .NET - лише
+  # насінням з релізу (selfhost/SEED). Чистий контейнер Ubuntu: ні .NET,
+  # ні as/ld, ні Python; розкрутка стадія 2 == 3 і тести tests/systems.
+  selfhost-seed:
+    defaults:
+      run:
+        shell: bash   # явний bash = -eo pipefail: інакше «скрипт | tail -1» ховає провал
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+      - uses: actions/checkout@v4
+      - name: Bootstrap nxc from seed (no .NET)
+        run: |
+          if command -v dotnet || command -v as || command -v ld || command -v python3; then echo "у контейнері є зайві інструменти"; exit 1; fi
+          sh selfhost/bootstrap.sh

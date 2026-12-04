@@ -1,0 +1,264 @@
+// Спільне для nxfmt/nxlint (H7): util.nx + лексер і парсер nxc (selfhost/) + текст double як
+// .NET double.ToString(). Системний діалект: збирається і `nx compile-native`, і самохостним nxc.
+import "util.nx"
+import "../selfhost/parser.nx"
+import "../selfhost/numparse.nx"
+
+// ---------- double.ToString() (.NET, найкоротший запис, що читається назад) ----------
+// Великі цілі в основі 10^9 (молодші спершу).
+
+struct Dec {
+    d: ptr<int64>
+    n: int64
+}
+
+func decMul(x: ptr<Dec>, m: int64) {
+    var carry: int64 = 0
+    var i: int64 = 0
+    while i < x.n {
+        var v = x.d[i] * m + carry
+        x.d[i] = v % 1000000000
+        carry = v / 1000000000
+        i = i + 1
+    }
+    while carry > 0 {
+        x.d[x.n] = carry % 1000000000
+        carry = carry / 1000000000
+        x.n = x.n + 1
+    }
+}
+
+// десяткові цифри (0..9) у dg, повертає кількість
+func decDigits(x: ptr<Dec>, dg: ptr<uint8>) -> int64 {
+    var p: int64 = 0
+    var i = x.n - 1
+    var tmp = stackbuf(16)
+    var first = true
+    while i >= 0 {
+        var v = x.d[i]
+        var k: int64 = 0
+        while k < 9 {
+            tmp[8 - k] = uint8(v % 10)
+            v = v / 10
+            k = k + 1
+        }
+        k = 0
+        while k < 9 {
+            if !first || tmp[k] != 0 {
+                dg[p] = tmp[k]
+                p = p + 1
+                first = false
+            }
+            k = k + 1
+        }
+        i = i - 1
+    }
+    return p
+}
+
+// біти double з цифр dg[0..n) і десяткового порядку k (значення 0.d1d2... * 10^k)
+func digitsBits(dg: ptr<uint8>, n: int64, k: int64) -> int64 {
+    var sb = strBufNew()
+    sb.add("0.")
+    var i: int64 = 0
+    while i < n {
+        sb.byte(int64(dg[i]) + 48)
+        i = i + 1
+    }
+    sb.byte(69)
+    sb.addInt(k)
+    var r = parseDoubleBits(sb.cstr())
+    sb.release()
+    return r
+}
+
+// цифри 0.d * 10^k -> текст за правилами .NET double.ToString() (R): звичайний запис для -4 < k <= 17
+func dnFmt(sb: ptr<StrBuf>, dg: ptr<uint8>, n: int64, k: int64) {
+    if k > 17 || k < -3 {
+        sb.byte(int64(dg[0]) + 48)
+        if n > 1 {
+            sb.byte(46)
+            var i: int64 = 1
+            while i < n {
+                sb.byte(int64(dg[i]) + 48)
+                i = i + 1
+            }
+        }
+        sb.byte(69)
+        var ee = k - 1
+        if ee < 0 {
+            sb.byte(45)
+            ee = 0 - ee
+        } else {
+            sb.byte(43)
+        }
+        if ee < 10 {
+            sb.byte(48)
+        }
+        sb.addInt(ee)
+    } else if k <= 0 {
+        sb.add("0.")
+        var i: int64 = 0
+        while i < 0 - k {
+            sb.byte(48)
+            i = i + 1
+        }
+        i = 0
+        while i < n {
+            sb.byte(int64(dg[i]) + 48)
+            i = i + 1
+        }
+    } else {
+        var i: int64 = 0
+        while i < n || i < k {
+            if i == k {
+                sb.byte(46)
+            }
+            if i < n {
+                sb.byte(int64(dg[i]) + 48)
+            } else {
+                sb.byte(48)
+            }
+            i = i + 1
+        }
+    }
+}
+
+// чи цифри від позиції p більші (1), рівні (0) чи менші (-1) за «половину»
+func tailCmpHalf(dg: ptr<uint8>, n: int64, p: int64) -> int64 {
+    if p >= n {
+        return -1
+    }
+    if dg[p] > 5 {
+        return 1
+    }
+    if dg[p] < 5 {
+        return -1
+    }
+    var i = p + 1
+    while i < n {
+        if dg[i] != 0 {
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+func dnDouble(sb: ptr<StrBuf>, bits: int64) {
+    var ex = (bits >> 52) & 2047
+    var f = bits & 4503599627370495
+    var neg = ((bits >> 63) & 1) == 1
+    if ex == 2047 {
+        if f != 0 {
+            sb.add("NaN")
+            return
+        }
+        if neg {
+            sb.add("-")
+        }
+        sb.add("Infinity")
+        return
+    }
+    if neg {
+        sb.byte(45)
+    }
+    if ex == 0 && f == 0 {
+        sb.byte(48)
+        return
+    }
+    var e: int64 = 0 - 1074
+    if ex > 0 {
+        f = f + 4503599627370496
+        e = ex - 1075
+    }
+    var x = new(Dec)
+    x.d = asptr(alloc(8 * 128))
+    memset(x.d, 0, 8 * 128)
+    x.n = 0
+    var ff = f
+    while ff > 0 {
+        x.d[x.n] = ff % 1000000000
+        ff = ff / 1000000000
+        x.n = x.n + 1
+    }
+    var s: int64 = 0
+    if e >= 0 {
+        var i: int64 = 0
+        while i < e {
+            decMul(x, 2)
+            i = i + 1
+        }
+    } else {
+        var i: int64 = 0
+        while i < 0 - e {
+            decMul(x, 5)
+            i = i + 1
+        }
+        s = 0 - e
+    }
+    var dg: ptr<uint8> = asptr(alloc(1200))
+    var n = decDigits(x, dg)
+    var k = n - s
+    var nt = n
+    while nt > 1 && dg[nt - 1] == 0 {
+        nt = nt - 1
+    }
+    var cand: ptr<uint8> = asptr(alloc(32))
+    var p: int64 = 1
+    while p <= 17 {
+        if p >= nt {
+            dnFmt(sb, dg, nt, k)
+            return
+        }
+        // вниз: перші p цифр; вгору: +1 в останньому розряді
+        var downOk = digitsBits(dg, p, k) == (bits & 9223372036854775807)
+        var i: int64 = 0
+        while i < p {
+            cand[i] = dg[i]
+            i = i + 1
+        }
+        var ck = k
+        var j = p - 1
+        while j >= 0 && cand[j] == 9 {
+            cand[j] = 0
+            j = j - 1
+        }
+        var cn = p
+        if j < 0 {
+            cand[0] = 1
+            cn = 1
+            ck = k + 1
+        } else {
+            cand[j] = cand[j] + 1
+        }
+        while cn > 1 && cand[cn - 1] == 0 {
+            cn = cn - 1
+        }
+        var upOk = digitsBits(cand, cn, ck) == (bits & 9223372036854775807)
+        if downOk && upOk {
+            var t = tailCmpHalf(dg, n, p)
+            if t > 0 || (t == 0 && (dg[p - 1] % 2) == 1) {
+                downOk = false
+            } else {
+                upOk = false
+            }
+        }
+        if downOk {
+            var dn = p
+            while dn > 1 && dg[dn - 1] == 0 {
+                dn = dn - 1
+            }
+            dnFmt(sb, dg, dn, k)
+            return
+        }
+        if upOk {
+            dnFmt(sb, cand, cn, ck)
+            return
+        }
+        p = p + 1
+    }
+    dnFmt(sb, dg, 17, k)
+}
+
+[код 0]

@@ -1,0 +1,2226 @@
+// asm_a64.nx - асемблер AArch64 (синтаксис GNU as, підмножина для майбутнього бекенда nxc) і запис
+// статичного ELF64 для ARM64 Linux (Етап 3, ARM64 крок 1). Секції, мітки, .byte/.long/.quad,
+// .section - спільні з asm.nx (x86-64); тут - кодування інструкцій (кожна - рівно 4 байти) і
+// виправлення адрес AArch64: b/bl (imm26), b.cond/cbz/cbnz/ldr-літерал (imm19), adr (imm21),
+// adrp + :lo12: (сторінки по 4 КБ). Перевірка - tests/a64/asm_check.sh: кодування побайтово як у
+// aarch64-linux-gnu-as, програми запускаються в qemu-aarch64, хибні рядки (bad.txt) відкидаються.
+// Свідома підмножина (решта - помилка «невідома інструкція»/«очікується ...», не хибні біти): нема
+// розширених регістрів у add/sub (з sp - лише регістр тієї ж ширини, lsl #0..4), adc/sbc, clz/rbit/rev, ccmp,
+// cinc/cneg, bfi/ubfiz/extr, ldpsw, q/b/h-регістрів, ldxrb/ldxp, prfm, smull, fmov з безпосереднім,
+// fmadd/fcsel, fixed-point scvtf/fcvtzs (#fbits) і скалярних fp->fp форм, виразів (#1+2, мітка+4),
+// великих літер, .bss/.fill/.set. Числа - як у GNU (010 - вісімкове, # необов'язковий).
+// Вирівнювання - до 4 КБ: секції в ELF починаються з межі 4 КБ.
+import "asm.nx"
+
+var A_REG: int64 = 1
+var A_IMM: int64 = 2
+var A_MEM: int64 = 3
+var A_LBL: int64 = 4
+var A_SHIFT: int64 = 5
+var A_COND: int64 = 6
+var A_LO12: int64 = 7
+
+struct AOp {
+    kind: int64
+    reg: int64       // 0..31 (31 - sp або zr, див. sp)
+    sf: int64        // 1 - x/d (64 біти), 0 - w/s
+    fp: bool         // d/s
+    sp: bool         // sp/wsp (31 як стек), інакше 31 - xzr/wzr
+    imm: int64
+    base: int64      // MEM: базовий регістр
+    idx: int64       // MEM: індексний регістр (-1 - нема)
+    idxSf: int64
+    ext: int64       // MEM з індексом: 3 - lsl, 7 - sxtx, 6 - sxtw, 2 - uxtw
+    amt: int64       // зсув (lsl #n) - для MEM з індексом і для SHIFT
+    hasAmt: bool
+    shk: int64       // SHIFT: 0 lsl, 1 lsr, 2 asr, 3 ror
+    pre: bool        // [..]!
+    label: ptr<uint8>
+    lo12: bool       // MEM: [xN, :lo12:мітка]
+}
+
+var a64_ins: int64 = 0
+var a64_fixKind: int64 = 0
+var a64_fixLabel: ptr<uint8> = null
+
+func a64Fail(msg: ptr<uint8>, src: ptr<uint8>) {
+    asFail(msg, src)
+}
+
+func a64Trim(s: ptr<uint8>, n: int64, out: ptr<int64>) -> ptr<uint8> {
+    var p = s
+    var k = n
+    while k > 0 && isSp(int64(p[0])) {
+        p = p + 1
+        k = k - 1
+    }
+    while k > 0 && isSp(int64(p[k - 1])) {
+        k = k - 1
+    }
+    out[0] = k
+    return p
+}
+
+func a64Eq(s: ptr<uint8>, n: int64, w: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while i < n {
+        if w[i] == 0 || w[i] != s[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return w[n] == 0
+}
+
+// регістр: 1 - знайдено (op заповнено)
+func a64Reg(s: ptr<uint8>, n: int64, op: ptr<AOp>) -> bool {
+    op.fp = false
+    op.sp = false
+    if a64Eq(s, n, "sp") {
+        op.reg = 31
+        op.sf = 1
+        op.sp = true
+        return true
+    }
+    if a64Eq(s, n, "wsp") {
+        op.reg = 31
+        op.sf = 0
+        op.sp = true
+        return true
+    }
+    if a64Eq(s, n, "xzr") {
+        op.reg = 31
+        op.sf = 1
+        return true
+    }
+    if a64Eq(s, n, "wzr") {
+        op.reg = 31
+        op.sf = 0
+        return true
+    }
+    if a64Eq(s, n, "fp") {
+        op.reg = 29
+        op.sf = 1
+        return true
+    }
+    if a64Eq(s, n, "lr") {
+        op.reg = 30
+        op.sf = 1
+        return true
+    }
+    if n < 2 || n > 3 {
+        return false
+    }
+    var c = s[0]
+    if c != 120 && c != 119 && c != 100 && c != 115 {
+        return false
+    }
+    var v: int64 = 0
+    for i in 1..n {
+        if s[i] < 48 || s[i] > 57 {
+            return false
+        }
+        v = v * 10 + int64(s[i]) - 48
+    }
+    if n == 3 && s[1] == 48 {
+        return false
+    }
+    if v > 31 || ((c == 120 || c == 119) && v > 30) {
+        return false
+    }
+    op.reg = v
+    op.sf = 0
+    if c == 120 || c == 100 {
+        op.sf = 1
+    }
+    op.fp = c == 100 || c == 115
+    return true
+}
+
+func a64Cond(s: ptr<uint8>, n: int64) -> int64 {
+    var names = "eqnecsccmiplvsvchilsgeltgtlealnv"
+    if n != 2 {
+        if a64Eq(s, n, "hs") {
+            return 2
+        }
+        return -1
+    }
+    if s[0] == 104 && s[1] == 115 {
+        return 2
+    }
+    if s[0] == 108 && s[1] == 111 {
+        return 3
+    }
+    for i in 0..16 {
+        if names[i * 2] == s[0] && names[i * 2 + 1] == s[1] {
+            return i
+        }
+    }
+    return -1
+}
+
+func a64Num(s: ptr<uint8>, n: int64, src: ptr<uint8>) -> int64 {
+    var ok: int64 = 0
+    var neg: int64 = 0
+    if n > 0 && s[0] == 43 {
+        s = s + 1
+        n = n - 1
+    } else if n > 0 && s[0] == 45 {
+        neg = 1
+    }
+    if n - neg > 1 && s[neg] == 48 && s[neg + 1] >= 48 && s[neg + 1] <= 57 {
+        var ov: int64 = 0
+        for oi in (neg + 1)..n {
+            if s[oi] < 48 || s[oi] > 55 {
+                a64Fail("не число (вісімкове)", src)
+            }
+            if ov > 1152921504606846975 {
+                a64Fail("число завелике", src)
+            }
+            ov = ov * 8 + int64(s[oi]) - 48
+        }
+        if neg == 1 {
+            return 0 - ov
+        }
+        return ov
+    }
+    var v = parseNum(s, n, addr(ok))
+    if ok == 0 {
+        a64Fail("не число", src)
+    }
+    return v
+}
+
+func a64NewOp(kind: int64) -> ptr<AOp> {
+    var o = new(AOp)
+    o.kind = kind
+    o.idx = -1
+    o.ext = 3
+    return o
+}
+
+// "#n" / "lsl #n" / регістр / мітка / умова / [..]
+func a64Operand(s0: ptr<uint8>, n0: int64, src: ptr<uint8>) -> ptr<AOp> {
+    var n: int64 = 0
+    var s = a64Trim(s0, n0, addr(n))
+    if n == 0 {
+        a64Fail("порожній операнд", src)
+    }
+    if s[0] == 35 {
+        var o = a64NewOp(A_IMM)
+        o.imm = a64Num(s + 1, n - 1, src)
+        return o
+    }
+    if s[0] == 91 {
+        // [base{, #imm | , :lo12:sym | , reg{, ext #amt}}]{!}
+        var o2 = a64NewOp(A_MEM)
+        var e = n - 1
+        if s[e] == 33 {
+            o2.pre = true
+            e = e - 1
+        }
+        if s[e] != 93 {
+            a64Fail("очікується ]", src)
+        }
+        var inner = s + 1
+        var il = e - 1
+        var parts: ptr<int64> = asptr(stackbuf(64))
+        var np: int64 = 0
+        var st: int64 = 0
+        for i in 0..(il + 1) {
+            if i == il || inner[i] == 44 {
+                if np < 4 {
+                    parts[np * 2] = st
+                    parts[np * 2 + 1] = i - st
+                    np = np + 1
+                }
+                st = i + 1
+            }
+        }
+        var bl: int64 = 0
+        var bs = a64Trim(inner + parts[0], parts[1], addr(bl))
+        var br = a64NewOp(A_REG)
+        if !a64Reg(bs, bl, br) || br.sf != 1 || br.fp || (br.reg == 31 && !br.sp) {
+            a64Fail("база - x-регістр або sp", src)
+        }
+        o2.base = br.reg
+        if np >= 2 {
+            var pl: int64 = 0
+            var ps = a64Trim(inner + parts[2], parts[3], addr(pl))
+            if pl > 0 && ps[0] == 35 {
+                o2.imm = a64Num(ps + 1, pl - 1, src)
+                if np >= 3 {
+                    a64Fail("зайве після зсуву", src)
+                }
+            } else if pl > 6 && ps[0] == 58 {
+                if !(ps[1] == 108 && ps[2] == 111 && ps[3] == 49 && ps[4] == 50 && ps[5] == 58) {
+                    a64Fail("очікується :lo12:", src)
+                }
+                o2.lo12 = true
+                o2.label = strNDup(ps + 6, pl - 6)
+            } else {
+                var ir = a64NewOp(A_REG)
+                if !a64Reg(ps, pl, ir) || ir.fp || ir.sp {
+                    a64Fail("індекс - регістр", src)
+                }
+                o2.idx = ir.reg
+                o2.idxSf = ir.sf
+                o2.ext = 3
+                if ir.sf == 0 {
+                    o2.ext = 2
+                    if np < 3 {
+                        a64Fail("w-індекс потребує uxtw/sxtw", src)
+                    }
+                }
+                if np >= 3 {
+                    var xl: int64 = 0
+                    var xs = a64Trim(inner + parts[4], parts[5], addr(xl))
+                    var kw = 0
+                    while kw < xl && !isSp(int64(xs[kw])) {
+                        kw = kw + 1
+                    }
+                    if a64Eq(xs, kw, "lsl") {
+                        o2.ext = 3
+                    } else if a64Eq(xs, kw, "sxtw") {
+                        o2.ext = 6
+                    } else if a64Eq(xs, kw, "uxtw") {
+                        o2.ext = 2
+                    } else if a64Eq(xs, kw, "sxtx") {
+                        o2.ext = 7
+                    } else {
+                        a64Fail("невідоме розширення індексу", src)
+                    }
+                    // x-індекс - lsl/sxtx, w-індекс - uxtw/sxtw (як GNU as)
+                    if (ir.sf == 1 && o2.ext != 3 && o2.ext != 7) || (ir.sf == 0 && o2.ext != 2 && o2.ext != 6) {
+                        a64Fail("розширення не відповідає ширині індексу", src)
+                    }
+                    var rl: int64 = 0
+                    var rs = a64Trim(xs + kw, xl - kw, addr(rl))
+                    if rl == 0 && o2.ext == 3 {
+                        a64Fail("lsl потребує #зсув", src)
+                    }
+                    if rl > 0 {
+                        if rs[0] != 35 {
+                            a64Fail("очікується #", src)
+                        }
+                        o2.amt = a64Num(rs + 1, rl - 1, src)
+                        o2.hasAmt = true
+                    }
+                }
+            }
+        }
+        return o2
+    }
+    if s[0] == 58 && n > 6 {
+        var o3 = a64NewOp(A_LO12)
+        o3.label = strNDup(s + 6, n - 6)
+        return o3
+    }
+    var kw2: int64 = 0
+    while kw2 < n && !isSp(int64(s[kw2])) {
+        kw2 = kw2 + 1
+    }
+    if kw2 < n {
+        // "lsl #12" тощо
+        var sk: int64 = -1
+        if a64Eq(s, kw2, "lsl") {
+            sk = 0
+        } else if a64Eq(s, kw2, "lsr") {
+            sk = 1
+        } else if a64Eq(s, kw2, "asr") {
+            sk = 2
+        } else if a64Eq(s, kw2, "ror") {
+            sk = 3
+        }
+        if sk < 0 {
+            a64Fail("невідомий операнд", src)
+        }
+        var al: int64 = 0
+        var as = a64Trim(s + kw2, n - kw2, addr(al))
+        if al < 2 || as[0] != 35 {
+            a64Fail("очікується #", src)
+        }
+        var o4 = a64NewOp(A_SHIFT)
+        o4.shk = sk
+        o4.amt = a64Num(as + 1, al - 1, src)
+        return o4
+    }
+    var o5 = a64NewOp(A_REG)
+    if a64Reg(s, n, o5) {
+        o5.label = strNDup(s, n)     // ім'я мітки може збігатися з регістром (b d7) - вирішує інструкція
+        return o5
+    }
+    if ((s[0] >= 48 && s[0] <= 57) || s[0] == 45 || s[0] == 43) && !isDigitsThen(s, n) {
+        var o8 = a64NewOp(A_IMM)
+        o8.imm = a64Num(s, n, src)
+        return o8
+    }
+    var cc = a64Cond(s, n)
+    if cc >= 0 {
+        var o6 = a64NewOp(A_COND)
+        o6.imm = cc
+        o6.label = strNDup(s, n)     // це може бути й мітка з такою назвою (b eq) - вирішує інструкція
+        return o6
+    }
+    var o7 = a64NewOp(A_LBL)
+    if isDigitsThen(s, n) {
+        o7.label = localRef(s, n)
+    } else {
+        o7.label = strNDup(s, n)
+    }
+    return o7
+}
+
+func a64Op(ops: ptr<Vec>, i: int64) -> ptr<AOp> {
+    if i >= ops.len {
+        return asptr(0)
+    }
+    return asptr(ops.get(i))
+}
+
+func a64Need(ops: ptr<Vec>, n: int64, src: ptr<uint8>) {
+    if ops.len != n {
+        a64Fail("не та кількість операндів", src)
+    }
+}
+
+// a64R - цілий регістр (x/w/sp/zr), a64F - fp (d/s), a64RA - будь-який
+func a64RA(o: ptr<AOp>, src: ptr<uint8>) -> ptr<AOp> {
+    if o == null || o.kind != A_REG {
+        a64Fail("очікується регістр", src)
+    }
+    return o
+}
+
+func a64R(o: ptr<AOp>, src: ptr<uint8>) -> ptr<AOp> {
+    var r = a64RA(o, src)
+    if r.fp {
+        a64Fail("очікується цілий регістр (x/w)", src)
+    }
+    return r
+}
+
+func a64F(o: ptr<AOp>, src: ptr<uint8>) -> ptr<AOp> {
+    var r = a64RA(o, src)
+    if !r.fp {
+        a64Fail("очікується fp-регістр (d/s)", src)
+    }
+    return r
+}
+
+// 31 у полі, де він означає sp: zr тут писати не можна
+func a64NoZr(o: ptr<AOp>, src: ptr<uint8>) {
+    if o.reg == 31 && !o.sp {
+        a64Fail("тут xzr/wzr неприпустимий (31 - це sp)", src)
+    }
+}
+
+func a64Ops(ops: ptr<Vec>, lo: int64, hi: int64, src: ptr<uint8>) {
+    if ops.len < lo || ops.len > hi {
+        a64Fail("не та кількість операндів", src)
+    }
+}
+
+func a64Lbl(o: ptr<AOp>, src: ptr<uint8>) -> ptr<uint8> {
+    if o != null && o.kind == A_REG && o.label != null {
+        return o.label
+    }
+    if o == null || (o.kind != A_LBL && o.kind != A_COND) {
+        a64Fail("очікується мітка", src)
+    }
+    return o.label
+}
+
+// регістр загального призначення без sp (31 - лише zr)
+func a64NoSp(o: ptr<AOp>, src: ptr<uint8>) {
+    if o.sp || o.fp {
+        a64Fail("тут sp/fp-регістр неприпустимий", src)
+    }
+}
+
+func a64SameW(a: ptr<AOp>, b: ptr<AOp>, src: ptr<uint8>) {
+    if a.sf != b.sf || a.fp != b.fp {
+        a64Fail("регістри різної ширини", src)
+    }
+}
+
+func a64Range(v: int64, lo: int64, hi: int64, src: ptr<uint8>) {
+    if v < lo || v > hi {
+        a64Fail("значення поза діапазоном", src)
+    }
+}
+
+func a64Emit(w: int64) {
+    a64_ins = w & 4294967295
+}
+
+func a64Fix(kind: int64, label: ptr<uint8>) {
+    a64_fixKind = kind
+    a64_fixLabel = label
+}
+
+// логічне безпосереднє (бітова маска): N:immr:imms у bits 22..10, -1 - не кодується
+func a64BitMask(v0: int64, sf: int64) -> int64 {
+    var v = v0
+    var width: int64 = 64
+    if sf == 0 {
+        v = v & 4294967295
+        v = v | (v << 32)
+    }
+    if v == 0 || v == -1 {
+        return -1
+    }
+    // найменший період
+    var size: int64 = 64
+    while size > 2 {
+        var h = size / 2
+        var mask = (1 << h) - 1
+        if ((v >> h) & mask) != (v & mask) {
+            break
+        }
+        size = h
+    }
+    var m: int64 = -1
+    if size < 64 {
+        m = (1 << size) - 1
+    }
+    var e = v & m
+    // кількість одиниць і обертання: e = rotr(ones, r)
+    var ones: int64 = 0
+    var t = e
+    for k in 0..size {
+        if ((t >> k) & 1) != 0 {
+            ones = ones + 1
+        }
+    }
+    var pat: int64 = -1
+    if ones < 64 {
+        pat = (1 << ones) - 1
+    }
+    var r: int64 = -1
+    for rr in 0..size {
+        // rotr(pat, rr) у межах size
+        var rot = pat
+        if rr > 0 {
+            rot = ((pat >> rr) | (pat << (size - rr))) & m
+        }
+        if rot == e {
+            r = rr
+            break
+        }
+    }
+    if r < 0 {
+        return -1
+    }
+    var n: int64 = 0
+    var imms: int64 = 0
+    if size == 64 {
+        n = 1
+        imms = ones - 1
+    } else {
+        // imms = ~(size*2-1) & 0x3f | (ones-1)
+        imms = ((0 - size * 2) & 63) | (ones - 1)
+    }
+    if sf == 0 && n == 1 {
+        return -1
+    }
+    return (n << 12) | (r << 6) | imms
+}
+
+// розмір доступу інструкції завантаження/збереження: log2 байтів, opc, V (fp)
+// повертає -1 - не інструкція пам'яті
+func a64LdSt(mn: ptr<uint8>, rt: ptr<AOp>, size: ptr<int64>, opc: ptr<int64>, v: ptr<int64>) -> bool {
+    v[0] = 0
+    if strEq(mn, "str") || strEq(mn, "ldr") || strEq(mn, "stur") || strEq(mn, "ldur") {
+        opc[0] = 0
+        if mn[0] == 108 {
+            opc[0] = 1
+        }
+        if rt.fp {
+            v[0] = 1
+            size[0] = 2 + rt.sf
+        } else {
+            size[0] = 2 + rt.sf
+        }
+        return true
+    }
+    if strEq(mn, "strb") || strEq(mn, "ldrb") || strEq(mn, "sturb") || strEq(mn, "ldurb") {
+        size[0] = 0
+        opc[0] = 0
+        if mn[0] == 108 {
+            opc[0] = 1
+        }
+        return true
+    }
+    if strEq(mn, "strh") || strEq(mn, "ldrh") || strEq(mn, "sturh") || strEq(mn, "ldurh") {
+        size[0] = 1
+        opc[0] = 0
+        if mn[0] == 108 {
+            opc[0] = 1
+        }
+        return true
+    }
+    if strEq(mn, "ldrsb") || strEq(mn, "ldursb") {
+        size[0] = 0
+        opc[0] = 3 - rt.sf
+        return true
+    }
+    if strEq(mn, "ldrsh") || strEq(mn, "ldursh") {
+        size[0] = 1
+        opc[0] = 3 - rt.sf
+        return true
+    }
+    if strEq(mn, "ldrsw") || strEq(mn, "ldursw") {
+        size[0] = 2
+        opc[0] = 2
+        return true
+    }
+    return false
+}
+
+func a64EncLdSt(mn: ptr<uint8>, ops: ptr<Vec>, src: ptr<uint8>) -> bool {
+    var rt = a64Op(ops, 0)
+    if rt == null || rt.kind != A_REG {
+        return false
+    }
+    var size: int64 = 0
+    var opc: int64 = 0
+    var v: int64 = 0
+    if !a64LdSt(mn, rt, addr(size), addr(opc), addr(v)) {
+        return false
+    }
+    if rt.sp {
+        a64Fail("тут sp неприпустимий", src)
+    }
+    // b/h без знаку - лише w; ldrsw - лише x; fp - лише ldr/str/ldur/stur
+    if v == 0 && ((size < 2 && opc < 2 && rt.sf != 0) || (opc == 2 && rt.sf != 1)) {
+        a64Fail("не та ширина регістра", src)
+    }
+    if rt.fp && !(strEq(mn, "ldr") || strEq(mn, "str") || strEq(mn, "ldur") || strEq(mn, "stur")) {
+        a64Fail("fp-регістр лише з ldr/str", src)
+    }
+    var m = a64Op(ops, 1)
+    var unscaledMn = mn[2] == 117 || (mn[0] == 115 && mn[1] == 116 && mn[2] == 117)
+    if m != null && m.kind == A_LBL && mn[0] == 108 && ops.len == 2 {
+        if unscaledMn || (v == 0 && size < 2) {
+            a64Fail("літерал - лише ldr/ldrsw", src)
+        }
+        // ldr xN, мітка (літерал, pc-відносний)
+        var lit: int64 = 0
+        if v == 1 {
+            lit = 469762048 | ((size - 2) << 30)      // 0x1C000000
+        } else if opc == 2 {
+            lit = 2550136832                         // ldrsw 0x98000000
+        } else {
+            lit = 402653184 | ((size - 2) << 30)      // 0x18000000
+        }
+        a64Emit(lit | rt.reg)
+        a64Fix(11, m.label)
+        return true
+    }
+    if m == null || m.kind != A_MEM {
+        a64Fail("очікується [адреса]", src)
+    }
+    if unscaledMn && (ops.len != 2 || m.pre || m.idx >= 0 || m.lo12) {
+        a64Fail("ldur/stur - лише [xN, #imm]", src)
+    }
+    if ops.len > 3 {
+        a64Fail("не та кількість операндів", src)
+    }
+    var hdr = (size << 30) | (v << 26) | (opc << 22)
+    var rn = m.base << 5
+    if ops.len == 3 {
+        // пост-індекс: [xN], #imm
+        var pi = a64Op(ops, 2)
+        if pi.kind != A_IMM || m.idx >= 0 || m.imm != 0 || m.pre || m.lo12 {
+            a64Fail("пост-індекс: [xN], #imm", src)
+        }
+        if pi.imm < -256 || pi.imm > 255 {
+            a64Fail("зсув поза -256..255", src)
+        }
+        a64Emit(hdr | 939525120 | ((pi.imm & 511) << 12) | 1024 | rn | rt.reg)   // 0x38000000 | 01<<10
+        return true
+    }
+    if m.pre {
+        if m.idx >= 0 || m.lo12 {
+            a64Fail("[..]! - лише з #зсувом", src)
+        }
+        if m.imm < -256 || m.imm > 255 {
+            a64Fail("зсув поза -256..255", src)
+        }
+        a64Emit(hdr | 939525120 | ((m.imm & 511) << 12) | 3072 | rn | rt.reg)
+        return true
+    }
+    if m.idx >= 0 {
+        var s: int64 = 0
+        if m.hasAmt {
+            if m.amt == size {
+                s = 1
+            } else if m.amt != 0 {
+                a64Fail("зсув індексу - 0 або log2(розміру)", src)
+            }
+        }
+        a64Emit(hdr | 941623296 | (m.idx << 16) | (m.ext << 13) | (s << 12) | rn | rt.reg)   // 0x38200800
+        return true
+    }
+    if m.lo12 {
+        a64Emit(hdr | 956301312 | rn | rt.reg)       // 0x39000000, imm12 - виправлення
+        a64Fix(15 + size * 16, m.label)
+        return true
+    }
+    var scale = 1 << size
+    if !unscaledMn && m.imm >= 0 && m.imm % scale == 0 && m.imm / scale < 4096 {
+        a64Emit(hdr | 956301312 | ((m.imm / scale) << 10) | rn | rt.reg)
+        return true
+    }
+    if m.imm < -256 || m.imm > 255 {
+        a64Fail("зсув не кодується", src)
+    }
+    a64Emit(hdr | 939524096 | ((m.imm & 511) << 12) | rn | rt.reg)   // ldur/stur
+    return true
+}
+
+// stp/ldp (x, w, d)
+func a64EncPair(mn: ptr<uint8>, ops: ptr<Vec>, src: ptr<uint8>) {
+    var load: int64 = 0
+    if mn[0] == 108 {
+        load = 1
+    }
+    a64Ops(ops, 3, 4, src)
+    var r1 = a64RA(a64Op(ops, 0), src)
+    var r2 = a64RA(a64Op(ops, 1), src)
+    if r1.sp || r2.sp {
+        a64Fail("тут sp неприпустимий", src)
+    }
+    a64SameW(r1, r2, src)
+    var m = a64Op(ops, 2)
+    if m == null || m.kind != A_MEM || m.idx >= 0 {
+        a64Fail("очікується [xN, #imm]", src)
+    }
+    var opc: int64 = 0
+    var vb: int64 = 0
+    var sc: int64 = 4
+    if r1.fp {
+        vb = 1
+        if r1.sf == 1 {
+            opc = 1
+            sc = 8
+        }
+    } else if r1.sf == 1 {
+        opc = 2
+        sc = 8
+    }
+    var mode: int64 = 2       // зі зсувом
+    var off = m.imm
+    if ops.len == 4 {
+        var pi = a64Op(ops, 3)
+        if pi.kind != A_IMM || m.imm != 0 || m.pre || m.lo12 {
+            a64Fail("пост-індекс: [xN], #imm", src)
+        }
+        mode = 1
+        off = pi.imm
+    } else if m.lo12 {
+        a64Fail(":lo12: у парі не підтримано", src)
+    } else if m.pre {
+        mode = 3
+    }
+    if off % sc != 0 || off / sc < -64 || off / sc > 63 {
+        a64Fail("зсув пари не кодується", src)
+    }
+    a64Emit((opc << 30) | 671088640 | (vb << 26) | (mode << 23) | (load << 22) | (((off / sc) & 127) << 15) | (r2.reg << 10) | (m.base << 5) | r1.reg)
+}
+
+func a64AddSub(mn: ptr<uint8>, ops: ptr<Vec>, src: ptr<uint8>, isSub: int64, setF: int64) {
+    var rd = a64R(a64Op(ops, 0), src)
+    var rn = a64R(a64Op(ops, 1), src)
+    var o3 = a64Op(ops, 2)
+    var sf = rd.sf
+    if o3 == null || ops.len > 4 {
+        a64Fail("не та кількість операндів", src)
+    }
+    a64SameW(rd, rn, src)
+    if rd.fp || (setF == 1 && rd.sp) {
+        a64Fail("тут sp неприпустимий", src)
+    }
+    if o3.kind == A_IMM || o3.kind == A_LO12 {
+        a64NoZr(rn, src)
+        if setF == 0 {
+            a64NoZr(rd, src)
+        }
+        var imm = o3.imm
+        var sh: int64 = 0
+        if ops.len == 4 {
+            var s4 = a64Op(ops, 3)
+            if s4.kind != A_SHIFT || s4.shk != 0 || (s4.amt != 0 && s4.amt != 12) {
+                a64Fail("зсув безпосереднього - lsl #0 або #12", src)
+            }
+            if s4.amt == 12 {
+                sh = 1
+            }
+        }
+        if o3.kind == A_LO12 {
+            imm = 0
+            a64Fix(14, o3.label)
+        } else if imm < 0 {
+            imm = 0 - imm
+            isSub = 1 - isSub
+        }
+        if sh == 0 && imm >= 4096 && (imm & 4095) == 0 && imm < 16777216 {
+            sh = 1
+            imm = imm >> 12
+        }
+        if imm >= 4096 {
+            a64Fail("безпосереднє поза 0..4095", src)
+        }
+        a64Emit((sf << 31) | (isSub << 30) | (setF << 29) | 285212672 | (sh << 22) | (imm << 10) | (rn.reg << 5) | rd.reg)
+        return
+    }
+    var rm = a64R(o3, src)
+    a64NoSp(rm, src)
+    if rm.sf != sf {
+        a64Fail("регістри різної ширини (розширений регістр не підтримано)", src)
+    }
+    if (rd.sp && setF == 0) || rn.sp {
+        // розширений регістр (з sp): uxtx / uxtw, зсув - lsl #0..4
+        a64NoZr(rn, src)
+        if setF == 0 {
+            a64NoZr(rd, src)
+        }
+        var opt: int64 = 3
+        if rm.sf == 0 {
+            opt = 2
+        }
+        var amt: int64 = 0
+        if ops.len == 4 {
+            var e4 = a64Op(ops, 3)
+            if e4.kind != A_SHIFT || e4.shk != 0 || e4.amt < 0 || e4.amt > 4 {
+                a64Fail("з sp - лише lsl #0..4", src)
+            }
+            amt = e4.amt
+        }
+        a64Emit((sf << 31) | (isSub << 30) | (setF << 29) | 186646528 | (rm.reg << 16) | (opt << 13) | (amt << 10) | (rn.reg << 5) | rd.reg)   // 0x0B200000
+        return
+    }
+    var shk: int64 = 0
+    var amt2: int64 = 0
+    if ops.len == 4 {
+        var s5 = a64Op(ops, 3)
+        if s5.kind != A_SHIFT || s5.shk == 3 || s5.amt < 0 || s5.amt >= 32 + 32 * sf {
+            a64Fail("зсув регістра - lsl/lsr/asr у межах ширини", src)
+        }
+        shk = s5.shk
+        amt2 = s5.amt
+    }
+    a64Emit((sf << 31) | (isSub << 30) | (setF << 29) | 184549376 | (shk << 22) | (rm.reg << 16) | (amt2 << 10) | (rn.reg << 5) | rd.reg)   // 0x0B000000
+}
+
+// and/orr/eor/ands, bic/orn/eon/bics: opc 0..3, neg - інверсія Rm
+// зсув Rm (lsl/lsr/asr/ror #n) - у a64_shiftOp (null - без зсуву): nxc - до 6 цілих параметрів
+var a64_shiftOp: ptr<AOp> = null
+
+func a64Logic(src: ptr<uint8>, opc: int64, neg: int64, rdA: ptr<AOp>, rnA: ptr<AOp>, o3: ptr<AOp>) {
+    var shiftOp = a64_shiftOp
+    a64_shiftOp = asptr(0)
+    var sf = rdA.sf
+    a64SameW(rdA, rnA, src)
+    if rnA.sp || rdA.fp || (rdA.sp && (o3.kind != A_IMM || opc == 3)) {
+        a64Fail("тут sp неприпустимий", src)
+    }
+    if o3.kind == A_IMM {
+        if shiftOp != null {
+            a64Fail("зайвий операнд після безпосереднього", src)
+        }
+        if neg != 0 {
+            a64Fail("bic/orn з безпосереднім не підтримано", src)
+        }
+        if sf == 0 && (o3.imm < -2147483648 || o3.imm > 4294967295) {
+            a64Fail("безпосереднє не вміщається в 32 біти", src)
+        }
+        if opc != 3 {
+            a64NoZr(rdA, src)
+        }
+        var bm = a64BitMask(o3.imm, sf)
+        if bm < 0 {
+            a64Fail("безпосереднє не кодується як бітова маска", src)
+        }
+        a64Emit((sf << 31) | (opc << 29) | 301989888 | (bm << 10) | (rnA.reg << 5) | rdA.reg)   // 0x12000000
+        return
+    }
+    var rm = a64R(o3, src)
+    a64NoSp(rm, src)
+    a64SameW(rdA, rm, src)
+    var shk: int64 = 0
+    var amt: int64 = 0
+    if shiftOp != null {
+        if shiftOp.kind != A_SHIFT || shiftOp.amt < 0 || shiftOp.amt >= 32 + 32 * sf {
+            a64Fail("зсув поза межами", src)
+        }
+        shk = shiftOp.shk
+        amt = shiftOp.amt
+    }
+    a64Emit((sf << 31) | (opc << 29) | 167772160 | (shk << 22) | (neg << 21) | (rm.reg << 16) | (amt << 10) | (rnA.reg << 5) | rdA.reg)   // 0x0A000000
+}
+
+func a64Mov(ops: ptr<Vec>, src: ptr<uint8>) {
+    a64Need(ops, 2, src)
+    var rd = a64R(a64Op(ops, 0), src)
+    var o2 = a64Op(ops, 1)
+    if o2.kind == A_IMM {
+        var v = o2.imm
+        var sf = rd.sf
+        var bits: int64 = 64
+        if sf == 0 {
+            if v < -2147483648 || v > 4294967295 {
+                a64Fail("безпосереднє не вміщається в 32 біти", src)
+            }
+            v = v & 4294967295
+            bits = 32
+        }
+        if rd.sp {
+            // у sp - лише orr з бітовою маскою (movz/movn пишуть у zr)
+            var bms = a64BitMask(v, sf)
+            if bms < 0 {
+                a64Fail("mov sp, #: безпосереднє не кодується як бітова маска", src)
+            }
+            a64Emit((sf << 31) | 838860800 | (bms << 10) | (31 << 5) | 31)
+            return
+        }
+        // movz: одна ненульова половинка
+        for hw in 0..(bits / 16) {
+            var m: int64 = 65535 << (hw * 16)
+            if (v & ~m) == 0 {
+                a64Emit((sf << 31) | 1384120320 | (hw << 21) | (((v >> (hw * 16)) & 65535) << 5) | rd.reg)   // 0x52800000
+                return
+            }
+        }
+        // movn
+        var nv = ~v
+        if sf == 0 {
+            nv = nv & 4294967295
+        }
+        for hw2 in 0..(bits / 16) {
+            var m2: int64 = 65535 << (hw2 * 16)
+            if (nv & ~m2) == 0 {
+                a64Emit((sf << 31) | 310378496 | (hw2 << 21) | (((nv >> (hw2 * 16)) & 65535) << 5) | rd.reg)   // 0x12800000
+                return
+            }
+        }
+        // orr з бітовою маскою
+        var bm = a64BitMask(v, sf)
+        if bm >= 0 {
+            a64NoZr(rd, src)
+            a64Emit((sf << 31) | 838860800 | (bm << 10) | (31 << 5) | rd.reg)   // 0x32000000 orr rd, zr
+            return
+        }
+        a64Fail("mov: безпосереднє не кодується однією інструкцією (movz/movk)", src)
+    }
+    var rm = a64R(o2, src)
+    a64SameW(rd, rm, src)
+    if rd.sp || rm.sp {
+        a64NoZr(rd, src)
+        a64NoZr(rm, src)
+        a64Emit((rd.sf << 31) | 285212672 | (rm.reg << 5) | rd.reg)     // add rd, rm, #0
+        return
+    }
+    a64Emit((rd.sf << 31) | 704644064 | (rm.reg << 16) | rd.reg)        // orr rd, zr, rm (0x2A0003E0)
+}
+
+func a64FMov(rd: ptr<AOp>, rn: ptr<AOp>, src: ptr<uint8>) {
+    if !rd.fp && !rn.fp {
+        a64Fail("fmov: потрібен хоч один fp-регістр", src)
+    }
+    if rd.fp && rn.fp {
+        if rd.sf != rn.sf {
+            a64Fail("fmov: різні розміри", src)
+        }
+        a64Emit(505430016 | (rd.sf << 22) | (rn.reg << 5) | rd.reg)     // 0x1E204000
+        return
+    }
+    if rd.sp || rn.sp || rd.sf != rn.sf {
+        a64Fail("fmov: регістри різної ширини або sp", src)
+    }
+    if rd.fp {
+        // fmov d, x / s, w
+        if rd.sf == 1 {
+            a64Emit(2657550336 | (rn.reg << 5) | rd.reg)                  // 0x9E670000
+        } else {
+            a64Emit(505872384 | (rn.reg << 5) | rd.reg)                   // 0x1E270000
+        }
+        return
+    }
+    if rn.sf == 1 {
+        a64Emit(2657484800 | (rn.reg << 5) | rd.reg)                      // 0x9E660000
+    } else {
+        a64Emit(505806848 | (rn.reg << 5) | rd.reg)                       // 0x1E260000
+    }
+}
+
+// fp з двома/трьома регістрами: base для d (type=01), s - без біта 22
+func a64Fp3(ops: ptr<Vec>, src: ptr<uint8>, base: int64) {
+    a64Need(ops, 3, src)
+    a64Ops(ops, 3, 3, src)
+    var rd = a64F(a64Op(ops, 0), src)
+    var rn = a64F(a64Op(ops, 1), src)
+    var rm = a64F(a64Op(ops, 2), src)
+    if !rd.fp || !rn.fp || !rm.fp || rd.sf != rn.sf || rd.sf != rm.sf {
+        a64Fail("очікуються fp-регістри однієї ширини", src)
+    }
+    var b = base
+    if rd.sf == 0 {
+        b = b & ~4194304
+    }
+    a64Emit(b | (rm.reg << 16) | (rn.reg << 5) | rd.reg)
+}
+
+func a64Fp2(ops: ptr<Vec>, src: ptr<uint8>, base: int64) {
+    a64Need(ops, 2, src)
+    a64Ops(ops, 2, 2, src)
+    var rd = a64F(a64Op(ops, 0), src)
+    var rn = a64F(a64Op(ops, 1), src)
+    if !rd.fp || !rn.fp || rd.sf != rn.sf {
+        a64Fail("очікуються fp-регістри однієї ширини", src)
+    }
+    var b = base
+    if rd.sf == 0 {
+        b = b & ~4194304
+    }
+    a64Emit(b | (rn.reg << 5) | rd.reg)
+}
+
+// ubfm/sbfm: opc 0 sbfm, 2 ubfm
+func a64Bfm(sf: int64, opc: int64, rd: int64, rn: int64, immr: int64, imms: int64) {
+    a64Emit((sf << 31) | (opc << 29) | 318767104 | (sf << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd)   // 0x13000000
+}
+
+func a64DataProc2(ops: ptr<Vec>, src: ptr<uint8>, op: int64) {
+    a64Need(ops, 3, src)
+    var rd = a64R(a64Op(ops, 0), src)
+    var rn = a64R(a64Op(ops, 1), src)
+    var rm = a64R(a64Op(ops, 2), src)
+    a64NoSp(rd, src)
+    a64NoSp(rn, src)
+    a64NoSp(rm, src)
+    a64SameW(rd, rn, src)
+    a64SameW(rd, rm, src)
+    a64Emit((rd.sf << 31) | 448790528 | (rm.reg << 16) | (op << 10) | (rn.reg << 5) | rd.reg)   // 0x1AC00000
+}
+
+func a64Shift(ops: ptr<Vec>, src: ptr<uint8>, kind: int64) {
+    a64Need(ops, 3, src)
+    var rd = a64R(a64Op(ops, 0), src)
+    var rn = a64R(a64Op(ops, 1), src)
+    var o3 = a64Op(ops, 2)
+    a64NoSp(rd, src)
+    a64NoSp(rn, src)
+    a64SameW(rd, rn, src)
+    if o3.kind == A_REG {
+        a64NoSp(o3, src)
+        a64SameW(rd, o3, src)
+        // lslv 8, lsrv 9, asrv 10, rorv 11
+        a64Emit((rd.sf << 31) | 448790528 | (o3.reg << 16) | ((8 + kind) << 10) | (rn.reg << 5) | rd.reg)
+        return
+    }
+    var bits: int64 = 32
+    if rd.sf == 1 {
+        bits = 64
+    }
+    if o3.kind != A_IMM {
+        a64Fail("зсув - #число або регістр", src)
+    }
+    var s = o3.imm
+    if s < 0 || s >= bits {
+        a64Fail("зсув поза межами", src)
+    }
+    if kind == 0 {
+        a64Bfm(rd.sf, 2, rd.reg, rn.reg, (bits - s) % bits, bits - 1 - s)
+    } else if kind == 1 {
+        a64Bfm(rd.sf, 2, rd.reg, rn.reg, s, bits - 1)
+    } else if kind == 2 {
+        a64Bfm(rd.sf, 0, rd.reg, rn.reg, s, bits - 1)
+    } else {
+        // ror #s = extr rd, rn, rn, #s
+        a64Emit((rd.sf << 31) | 327155712 | (rd.sf << 22) | (rn.reg << 16) | (s << 10) | (rn.reg << 5) | rd.reg)   // 0x13800000
+    }
+}
+
+func a64Csel(ops: ptr<Vec>, src: ptr<uint8>, base: int64) {
+    a64Need(ops, 4, src)
+    var rd = a64R(a64Op(ops, 0), src)
+    var rn = a64R(a64Op(ops, 1), src)
+    var rm = a64R(a64Op(ops, 2), src)
+    var c = a64Op(ops, 3)
+    if c.kind != A_COND {
+        a64Fail("очікується умова", src)
+    }
+    a64NoSp(rd, src)
+    a64NoSp(rn, src)
+    a64NoSp(rm, src)
+    a64SameW(rd, rn, src)
+    a64SameW(rd, rm, src)
+    a64Emit((rd.sf << 31) | base | (rm.reg << 16) | (c.imm << 12) | (rn.reg << 5) | rd.reg)
+}
+
+func a64Excl(ops: ptr<Vec>, src: ptr<uint8>, base: int64, hasStatus: bool) {
+    var k: int64 = 0
+    var rs: int64 = 31
+    if hasStatus {
+        var so = a64R(a64Op(ops, 0), src)
+        if so.sf != 0 || so.sp {
+            a64Fail("статус - w-регістр", src)
+        }
+        rs = so.reg
+        k = 1
+    }
+    var rt = a64R(a64Op(ops, k), src)
+    a64NoSp(rt, src)
+    var m = a64Op(ops, k + 1)
+    if m == null || m.kind != A_MEM || m.idx >= 0 || m.imm != 0 || m.pre || m.lo12 || ops.len != k + 2 {
+        a64Fail("очікується [xN] (або [xN, #0])", src)
+    }
+    a64Emit(base | ((2 + rt.sf) << 30) | (rs << 16) | (m.base << 5) | rt.reg)
+}
+
+func a64Encode(mn: ptr<uint8>, ops: ptr<Vec>, src: ptr<uint8>) {
+    a64_fixKind = 0
+    a64_fixLabel = asptr(0)
+    // b.cond
+    if mn[0] == 98 && mn[1] == 46 {
+        var cc = a64Cond(mn + 2, strLen(mn) - 2)
+        if cc < 0 {
+            a64Fail("невідома умова", src)
+        }
+        a64Need(ops, 1, src)
+        a64Emit(1409286144 | cc)                  // 0x54000000
+        a64Fix(11, a64Lbl(a64Op(ops, 0), src))
+        return
+    }
+    if strEq(mn, "b") || strEq(mn, "bl") {
+        a64Need(ops, 1, src)
+        if strEq(mn, "b") {
+            a64Emit(335544320)                    // 0x14000000
+        } else {
+            a64Emit(2483027968)                   // 0x94000000
+        }
+        a64Fix(10, a64Lbl(a64Op(ops, 0), src))
+        return
+    }
+    if strEq(mn, "cbz") || strEq(mn, "cbnz") {
+        a64Need(ops, 2, src)
+        var r = a64R(a64Op(ops, 0), src)
+        a64NoSp(r, src)
+        var op: int64 = 872415232                 // 0x34000000
+        if strEq(mn, "cbnz") {
+            op = 889192448
+        }
+        a64Emit((r.sf << 31) | op | r.reg)
+        a64Fix(11, a64Lbl(a64Op(ops, 1), src))
+        return
+    }
+    if strEq(mn, "tbz") || strEq(mn, "tbnz") {
+        a64Need(ops, 3, src)
+        var r2 = a64R(a64Op(ops, 0), src)
+        var bit = a64Op(ops, 1).imm
+        a64NoSp(r2, src)
+        a64Range(bit, 0, 31 + 32 * r2.sf, src)
+        var op2: int64 = 905969664                // 0x36000000
+        if strEq(mn, "tbnz") {
+            op2 = 922746880
+        }
+        a64Emit(((bit >> 5) << 31) | op2 | ((bit & 31) << 19) | r2.reg)
+        a64Fix(12 + 64, a64Lbl(a64Op(ops, 2), src))
+        return
+    }
+    if strEq(mn, "adr") || strEq(mn, "adrp") {
+        a64Need(ops, 2, src)
+        var r3 = a64R(a64Op(ops, 0), src)
+        if r3.sf != 1 || r3.sp {
+            a64Fail("очікується x-регістр", src)
+        }
+        if strEq(mn, "adr") {
+            a64Emit(268435456 | r3.reg)           // 0x10000000
+            a64Fix(12, a64Lbl(a64Op(ops, 1), src))
+        } else {
+            a64Emit(2415919104 | r3.reg)          // 0x90000000
+            a64Fix(13, a64Lbl(a64Op(ops, 1), src))
+        }
+        return
+    }
+    if strEq(mn, "br") || strEq(mn, "blr") || strEq(mn, "ret") {
+        var rn: int64 = 30
+        if ops.len == 1 {
+            var bro = a64R(a64Op(ops, 0), src)
+            if bro.sf != 1 || bro.sp {
+                a64Fail("очікується x-регістр", src)
+            }
+            rn = bro.reg
+        } else if ops.len > 1 || !strEq(mn, "ret") {
+            a64Fail("бракує регістра", src)
+        }
+        var opb: int64 = 3592355840               // br 0xD61F0000
+        if strEq(mn, "blr") {
+            opb = 3594452992
+        } else if strEq(mn, "ret") {
+            opb = 3596550144
+        }
+        a64Emit(opb | (rn << 5))
+        return
+    }
+    if strEq(mn, "svc") || strEq(mn, "brk") || strEq(mn, "hlt") {
+        a64Ops(ops, 1, 1, src)
+        var io = a64Op(ops, 0)
+        if io.kind != A_IMM {
+            a64Fail("очікується #число", src)
+        }
+        var imm = io.imm
+        a64Range(imm, 0, 65535, src)
+        if strEq(mn, "svc") {
+            a64Emit(3556769793 | (imm << 5))      // 0xD4000001
+        } else if strEq(mn, "brk") {
+            a64Emit(3558866944 | (imm << 5))      // 0xD4200000
+        } else {
+            a64Emit(3560964096 | (imm << 5))      // 0xD4400000
+        }
+        return
+    }
+    if strEq(mn, "nop") {
+        a64Need(ops, 0, src)
+        a64Emit(3573751839)                       // 0xD503201F
+        return
+    }
+    if strEq(mn, "dmb") || strEq(mn, "dsb") || strEq(mn, "isb") {
+        var opt: int64 = 15
+        if ops.len != 1 && !(strEq(mn, "isb") && ops.len == 0) {
+            a64Fail("бар'єр потребує параметра (sy, ish...)", src)
+        }
+        if ops.len == 1 {
+            var o = a64Op(ops, 0)
+            if o.kind == A_IMM {
+                opt = o.imm
+                a64Range(opt, 0, 15, src)
+            } else if strEq(mn, "isb") && !strEq(o.label, "sy") {
+                a64Fail("isb - лише sy або #0..15", src)
+            } else if strEq(o.label, "ish") {
+                opt = 11
+            } else if strEq(o.label, "ishld") {
+                opt = 9
+            } else if strEq(o.label, "ishst") {
+                opt = 10
+            } else if strEq(o.label, "sy") {
+                opt = 15
+            } else {
+                a64Fail("невідомий параметр бар'єра", src)
+            }
+        }
+        var bop: int64 = 3573756095               // dmb 0xD50330BF
+        if strEq(mn, "dsb") {
+            bop = 3573756063                      // 0xD503309F
+        } else if strEq(mn, "isb") {
+            bop = 3573756127                      // 0xD50330DF
+        }
+        a64Emit(bop | (opt << 8))
+        return
+    }
+    if strEq(mn, "mrs") || strEq(mn, "msr") {
+        // tpidr_el0 (TLS); лише для mrs - cntvct_el0 і cntfrq_el0 (лічильник часу, CLOCK_MONOTONIC на macOS)
+        var ri: int64 = 0
+        var si: int64 = 1
+        if strEq(mn, "msr") {
+            ri = 1
+            si = 0
+        }
+        var sr = a64Op(ops, si)
+        var srn: int64 = -1
+        if sr != null && sr.label != null {
+            if strEq(sr.label, "tpidr_el0") {
+                srn = 0
+            } else if strEq(mn, "mrs") && strEq(sr.label, "cntvct_el0") {
+                srn = 1
+            } else if strEq(mn, "mrs") && strEq(sr.label, "cntfrq_el0") {
+                srn = 2
+            }
+        }
+        if srn < 0 {
+            a64Fail("підтримано лише tpidr_el0 (і cntvct_el0, cntfrq_el0 для mrs)", src)
+        }
+        a64Ops(ops, 2, 2, src)
+        var rr = a64R(a64Op(ops, ri), src)
+        if rr.sf != 1 || rr.sp {
+            a64Fail("очікується x-регістр", src)
+        }
+        if srn == 1 {
+            a64Emit(3577471040 | rr.reg)          // 0xD53BE040 mrs xN, cntvct_el0
+        } else if srn == 2 {
+            a64Emit(3577470976 | rr.reg)          // 0xD53BE000 mrs xN, cntfrq_el0
+        } else if strEq(mn, "mrs") {
+            a64Emit(3577466944 | rr.reg)          // 0xD53BD040
+        } else {
+            a64Emit(3575369792 | rr.reg)          // 0xD51BD040
+        }
+        return
+    }
+    if strEq(mn, "mov") {
+        a64Mov(ops, src)
+        return
+    }
+    if strEq(mn, "movz") || strEq(mn, "movk") || strEq(mn, "movn") {
+        a64Ops(ops, 2, 3, src)
+        var r4 = a64R(a64Op(ops, 0), src)
+        if a64Op(ops, 1).kind != A_IMM {
+            a64Fail("очікується #число", src)
+        }
+        var iv = a64Op(ops, 1).imm
+        var hw: int64 = 0
+        if ops.len == 3 {
+            var sh = a64Op(ops, 2)
+            if sh.kind != A_SHIFT || sh.shk != 0 || sh.amt % 16 != 0 || sh.amt < 0 || sh.amt >= 32 + 32 * r4.sf {
+                a64Fail("зсув - lsl #0/16 (w) або #0/16/32/48 (x)", src)
+            }
+            hw = sh.amt / 16
+        }
+        if iv < 0 || iv > 65535 {
+            a64Fail("безпосереднє поза 0..65535", src)
+        }
+        a64NoSp(r4, src)
+        var mo: int64 = 1384120320                // movz 0x52800000
+        if strEq(mn, "movk") {
+            mo = 1920991232                       // 0x72800000
+        } else if strEq(mn, "movn") {
+            mo = 310378496                        // 0x12800000
+        }
+        a64Emit((r4.sf << 31) | mo | (hw << 21) | (iv << 5) | r4.reg)
+        return
+    }
+    if strEq(mn, "add") || strEq(mn, "adds") || strEq(mn, "sub") || strEq(mn, "subs") {
+        var isSub: int64 = 0
+        if mn[0] == 115 {
+            isSub = 1
+        }
+        var setF: int64 = 0
+        if strLen(mn) == 4 {
+            setF = 1
+        }
+        a64AddSub(mn, ops, src, isSub, setF)
+        return
+    }
+    if strEq(mn, "cmp") || strEq(mn, "cmn") {
+        var r5 = a64R(a64Op(ops, 0), src)
+        var zr = a64NewOp(A_REG)
+        zr.reg = 31
+        zr.sf = r5.sf
+        var ops2 = vecNew()
+        ops2.pushPtr(zr)
+        for k in 0..ops.len {
+            ops2.push(ops.get(k))
+        }
+        var isSub2: int64 = 1
+        if strEq(mn, "cmn") {
+            isSub2 = 0
+        }
+        a64AddSub(mn, ops2, src, isSub2, 1)
+        return
+    }
+    if strEq(mn, "neg") || strEq(mn, "negs") {
+        var r6 = a64R(a64Op(ops, 0), src)
+        var r7 = a64R(a64Op(ops, 1), src)
+        a64NoSp(r6, src)
+        a64NoSp(r7, src)
+        a64SameW(r6, r7, src)
+        var sfl: int64 = 0
+        if strEq(mn, "negs") {
+            sfl = 1
+        }
+        var nshk: int64 = 0
+        var namt: int64 = 0
+        if ops.len == 3 {
+            var ns = a64Op(ops, 2)
+            if ns.kind != A_SHIFT || ns.shk == 3 || ns.amt < 0 || ns.amt >= 32 + 32 * r6.sf {
+                a64Fail("зсув - lsl/lsr/asr у межах ширини", src)
+            }
+            nshk = ns.shk
+            namt = ns.amt
+        } else if ops.len != 2 {
+            a64Fail("не та кількість операндів", src)
+        }
+        a64Emit((r6.sf << 31) | 1073741824 | (sfl << 29) | 184549376 | (nshk << 22) | (r7.reg << 16) | (namt << 10) | (31 << 5) | r6.reg)
+        return
+    }
+    var lop: int64 = -1
+    var lneg: int64 = 0
+    if strEq(mn, "and") {
+        lop = 0
+    } else if strEq(mn, "orr") {
+        lop = 1
+    } else if strEq(mn, "eor") {
+        lop = 2
+    } else if strEq(mn, "ands") {
+        lop = 3
+    } else if strEq(mn, "bic") {
+        lop = 0
+        lneg = 1
+    } else if strEq(mn, "orn") {
+        lop = 1
+        lneg = 1
+    } else if strEq(mn, "eon") {
+        lop = 2
+        lneg = 1
+    } else if strEq(mn, "bics") {
+        lop = 3
+        lneg = 1
+    }
+    if lop >= 0 {
+        a64Ops(ops, 3, 4, src)
+        var sh2: ptr<AOp> = asptr(0)
+        if ops.len == 4 {
+            sh2 = a64Op(ops, 3)
+        }
+        a64_shiftOp = sh2
+        a64Logic(src, lop, lneg, a64R(a64Op(ops, 0), src), a64R(a64Op(ops, 1), src), a64Op(ops, 2))
+        return
+    }
+    if strEq(mn, "tst") {
+        a64Ops(ops, 2, 3, src)
+        var r8 = a64R(a64Op(ops, 0), src)
+        var zr2 = a64NewOp(A_REG)
+        zr2.reg = 31
+        zr2.sf = r8.sf
+        var sh3: ptr<AOp> = asptr(0)
+        if ops.len == 3 {
+            sh3 = a64Op(ops, 2)
+        }
+        a64_shiftOp = sh3
+        a64Logic(src, 3, 0, zr2, r8, a64Op(ops, 1))
+        return
+    }
+    if strEq(mn, "mvn") {
+        a64Ops(ops, 2, 3, src)
+        var r9 = a64R(a64Op(ops, 0), src)
+        var zr3 = a64NewOp(A_REG)
+        zr3.reg = 31
+        zr3.sf = r9.sf
+        a64_shiftOp = asptr(0)
+        if ops.len == 3 {
+            a64_shiftOp = a64Op(ops, 2)
+        }
+        a64Logic(src, 1, 1, r9, zr3, a64Op(ops, 1))
+        return
+    }
+    if strEq(mn, "mul") || strEq(mn, "madd") || strEq(mn, "msub") || strEq(mn, "mneg") {
+        var d = a64R(a64Op(ops, 0), src)
+        var n1 = a64R(a64Op(ops, 1), src)
+        var m1 = a64R(a64Op(ops, 2), src)
+        var ra: int64 = 31
+        a64NoSp(d, src)
+        a64NoSp(n1, src)
+        a64NoSp(m1, src)
+        a64SameW(d, n1, src)
+        a64SameW(d, m1, src)
+        if ops.len == 4 {
+            var rao = a64R(a64Op(ops, 3), src)
+            a64NoSp(rao, src)
+            a64SameW(d, rao, src)
+            ra = rao.reg
+        } else if !strEq(mn, "mul") && !strEq(mn, "mneg") {
+            a64Fail("бракує операнда", src)
+        }
+        if (strEq(mn, "mul") || strEq(mn, "mneg")) && ops.len != 3 {
+            a64Fail("не та кількість операндів", src)
+        }
+        var o15: int64 = 0
+        if strEq(mn, "msub") || strEq(mn, "mneg") {
+            o15 = 1
+        }
+        a64Emit((d.sf << 31) | 452984832 | (m1.reg << 16) | (o15 << 15) | (ra << 10) | (n1.reg << 5) | d.reg)   // 0x1B000000
+        return
+    }
+    if strEq(mn, "smulh") || strEq(mn, "umulh") {
+        var d2 = a64R(a64Op(ops, 0), src)
+        var n2 = a64R(a64Op(ops, 1), src)
+        var m2 = a64R(a64Op(ops, 2), src)
+        a64Ops(ops, 3, 3, src)
+        if d2.sf != 1 || n2.sf != 1 || m2.sf != 1 || d2.sp || n2.sp || m2.sp {
+            a64Fail("smulh/umulh - x-регістри", src)
+        }
+        var hb: int64 = 2604662784                // smulh 0x9B400000
+        if strEq(mn, "umulh") {
+            hb = 2613051392                       // 0x9BC00000
+        }
+        a64Emit(hb | (m2.reg << 16) | (31 << 10) | (n2.reg << 5) | d2.reg)
+        return
+    }
+    if strEq(mn, "sdiv") {
+        a64DataProc2(ops, src, 3)
+        return
+    }
+    if strEq(mn, "udiv") {
+        a64DataProc2(ops, src, 2)
+        return
+    }
+    if strEq(mn, "lsl") {
+        a64Shift(ops, src, 0)
+        return
+    }
+    if strEq(mn, "lsr") {
+        a64Shift(ops, src, 1)
+        return
+    }
+    if strEq(mn, "asr") {
+        a64Shift(ops, src, 2)
+        return
+    }
+    if strEq(mn, "ror") {
+        a64Shift(ops, src, 3)
+        return
+    }
+    if strEq(mn, "sxtb") || strEq(mn, "sxth") || strEq(mn, "sxtw") || strEq(mn, "uxtb") || strEq(mn, "uxth") {
+        a64Need(ops, 2, src)
+        var d3 = a64R(a64Op(ops, 0), src)
+        var n3 = a64R(a64Op(ops, 1), src)
+        var top: int64 = 7
+        if mn[3] == 104 {
+            top = 15
+        } else if mn[3] == 119 {
+            top = 31
+        }
+        a64NoSp(d3, src)
+        a64NoSp(n3, src)
+        // джерело - w; sxtw - лише в x; uxtb/uxth - лише в w
+        if n3.sf != 0 || (top == 31 && d3.sf != 1) || (mn[0] == 117 && d3.sf != 0) {
+            a64Fail("не та ширина регістрів", src)
+        }
+        if mn[0] == 115 {
+            a64Bfm(d3.sf, 0, d3.reg, n3.reg, 0, top)
+        } else {
+            a64Bfm(0, 2, d3.reg, n3.reg, 0, top)
+        }
+        return
+    }
+    if strEq(mn, "sbfx") || strEq(mn, "ubfx") {
+        a64Need(ops, 4, src)
+        var d4 = a64R(a64Op(ops, 0), src)
+        var n4 = a64R(a64Op(ops, 1), src)
+        if a64Op(ops, 2).kind != A_IMM || a64Op(ops, 3).kind != A_IMM {
+            a64Fail("очікується #число", src)
+        }
+        var lsb = a64Op(ops, 2).imm
+        var wid = a64Op(ops, 3).imm
+        a64NoSp(d4, src)
+        a64NoSp(n4, src)
+        a64SameW(d4, n4, src)
+        a64Range(lsb, 0, 31 + 32 * d4.sf, src)
+        a64Range(wid, 1, 32 + 32 * d4.sf - lsb, src)
+        var bo: int64 = 0
+        if mn[0] == 117 {
+            bo = 2
+        }
+        a64Bfm(d4.sf, bo, d4.reg, n4.reg, lsb, lsb + wid - 1)
+        return
+    }
+    if strEq(mn, "csel") {
+        a64Csel(ops, src, 444596224)              // 0x1A800000
+        return
+    }
+    if strEq(mn, "csinc") {
+        a64Csel(ops, src, 444597248)              // 0x1A800400
+        return
+    }
+    if strEq(mn, "csinv") {
+        a64Csel(ops, src, 1518338048)             // 0x5A800000
+        return
+    }
+    if strEq(mn, "csneg") {
+        a64Csel(ops, src, 1518339072)             // 0x5A800400
+        return
+    }
+    if strEq(mn, "cset") || strEq(mn, "csetm") {
+        a64Need(ops, 2, src)
+        var d5 = a64R(a64Op(ops, 0), src)
+        var c5 = a64Op(ops, 1)
+        a64NoSp(d5, src)
+        if c5.kind != A_COND || c5.imm >= 14 {
+            a64Fail("очікується умова (не al/nv)", src)
+        }
+        var cb: int64 = 444597248                 // csinc
+        if strEq(mn, "csetm") {
+            cb = 1518338048                       // csinv
+        }
+        a64Emit((d5.sf << 31) | cb | (31 << 16) | ((c5.imm ^ 1) << 12) | (31 << 5) | d5.reg)
+        return
+    }
+    if strEq(mn, "stp") || strEq(mn, "ldp") {
+        a64EncPair(mn, ops, src)
+        return
+    }
+    if strEq(mn, "ldxr") {
+        a64Excl(ops, src, 140475392, false)      // 0x085F7C00 (розмір - з регістра)
+        return
+    }
+    if strEq(mn, "ldaxr") {
+        a64Excl(ops, src, 140508160, false)      // 0x085FFC00
+        return
+    }
+    if strEq(mn, "stxr") {
+        a64Excl(ops, src, 134249472, true)       // 0x08007C00
+        return
+    }
+    if strEq(mn, "stlxr") {
+        a64Excl(ops, src, 134282240, true)       // 0x0800FC00
+        return
+    }
+    if strEq(mn, "ldar") {
+        a64Excl(ops, src, 148896768, false)      // 0x08DFFC00
+        return
+    }
+    if strEq(mn, "stlr") {
+        a64Excl(ops, src, 144702464, false)      // 0x089FFC00
+        return
+    }
+    // ---- рухома кома ----
+    if strEq(mn, "fmov") {
+        a64Need(ops, 2, src)
+        a64FMov(a64RA(a64Op(ops, 0), src), a64RA(a64Op(ops, 1), src), src)
+        return
+    }
+    if strEq(mn, "fadd") {
+        a64Fp3(ops, src, 509618176)               // 0x1E602800
+        return
+    }
+    if strEq(mn, "fsub") {
+        a64Fp3(ops, src, 509622272)               // 0x1E603800
+        return
+    }
+    if strEq(mn, "fmul") {
+        a64Fp3(ops, src, 509609984)               // 0x1E600800
+        return
+    }
+    if strEq(mn, "fdiv") {
+        a64Fp3(ops, src, 509614080)               // 0x1E601800
+        return
+    }
+    if strEq(mn, "fmax") {
+        a64Fp3(ops, src, 509626368)               // 0x1E604800
+        return
+    }
+    if strEq(mn, "fmin") {
+        a64Fp3(ops, src, 509630464)               // 0x1E605800
+        return
+    }
+    if strEq(mn, "fneg") {
+        a64Fp2(ops, src, 509689856)               // 0x1E614000
+        return
+    }
+    if strEq(mn, "fabs") {
+        a64Fp2(ops, src, 509657088)               // 0x1E60C000
+        return
+    }
+    if strEq(mn, "fsqrt") {
+        a64Fp2(ops, src, 509722624)               // 0x1E61C000
+        return
+    }
+    if strEq(mn, "frintn") {
+        a64Fp2(ops, src, 509886464)               // 0x1E644000
+        return
+    }
+    if strEq(mn, "frintp") {
+        a64Fp2(ops, src, 509919232)               // 0x1E64C000
+        return
+    }
+    if strEq(mn, "frintm") {
+        a64Fp2(ops, src, 509952000)               // 0x1E654000
+        return
+    }
+    if strEq(mn, "frintz") {
+        a64Fp2(ops, src, 509984768)               // 0x1E65C000
+        return
+    }
+    if strEq(mn, "frinta") {
+        a64Fp2(ops, src, 510017536)               // 0x1E664000
+        return
+    }
+    if strEq(mn, "fcmp") || strEq(mn, "fcmpe") {
+        a64Ops(ops, 2, 2, src)
+        var fn1 = a64F(a64Op(ops, 0), src)
+        var o2 = a64Op(ops, 1)
+        if o2.kind == A_IMM {
+            if o2.imm != 0 {
+                a64Fail("fcmp: порівняння лише з #0", src)
+            }
+        } else {
+            var fm = a64F(o2, src)
+            if fm.sf != fn1.sf {
+                a64Fail("fcmp: різні розміри", src)
+            }
+        }
+        var ty: int64 = 0
+        if fn1.sf == 1 {
+            ty = 4194304
+        }
+        var e16: int64 = 0
+        if strEq(mn, "fcmpe") {
+            e16 = 16
+        }
+        if o2.kind == A_IMM {
+            a64Emit(505421832 | ty | e16 | (fn1.reg << 5))     // 0x1E202008: з нулем
+        } else {
+            a64Emit(505421824 | ty | e16 | (o2.reg << 16) | (fn1.reg << 5))   // 0x1E202000
+        }
+        return
+    }
+    if strEq(mn, "scvtf") || strEq(mn, "ucvtf") {
+        a64Ops(ops, 2, 2, src)                    // fixed-point (#fbits) не підтримано
+        var fd = a64F(a64Op(ops, 0), src)
+        var gn = a64R(a64Op(ops, 1), src)
+        a64NoSp(gn, src)
+        var cv: int64 = 505544704                 // scvtf s, w 0x1E220000
+        if strEq(mn, "ucvtf") {
+            cv = 505610240                        // 0x1E230000
+        }
+        a64Emit((gn.sf << 31) | cv | (fd.sf << 22) | (gn.reg << 5) | fd.reg)
+        return
+    }
+    if strEq(mn, "fcvtzs") || strEq(mn, "fcvtzu") || strEq(mn, "fcvtms") || strEq(mn, "fcvtps") || strEq(mn, "fcvtas") || strEq(mn, "fcvtns") {
+        a64Ops(ops, 2, 2, src)
+        var gd = a64R(a64Op(ops, 0), src)
+        var fn2 = a64F(a64Op(ops, 1), src)
+        a64NoSp(gd, src)
+        var cz: int64 = 506986496                 // fcvtzs w, s 0x1E380000
+        if strEq(mn, "fcvtzu") {
+            cz = 507052032                        // 0x1E390000
+        } else if strEq(mn, "fcvtms") {
+            cz = 506462208                        // 0x1E300000
+        } else if strEq(mn, "fcvtps") {
+            cz = 505937920                        // 0x1E280000
+        } else if strEq(mn, "fcvtas") {
+            cz = 505675776                        // 0x1E240000
+        } else if strEq(mn, "fcvtns") {
+            cz = 505413632                        // 0x1E200000
+        }
+        a64Emit((gd.sf << 31) | cz | (fn2.sf << 22) | (fn2.reg << 5) | gd.reg)
+        return
+    }
+    if strEq(mn, "fcvt") {
+        a64Ops(ops, 2, 2, src)
+        var cd = a64F(a64Op(ops, 0), src)
+        var cn = a64F(a64Op(ops, 1), src)
+        if cd.sf == 0 && cn.sf == 1 {
+            a64Emit(509755392 | (cn.reg << 5) | cd.reg)        // fcvt s, d 0x1E624000
+        } else if cd.sf == 1 && cn.sf == 0 {
+            a64Emit(505593856 | (cn.reg << 5) | cd.reg)        // fcvt d, s 0x1E22C000
+        } else {
+            a64Fail("fcvt: s<->d", src)
+        }
+        return
+    }
+    if a64EncLdSt(mn, ops, src) {
+        return
+    }
+    a64Fail("невідома інструкція", src)
+}
+
+func a64HexDigit(c: int64) -> int64 {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return -1
+}
+
+// директиви, у яких AArch64 відрізняється від x86 (.word - 4 байти, вирівнювання коду - nop)
+func a64Directive(s: ptr<uint8>, n: int64) -> bool {
+    var e: int64 = 0
+    while e < n && !isSp(int64(s[e])) {
+        e = e + 1
+    }
+    var args = s + e
+    var an = n - e
+    var src = strNDup(s, n)
+    if a64Eq(s, e, ".balign") || a64Eq(s, e, ".align") || a64Eq(s, e, ".p2align") {
+        // секції в ELF починаються з межі 4 КБ, тож вирівнювання в секції = вирівнювання адреси
+        var al: int64 = 0
+        var a0 = a64Trim(args, an, addr(al))
+        var k: int64 = 0
+        while k < al && a0[k] != 44 {
+            k = k + 1
+        }
+        var av = a64Num(a0, k, src)
+        if !a64Eq(s, e, ".balign") {
+            if av < 0 || av > 12 {
+                a64Fail("вирівнювання - степінь 0..12", src)
+            }
+            av = 1 << av          // на AArch64 .align - степінь двійки
+        }
+        if av < 1 || av > 4096 || (av & (av - 1)) != 0 {
+            a64Fail("вирівнювання - степінь двійки до 4096", src)
+        }
+        var fill: int64 = -1
+        if k < al {
+            var fl: int64 = 0
+            var f0 = a64Trim(a0 + k + 1, al - k - 1, addr(fl))
+            fill = a64Num(f0, fl, src)
+            if fill < 0 || fill > 255 {
+                a64Fail("заповнювач вирівнювання - байт", src)
+            }
+        }
+        var sb = curSec()
+        if as_sec == AS_TEXT && fill < 0 {
+            while sb.len % 4 != 0 {
+                sb.byte(0)
+            }
+            while sb.len % av != 0 {
+                sb.byte(31)
+                sb.byte(32)
+                sb.byte(3)
+                sb.byte(213)
+            }
+        } else {
+            if fill < 0 {
+                fill = 0
+            }
+            while sb.len % av != 0 {
+                sb.byte(fill)
+            }
+        }
+        return true
+    }
+    var size: int64 = 0
+    if a64Eq(s, e, ".byte") {
+        size = 1
+    } else if a64Eq(s, e, ".hword") || a64Eq(s, e, ".short") || a64Eq(s, e, ".2byte") {
+        size = 2
+    } else if a64Eq(s, e, ".word") || a64Eq(s, e, ".long") || a64Eq(s, e, ".4byte") {
+        size = 4
+    } else if a64Eq(s, e, ".xword") || a64Eq(s, e, ".quad") || a64Eq(s, e, ".8byte") {
+        size = 8
+    }
+    if size > 0 {
+        var st: int64 = 0
+        for i in 0..(an + 1) {
+            if i == an || args[i] == 44 {
+                // число - як у GNU (010 - вісімкове); мітка / «a - b» - спільний dataItem
+                var dl: int64 = 0
+                var d0 = a64Trim(args + st, i - st, addr(dl))
+                if dl > 0 && ((d0[0] >= 48 && d0[0] <= 57) || ((d0[0] == 45 || d0[0] == 43) && dl > 1 && d0[1] >= 48 && d0[1] <= 57)) {
+                    var dv = a64Num(d0, dl, src)
+                    var dsb = curSec()
+                    for bi in 0..size {
+                        dsb.byte((dv >> (bi * 8)) & 255)
+                    }
+                } else {
+                    dataItem(args + st, i - st, size)
+                }
+                st = i + 1
+            }
+        }
+        return true
+    }
+    if a64Eq(s, e, ".zero") || a64Eq(s, e, ".skip") || a64Eq(s, e, ".space") {
+        var zl: int64 = 0
+        var z0 = a64Trim(args, an, addr(zl))
+        var zk: int64 = 0
+        while zk < zl && z0[zk] != 44 {
+            zk = zk + 1
+        }
+        var zkl: int64 = 0
+        var zs = a64Trim(z0, zk, addr(zkl))
+        var zn = a64Num(zs, zkl, src)
+        if zn < 0 {
+            a64Fail("розмір - невід'ємне число", src)
+        }
+        var zf: int64 = 0
+        if zk < zl {
+            var zfl: int64 = 0
+            var zf0 = a64Trim(z0 + zk + 1, zl - zk - 1, addr(zfl))
+            zf = a64Num(zf0, zfl, src)
+            if zf < -128 || zf > 255 {
+                a64Fail("заповнювач - байт", src)
+            }
+        }
+        var sb2 = curSec()
+        for q in 0..zn {
+            sb2.byte(zf & 255)
+        }
+        return true
+    }
+    if a64Eq(s, e, ".ascii") || a64Eq(s, e, ".asciz") || a64Eq(s, e, ".string") {
+        // кілька рядків через кому; escape: \n \t \r \a \b \f \v \\ \" \xHH \NNN (вісімкове)
+        var sb3 = curSec()
+        var p: int64 = 0
+        var nstr: int64 = 0
+        while true {
+            while p < an && isSp(int64(args[p])) {
+                p = p + 1
+            }
+            if p >= an {
+                break
+            }
+            if nstr > 0 {
+                if args[p] != 44 {
+                    a64Fail("рядки - через кому", src)
+                }
+                p = p + 1
+                while p < an && isSp(int64(args[p])) {
+                    p = p + 1
+                }
+            }
+            if p >= an || args[p] != 34 {
+                a64Fail("очікується рядок у лапках", src)
+            }
+            p = p + 1
+            var closed = false
+            while p < an {
+                var c = int64(args[p])
+                if c == 34 {
+                    closed = true
+                    p = p + 1
+                    break
+                }
+                if c == 92 {
+                    if p + 1 >= an {
+                        a64Fail("незакритий рядок", src)
+                    }
+                    p = p + 1
+                    var c2 = int64(args[p])
+                    if c2 == 110 {
+                        c = 10
+                    } else if c2 == 116 {
+                        c = 9
+                    } else if c2 == 114 {
+                        c = 13
+                    } else if c2 == 97 {
+                        c = 7
+                    } else if c2 == 98 {
+                        c = 8
+                    } else if c2 == 102 {
+                        c = 12
+                    } else if c2 == 118 {
+                        c = 11
+                    } else if c2 == 120 {
+                        c = 0
+                        var hd: int64 = 0
+                        while p + 1 < an && a64HexDigit(int64(args[p + 1])) >= 0 {
+                            p = p + 1
+                            c = (c * 16 + a64HexDigit(int64(args[p]))) & 255
+                            hd = hd + 1
+                        }
+                        if hd == 0 {
+                            a64Fail("\\x без цифр", src)
+                        }
+                    } else if c2 >= 48 && c2 <= 55 {
+                        c = c2 - 48
+                        var od: int64 = 1
+                        while od < 3 && p + 1 < an && args[p + 1] >= 48 && args[p + 1] <= 55 {
+                            p = p + 1
+                            c = c * 8 + int64(args[p]) - 48
+                            od = od + 1
+                        }
+                        c = c & 255
+                    } else {
+                        c = c2
+                    }
+                }
+                sb3.byte(c)
+                p = p + 1
+            }
+            if !closed {
+                a64Fail("незакритий рядок", src)
+            }
+            if !a64Eq(s, e, ".ascii") {
+                sb3.byte(0)
+            }
+            nstr = nstr + 1
+        }
+        if nstr == 0 {
+            a64Fail("очікується рядок у лапках", src)
+        }
+        return true
+    }
+    return false
+}
+
+// рядок -> речення через «;» (поза лапками, до коментаря //), без рекурсії
+func a64Line(line: ptr<uint8>, n: int64) {
+    var st: int64 = 0
+    var c: int64 = 0
+    var inQ = false
+    while c < n {
+        if inQ {
+            if line[c] == 92 {
+                c = c + 1
+            } else if line[c] == 34 {
+                inQ = false
+            }
+        } else if line[c] == 34 {
+            inQ = true
+        } else if line[c] == 47 && c + 1 < n && line[c + 1] == 47 {
+            break
+        } else if line[c] == 59 {
+            a64Stmt(line + st, c - st)
+            st = c + 1
+        }
+        c = c + 1
+    }
+    if c > n {
+        c = n
+    }
+    a64Stmt(line + st, c - st)
+}
+
+func a64Stmt(line0: ptr<uint8>, n0: int64) {
+    var n: int64 = 0
+    var s = a64Trim(line0, n0, addr(n))
+    // коментар // (поза лапками; # - лише на початку рядка, як у x86-шляху); «;» уже розділено в a64Line
+    var c: int64 = 0
+    var inQ = false
+    while c < n {
+        if inQ {
+            if s[c] == 92 {
+                c = c + 1
+            } else if s[c] == 34 {
+                inQ = false
+            }
+        } else if s[c] == 34 {
+            inQ = true
+        } else if s[c] == 47 && c + 1 < n && s[c + 1] == 47 {
+            n = c
+            break
+        }
+        c = c + 1
+    }
+    s = a64Trim(s, n, addr(n))
+    if n == 0 || s[0] == 35 {
+        return
+    }
+    var i: int64 = 0
+    while i < n && isLabelChar(int64(s[i])) {
+        i = i + 1
+    }
+    if i > 0 && i < n && s[i] == 58 {
+        var lname = strNDup(s, i)
+        var allDigits = true
+        for d in 0..i {
+            if s[d] < 48 || s[d] > 57 {
+                allDigits = false
+            }
+        }
+        if allDigits {
+            var cnt = as_localDefs.get(lname, 0)
+            var b = strBufNew()
+            b.add(lname)
+            b.byte(64)
+            b.addInt(cnt)
+            defineLabel(b.cstr())
+            as_localDefs.put(lname, cnt + 1)
+        } else {
+            defineLabel(lname)
+        }
+        a64Line(s + i + 1, n - i - 1)
+        return
+    }
+    if s[0] == 46 {
+        if !a64Directive(s, n) {
+            directive(s, n)
+        }
+        return
+    }
+    if as_sec == 3 {
+        return
+    }
+    var src = strNDup(s, n)
+    var e: int64 = 0
+    while e < n && !isSp(int64(s[e])) {
+        e = e + 1
+    }
+    var mn = strNDup(s, e)
+    // нижній регістр мнемоніки
+    for k in 0..e {
+        if mn[k] >= 65 && mn[k] <= 90 {
+            mn[k] = mn[k] + 32
+        }
+    }
+    var ops = vecNew()
+    var depth: int64 = 0
+    var st = e
+    var q = e
+    while q <= n {
+        if q == n || (s[q] == 44 && depth == 0) {
+            var tl: int64 = 0
+            var tp = a64Trim(s + st, q - st, addr(tl))
+            if tl > 0 {
+                ops.pushPtr(a64Operand(tp, tl, src))
+            }
+            st = q + 1
+        } else if s[q] == 91 || s[q] == 123 {
+            depth = depth + 1
+        } else if s[q] == 93 || s[q] == 125 {
+            depth = depth - 1
+        }
+        q = q + 1
+    }
+    var sb = curSec()
+    if sb.len % 4 != 0 {
+        a64Fail("інструкція не вирівняна на 4 байти", src)
+    }
+    a64Encode(mn, ops, src)
+    var pos = sb.len
+    if a64_fixKind != 0 {
+        addFix(a64_fixKind, pos, pos, a64_fixLabel, asptr(0))
+    }
+    ib32(a64_ins)
+    flushIns(src)
+}
+
+func a64Pass(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) {
+    asInitRegs()
+    as_secs = vecNew()
+    for k in 0..4 {
+        as_secs.pushPtr(strBufNew())
+    }
+    as_sec = AS_TEXT
+    as_labels = mapNew()
+    as_fix = vecNew()
+    as_localDefs = mapNew()
+    as_listing = listing
+    as_base = asptr(alloc(32))
+    as_ib = asptr(alloc(64))
+    as_in = 0
+    as_ripPos = 0 - 1
+    as_ripLabel = asptr(0)
+    as_line = 0
+    as_winDll = vecNew()
+    as_winFn = vecNew()
+    var st: int64 = 0
+    for i in 0..(n + 1) {
+        if i == n || text[i] == 10 {
+            as_line = as_line + 1
+            a64Line(text + st, i - st)
+            st = i + 1
+        }
+    }
+}
+
+func a64Patch(sb: ptr<StrBuf>, pos: int64, orBits: int64) {
+    var w: ptr<uint32> = asptr(sb.data + pos)
+    var v = int64(w[0]) | orBits
+    patch32(sb, pos, v)
+}
+
+func a64Fixups() {
+    for f in 0..as_fix.len {
+        var fx: ptr<Fixup> = asptr(as_fix.get(f))
+        var sb: ptr<StrBuf> = asptr(as_secs.get(fx.sec))
+        var target = labelAddr(fx.a, fx.line)
+        var pc = as_base[fx.sec] + fx.pos
+        as_line = fx.line
+        var k = fx.kind
+        if k == 2 {
+            patch64(sb, fx.pos, target)
+        } else if k == 3 {
+            patch32(sb, fx.pos, target - labelAddr(fx.b, fx.line))
+        } else if k == 10 {
+            var d = target - pc
+            if d % 4 != 0 || d < -134217728 || d >= 134217728 {
+                asFail("перехід b/bl задалекий", fx.a)
+            }
+            a64Patch(sb, fx.pos, (d / 4) & 67108863)
+        } else if k == 11 {
+            var d2 = target - pc
+            if d2 % 4 != 0 || d2 < -1048576 || d2 >= 1048576 {
+                asFail("умовний перехід задалекий (понад 1 МБ)", fx.a)
+            }
+            a64Patch(sb, fx.pos, ((d2 / 4) & 524287) << 5)
+        } else if k == 76 {
+            var d5 = target - pc
+            if d5 % 4 != 0 || d5 < -32768 || d5 >= 32768 {
+                asFail("tbz/tbnz задалекий", fx.a)
+            }
+            a64Patch(sb, fx.pos, ((d5 / 4) & 16383) << 5)
+        } else if k == 12 {
+            var d3 = target - pc
+            if d3 < -1048576 || d3 >= 1048576 {
+                asFail("adr задалекий", fx.a)
+            }
+            a64Patch(sb, fx.pos, ((d3 & 3) << 29) | (((d3 >> 2) & 524287) << 5))
+        } else if k == 13 {
+            var d4 = (target >> 12) - (pc >> 12)
+            a64Patch(sb, fx.pos, ((d4 & 3) << 29) | (((d4 >> 2) & 524287) << 5))
+        } else if k == 14 {
+            a64Patch(sb, fx.pos, (target & 4095) << 10)
+        } else {
+            // 15 + size*16: :lo12: у ldr/str (масштаб - розмір доступу)
+            var sz = (k - 15) / 16
+            var lo = target & 4095
+            if lo % (1 << sz) != 0 {
+                asFail(":lo12: не вирівняне на розмір доступу", fx.a)
+            }
+            a64Patch(sb, fx.pos, (lo >> sz) << 10)
+        }
+    }
+}
+
+// асемблер AArch64 -> статичний ELF64 (EM_AARCH64): код+сталі з 0x400000, дані - окремий сегмент
+func assembleElfA64(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf> {
+    a64Pass(text, n, listing)
+    var tx: ptr<StrBuf> = asptr(as_secs.get(AS_TEXT))
+    var ro: ptr<StrBuf> = asptr(as_secs.get(AS_RODATA))
+    var da: ptr<StrBuf> = asptr(as_secs.get(AS_DATA))
+    var hdr: int64 = 64 + 56 * 3
+    // кожна секція - з межі 4 КБ (у файлі й у пам'яті), щоб .p2align до 12 вирівнював адресу
+    var textOff = (hdr + 4095) / 4096 * 4096
+    var roOff = (textOff + tx.len + 4095) / 4096 * 4096
+    var end1 = roOff + ro.len
+    var dataOff = (end1 + 4095) / 4096 * 4096
+    var base: int64 = 4194304
+    // сторінки ARM64 Linux бувають і по 64 КБ: дані - з вирівнюванням 64 КБ
+    var dataPage: int64 = 6291456
+    if base + end1 > dataPage {
+        dataPage = (base + end1 + 65535) / 65536 * 65536
+    }
+    var dataVaddr = dataPage + dataOff % 65536
+    as_base[AS_TEXT] = base + textOff
+    as_base[AS_RODATA] = base + roOff
+    as_base[AS_DATA] = dataVaddr
+    a64Fixups()
+    var entry = labelAddr("_start", 0)
+    var out = strBufNew()
+    out.byte(127)
+    out.add("ELF")
+    out.byte(2)
+    out.byte(1)
+    out.byte(1)
+    for z in 0..9 {
+        out.byte(0)
+    }
+    put16(out, 2)        // ET_EXEC
+    put16(out, 183)      // EM_AARCH64
+    put32(out, 1)
+    put64(out, entry)
+    put64(out, 64)
+    put64(out, 0)
+    put32(out, 0)
+    put16(out, 64)
+    put16(out, 56)
+    put16(out, 3)
+    put16(out, 64)
+    put16(out, 0)
+    put16(out, 0)
+    phdr(out, 1 | (5 << 32), 0, base, end1, 65536)
+    phdr(out, 1 | (6 << 32), dataOff, dataVaddr, da.len, 65536)
+    phdr(out, 1685382481 | (6 << 32), 0, 0, 0, 16)
+    while out.len < textOff {
+        out.byte(0)
+    }
+    out.addBuf(tx)
+    while out.len < roOff {
+        out.byte(0)
+    }
+    out.addBuf(ro)
+    while out.len < dataOff {
+        out.byte(0)
+    }
+    out.addBuf(da)
+    return out
+}

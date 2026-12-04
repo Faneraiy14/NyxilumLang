@@ -1,0 +1,447 @@
+// sys/sha2 - SHA-256, SHA-384, SHA-512 (FIPS 180-4), HMAC (RFC 2104) і HKDF (RFC 5869)
+// у системному режимі x86-64. Основа для свого TLS 1.3 (H4.3): хеш стенограми рукостискання,
+// HKDF-розклад ключів, Finished.
+//
+// Одним викликом:
+//   sha256(data, n, out32)    sha384(data, n, out48)    sha512(data, n, out64)
+//   hmacSha256(key, kn, data, n, out32)    hmacSha384(key, kn, data, n, out48)
+//   hkdfExtract(alg, salt, sn, ikm, in, prk)          // prk - довжина хешу
+//   hkdfExpand(alg, prk, info, infn, out, len)    // prk - shaLen(alg) байтів; false, якщо len > 255 * shaLen
+// Частинами (стенограма TLS росте з кожним повідомленням):
+//   var c = shaNew(SHA256)      c.update(p, n)      c.copy().final(out)      c.final(out)
+//
+// Константи й функції раунду - з FIPS 180-4 (§4.1.2, §4.1.3, §4.2.2, §5.3); чужого коду немає.
+// Розгалужень за даними немає (хеш обробляє і секрети: ключі HMAC, HKDF).
+
+// алгоритм хешу
+func SHA256() -> int64 {
+    return 1
+}
+func SHA384() -> int64 {
+    return 2
+}
+func SHA512() -> int64 {
+    return 3
+}
+
+// довжина дайджесту (байти) і блоку
+func shaLen(alg: int64) -> int64 {
+    if alg == 1 {
+        return 32
+    }
+    if alg == 2 {
+        return 48
+    }
+    return 64
+}
+func shaBlockLen(alg: int64) -> int64 {
+    if alg == 1 {
+        return 64
+    }
+    return 128
+}
+
+// слова big-endian із шістнадцяткового рядка (константи FIPS 180-4 записано рядками)
+func _shaWords32(out: ptr<uint32>, hex: ptr<uint8>, n: int64) {
+    var b: ptr<uint8> = asptr(alloc(n * 4))
+    fromHex(hex, b)
+    for i in 0..n {
+        out[i] = (uint32(b[i * 4]) << 24) | (uint32(b[i * 4 + 1]) << 16) | (uint32(b[i * 4 + 2]) << 8) | uint32(b[i * 4 + 3])
+    }
+    free(b)
+}
+func _shaWords64(out: ptr<uint64>, hex: ptr<uint8>, n: int64) {
+    var b: ptr<uint8> = asptr(alloc(n * 8))
+    fromHex(hex, b)
+    for i in 0..n {
+        var v: uint64 = 0
+        for j in 0..8 {
+            v = (v << 8) | uint64(b[i * 8 + j])
+        }
+        out[i] = v
+    }
+    free(b)
+}
+
+var _k256: ptr<uint32> = null
+var _k512: ptr<uint64> = null
+
+var _shaLock: int32 = 0
+
+// таблиці - один раз під замком; _k256 ставиться останнім
+func _shaTables() {
+    if _k256 != null {
+        return
+    }
+    __nx_lock(addr(_shaLock))
+    if _k256 == null {
+        _shaTablesBuild()
+    }
+    __nx_unlock(addr(_shaLock))
+}
+
+func _shaTablesBuild() {
+    var k: ptr<uint32> = asptr(alloc(64 * 4))
+    var q: ptr<uint64> = asptr(alloc(80 * 8))
+    _shaWords32(k, "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2", 64)
+    _shaWords64(q, "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817", 80)
+    _k512 = q
+    _k256 = k
+}
+
+func _ror32(x: uint32, n: uint32) -> uint32 {
+    return (x >> n) | (x << (32 - n))
+}
+func _ror64(x: uint64, n: uint64) -> uint64 {
+    return (x >> n) | (x << (64 - n))
+}
+
+func _sha256Block(h: ptr<uint32>, p: ptr<uint8>) {
+    var w: [uint32; 64]
+    for i in 0..16 {
+        w[i] = (uint32(p[i * 4]) << 24) | (uint32(p[i * 4 + 1]) << 16) | (uint32(p[i * 4 + 2]) << 8) | uint32(p[i * 4 + 3])
+    }
+    for i in 16..64 {
+        var s0 = _ror32(w[i - 15], 7) ^ _ror32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+        var s1 = _ror32(w[i - 2], 17) ^ _ror32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var hh = h[7]
+    for i in 0..64 {
+        var t1 = hh + (_ror32(e, 6) ^ _ror32(e, 11) ^ _ror32(e, 25)) + ((e & f) ^ (~e & g)) + _k256[i] + w[i]
+        var t2 = (_ror32(a, 2) ^ _ror32(a, 13) ^ _ror32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+func _sha512Block(h: ptr<uint64>, p: ptr<uint8>) {
+    var w: [uint64; 80]
+    for i in 0..16 {
+        var v: uint64 = 0
+        for j in 0..8 {
+            v = (v << 8) | uint64(p[i * 8 + j])
+        }
+        w[i] = v
+    }
+    for i in 16..80 {
+        var s0 = _ror64(w[i - 15], 1) ^ _ror64(w[i - 15], 8) ^ (w[i - 15] >> 7)
+        var s1 = _ror64(w[i - 2], 19) ^ _ror64(w[i - 2], 61) ^ (w[i - 2] >> 6)
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    }
+    var a = h[0]
+    var b = h[1]
+    var c = h[2]
+    var d = h[3]
+    var e = h[4]
+    var f = h[5]
+    var g = h[6]
+    var hh = h[7]
+    for i in 0..80 {
+        var t1 = hh + (_ror64(e, 14) ^ _ror64(e, 18) ^ _ror64(e, 41)) + ((e & f) ^ (~e & g)) + _k512[i] + w[i]
+        var t2 = (_ror64(a, 28) ^ _ror64(a, 34) ^ _ror64(a, 39)) + ((a & b) ^ (a & c) ^ (b & c))
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    h[0] = h[0] + a
+    h[1] = h[1] + b
+    h[2] = h[2] + c
+    h[3] = h[3] + d
+    h[4] = h[4] + e
+    h[5] = h[5] + f
+    h[6] = h[6] + g
+    h[7] = h[7] + hh
+}
+
+// Стан хешу частинами. h - 8 слів (32-бітних для SHA-256, 64-бітних для SHA-384/512).
+struct Sha {
+    alg: int64
+    h: ptr<uint8>       // 64 байти: 8 x uint32 або 8 x uint64
+    buf: ptr<uint8>     // неповний блок (до 128 байтів)
+    used: int64         // байтів у buf
+    total: uint64       // усього байтів
+
+    func Sha.update(p: ptr<uint8>, n: int64) {
+        var bl = shaBlockLen(self.alg)
+        self.total = self.total + uint64(n)
+        var i: int64 = 0
+        if self.used > 0 {
+            var k = bl - self.used
+            if k > n {
+                k = n
+            }
+            memcpy(self.buf + self.used, p, k)
+            self.used = self.used + k
+            i = k
+            if self.used == bl {
+                _shaBlock(self, self.buf)
+                self.used = 0
+            }
+        }
+        while n - i >= bl {
+            _shaBlock(self, p + i)
+            i = i + bl
+        }
+        if i < n {
+            memcpy(self.buf, p + i, n - i)
+            self.used = n - i
+        }
+    }
+
+    // незалежна копія стану (хеш стенограми «на цей момент», а далі писати в оригінал)
+    func Sha.copy() -> ptr<Sha> {
+        var c = new(Sha)
+        c.alg = self.alg
+        c.h = asptr(alloc(64))
+        c.buf = asptr(alloc(128))
+        memcpy(c.h, self.h, 64)
+        memcpy(c.buf, self.buf, 128)
+        c.used = self.used
+        c.total = self.total
+        return c
+    }
+
+    // завершити: дайджест у out (shaLen байтів); стан звільняється, далі ним не користуватись
+    func Sha.final(out: ptr<uint8>) {
+        var bl = shaBlockLen(self.alg)
+        var lenBytes: int64 = 8
+        if bl == 128 {
+            lenBytes = 16
+        }
+        var bits = self.total * 8
+        var pad = stackbuf(256)
+        memset(pad, 0, 256)
+        pad[0] = 0x80
+        var padLen = bl - self.used
+        if padLen < 1 + lenBytes {
+            padLen = padLen + bl
+        }
+        // довжина в бітах big-endian у кінці (для 128-бітної довжини старші 8 байтів - нулі)
+        for i in 0..8 {
+            pad[padLen - 1 - i] = uint8((bits >> uint64(i * 8)) & 255)
+        }
+        self.update(pad, padLen)
+        var dl = shaLen(self.alg)
+        if self.alg == 1 {
+            var h: ptr<uint32> = asptr(self.h)
+            for i in 0..8 {
+                out[i * 4] = uint8(h[i] >> 24)
+                out[i * 4 + 1] = uint8((h[i] >> 16) & 255)
+                out[i * 4 + 2] = uint8((h[i] >> 8) & 255)
+                out[i * 4 + 3] = uint8(h[i] & 255)
+            }
+        } else {
+            var h: ptr<uint64> = asptr(self.h)
+            for i in 0..dl {
+                out[i] = uint8((h[i / 8] >> uint64(56 - (i % 8) * 8)) & 255)
+            }
+        }
+        memset(self.h, 0, 64)
+        memset(self.buf, 0, 128)
+        free(self.h)
+        free(self.buf)
+        free(self)
+    }
+}
+
+func shaNew(alg: int64) -> ptr<Sha> {
+    _shaTables()
+    var c = new(Sha)
+    c.alg = alg
+    c.h = asptr(alloc(64))
+    c.buf = asptr(alloc(128))
+    c.used = 0
+    c.total = 0
+    if alg == 1 {
+        var h: ptr<uint32> = asptr(c.h)
+        _shaWords32(h, "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19", 8)
+    } else {
+        var h: ptr<uint64> = asptr(c.h)
+        if alg == 2 {
+            _shaWords64(h, "cbbb9d5dc1059ed8629a292a367cd5079159015a3070dd17152fecd8f70e593967332667ffc00b318eb44a8768581511db0c2e0d64f98fa747b5481dbefa4fa4", 8)
+        } else {
+            _shaWords64(h, "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179", 8)
+        }
+    }
+    return c
+}
+
+func _shaBlock(c: ptr<Sha>, p: ptr<uint8>) {
+    if c.alg == 1 {
+        _sha256Block(asptr(c.h), p)
+    } else {
+        _sha512Block(asptr(c.h), p)
+    }
+}
+
+func shaOnce(alg: int64, data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    var c = shaNew(alg)
+    c.update(data, n)
+    c.final(out)
+}
+func sha256(data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    shaOnce(1, data, n, out)
+}
+func sha384(data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    shaOnce(2, data, n, out)
+}
+func sha512(data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    shaOnce(3, data, n, out)
+}
+
+// HMAC (RFC 2104) з хешем alg: out - shaLen(alg) байтів
+func hmacSha(alg: int64, key: ptr<uint8>, kn: int64, data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    var bl = shaBlockLen(alg)
+    var dl = shaLen(alg)
+    var k = stackbuf(128)
+    memset(k, 0, 128)
+    if kn > bl {
+        shaOnce(alg, key, kn, k)
+    } else {
+        memcpy(k, key, kn)
+    }
+    var pad = stackbuf(128)
+    for i in 0..bl {
+        pad[i] = k[i] ^ 0x36
+    }
+    var inner = shaNew(alg)
+    inner.update(pad, bl)
+    inner.update(data, n)
+    var ih = stackbuf(64)
+    inner.final(ih)
+    for i in 0..bl {
+        pad[i] = k[i] ^ 0x5c
+    }
+    var outer = shaNew(alg)
+    outer.update(pad, bl)
+    outer.update(ih, dl)
+    outer.final(out)
+    memset(k, 0, 128)
+    memset(pad, 0, 128)
+    memset(ih, 0, 64)
+}
+func hmacSha256(key: ptr<uint8>, kn: int64, data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    hmacSha(1, key, kn, data, n, out)
+}
+func hmacSha384(key: ptr<uint8>, kn: int64, data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    hmacSha(2, key, kn, data, n, out)
+}
+
+// HKDF-Extract (RFC 5869 §2.2): prk = HMAC(salt, ikm); порожня сіль = нулі довжини хешу
+func hkdfExtract(alg: int64, salt: ptr<uint8>, sn: int64, ikm: ptr<uint8>, ikn: int64, prk: ptr<uint8>) {
+    if sn == 0 {
+        var z = stackbuf(64)
+        memset(z, 0, 64)
+        hmacSha(alg, z, shaLen(alg), ikm, ikn, prk)
+    } else {
+        hmacSha(alg, salt, sn, ikm, ikn, prk)
+    }
+}
+
+// HKDF-Expand (RFC 5869 §2.3): len байтів у out; prk - довжиною хешу (вихід hkdfExtract);
+// false, якщо len > 255 * shaLen
+func hkdfExpand(alg: int64, prk: ptr<uint8>, info: ptr<uint8>, infn: int64, out: ptr<uint8>, len: int64) -> bool {
+    var dl = shaLen(alg)
+    var pn = dl
+    if len > 255 * dl || len < 0 {
+        return false
+    }
+    var t = stackbuf(64)
+    var tl: int64 = 0
+    var msg: ptr<uint8> = asptr(alloc(64 + infn + 1))
+    var done: int64 = 0
+    var counter: int64 = 1
+    while done < len {
+        memcpy(msg, t, tl)
+        memcpy(msg + tl, info, infn)
+        msg[tl + infn] = uint8(counter)
+        hmacSha(alg, prk, pn, msg, tl + infn + 1, t)
+        tl = dl
+        var k = len - done
+        if k > dl {
+            k = dl
+        }
+        memcpy(out + done, t, k)
+        done = done + k
+        counter = counter + 1
+    }
+    memset(msg, 0, 64 + infn + 1)
+    free(msg)
+    memset(t, 0, 64)
+    return true
+}
+
+// порівняння за сталий час (без раннього виходу): true, якщо n байтів однакові
+func ctEqual(a: ptr<uint8>, b: ptr<uint8>, n: int64) -> bool {
+    var d: uint32 = 0
+    for i in 0..n {
+        d = d | uint32(a[i] ^ b[i])
+    }
+    // d == 0 -> (d - 1) >> 31 == 1; d у 1..255 -> 0 (без розгалуження за d)
+    return ((d - 1) >> 31) == 1
+}
+
+// байти шістнадцятково (малі літери) у out: 2n цифр і нуль
+func toHex(p: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    var digits = "0123456789abcdef"
+    for i in 0..n {
+        out[i * 2] = digits[int64(p[i] >> 4)]
+        out[i * 2 + 1] = digits[int64(p[i] & 15)]
+    }
+    out[n * 2] = 0
+}
+
+// шістнадцятковий рядок у байти; повертає кількість байтів або -1
+func fromHex(s: ptr<uint8>, out: ptr<uint8>) -> int64 {
+    var n: int64 = 0
+    var i: int64 = 0
+    while s[i] != 0 {
+        var v: int64 = 0
+        for j in 0..2 {
+            var c = int64(s[i + j])
+            var d: int64 = -1
+            if c >= 48 && c <= 57 {
+                d = c - 48
+            } else if c >= 97 && c <= 102 {
+                d = c - 87
+            } else if c >= 65 && c <= 70 {
+                d = c - 55
+            }
+            if d < 0 {
+                return -1
+            }
+            v = v * 16 + d
+        }
+        out[n] = uint8(v)
+        n = n + 1
+        i = i + 2
+    }
+    return n
+}

@@ -1,0 +1,464 @@
+// nxhost-nx - новий `nx` на самій мові (Етап 2, SELFHOST_ROADMAP.md): господар nxhost/ (C),
+// перенесений на системний діалект поверх nyxvm-nx (VM на Nyx). Одна реалізація - два входи:
+// функції господаря тут тонкі, сама робота - у lib/sys (та сама, що в нативних програмах).
+//
+// Функції скрипта реєструються так само, як у C-господаря: nyx_register(vm, ім'я, арність,
+// funcaddr(f), ud), де f(vm, argc, argv, ret, ud) -> int32 - тобто кожна функція nxhost/*.c
+// переноситься один в один, а звірка - тими самими тестами (nxhost/run_compare.sh і крос-тести).
+//
+// Поведінка як у nxhost/main.c (і Nx.cs RunFile): вивід програми в stdout, необроблена помилка
+// (і помилка розбору чи компіляції) - "Runtime Error: ..." і код 1, exit(n) - код n, нема
+// файлу - "Error: Cannot find file '...'" і код 1; .nxb - за сигнатурою "NXB\0".
+//
+// Збирання: nxc nxhost-nx/main.nx -o nx --elf --prelude selfhost/prelude/X64Prelude.nx --lib lib
+// (bash nxhost-nx/build.sh ВИХІДНА_ТЕКА)
+import "../nyxvm-nx/api.nx"
+import "hostutil.nx"
+import "os.nx"
+import "fs.nx"
+import "time.nx"
+import "crypto.nx"
+import "hostproc.nx"
+import "hostpty.nx"
+import "hostregex.nx"
+import "hostzip.nx"
+import "hostnet.nx"
+import "hostdb.nx"
+import "hostconc.nx"
+import "sandbox.nx"
+import "hostsurface.nx"
+
+func nhRegisterAll(vm: ptr<VM>) {
+    var st = envGet("NX_GC_STRESS")
+    if st != null && (st[0] == 49 || st[0] == 50) {
+        nyx_gc_set_stress(vm, int32(st[0] - 48))
+    }
+    registerOs(vm)
+    registerFs(vm)
+    registerTime(vm)
+    registerCrypto(vm)
+    registerProc(vm)
+    registerPty(vm)
+    registerRegex(vm)
+    registerZip(vm)
+    registerNet(vm)
+    registerDb(vm)
+    registerConc(vm)
+    registerSurface(vm)
+    sbRegisterAll(vm)
+}
+
+// тека lib/ поруч із nx (так C#-nx шукає стандартну бібліотеку); null - нема
+// тека lib/ поруч із nx (новий рядок - звільняє викликач) або null
+func nhStdlibDir() -> ptr<uint8> {
+    var exe = hExe()
+    var dir = hDirName(exe)
+    var lib = hPathJoin(dir, "lib")
+    free(exe)
+    free(dir)
+    if isDir(lib) {
+        return lib
+    }
+    free(lib)
+    return null
+}
+
+func nhHasMagic(p: ptr<uint8>) -> bool {
+    var fd = fileOpen(p)
+    if fd < 0 {
+        return false
+    }
+    var m: ptr<uint8> = stackbuf(4)
+    var n = fdRead(fd, m, 4)
+    fdClose(fd)
+    return n == 4 && m[0] == 78 && m[1] == 88 && m[2] == 66 && m[3] == 0
+}
+
+func nhCompileFs(vm: ptr<VM>, path: ptr<uint8>, b: ptr<int64>, n: ptr<int64>) -> int32 {
+    var c = hCwd()
+    var cOwn = c != null
+    if c == null {
+        c = "/"
+    }
+    var sl = nhStdlibDir()
+    var pp = path
+    if isWindows() {
+        // вбудований компілятор тримає шляхи у вигляді /C:/a/b (так їх дає cwd() прелюдії)
+        if c[0] != 47 {
+            // __nx_unixpath звільняє свій аргумент, тому c тут не звільняємо (бо було б подвійне звільнення);
+            // якщо c - літерал "/", гілка не виконується, бо c[0] == 47
+            c = __nx_unixpath(c)
+            cOwn = true
+        }
+        if sl != null {
+            sl = __nx_unixpath(sl)   // звільняє старий sl
+        }
+        pp = hDup(path)
+        var i: int64 = 0
+        while pp[i] != 0 {
+            if pp[i] == 92 {
+                pp[i] = 47
+            }
+            i = i + 1
+        }
+    }
+    var np = envGet("NX_PATH")
+    var rc = nyx_compile_file_fs(vm, pp, c, np, sl, b, n)
+    // тимчасове - звільнити (аудит 2.6: на Windows текло на кожну компіляцію модуля)
+    if pp != path {
+        free(pp)
+    }
+    if sl != null {
+        free(sl)
+    }
+    if cOwn {
+        free(c)
+    }
+    hEnvFree(np)
+    return rc
+}
+
+func nhRuntimeErrorOut(vm: ptr<VM>) {
+    nyx_flush(vm)
+    fdWriteStr(1, "Runtime Error: ")
+    fdWriteStr(1, nyx_error(vm))
+    fdWriteStr(1, NL)
+}
+
+func nhRunFile(path: ptr<uint8>) -> int32 {
+    var vm = nyx_new()
+    nyx_allow(vm, 7)
+    var lim = envGet("NX_GC_MAX_OBJECTS")
+    if lim != null && lim[0] != 0 {
+        nyx_set_alloc_limit(vm, hAtoll(lim))
+    }
+    nhRegisterAll(vm)
+    // NX_DEBUG=1 - покроковий запуск для Nx IDE (nyxvm-nx/debug.nx); до завантаження - тоді
+    // збережуться назви змінних
+    var dbg = envGet("NX_DEBUG")
+    if dbg != null && strEq(dbg, "1") {
+        nyx_debug_on(vm)
+    }
+    hEnvFree(dbg)
+    var rc: int32 = 0
+    if nhHasMagic(path) {
+        rc = nyx_load_file(vm, path)
+    } else {
+        var b: int64 = 0
+        var n: int64 = 0
+        rc = nhCompileFs(vm, path, addr(b), addr(n))
+        if rc == 0 {
+            rc = nyx_load_bytes(vm, asptr(b), n)
+            nyx_bytes_free(asptr(b))
+        }
+    }
+    if rc != 0 {
+        nhRuntimeErrorOut(vm)
+        return 1
+    }
+    rc = nyx_run(vm)
+    var code = nyx_exit_code(vm)
+    if rc == 2 || rc == 3 {
+        nhRuntimeErrorOut(vm)
+        return 1
+    }
+    nyx_flush(vm)
+    // nyx_free не викликаємо: процес однаково завершується (як nxhost/main.c)
+    if code >= 0 {
+        return code
+    }
+    return 0
+}
+
+func nhRdU32(p: ptr<uint8>) -> int64 {
+    return int64(p[0]) | int64(p[1]) << 8 | int64(p[2]) << 16 | int64(p[3]) << 24
+}
+
+func nhCmdBuild() -> int32 {
+    var src: ptr<uint8> = null
+    var out: ptr<uint8> = null
+    var bytecode = false
+    var i: int64 = 2
+    while i < argCount() {
+        if strEq(arg(i), "--bytecode") {
+            bytecode = true
+        } else if strEq(arg(i), "-o") && i + 1 < argCount() {
+            i = i + 1
+            out = arg(i)
+        } else if src == null {
+            src = arg(i)
+        }
+        i = i + 1
+    }
+    if !bytecode || src == null {
+        fdWriteStr(1, "Використання: nx build --bytecode файл.nx [-o файл.nxb]")
+        fdWriteStr(1, NL)
+        return 1
+    }
+    if out == null {
+        // Path.ChangeExtension(src, ".nxb")
+        var n = strLen(src)
+        var dot = n
+        var k = n
+        while k > 0 {
+            if src[k - 1] == 46 {
+                dot = k - 1
+                break
+            }
+            if src[k - 1] == 47 || src[k - 1] == 92 {
+                break
+            }
+            k = k - 1
+        }
+        out = strCat(hSub(src, 0, dot), ".nxb")
+    }
+    var vm = nyx_new()
+    var b: int64 = 0
+    var n2: int64 = 0
+    if !hIsFile(src) {
+        fdWriteStr(1, "Помилка збірки: Could not find file '")
+        fdWriteStr(1, hFullPath(src))
+        fdWriteStr(1, "'.")
+        fdWriteStr(1, NL)
+        return 1
+    }
+    if nhCompileFs(vm, src, addr(b), addr(n2)) != 0 {
+        fdWriteStr(1, "Помилка збірки: ")
+        fdWriteStr(1, nyx_error(vm))
+        fdWriteStr(1, NL)
+        return 1
+    }
+    var p: ptr<uint8> = asptr(b)
+    // fopen "wb": O_WRONLY|O_CREAT|O_TRUNC, права 0666 мінус umask (fileCreate дає 0644)
+    var fd: int64 = -1
+    if isWindows() {
+        fd = fileCreate(out)
+    } else {
+        fd = syscall(2, out, 577, 438)
+    }
+    var wrote: int64 = -1
+    if fd >= 0 {
+        wrote = 0
+        while wrote < n2 {
+            var w = fdWrite(fd, p + wrote, n2 - wrote)
+            if w <= 0 {
+                break
+            }
+            wrote = wrote + w
+        }
+        if fdClose(fd) != 0 {
+            wrote = -1
+        }
+    }
+    if wrote != n2 {
+        fdWriteStr(1, "Помилка збірки: не вдалося записати ")
+        fdWriteStr(1, out)
+        fdWriteStr(1, NL)
+        return 1
+    }
+    var code: int64 = 0
+    var consts: int64 = 0
+    if n2 >= 16 {
+        code = nhRdU32(p + 12)
+        if 16 + code + 4 <= n2 {
+            consts = nhRdU32(p + 16 + code)
+        }
+    }
+    fdWriteStr(1, "Байткод записано: ")
+    fdWriteStr(1, out)
+    fdWriteStr(1, " (")
+    fdWriteStr(1, hInt(code))
+    fdWriteStr(1, " байт коду, ")
+    fdWriteStr(1, hInt(consts))
+    fdWriteStr(1, " констант)")
+    fdWriteStr(1, NL)
+    return 0
+}
+
+// nx update-self [--check] [--force] [--version vX] -> скрипт tools/update-self.nx (на самій мові,
+// виконується цим самим nx): аргументи скрипта - шлях до nx, версія, платформа, далі - як є
+func nhCmdUpdateSelf() -> int32 {
+    var exe = hExe()
+    var script: ptr<uint8> = null
+    var env = envGet("NX_TOOLS")   // (Windows: alloc-рядок - живе до кінця команди)
+    if env != null && env[0] != 0 && hIsFile(hPathJoin(env, "update-self.nx")) {
+        script = hPathJoin(env, "update-self.nx")
+    } else if hIsFile(hPathJoin(hPathJoin(hDirName(exe), "tools"), "update-self.nx")) {
+        script = hPathJoin(hPathJoin(hDirName(exe), "tools"), "update-self.nx")
+    }
+    if script == null {
+        fdWriteStr(2, "nx: «update-self» - tools/update-self.nx не знайдено поруч із nx\n")
+        return 1
+    }
+    var av: ptr<ptr<uint8>> = asptr(alloc((argCount() + 2) * 8))
+    av[0] = exe
+    av[1] = NX_VERSION_NUM
+    av[2] = NX_RID
+    var n: int64 = 3
+    var i: int64 = 2
+    while i < argCount() {
+        av[n] = arg(i)
+        n = n + 1
+        i = i + 1
+    }
+    setScriptArgs(av, n)
+    setScriptDir(hDirName(hFullPath(script)))
+    return nhRunFile(script)
+}
+
+// nx compile-native файл.nx -o вихід [--target linux-x64|windows-x64|linux-arm64|macos-arm64] [--obj] -> nxc
+// типова ціль - та, на якій працює сам nx (крок 3.25: ARM64 Linux і macOS)
+func nhCmdCompileNative() -> int32 {
+    var usage = "використання: nx compile-native файл.nx -o вихід [--target linux-x64|windows-x64|linux-arm64|macos-arm64] [--obj]\n"
+    if argCount() < 3 {
+        fdWriteStr(2, usage)
+        return 1
+    }
+    var target = "linux-x64"
+    if isWindows() {
+        target = "windows-x64"
+    } else if hostIsArm64() {
+        target = "linux-arm64"
+        if macIsMac() {
+            target = "macos-arm64"
+        }
+    }
+    var out = "a.out"
+    var obj = false
+    var i: int64 = 3
+    while i < argCount() {
+        if strEq(arg(i), "-o") && i + 1 < argCount() {
+            i = i + 1
+            out = arg(i)
+        } else if strEq(arg(i), "--obj") {
+            obj = true
+        } else if strEq(arg(i), "--target") && i + 1 < argCount() {
+            i = i + 1
+            target = arg(i)
+        }
+        i = i + 1
+    }
+    var arm = strEq(target, "linux-arm64") || strEq(target, "macos-arm64")
+    if !arm && !strEq(target, "linux-x64") && !strEq(target, "windows-x64") {
+        fdWriteStr(1, "Native compile error: ціль '")
+        fdWriteStr(1, target)
+        fdWriteStr(1, "' є лише в старому nx на C# (новий nx: linux-x64, windows-x64, linux-arm64, macos-arm64)")
+        fdWriteStr(1, NL)
+        return 1
+    }
+    if arm && obj {
+        fdWriteStr(1, "Native compile error: --obj - лише для linux-x64 і windows-x64")
+        fdWriteStr(1, NL)
+        return 1
+    }
+    var av: ptr<ptr<uint8>> = asptr(alloc(80))
+    var k: int64 = 0
+    av[k] = arg(2)
+    av[k + 1] = "-o"
+    av[k + 2] = out
+    k = k + 3
+    if strEq(target, "macos-arm64") {
+        av[k] = "--macho"
+        k = k + 1
+    } else if arm {
+        av[k] = "--elf"
+        av[k + 1] = "--arch"
+        av[k + 2] = "arm64"
+        k = k + 3
+    } else {
+        if obj {
+            av[k] = "--obj"
+        } else if strEq(target, "linux-x64") {
+            av[k] = "--elf"
+        } else {
+            av[k] = "--pe"
+        }
+        av[k + 1] = "--target"
+        av[k + 2] = target
+        k = k + 3
+    }
+    // стандартна бібліотека (import "strings") - тека lib/ поруч із nx, як при `nx файл.nx`
+    var lib = nhStdlibDir()
+    if lib != null {
+        av[k] = "--lib"
+        av[k + 1] = lib
+        k = k + 2
+    }
+    return runTool("nxc", "compile-native", av, k)
+}
+
+func nhHelp() -> int32 {
+    fdWriteStr(1, "Використання: nx                               - REPL\n              nx файл.nx|файл.nxb [аргументи]  - виконати (або: nx run файл ...)\n              nx build --bytecode файл.nx [-o файл.nxb]\n              nx compile-native файл.nx -o програма [--target linux-x64|windows-x64|linux-arm64|macos-arm64] [--obj]\n              nx format|lint|check|ast файл.nx\n              nx install [owner/repo[@ref]] | uninstall ім'я | update [ім'я]\n              nx update-self [--check] [--force]  - оновити nx до нового релізу\n              nx --version\nNX_SANDBOX=1 - пісочниця: файли лише в робочій теці, без мережі й процесів\n")
+    return 0
+}
+
+// аргументи командного рядка nx з номера from - масив для runTool
+func nhArgsFrom(from: int64) -> ptr<ptr<uint8>> {
+    var av: ptr<ptr<uint8>> = asptr(alloc((argCount() + 1) * 8))
+    var i = from
+    while i < argCount() {
+        av[i - from] = arg(i)
+        i = i + 1
+    }
+    return av
+}
+
+func main() -> int32 {
+    hostInit()
+    timeInit()
+    var ac = argCount()
+    if ac < 2 {
+        return runTool("nxrepl", "REPL", nhArgsFrom(ac), 0)
+    }
+    var cmd = arg(1)
+    if strEq(cmd, "help") || strEq(cmd, "--help") || strEq(cmd, "-h") {
+        return nhHelp()
+    }
+    if ac > 2 && strEq(cmd, "format") {
+        return runTool("nxfmt", cmd, nhArgsFrom(2), ac - 2)
+    }
+    if ac > 2 && strEq(cmd, "lint") {
+        return runTool("nxlint", cmd, nhArgsFrom(2), ac - 2)
+    }
+    if ac > 2 && strEq(cmd, "check") {
+        return runTool("nxcheck", cmd, nhArgsFrom(2), ac - 2)
+    }
+    if ac > 2 && strEq(cmd, "ast") {
+        var av: ptr<ptr<uint8>> = asptr(alloc(16))
+        av[0] = "--ast"
+        av[1] = arg(2)
+        return runTool("nxcheck", cmd, av, 2)
+    }
+    if strEq(cmd, "install") || (ac > 2 && strEq(cmd, "uninstall")) || strEq(cmd, "update") {
+        return runTool("nxpkg", cmd, nhArgsFrom(1), ac - 1)
+    }
+    if strEq(cmd, "compile-native") {
+        return nhCmdCompileNative()
+    }
+    if strEq(cmd, "update-self") {
+        return nhCmdUpdateSelf()
+    }
+    if strEq(cmd, "--version") || strEq(cmd, "-v") {
+        fdWriteStr(1, NX_VERSION)
+        fdWriteStr(1, NL)
+        return 0
+    }
+    if strEq(cmd, "build") {
+        return nhCmdBuild()
+    }
+    var first: int64 = 1
+    if strEq(cmd, "run") && ac > 2 && hIsFile(arg(2)) {
+        first = 2
+    }
+    var path = arg(first)
+    if !hIsFile(path) {
+        fdWriteStr(1, "Error: Cannot find file '")
+        fdWriteStr(1, path)
+        fdWriteStr(1, "'")
+        fdWriteStr(1, NL)
+        return 1
+    }
+    setScriptArgs(nhArgsFrom(first + 1), ac - first - 1)
+    setScriptDir(hDirName(hFullPath(path)))
+    return nhRunFile(path)
+}

@@ -1,0 +1,267 @@
+// sys/bignum - довгі беззнакові числа для перевірки підписів RSA (H4.3, свій TLS 1.3).
+//
+//   var a = bnNew(k)                       // k кінцівок, нулі
+//   bnFromBytes(a, k, p, n)                // з n байтів big-endian; false - не вміщається
+//   bnToBytes(a, k, out, n)                // у рівно n байтів big-endian; false - не вміщається
+//   bnCmp(a, b, k)  bnSub(o, a, b, k)  bnIsZero(a, k)
+//   var m = montNew(nmod, k)               // множення за модулем Монтгомері; null - модуль парний або < 3
+//   m.mul(o, a, b)    m.exp(o, base, e, en)    m.release()
+//   bnModExp(o, base, e, en, nmod, k)      // o = base^e mod n одним викликом (base < n)
+//
+// Число - масив k «кінцівок» по 32 біти, кожна в окремому uint64, молодша перша:
+// a[0] + a[1]*2^32 + ... Добуток двох кінцівок плюс дві 32-бітні суми не перевищує 2^64 - 1,
+// тож перенос завжди вміщається в uint64.
+//
+// Множення Монтгомері - за схемою «множ і зводь по одній кінцівці» (CIOS): для кожної кінцівки
+// b[i] додаємо a * b[i], потім кратне n, що обнуляє молодшу кінцівку, і зсуваємо на 32 біти.
+// Результат a * b * R^-1 mod n, де R = 2^(32k). Робочий буфер виділяється один раз у montNew,
+// у циклах алокацій немає.
+//
+// Сталий час НЕ гарантується (розгалуження за даними в остаточному відніманні й за бітами
+// показника): модуль призначено для перевірки підписів, де всі дані публічні.
+
+func _bnMask() -> uint64 {
+    return 4294967295
+}
+
+// k кінцівок, заповнених нулями
+func bnNew(k: int64) -> ptr<uint64> {
+    var a: ptr<uint64> = asptr(alloc(k * 8 + 8))
+    for i in 0..k {
+        a[i] = 0
+    }
+    return a
+}
+
+func bnFree(a: ptr<uint64>) {
+    free(a)
+}
+
+func bnCopy(o: ptr<uint64>, a: ptr<uint64>, k: int64) {
+    for i in 0..k {
+        o[i] = a[i]
+    }
+}
+
+func bnIsZero(a: ptr<uint64>, k: int64) -> bool {
+    for i in 0..k {
+        if a[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// з n байтів big-endian у k кінцівок; false, якщо ненульові байти не вміщаються
+func bnFromBytes(o: ptr<uint64>, k: int64, p: ptr<uint8>, n: int64) -> bool {
+    for i in 0..k {
+        o[i] = 0
+    }
+    for i in 0..n {
+        // i - номер байта від молодшого
+        var b = uint64(p[n - 1 - i])
+        var limb = i / 4
+        if limb >= k {
+            if b != 0 {
+                return false
+            }
+        } else {
+            o[limb] = o[limb] | (b << uint64((i % 4) * 8))
+        }
+    }
+    return true
+}
+
+// у рівно n байтів big-endian (старші доповнюються нулями); false, якщо число не вміщається в n байтів
+func bnToBytes(a: ptr<uint64>, k: int64, out: ptr<uint8>, n: int64) -> bool {
+    for i in 0..n {
+        var limb = i / 4
+        var b: uint64 = 0
+        if limb < k {
+            b = (a[limb] >> uint64((i % 4) * 8)) & 255
+        }
+        out[n - 1 - i] = uint8(b)
+    }
+    // кінцівки й байти за межами n мають бути нулями
+    for i in n..(k * 4) {
+        if ((a[i / 4] >> uint64((i % 4) * 8)) & 255) != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// -1, 0, 1 як a <, =, > b
+func bnCmp(a: ptr<uint64>, b: ptr<uint64>, k: int64) -> int64 {
+    var i = k - 1
+    while i >= 0 {
+        if a[i] != b[i] {
+            if a[i] < b[i] {
+                return -1
+            }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+// o = a - b mod 2^(32k); повертає позику (1, якщо a < b). o може збігатися з a чи b.
+func bnSub(o: ptr<uint64>, a: ptr<uint64>, b: ptr<uint64>, k: int64) -> uint64 {
+    var m = _bnMask()
+    var borrow: uint64 = 0
+    for i in 0..k {
+        // a[i], b[i] < 2^32: різниця з позикою «загортається», біти вище 32-го - ознака позики
+        var d = a[i] - b[i] - borrow
+        o[i] = d & m
+        borrow = (d >> 32) & 1
+    }
+    return borrow
+}
+
+// Контекст множення за модулем n (непарним) методом Монтгомері.
+struct Mont {
+    n: ptr<uint64>      // модуль (власна копія), k кінцівок
+    k: int64
+    n0: uint64          // -n^-1 mod 2^32
+    r2: ptr<uint64>     // R^2 mod n, R = 2^(32k)
+    one: ptr<uint64>    // 1
+    t: ptr<uint64>      // робочий буфер: k + 2 кінцівки
+
+    // o = a * b * R^-1 mod n; a, b < n; o може збігатися з a чи b
+    func Mont.mul(o: ptr<uint64>, a: ptr<uint64>, b: ptr<uint64>) {
+        var m = _bnMask()
+        var k = self.k
+        var t = self.t
+        var n = self.n
+        for j in 0..(k + 2) {
+            t[j] = 0
+        }
+        for i in 0..k {
+            // t += a * b[i]
+            var bi = b[i]
+            var c: uint64 = 0
+            for j in 0..k {
+                var s = t[j] + a[j] * bi + c
+                t[j] = s & m
+                c = s >> 32
+            }
+            var s1 = t[k] + c
+            t[k] = s1 & m
+            t[k + 1] = s1 >> 32
+            // q таке, що t + q*n ділиться на 2^32; додати й зсунути на одну кінцівку
+            var q = (t[0] * self.n0) & m
+            var s2 = t[0] + q * n[0]
+            c = s2 >> 32
+            for j in 1..k {
+                var s3 = t[j] + q * n[j] + c
+                t[j - 1] = s3 & m
+                c = s3 >> 32
+            }
+            var s4 = t[k] + c
+            t[k - 1] = s4 & m
+            t[k] = t[k + 1] + (s4 >> 32)
+        }
+        // t < 2n: одне віднімання, якщо t >= n
+        if t[k] != 0 || bnCmp(t, n, k) >= 0 {
+            bnSub(t, t, n, k)
+        }
+        bnCopy(o, t, k)
+    }
+
+    // o = base^e mod n; base < n (звичайне, не Монтгомері-подання); e - en байтів big-endian
+    func Mont.exp(o: ptr<uint64>, base: ptr<uint64>, e: ptr<uint8>, en: int64) {
+        var k = self.k
+        var x = bnNew(k)
+        var acc = bnNew(k)
+        self.mul(x, base, self.r2)       // x = base * R mod n
+        self.mul(acc, self.one, self.r2) // acc = R mod n (одиниця в поданні Монтгомері)
+        // зліва направо: квадрат і множення за кожним бітом показника
+        var started = false
+        for i in 0..en {
+            var byte = int64(e[i])
+            var bit: int64 = 7
+            while bit >= 0 {
+                if started {
+                    self.mul(acc, acc, acc)
+                }
+                if ((byte >> bit) & 1) != 0 {
+                    self.mul(acc, acc, x)
+                    started = true
+                }
+                bit = bit - 1
+            }
+        }
+        self.mul(o, acc, self.one)       // назад зі звичайного подання
+        free(x)
+        free(acc)
+    }
+
+    func Mont.release() {
+        free(self.n)
+        free(self.r2)
+        free(self.one)
+        free(self.t)
+        free(self)
+    }
+}
+
+// контекст для модуля n (k кінцівок); null, якщо n парний або n < 3
+func montNew(nmod: ptr<uint64>, k: int64) -> ptr<Mont> {
+    if k < 1 || (nmod[0] & 1) == 0 {
+        return null
+    }
+    var big = false
+    for i in 1..k {
+        if nmod[i] != 0 {
+            big = true
+        }
+    }
+    if !big && nmod[0] < 3 {
+        return null
+    }
+    var mask = _bnMask()
+    var c = new(Mont)
+    c.k = k
+    c.n = bnNew(k)
+    bnCopy(c.n, nmod, k)
+    c.t = bnNew(k + 2)
+    c.one = bnNew(k)
+    c.one[0] = 1
+    // n^-1 mod 2^32 методом Ньютона: x = n0 правильне в 3 молодших бітах (n0*n0 = 1 mod 8),
+    // кожен крок x = x * (2 - n0 * x) подвоює кількість правильних бітів: 3 -> 6 -> 12 -> 24 -> 48
+    var n0 = nmod[0]
+    var x = n0
+    for i in 0..4 {
+        x = (x * ((2 - ((n0 * x) & mask)) & mask)) & mask
+    }
+    c.n0 = (0 - x) & mask
+    // R^2 mod n: 1, подвоєна 64k разів за модулем n
+    var r = bnNew(k)
+    r[0] = 1
+    for i in 0..(64 * k) {
+        var carry: uint64 = 0
+        for j in 0..k {
+            var v = (r[j] << 1) | carry
+            r[j] = v & mask
+            carry = v >> 32
+        }
+        // 2r < 2n: одне віднімання (з переносом за межу k кінцівок - теж)
+        if carry != 0 || bnCmp(r, c.n, k) >= 0 {
+            bnSub(r, r, c.n, k)
+        }
+    }
+    c.r2 = r
+    return c
+}
+
+// o = base^e mod n (base < n; n непарний, > 2); false - модуль не годиться
+func bnModExp(o: ptr<uint64>, base: ptr<uint64>, e: ptr<uint8>, en: int64, nmod: ptr<uint64>, k: int64) -> bool {
+    var m = montNew(nmod, k)
+    if m == null {
+        return false
+    }
+    m.exp(o, base, e, en)
+    m.release()
+    return true
+}

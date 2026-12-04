@@ -1,0 +1,159 @@
+// lib/timers.nx (Етап 3, крок 3.10): віртуальний час - детермінований порядок подій
+import "../lib/timers.nx"
+import "../lib/pqueue.nx"
+import "../lib/testing.nx" { assertEqual, assertTrue, assertFalse }
+
+func errOf(f) {
+    try {
+        f()
+    } catch (e) {
+        return toString(e)
+    }
+    return ""
+}
+
+func testOrder() {
+    var lp = loopNewVirtual()
+    var log = []
+    after(lp, 30, func() { append(log, "a30@" + toString(loopNow(lp))) })
+    after(lp, 10, func() { append(log, "a10@" + toString(loopNow(lp))) })
+    after(lp, 10, func() { append(log, "b10@" + toString(loopNow(lp))) })
+    var cnt = [0]
+    every(lp, 7, func(id) {
+        cnt[0] = cnt[0] + 1
+        append(log, "e@" + toString(loopNow(lp)))
+        if cnt[0] == 4 {
+            cancel(lp, id)
+        }
+    })
+    task(lp, func(id) {
+        append(log, "t0@" + toString(loopNow(lp)))
+        taskSleep(15)
+        append(log, "t1@" + toString(loopNow(lp)))
+        taskYield()
+        append(log, "t2@" + toString(loopNow(lp)))
+        taskSleep(100)
+        append(log, "t3@" + toString(loopNow(lp)))
+    })
+    assertEqual(loopPending(lp), 5, "живі: 3 after + every + задача")
+    loopRun(lp)
+    print(join(log, " "))
+    assertEqual(join(log, " "), "t0@0 e@7 a10@10 b10@10 e@14 t1@15 t2@15 e@21 e@28 a30@30 t3@115", "порядок подій")
+    assertEqual(loopPending(lp), 0, "після loopRun нічого не лишилось")
+    assertEqual(loopNow(lp), 115, "віртуальний час - на останній події")
+    print("порядок ок")
+}
+
+func testCancelStop() {
+    var lp = loopNewVirtual()
+    var log = []
+    var id = after(lp, 5, func() { append(log, "ні") })
+    assertTrue(cancel(lp, id), "cancel живого")
+    assertFalse(cancel(lp, id), "cancel вдруге - false")
+    assertFalse(cancel(lp, 999), "cancel невідомого - false")
+    assertFalse(cancel(lp, "x"), "cancel не числа - false")
+    // таймер скасовує інший, ще не настав
+    var victim = after(lp, 20, func() { append(log, "жертва") })
+    after(lp, 10, func() { cancel(lp, victim) })
+    // loopStop зупиняє, решта лишається
+    after(lp, 30, func() {
+        append(log, "стоп@" + toString(loopNow(lp)))
+        loopStop(lp)
+    })
+    after(lp, 40, func() { append(log, "після@" + toString(loopNow(lp))) })
+    loopRun(lp)
+    assertEqual(join(log, " "), "стоп@30", "cancel і loopStop")
+    assertEqual(loopPending(lp), 1, "після loopStop - один таймер")
+    loopRun(lp)
+    assertEqual(join(log, " "), "стоп@30 після@40", "loopRun вдруге продовжує")
+    // loopRunFor: вікно
+    var lp2 = loopNewVirtual()
+    var hits = [0]
+    every(lp2, 10, func() { hits[0] = hits[0] + 1 })
+    loopRunFor(lp2, 35)
+    assertEqual(hits[0], 3, "loopRunFor(35): три такти every(10)")
+    assertEqual(loopNow(lp2), 35, "віртуальний час доходить до кінця вікна")
+    loopRunFor(lp2, 10)
+    assertEqual(hits[0], 4, "наступне вікно - ще один такт")
+    // after(0) - на наступному кроці, після поточного колбека
+    var lp3 = loopNewVirtual()
+    var l3 = []
+    after(lp3, 0, func() {
+        after(lp3, 0, func() { append(l3, "2") })
+        append(l3, "1")
+    })
+    loopRun(lp3)
+    assertEqual(join(l3, ""), "12", "after(0) усередині колбека")
+    print("скасування ок")
+}
+
+func testErrors() {
+    var lp = loopNewVirtual()
+    var log = []
+    after(lp, 5, func() { throw "бух" })
+    after(lp, 6, func() { append(log, "ціле") })
+    var e = errOf(func() { loopRun(lp) })
+    assertTrue(contains(e, "бух"), "помилка колбека виходить з loopRun")
+    loopRun(lp)
+    assertEqual(join(log, ""), "ціле", "після помилки решта таймерів ціла")
+    // помилка в задачі
+    task(lp, func() {
+        taskSleep(1)
+        throw "задача впала"
+    })
+    assertTrue(contains(errOf(func() { loopRun(lp) }), "задача впала"), "помилка задачі виходить з loopRun")
+    assertEqual(loopPending(lp), 0, "впала задача не лишається живою")
+    print(errOf(func() { return after(lp, -1, func() { }) }))
+    print(errOf(func() { return every(lp, 0, func() { }) }))
+    print(errOf(func() { return after(lp, 1, 5) }))
+    print(errOf(func() { return after(5, 1, func() { }) }))
+    print(errOf(func() { return loopRunFor(lp, pow(10, 400)) }))
+    print(errOf(func() { return after(lp, pow(10, 13), func() { }) }))
+    // вкладений loopRun - помилка, цикл після неї живий
+    var lp4 = loopNewVirtual()
+    after(lp4, 1, func() { loopRun(lp4) })
+    print(errOf(func() { loopRun(lp4) }))
+    after(lp4, 1, func() { })
+    loopRun(lp4)
+    assertEqual(loopPending(lp4), 0, "після помилки вкладеного циклу - можна знову")
+    // скасовані записи не накопичуються в черзі
+    var lp5 = loopNewVirtual()
+    var k = 0
+    while k < 2000 {
+        cancel(lp5, after(lp5, 1000000, func() { }))
+        k = k + 1
+    }
+    assertTrue(pqSize(lp5.q) < 200, "скасовані записи прибираються з черги")
+    print("помилки ок")
+}
+
+func testReal() {
+    // справжній час: лише нерівності (вивід не залежить від швидкості машини)
+    var lp = loopNew()
+    var t = [0, 0]
+    var t0 = timeMs()
+    after(lp, 30, func() { t[0] = timeMs() - t0 })
+    task(lp, func() {
+        taskSleep(10)
+        t[1] = timeMs() - t0
+    })
+    loopRun(lp)
+    assertTrue(t[0] >= 30, "after(30) не раніше за 30 мс")
+    var t1 = timeMs()
+    loopRunFor(lp, 25)
+    assertTrue(timeMs() - t1 >= 25, "справжній loopRunFor чекає до кінця вікна")
+    assertTrue(t[1] >= 10 && t[1] <= t[0], "задача прокинулась після 10 мс і раніше за after(30)")
+    print("справжній час ок")
+}
+
+func main() {
+    testOrder()
+    testCancelStop()
+    testErrors()
+    testReal()
+    print("усі перевірки lib/timers.nx пройдено")
+}
+
+main()
+
+[код 0]

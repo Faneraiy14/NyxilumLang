@@ -1,0 +1,153 @@
+// Клієнт для net_test.sh: http*, tcp (сирий HTTP) і ws* проти net_test_server.nx.
+//   nx net_test_client2.nx <порт сервера> <закритий порт>
+var P = scriptArgs()[0]
+var DEAD = scriptArgs()[1]
+var B = "http://localhost:" + P
+
+func t(name, f) {
+    try {
+        print(name + " => " + toString(f()))
+    } catch (e) {
+        print(name + " !! " + toString(e))
+    }
+}
+
+func bytes(s) {
+    var r = []
+    var i = 0
+    while i < len(s) {
+        append(r, charCode(substring(s, i, 1)))
+        i = i + 1
+    }
+    return r
+}
+
+// сира відповідь до закриття з'єднання, без рядка Date
+func raw(req) {
+    var c = tcpConnect("localhost", toInt(P))
+    tcpSend(c, bytes(req))
+    var out = ""
+    var done = false
+    while !done {
+        try {
+            out = out + fromCharCode(tcpReceive(c, 1)[0])
+        } catch (e) {
+            done = true
+        }
+    }
+    tcpClose(c)
+    var keep = []
+    for l in split(out, "\r\n") {
+        if !startsWith(l, "Date: ") { append(keep, l) }
+    }
+    return join(keep, "|")
+}
+
+t("get", func() { return httpGet(B + "/x?a=1") })
+t("big", func() { return len(httpGet(B + "/big")) })
+t("hdrs", func() { return httpGet(B + "/hdrs") })
+t("post великий", func() { return len(httpPost(B + "/body", repeat("я", 150000))) })
+t("post юнікод", func() { return httpPost(B + "/body", "щось 🚀 є") })
+t("ct", func() { return toJson(httpRequest(B + "/ct")) })
+t("статуси", func() {
+    var r = []
+    for s in [200, 201, 204, 301, 400, 404, 500] {
+        append(r, toString(toJson(httpRequest(B + "/status?" + toString(s)))))
+    }
+    return join(r, " ")
+})
+t("виняток", func() { return httpGet(B + "/throw") })
+t("null", func() { return httpGet(B + "/null") })
+t("число", func() { return httpGet(B + "/num") })
+t("порожнє", func() { return httpGet(B + "/empty") })
+t("head", func() { return toJson(httpRequest(B + "/x", "HEAD")) })
+t("keep-alive два запити", func() {
+    return raw("GET /k1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /k2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+})
+t("expect 100", func() {
+    return raw("POST /body HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+})
+t("post без довжини", func() { return raw("POST /body HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") })
+t("chunked запит", func() {
+    return raw("POST /body HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n3\r\nxyz\r\n0\r\n\r\n")
+})
+t("версія", func() { return raw("GET /v HTTP/2.0\r\nHost: localhost\r\n\r\n") })
+t("чужий host", func() { return raw("GET /h HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n") })
+t("пробіли перед запитом", func() { return raw("\r\n\r\nGET /sp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") })
+
+// --- WebSocket ---
+var w = wsConnect("ws://localhost:" + P + "/echo?a")
+wsSend(w, "привіт")
+t("ws ехо", func() { return wsReceive(w, 3000) })
+wsSend(w, "🚀")
+t("ws ехо 2", func() { return wsReceive(w, 3000) })
+wsSend(w, repeat("z", 300000))
+t("ws ехо велике", func() { return len(wsReceive(w, 5000)) })
+t("ws порожнє", func() { return wsSend(w, "") })
+t("ws порожнє ехо", func() { return wsReceive(w, 3000) })
+t("ws тайм-аут", func() { return wsReceive(w, 100) })
+wsSend(w, "кінець")
+t("ws закрито сервером", func() { return wsReceive(w, 3000) })
+t("ws send після закриття", func() { return wsSend(w, "x") })
+wsClose(w)
+sleep(300)
+
+var wp = wsConnect("ws://localhost:" + P + "/push")
+t("ws push 1", func() { return wsReceive(wp, 3000) })
+t("ws push 2", func() { return wsReceive(wp, 3000) })
+t("ws push 3", func() { return len(wsReceive(wp, 5000)) })
+t("ws push закрито", func() { return wsReceive(wp, 3000) })
+wsClose(wp)
+sleep(300)
+
+var wc = wsConnect("ws://localhost:" + P + "/closefirst")
+t("ws сервер закрив першим", func() { return wsReceive(wc, 3000) })
+wsClose(wc)
+sleep(300)
+
+var wa = wsConnect("ws://localhost:" + P + "/after")
+wsSend(wa, "перше")
+t("ws after", func() { return wsReceive(wa, 3000) })
+wsClose(wa)
+sleep(300)
+
+// два з'єднання одночасно - кожне у своєму потоці сервера (друк серверів не переплітається: кожен
+// крок дочікується відповіді, а закриття - по одному)
+var w1 = wsConnect("ws://localhost:" + P + "/echo?one")
+sleep(500)
+var w2 = wsConnect("ws://localhost:" + P + "/echo?two")
+sleep(500)
+wsSend(w1, "a")
+t("ws паралельні 1", func() { return wsReceive(w1, 3000) })
+wsSend(w2, "b")
+t("ws паралельні 2", func() { return wsReceive(w2, 3000) })
+wsSend(w1, "c")
+t("ws паралельні 3", func() { return wsReceive(w1, 3000) })
+wsSend(w1, "кінець")
+t("ws паралельні закриті", func() { return toString(wsReceive(w1, 3000)) })
+wsClose(w1)
+sleep(300)
+wsSend(w2, "кінець")
+t("ws паралельні закриті 2", func() { return toString(wsReceive(w2, 3000)) })
+wsClose(w2)
+sleep(300)
+
+var ws2 = wsConnect("ws://localhost:" + P + "/silent")
+t("ws тихий", func() { return wsReceive(ws2, 3000) })
+wsClose(ws2)
+sleep(300)
+
+// багато послідовних з'єднань (keep-alive обривається після 100 запитів на одному)
+t("багато запитів", func() {
+    var n = 0
+    var i = 0
+    while i < 30 {
+        n = n + len(httpGet(B + "/m" + toString(i)))
+        i = i + 1
+    }
+    return n
+})
+t("закритий", func() { return httpGet("http://127.0.0.1:" + DEAD + "/") })
+print("кінець")
+
+[код 0]

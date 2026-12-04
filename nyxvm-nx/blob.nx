@@ -1,0 +1,164 @@
+// nyxvm на Nyx: вшиті файли (H6, крок 2) - байткод компілятора мови і стандартна бібліотека.
+// Дані - у згенерованому compiler_blob.nx (gen_compiler_blob.py) як рядкові літерали base64:
+// мова не має літералів масивів, а рядок з будь-якими байтами обидва компілятори (C# і nxc)
+// прочитали б по-різному (C# декодує текст як UTF-8). Розкодовується один раз, перед першою
+// компіляцією .nx.
+import "../lib/sys/std.nx"
+
+var B64_BUF: ptr<uint8> = null
+var B64_LEN: int64 = 0
+var B64_CAP: int64 = 0
+var B64_ACC: int64 = 0     // біти, що ще не стали байтом
+var B64_NBITS: int64 = 0
+
+// буфер на n байтів
+func b64Begin(n: int64) {
+    B64_BUF = asptr(alloc(n + 1))
+    B64_LEN = 0
+    B64_CAP = n
+    B64_ACC = 0
+    B64_NBITS = 0
+}
+
+func b64Val(c: int64) -> int64 {
+    if c >= 65 && c <= 90 {
+        return c - 65
+    }
+    if c >= 97 && c <= 122 {
+        return c - 71
+    }
+    if c >= 48 && c <= 57 {
+        return c + 4
+    }
+    if c == 43 {
+        return 62
+    }
+    if c == 47 {
+        return 63
+    }
+    return -1   // '=' і решта - пропуск
+}
+
+// дописати шматок тексту base64
+func b64(s: ptr<uint8>) {
+    var i: int64 = 0
+    while s[i] != 0 {
+        var v = b64Val(int64(s[i]))
+        i = i + 1
+        if v < 0 {
+            continue
+        }
+        B64_ACC = ((B64_ACC << 6) | v) & 16777215
+        B64_NBITS = B64_NBITS + 6
+        if B64_NBITS >= 8 {
+            B64_NBITS = B64_NBITS - 8
+            if B64_LEN < B64_CAP {
+                B64_BUF[B64_LEN] = uint8((B64_ACC >> B64_NBITS) & 255)
+                B64_LEN = B64_LEN + 1
+            }
+        }
+    }
+}
+
+func b64End() -> ptr<uint8> {
+    return B64_BUF
+}
+
+// ---------- таблиця вшитих файлів ----------
+var EMB_NXB: ptr<uint8> = null      // байткод компілятора (compiler/embed.nx)
+var EMB_NXB_LEN: int64 = 0
+var EMB_LIB_NAME: ptr<int64> = null // ptr<uint8> - ім'я файлу в lib/ ("vec.nx")
+var EMB_LIB_DATA: ptr<int64> = null
+var EMB_LIB_LEN: ptr<int64> = null
+var EMB_NLIB: int64 = 0
+
+func embLib(name: ptr<uint8>, data: ptr<uint8>, n: int64) {
+    if EMB_LIB_NAME == null {
+        EMB_LIB_NAME = asptr(alloc(64 * 8))
+        EMB_LIB_DATA = asptr(alloc(64 * 8))
+        EMB_LIB_LEN = asptr(alloc(64 * 8))
+    }
+    if EMB_NLIB >= 64 {
+        return
+    }
+    EMB_LIB_NAME[EMB_NLIB] = int64(name)
+    EMB_LIB_DATA[EMB_NLIB] = int64(data)
+    EMB_LIB_LEN[EMB_NLIB] = n
+    EMB_NLIB = EMB_NLIB + 1
+}
+
+// номер вшитого файлу бібліотеки за ім'ям; -1 - нема
+func embLibFind(name: ptr<uint8>) -> int64 {
+    for i in 0..EMB_NLIB {
+        if strEq(asptr(EMB_LIB_NAME[i]), name) {
+            return i
+        }
+    }
+    return -1
+}
+
+// ---------- господар вшитого компілятора (як nyxvm/src/source.c) ----------
+// Поки HOST_ON, VM знає extern-функції nyxHostRead/nyxHostExists; файли компілятор бачить
+// лише за віртуальними шляхами: /mod/... - тека вхідного файлу (HOST_ROOT), /lib/... - вшита
+// бібліотека.
+
+// "/mod/a/b.nx" -> справжній шлях у теці мода (alloc); null - поза нею
+func hostRealPath(vm: ptr<VM>, vp: ptr<uint8>) -> ptr<uint8> {
+    if vm.HOST_FS {
+        return strNDup(vp, strLen(vp))   // режим fs (nyx_compile_file_fs): шлях справжній
+    }
+    if vm.HOST_ROOT == null || !strStarts(vp, "/mod/") {
+        return asptr(0)
+    }
+    var rest = vp + 5
+    var n = strLen(rest)
+    if n == 0 {
+        return asptr(0)
+    }
+    for i in 0..n {
+        if rest[i] == 92 || rest[i] == 58 {
+            return asptr(0)
+        }
+    }
+    // жодного "..", "." чи порожнього сегмента
+    var s: int64 = 0
+    while s < n {
+        var e = s
+        while e < n && rest[e] != 47 {
+            e = e + 1
+        }
+        var k = e - s
+        if k == 0 || (k == 1 && rest[s] == 46) || (k == 2 && rest[s] == 46 && rest[s + 1] == 46) {
+            return asptr(0)
+        }
+        s = e + 1
+    }
+    return strCat(vm.HOST_ROOT, rest)
+}
+
+// звичайний файл, який можна читати (тека відкривається, але читання дає помилку)
+func isReadableFile(p: ptr<uint8>) -> bool {
+    var fd = fileOpen(p)
+    if fd < 0 {
+        return false
+    }
+    var b = stackbuf(8)
+    var r = fdRead(fd, b, 1)
+    fdClose(fd)
+    return r >= 0
+}
+
+// вшитий файл бібліотеки за віртуальним шляхом "/lib/ім'я"; -1 - не він
+func hostLibFile(vm: ptr<VM>, vp: ptr<uint8>) -> int64 {
+    if vm.HOST_FS {
+        // режим fs: шлях, якого не буває на диску (як EMB_LIB у source.c)
+        if !strStarts(vp, "/:nyxvm-lib/") {
+            return -1
+        }
+        return embLibFind(vp + 12)
+    }
+    if !strStarts(vp, "/lib/") {
+        return -1
+    }
+    return embLibFind(vp + 5)
+}

@@ -1,0 +1,3334 @@
+// nxhost-nx: мережа (nxhost/net.c, net_http.c, net_ws.c, net_tls.c; Runtime/Modules/TcpModule.cs,
+// HttpModule.cs, WebSocketModule.cs): tcpConnect, tcpSend, tcpReceive, tcpClose, tcpStartTls,
+// httpGet, httpPost, httpRequest, httpServer, urlStatus, wsConnect, wsSend, wsReceive, wsClose.
+//
+// Робота - у lib/sys: сокети й буфер читання/запису з тайм-аутами та TLS - HttpConn (sys/http),
+// з'єднання з іменем - httpDial + sys/dns, TLS - СВІЙ TLS 1.3 (sys/tls, без OpenSSL; рішення
+// власника 29.11.2026), WebSocket-кадри - sys/ws (WebSocket). Тут - поведінка господаря nx як у
+// C-версії (тобто як у .NET): розбір URL за правилами System.Uri, запит HttpClient (порядок
+// заголовків, переспрямування, тексти помилок), відповідь HttpListener (заголовки, сторінки
+// помилок), стани й тексти ClientWebSocket, тексти помилок TLS як у .NET (див. hnTlsText).
+// Лише Linux; Windows: TODO крок 2.6.
+//
+// Без глобальних змінних для проміжних значень (код виконується і у воркер-потоках wsHandler):
+// усе - у локальних і структурах.
+import "sys/http"
+import "sys/ws"
+import "sys/tls"
+
+var HN_TCP_TIMEOUT: int64 = 30000   // ReceiveTimeout/SendTimeout і тайм-аут підключення tcp*
+var HN_WS_TIMEOUT: int64 = 100000
+
+// ---------- дрібниці ----------
+
+// Convert.ToInt32 для аргументу скрипта (число - без глобалів); false - помилку піднято
+func hnInt32(vm: ptr<VM>, v: int64, out: ptr<int64>) -> bool {
+    if nyx_type(v) == T_NUMBER {
+        var r = mRint(nyx_to_number(v))
+        if !(r >= -2147483648.0 && r <= 2147483647.0) {
+            nyx_raise(vm, "Value was either too large or too small for an Int32.")
+            return false
+        }
+        out[0] = int64(r)
+        return true
+    }
+    return hInt32(vm, v, out)
+}
+
+// ім'я типу .NET для "Unable to cast object of type '...'"
+func hnTypeName(v: int64) -> ptr<uint8> {
+    var t = nyx_type(v)
+    if t == 2 {
+        return "System.Double"
+    }
+    if t == 3 {
+        return "System.String"
+    }
+    if t == 1 {
+        return "System.Boolean"
+    }
+    if t == 4 {
+        return "System.Collections.Generic.List`1[System.Object]"
+    }
+    if t == 5 {
+        return "NyxilumLang.Runtime.NxMap"
+    }
+    if t == 6 {
+        return "System.Collections.Generic.Dictionary`2[System.String,System.Object]"
+    }
+    if t == 7 {
+        return "NyxilumLang.Runtime.NxFunctionRef"
+    }
+    if t == 9 {
+        return "NyxilumLang.VM.NxCoroutine"
+    }
+    return "System.Object"
+}
+
+// object.ToString() значення, як у C# (null - "", bool - True/False). Копія.
+func hnToStr(vm: ptr<VM>, v: int64) -> ptr<uint8> {
+    var t = nyx_type(v)
+    if t == T_NULL {
+        return hDup("")
+    }
+    if t == T_BOOL {
+        if nyx_to_bool(v) != 0 {
+            return hDup("True")
+        }
+        return hDup("False")
+    }
+    if t == 4 || t == 5 || t == 6 || t == 7 || t == 9 {
+        return hDup(hnTypeName(v))
+    }
+    return hDup(nyx_to_string(vm, v))
+}
+
+func hnNre(vm: ptr<VM>) -> int32 {
+    return nyx_raise(vm, "Object reference not set to an instance of an object.")
+}
+
+func hnLower(c: uint8) -> uint8 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+func hnBlank(s: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while s[i] != 0 {
+        if !(s[i] == 32 || (s[i] >= 9 && s[i] <= 13)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// байти -> UTF-8 з заміною хибних послідовностей на U+FFFD (Encoding.UTF8.GetString); копія
+func hnUtf8Fix(p: ptr<uint8>, n: int64) -> ptr<uint8> {
+    var o: ptr<uint8> = asptr(alloc(n * 3 + 1))
+    var k: int64 = 0
+    var i: int64 = 0
+    while i < n {
+        var b = int64(p[i])
+        if b < 128 {
+            o[k] = uint8(b)
+            k = k + 1
+            i = i + 1
+            continue
+        }
+        var need: int64 = 0
+        var lo: int64 = 128
+        var hi: int64 = 191
+        if b >= 194 && b <= 223 {
+            need = 1
+        } else if b >= 224 && b <= 239 {
+            need = 2
+            if b == 224 {
+                lo = 160
+            }
+            if b == 237 {
+                hi = 159
+            }
+        } else if b >= 240 && b <= 244 {
+            need = 3
+            if b == 240 {
+                lo = 144
+            }
+            if b == 244 {
+                hi = 143
+            }
+        }
+        var j: int64 = 1
+        if need > 0 {
+            while j <= need && i + j < n {
+                var c = int64(p[i + j])
+                if j == 1 {
+                    if c < lo || c > hi {
+                        break
+                    }
+                } else if c < 128 || c > 191 {
+                    break
+                }
+                j = j + 1
+            }
+        }
+        if need > 0 && j == need + 1 {
+            memcpy(o + k, p + i, j)
+            k = k + j
+            i = i + j
+        } else {
+            o[k] = 239
+            o[k + 1] = 191
+            o[k + 2] = 189
+            k = k + 3
+            i = i + j
+        }
+    }
+    o[k] = 0
+    return o
+}
+
+// Date: RFC 1123 (nxh_http_date)
+func hnHttpDate() -> ptr<uint8> {
+    var secs = nowNanos() / 1000000000
+    var days = secs / 86400
+    var rem = secs % 86400
+    // день тижня: 1970-01-01 - четвер
+    var wd = (days + 4) % 7
+    // civil_from_days (Говард Гіннант)
+    var z = days + 719468
+    var era = z / 146097
+    var doe = z - era * 146097
+    var yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    var y = yoe + era * 400
+    var doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    var mp = (5 * doy + 2) / 153
+    var d = doy - (153 * mp + 2) / 5 + 1
+    var m = mp + 3
+    if m > 12 {
+        m = m - 12
+    }
+    if m <= 2 {
+        y = y + 1
+    }
+    var wds = "SunMonTueWedThuFriSat"
+    var mos = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    var sb = strBufNew()
+    sb.addN(wds + wd * 3, 3)
+    sb.add(", ")
+    hnPad2(sb, d)
+    sb.byte(32)
+    sb.addN(mos + (m - 1) * 3, 3)
+    sb.byte(32)
+    sb.addInt(y)
+    sb.byte(32)
+    hnPad2(sb, rem / 3600)
+    sb.byte(58)
+    hnPad2(sb, (rem % 3600) / 60)
+    sb.byte(58)
+    hnPad2(sb, rem % 60)
+    sb.add(" GMT")
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+func hnPad2(sb: ptr<StrBuf>, v: int64) {
+    if v < 10 {
+        sb.byte(48)
+    }
+    sb.addInt(v)
+}
+
+// стандартна фраза статусу (HttpStatusDescription у .NET), "" - нема
+func hnReason(c: int64) -> ptr<uint8> {
+    if c == 100 { return "Continue" }
+    if c == 101 { return "Switching Protocols" }
+    if c == 102 { return "Processing" }
+    if c == 103 { return "Early Hints" }
+    if c == 200 { return "OK" }
+    if c == 201 { return "Created" }
+    if c == 202 { return "Accepted" }
+    if c == 203 { return "Non-Authoritative Information" }
+    if c == 204 { return "No Content" }
+    if c == 205 { return "Reset Content" }
+    if c == 206 { return "Partial Content" }
+    if c == 207 { return "Multi-Status" }
+    if c == 208 { return "Already Reported" }
+    if c == 226 { return "IM Used" }
+    if c == 300 { return "Multiple Choices" }
+    if c == 301 { return "Moved Permanently" }
+    if c == 302 { return "Found" }
+    if c == 303 { return "See Other" }
+    if c == 304 { return "Not Modified" }
+    if c == 305 { return "Use Proxy" }
+    if c == 307 { return "Temporary Redirect" }
+    if c == 308 { return "Permanent Redirect" }
+    if c == 400 { return "Bad Request" }
+    if c == 401 { return "Unauthorized" }
+    if c == 402 { return "Payment Required" }
+    if c == 403 { return "Forbidden" }
+    if c == 404 { return "Not Found" }
+    if c == 405 { return "Method Not Allowed" }
+    if c == 406 { return "Not Acceptable" }
+    if c == 407 { return "Proxy Authentication Required" }
+    if c == 408 { return "Request Timeout" }
+    if c == 409 { return "Conflict" }
+    if c == 410 { return "Gone" }
+    if c == 411 { return "Length Required" }
+    if c == 412 { return "Precondition Failed" }
+    if c == 413 { return "Request Entity Too Large" }
+    if c == 414 { return "Request-Uri Too Long" }
+    if c == 415 { return "Unsupported Media Type" }
+    if c == 416 { return "Requested Range Not Satisfiable" }
+    if c == 417 { return "Expectation Failed" }
+    if c == 421 { return "Misdirected Request" }
+    if c == 422 { return "Unprocessable Entity" }
+    if c == 423 { return "Locked" }
+    if c == 424 { return "Failed Dependency" }
+    if c == 426 { return "Upgrade Required" }
+    if c == 428 { return "Precondition Required" }
+    if c == 429 { return "Too Many Requests" }
+    if c == 431 { return "Request Header Fields Too Large" }
+    if c == 451 { return "Unavailable For Legal Reasons" }
+    if c == 500 { return "Internal Server Error" }
+    if c == 501 { return "Not Implemented" }
+    if c == 502 { return "Bad Gateway" }
+    if c == 503 { return "Service Unavailable" }
+    if c == 504 { return "Gateway Timeout" }
+    if c == 505 { return "Http Version Not Supported" }
+    if c == 506 { return "Variant Also Negotiates" }
+    if c == 507 { return "Insufficient Storage" }
+    if c == 508 { return "Loop Detected" }
+    if c == 510 { return "Not Extended" }
+    if c == 511 { return "Network Authentication Required" }
+    return ""
+}
+
+// ---------- URL (System.Uri для http/https/ws/wss) ----------
+
+func hnUnreserved(c: uint8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126
+}
+
+// символи, які Uri екранує в шляху й запиті
+func hnMustEscape(c: uint8) -> bool {
+    return c <= 32 || c >= 127 || c == 34 || c == 60 || c == 62 || c == 96 || c == 123 || c == 125 || c == 124 || c == 94
+}
+
+func hnPutPct(sb: ptr<StrBuf>, c: int64) {
+    var hex = "0123456789ABCDEF"
+    sb.byte(37)
+    sb.byte(int64(hex[(c >> 4) & 15]))
+    sb.byte(int64(hex[c & 15]))
+}
+
+// екранування: latin1 - байти >= 0x80 як символи Latin-1 (так HttpListener читає рядок запиту),
+// decodeUnres - "%41" -> "A" (Uri робить так у шляху), backslash - "\" -> "/". Копія.
+func hnEscapePart(s: ptr<uint8>, n: int64, latin1: bool, decodeUnres: bool, backslash: bool) -> ptr<uint8> {
+    var sb = strBufNew()
+    var i: int64 = 0
+    while i < n {
+        var c = s[i]
+        if c == 37 {
+            var h1: int64 = -1
+            var h2: int64 = -1
+            if i + 1 < n {
+                h1 = _httpHex(s[i + 1])
+            }
+            if i + 2 < n {
+                h2 = _httpHex(s[i + 2])
+            }
+            if h1 < 0 || h2 < 0 {
+                sb.add("%25")
+                i = i + 1
+                continue
+            }
+            var v = h1 * 16 + h2
+            if decodeUnres && hnUnreserved(uint8(v)) {
+                sb.byte(v)
+            } else {
+                hnPutPct(sb, v)
+            }
+            i = i + 3
+            continue
+        }
+        if c == 92 && backslash {
+            sb.byte(47)
+        } else if c >= 128 && latin1 {
+            hnPutPct(sb, 192 | (int64(c) >> 6))
+            hnPutPct(sb, 128 | (int64(c) & 63))
+        } else if hnMustEscape(c) {
+            hnPutPct(sb, int64(c))
+        } else {
+            sb.byte(int64(c))
+        }
+        i = i + 1
+    }
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+// RFC 3986 remove_dot_segments
+func hnRemoveDots(inp: ptr<uint8>) -> ptr<uint8> {
+    var n = strLen(inp)
+    var out: ptr<uint8> = asptr(alloc(n + 2))
+    var k: int64 = 0
+    var p = inp
+    while p[0] != 0 {
+        if strStarts(p, "../") {
+            p = p + 3
+        } else if strStarts(p, "./") {
+            p = p + 2
+        } else if strStarts(p, "/./") {
+            p = p + 2
+        } else if strEq(p, "/.") {
+            out[k] = 47
+            k = k + 1
+            break
+        } else if strStarts(p, "/../") || strEq(p, "/..") {
+            p = p + 3
+            while k > 0 && out[k - 1] != 47 {
+                k = k - 1
+            }
+            if k > 0 {
+                k = k - 1
+            }
+            if p[0] == 0 {
+                out[k] = 47
+                k = k + 1
+                break
+            }
+        } else if strEq(p, ".") || strEq(p, "..") {
+            break
+        } else {
+            if p[0] == 47 {
+                out[k] = 47
+                k = k + 1
+                p = p + 1
+            }
+            while p[0] != 0 && p[0] != 47 {
+                out[k] = p[0]
+                k = k + 1
+                p = p + 1
+            }
+        }
+    }
+    if k == 0 {
+        out[k] = 47
+        k = k + 1
+    }
+    out[k] = 0
+    return out
+}
+
+// нормалізація шляху запиту, як Uri.AbsolutePath. Копія.
+func hnNormPath(p: ptr<uint8>, n: int64) -> ptr<uint8> {
+    var e = hnEscapePart(p, n, true, true, true)
+    var r = hnRemoveDots(e)
+    free(e)
+    return r
+}
+
+struct HnUrl {
+    scheme: ptr<uint8>
+    host: ptr<uint8>     // без [] для IPv6; null - нема
+    port: int64
+    ipv6: bool
+    target: ptr<uint8>
+}
+
+// коди hnUrlParse
+func hnUrlOk() -> int64 { return 0 }
+
+func hnUrlErrText(code: int64) -> ptr<uint8> {
+    if code == 1 {
+        return "Invalid URI: The URI is empty."
+    }
+    if code == 2 {
+        return "Invalid URI: The format of the URI could not be determined."
+    }
+    if code == 3 {
+        return "Invalid URI: Invalid port specified."
+    }
+    return "Invalid URI: The hostname could not be parsed."
+}
+
+func hnIsAlpha(c: uint8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+func hnIsDigit(c: uint8) -> bool {
+    return c >= 48 && c <= 57
+}
+
+// 0 - ok, 1 - порожньо, 2 - відносний, 3 - поганий порт, 4 - поганий хост
+func hnUrlParse(str: ptr<uint8>, u: ptr<HnUrl>) -> int64 {
+    u.scheme = ""
+    u.host = null
+    u.port = 0
+    u.ipv6 = false
+    u.target = null
+    var s = str
+    while s[0] == 32 || (s[0] >= 9 && s[0] <= 13) {
+        s = s + 1
+    }
+    var n = strLen(s)
+    while n > 0 && (s[n - 1] == 32 || (s[n - 1] >= 9 && s[n - 1] <= 13)) {
+        n = n - 1
+    }
+    if n == 0 {
+        return 1
+    }
+    var i: int64 = 0
+    if hnIsAlpha(s[0]) {
+        while i < n && (hnIsAlpha(s[i]) || hnIsDigit(s[i]) || s[i] == 43 || s[i] == 45 || s[i] == 46) {
+            i = i + 1
+        }
+    }
+    if i == 0 || i >= n || s[i] != 58 || i >= 24 {
+        if s[0] == 47 {
+            u.scheme = "file"
+            return 0
+        }
+        return 2
+    }
+    var sch: ptr<uint8> = asptr(alloc(i + 1))
+    for k in 0..i {
+        sch[k] = hnLower(s[k])
+    }
+    sch[i] = 0
+    u.scheme = sch
+    i = i + 1
+    var web = strEq(sch, "http") || strEq(sch, "https") || strEq(sch, "ws") || strEq(sch, "wss")
+    if !web {
+        return 0
+    }
+    if i + 1 >= n || s[i] != 47 || s[i + 1] != 47 {
+        return 4
+    }
+    i = i + 2
+    var a0 = i
+    while i < n && s[i] != 47 && s[i] != 63 && s[i] != 35 && s[i] != 92 {
+        i = i + 1
+    }
+    var a1 = i
+    var k2 = a1
+    while k2 > a0 {
+        if s[k2 - 1] == 64 {
+            a0 = k2
+            break
+        }
+        k2 = k2 - 1
+    }
+    var h = s + a0
+    var hn = a1 - a0
+    var pstart: int64 = 0
+    if hn > 0 && h[0] == 91 {
+        var rb: int64 = -1
+        for q in 0..hn {
+            if h[q] == 93 {
+                rb = q
+                break
+            }
+        }
+        if rb < 0 {
+            return 4
+        }
+        u.host = hSub(h, 1, rb)
+        u.ipv6 = true
+        pstart = rb + 1
+        if pstart < hn && h[pstart] != 58 {
+            u.host = null
+            return 4
+        }
+    } else {
+        var hl = hn
+        for q in 0..hn {
+            if h[q] == 58 {
+                hl = q
+                break
+            }
+        }
+        u.host = hSub(h, 0, hl)
+        pstart = hl
+    }
+    if u.host[0] == 0 {
+        u.host = null
+        return 4
+    }
+    var q2: int64 = 0
+    while u.host[q2] != 0 {
+        var ch = u.host[q2]
+        if ch >= 65 && ch <= 90 {
+            u.host[q2] = ch + 32
+        }
+        if !u.ipv6 && (ch == 32 || ch == 37 || ch == 60 || ch == 62 || ch == 34) {
+            u.host = null
+            return 4
+        }
+        q2 = q2 + 1
+    }
+    u.port = 80
+    if strEq(sch, "https") || strEq(sch, "wss") {
+        u.port = 443
+    }
+    if pstart < hn {
+        var k = pstart + 1
+        if k < hn {
+            var v: int64 = 0
+            while k < hn {
+                if h[k] < 48 || h[k] > 57 {
+                    u.host = null
+                    return 3
+                }
+                v = v * 10 + int64(h[k]) - 48
+                if v > 65535 {
+                    u.host = null
+                    return 3
+                }
+                k = k + 1
+            }
+            u.port = v
+        }
+    }
+    var p0 = i
+    while i < n && s[i] != 63 && s[i] != 35 {
+        i = i + 1
+    }
+    var q0 = i
+    while i < n && s[i] != 35 {
+        i = i + 1
+    }
+    var t = strBufNew()
+    var path: ptr<uint8> = null
+    if p0 < q0 {
+        path = hnEscapePart(s + p0, q0 - p0, false, true, true)
+    } else {
+        path = hDup("/")
+    }
+    var np: ptr<uint8> = null
+    if path[0] == 47 {
+        np = hnRemoveDots(path)
+    } else {
+        np = hDup("/")
+    }
+    t.add(np)
+    if q0 < i {
+        var qq = hnEscapePart(s + q0, i - q0, false, false, false)
+        t.add(qq)
+    }
+    u.target = t.dup()
+    t.release()
+    return 0
+}
+
+// "host[:port]" для заголовка Host (порт - лише нетиповий)
+func hnHostPort(u: ptr<HnUrl>) -> ptr<uint8> {
+    var def: int64 = 80
+    if strEq(u.scheme, "https") || strEq(u.scheme, "wss") {
+        def = 443
+    }
+    var sb = strBufNew()
+    if u.ipv6 {
+        sb.byte(91)
+        sb.add(u.host)
+        sb.byte(93)
+    } else {
+        sb.add(u.host)
+    }
+    if u.port != def {
+        sb.byte(58)
+        sb.addInt(u.port)
+    }
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+// ---------- сокети: підключення, TLS ----------
+
+struct HnConnRes {
+    fd: int64
+    err: ptr<uint8>
+}
+
+// IPv6-адреса "a:b::c" -> 16 байтів (без зони й вбудованої IPv4); false - не адреса
+func hnParseIp6(s: ptr<uint8>, out: ptr<uint8>) -> bool {
+    memset(out, 0, 16)
+    var g: ptr<int64> = asptr(stackbuf(80))
+    var ng: int64 = 0
+    var gap: int64 = -1
+    var i: int64 = 0
+    if s[0] == 58 {
+        if s[1] != 58 {
+            return false
+        }
+        gap = 0
+        i = 2
+    }
+    while s[i] != 0 {
+        var v: int64 = 0
+        var d: int64 = 0
+        while _httpHex(s[i]) >= 0 {
+            v = v * 16 + _httpHex(s[i])
+            d = d + 1
+            i = i + 1
+            if d > 4 {
+                return false
+            }
+        }
+        if d == 0 || ng >= 8 {
+            return false
+        }
+        g[ng] = v
+        ng = ng + 1
+        if s[i] == 0 {
+            break
+        }
+        if s[i] != 58 {
+            return false
+        }
+        i = i + 1
+        if s[i] == 58 {
+            if gap >= 0 {
+                return false
+            }
+            gap = ng
+            i = i + 1
+            if s[i] == 0 {
+                break
+            }
+        } else if s[i] == 0 {
+            return false
+        }
+    }
+    if gap < 0 {
+        if ng != 8 {
+            return false
+        }
+    } else if ng > 7 {
+        return false
+    }
+    var head = ng
+    var tail: int64 = 0
+    if gap >= 0 {
+        head = gap
+        tail = ng - gap
+    }
+    for k in 0..head {
+        out[k * 2] = uint8(g[k] >> 8)
+        out[k * 2 + 1] = uint8(g[k] & 255)
+    }
+    for k in 0..tail {
+        var pos = 8 - tail + k
+        out[pos * 2] = uint8(g[gap + k] >> 8)
+        out[pos * 2 + 1] = uint8(g[gap + k] & 255)
+    }
+    return true
+}
+
+// 0 - є (r.fd), 1 - помилка підключення (r.err - текст ОС), 2 - тайм-аут, 3 - помилка DNS
+func hnSockConnect(host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
+    r.fd = -1
+    r.err = "Connection refused"
+    var fd: int64 = 0
+    var colon = false
+    var hi: int64 = 0
+    while host[hi] != 0 {
+        if host[hi] == 58 {
+            colon = true
+        }
+        hi = hi + 1
+    }
+    if colon {
+        // IPv6-літерал (sys/dns уміє лише IPv4-імена)
+        var a6 = stackbuf(16)
+        if !hnParseIp6(host, a6) {
+            r.err = "Name or service not known"
+            return 3
+        }
+        var s6 = stackbuf(28)
+        memset(s6, 0, 28)
+        s6[0] = 10
+        s6[2] = uint8((port >> 8) & 255)
+        s6[3] = uint8(port & 255)
+        memcpy(s6 + 8, a6, 16)
+        fd = _httpDialSa(10, s6, 28, timeoutMs)
+    } else {
+        fd = httpDial(host, port, timeoutMs)
+    }
+    if fd >= 0 {
+        r.fd = fd
+        return 0
+    }
+    if fd <= -1000 {
+        var dc = fd + 1000
+        r.err = "Temporary failure in name resolution"
+        if dc == -1 || dc == -4 {
+            r.err = "Name or service not known"
+        }
+        return 3
+    }
+    if fd == -110 {
+        return 2
+    }
+    r.err = hOsError(0 - fd)
+    return 1
+}
+
+// текст помилки TLS-рукостискання, як у .NET (nxh_tls_client): перевірка сертифіката, EOF, інше
+func hnTlsText(t: ptr<Tls>) -> ptr<uint8> {
+    if t.nameBad {
+        if t.chainFlag != null {
+            return "The remote certificate is invalid according to the validation procedure: RemoteCertificateNameMismatch, RemoteCertificateChainErrors"
+        }
+        return "The remote certificate is invalid according to the validation procedure: RemoteCertificateNameMismatch"
+    }
+    if t.chainFlag != null {
+        return hCat3("The remote certificate is invalid because of errors in the certificate chain: ", t.chainFlag, "")
+    }
+    if t.peerClosed || (t.err != null && strEq(t.err, "з'єднання обірвано")) {
+        return "Received an unexpected EOF or 0 bytes from the transport stream."
+    }
+    if t.err != null && strEq(t.err, "тайм-аут читання") {
+        return "Unable to read data from the transport connection: Connection timed out."
+    }
+    return "Authentication failed, see inner exception."
+}
+
+// TLS поверх c (SNI й перевірка - host); null - гаразд, інакше текст помилки
+func hnTlsStart(c: ptr<HttpConn>, host: ptr<uint8>, verify: bool) -> ptr<uint8> {
+    var cfg = new(TlsConfig)
+    cfg.noVerify = !verify
+    // SSL_CERT_FILE (додаткові корені, як у OpenSSL) читає сам sys/tls
+    var t = tlsConnectCfg(c.fd, host, HN_TCP_TIMEOUT, cfg)
+    free(cfg)
+    if t.err != null || t.failed {
+        return hnTlsText(t)
+    }
+    c.tls = t
+    return null
+}
+
+// ---------- читання у зростаючий буфер (як NxhConn у C) ----------
+
+struct HnAcc {
+    c: ptr<HttpConn>
+    b: ptr<StrBuf>
+    pos: int64
+    errno: int64
+
+    // дочитати порцію: >0 - байтів, 0 - кінець, -1 - помилка (errno), -2 - тайм-аут
+    func HnAcc.fill(ms: int64) -> int64 {
+        if self.pos > 0 {
+            var rest = self.b.len - self.pos
+            memmove(self.b.data, self.b.data + self.pos, rest)
+            self.b.len = rest
+            self.b.data[rest] = 0
+            self.pos = 0
+        }
+        self.c.timeoutMs = ms
+        if self.c.fill() {
+            var k = self.c.len - self.c.pos
+            self.b.addN(self.c.buf + self.c.pos, k)
+            self.c.pos = self.c.len
+            return k
+        }
+        if self.c.timedOut {
+            return -2
+        }
+        if self.c.err != 0 {
+            self.errno = self.c.err
+            return -1
+        }
+        if self.c.tls != null && self.c.tls.failed && !self.c.tls.peerClosed {
+            return -1
+        }
+        return 0
+    }
+
+    func HnAcc.avail() -> int64 {
+        return self.b.len - self.pos
+    }
+
+    func HnAcc.at() -> ptr<uint8> {
+        return self.b.data + self.pos
+    }
+}
+
+func hnAccNew(c: ptr<HttpConn>) -> ptr<HnAcc> {
+    var a = new(HnAcc)
+    a.c = c
+    a.b = strBufNew()
+    return a
+}
+
+func hnLeft(deadline: int64) -> int64 {
+    var l = deadline - monoNanos() / 1000000
+    if l < 0 {
+        return 0
+    }
+    if l > 2147483647 {
+        return 2147483647
+    }
+    return l
+}
+
+// ---------- HTTP-клієнт ----------
+
+struct HnReq {
+    method: ptr<uint8>
+    body: ptr<uint8>       // null - без вмісту (content == null у C#)
+    ctype: ptr<uint8>
+    hk: ptr<Vec>           // свої заголовки запиту (імена/значення - ptr<uint8>)
+    hv: ptr<Vec>
+    ck: ptr<Vec>           // свої заголовки вмісту (Content-Language тощо)
+    cv: ptr<Vec>
+    timeoutS: int64
+}
+
+struct HnResp {
+    status: int64
+    reason: ptr<uint8>
+    body: ptr<uint8>
+    blen: int64
+    ctype: ptr<uint8>
+    location: ptr<uint8>
+}
+
+func hnReqNew(method: ptr<uint8>, timeoutS: int64) -> ptr<HnReq> {
+    var r = new(HnReq)
+    r.method = method
+    r.hk = vecNew()
+    r.hv = vecNew()
+    r.ck = vecNew()
+    r.cv = vecNew()
+    r.timeoutS = timeoutS
+    return r
+}
+
+// порожній рядок заголовка з кінця "Name: value"; шукає ім'я name у head[0..hn) (без першого рядка)
+func hnFindHeader(head: ptr<uint8>, hn: int64, name: ptr<uint8>) -> ptr<uint8> {
+    var nl = strLen(name)
+    var found: ptr<uint8> = null
+    var p: int64 = 0
+    while p < hn && head[p] != 10 {
+        p = p + 1
+    }
+    while p < hn {
+        p = p + 1
+        var e = p
+        while e < hn && head[e] != 10 {
+            e = e + 1
+        }
+        var col: int64 = -1
+        for k in p..e {
+            if head[k] == 58 {
+                col = k
+                break
+            }
+        }
+        if col >= 0 && col - p == nl {
+            var same = true
+            for k in 0..nl {
+                if hnLower(head[p + k]) != hnLower(name[k]) {
+                    same = false
+                }
+            }
+            if same {
+                var v = col + 1
+                while v < e && (head[v] == 32 || head[v] == 9) {
+                    v = v + 1
+                }
+                var ve = e
+                while ve > v && (head[ve - 1] == 13 || head[ve - 1] == 32 || head[ve - 1] == 9) {
+                    ve = ve - 1
+                }
+                found = hSub(head, v, ve)
+            }
+        }
+        p = e
+    }
+    return found
+}
+
+// дочитати до "\r\n\r\n"; довжина заголовків (з роздільником) або <= 0 (0 - з'єднання закрито, -1 помилка, -2 тайм-аут)
+func hnReadHead(a: ptr<HnAcc>, deadline: int64) -> int64 {
+    var scan: int64 = 0
+    while true {
+        var b = a.at()
+        var n = a.avail()
+        var i = scan
+        while i + 3 < n {
+            if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+                return i + 4
+            }
+            i = i + 1
+        }
+        scan = 0
+        if n > 3 {
+            scan = n - 3
+        }
+        if n > 1024 * 1024 {
+            return -1
+        }
+        var lm = hnLeft(deadline)
+        if lm == 0 {
+            return -2
+        }
+        var r = a.fill(lm)
+        if r <= 0 {
+            return r
+        }
+        // fill міг зсунути буфер до початку
+    }
+    return -1
+}
+
+// тіло: точно clen байт / chunked / до кінця. 0 - гаразд, -1 - помилка, -2 - тайм-аут
+func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out: ptr<StrBuf>) -> int64 {
+    if chunked {
+        while true {
+            // рядок розміру
+            var gotChunk = false
+            while !gotChunk {
+                var b = a.at()
+                var n = a.avail()
+                var nlp: int64 = -1
+                for k in 0..n {
+                    if b[k] == 10 {
+                        nlp = k
+                        break
+                    }
+                }
+                if nlp >= 0 {
+                    var sz: int64 = 0
+                    var i: int64 = 0
+                    var any = false
+                    while i < nlp && _httpHex(b[i]) >= 0 {
+                        sz = sz * 16 + _httpHex(b[i])
+                        i = i + 1
+                        any = true
+                        // розмір chunk понад 2 ГіБ - помилка (раніше sz*16 переповнювався: крах, аудит 2.3)
+                        if sz > 2147483647 {
+                            any = false
+                            break
+                        }
+                    }
+                    if !any {
+                        return -1
+                    }
+                    a.pos = a.pos + nlp + 1
+                    if sz == 0 {
+                        // трейлери до порожнього рядка
+                        while true {
+                            b = a.at()
+                            n = a.avail()
+                            var nl2: int64 = -1
+                            for k in 0..n {
+                                if b[k] == 10 {
+                                    nl2 = k
+                                    break
+                                }
+                            }
+                            if nl2 >= 0 {
+                                var empty = nl2 == 0 || (nl2 == 1 && b[0] == 13)
+                                a.pos = a.pos + nl2 + 1
+                                if empty {
+                                    return 0
+                                }
+                                continue
+                            }
+                            var lm = hnLeft(deadline)
+                            if lm == 0 {
+                                return -2
+                            }
+                            var r = a.fill(lm)
+                            if r == 0 {
+                                return 0
+                            }
+                            if r < 0 {
+                                return r
+                            }
+                        }
+                    }
+                    // дані + CRLF
+                    while a.avail() < sz + 2 {
+                        var lm2 = hnLeft(deadline)
+                        if lm2 == 0 {
+                            return -2
+                        }
+                        var r2 = a.fill(lm2)
+                        if r2 == 0 {
+                            return -1
+                        }
+                        if r2 < 0 {
+                            return r2
+                        }
+                    }
+                    out.addN(a.at(), sz)
+                    a.pos = a.pos + sz + 2
+                    gotChunk = true
+                } else {
+                    var lm3 = hnLeft(deadline)
+                    if lm3 == 0 {
+                        return -2
+                    }
+                    var r3 = a.fill(lm3)
+                    if r3 == 0 {
+                        return -1
+                    }
+                    if r3 < 0 {
+                        return r3
+                    }
+                }
+            }
+        }
+    }
+    while true {
+        var have = a.avail()
+        if clen >= 0 && have >= clen - out.len {
+            var k = clen - out.len
+            out.addN(a.at(), k)
+            a.pos = a.pos + k
+            return 0
+        }
+        out.addN(a.at(), have)
+        a.pos = a.pos + have
+        var lm = hnLeft(deadline)
+        if lm == 0 {
+            return -2
+        }
+        var r = a.fill(lm)
+        if r == 0 {
+            if clen < 0 {
+                return 0
+            }
+            return -1
+        }
+        if r < 0 {
+            return r
+        }
+    }
+    return -1
+}
+
+func hnTimeoutMsg(timeoutS: int64) -> ptr<uint8> {
+    var s = hInt(timeoutS)
+    return hCat3("The request was canceled due to the configured HttpClient.Timeout of ", s, " seconds elapsing.")
+}
+
+func hnErrHostPort(oserr: ptr<uint8>, u: ptr<HnUrl>) -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add(oserr)
+    sb.add(" (")
+    if u.ipv6 {
+        sb.byte(91)
+    }
+    sb.add(u.host)
+    if u.ipv6 {
+        sb.byte(93)
+    }
+    sb.byte(58)
+    sb.addInt(u.port)
+    sb.byte(41)
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+func hnIEq(a: ptr<uint8>, b: ptr<uint8>) -> bool {
+    return httpStrIEq(a, b)
+}
+
+// Один обмін (без переспрямувань). null - є відповідь (rs), інакше текст помилки.
+func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> ptr<uint8> {
+    var https = strEq(u.scheme, "https")
+    var cr: HnConnRes
+    var lm = hnLeft(deadline)
+    var rc = hnSockConnect(u.host, u.port, lm, cr)
+    if rc == 2 {
+        return hnTimeoutMsg(rq.timeoutS)
+    }
+    if rc != 0 {
+        return hnErrHostPort(cr.err, u)
+    }
+    var c = httpConnNew(cr.fd, hnLeft(deadline))
+    if https {
+        var terr = hnTlsStart(c, u.host, true)
+        if terr != null {
+            c.close()
+            return "The SSL connection could not be established, see inner exception."
+        }
+    }
+    // запит
+    var q = strBufNew()
+    q.add(rq.method)
+    q.byte(32)
+    q.add(u.target)
+    q.add(" HTTP/1.1\r\nHost: ")
+    var hp = hnHostPort(u)
+    var hostOver: ptr<uint8> = null
+    for i in 0..rq.hk.len {
+        if hnIEq(rq.hk.getPtr(i), "Host") {
+            hostOver = rq.hv.getPtr(i)
+        }
+    }
+    if hostOver != null {
+        q.add(hostOver)
+    } else {
+        q.add(hp)
+    }
+    q.add("\r\n")
+    for i in 0..rq.hk.len {
+        if hnIEq(rq.hk.getPtr(i), "Host") {
+            continue
+        }
+        q.add(rq.hk.getPtr(i))
+        q.add(": ")
+        q.add(rq.hv.getPtr(i))
+        q.add("\r\n")
+    }
+    var blen: int64 = 0
+    if rq.body != null {
+        blen = strLen(rq.body)
+        if rq.ctype != null {
+            q.add("Content-Type: ")
+            q.add(rq.ctype)
+            q.add("\r\n")
+        }
+        for i in 0..rq.ck.len {
+            q.add(rq.ck.getPtr(i))
+            q.add(": ")
+            q.add(rq.cv.getPtr(i))
+            q.add("\r\n")
+        }
+        q.add("Content-Length: ")
+        q.addInt(blen)
+        q.add("\r\n")
+    }
+    q.add("\r\n")
+    if rq.body != null {
+        q.addN(rq.body, blen)
+    }
+    var ok = c.writeBuf(q)
+    q.release()
+    if !ok {
+        c.close()
+        return "An error occurred while sending the request."
+    }
+    var a = hnAccNew(c)
+    // відповідь (1xx пропускаємо)
+    var hl: int64 = 0
+    var head: ptr<uint8> = null
+    while true {
+        hl = hnReadHead(a, deadline)
+        if hl <= 0 {
+            c.close()
+            if hl == -2 {
+                return hnTimeoutMsg(rq.timeoutS)
+            }
+            if hl == 0 {
+                return "The response ended prematurely. (ResponseEnded)"
+            }
+            return "An error occurred while sending the request."
+        }
+        head = hSub(a.at(), 0, hl)
+        a.pos = a.pos + hl
+        var sp: int64 = -1
+        var hi: int64 = 0
+        while head[hi] != 0 {
+            if head[hi] == 32 {
+                sp = hi
+                break
+            }
+            hi = hi + 1
+        }
+        if !strStarts(head, "HTTP/") || sp < 0 {
+            c.close()
+            return "The server returned an invalid or unrecognized response."
+        }
+        var st = hAtoll(head + sp + 1)
+        if st >= 100 && st < 200 && st != 101 {
+            continue
+        }
+        rs.status = st
+        var r = sp + 1
+        while head[r] >= 48 && head[r] <= 57 {
+            r = r + 1
+        }
+        if head[r] == 32 {
+            r = r + 1
+        }
+        var re = r
+        while head[re] != 0 && head[re] != 13 && head[re] != 10 {
+            re = re + 1
+        }
+        rs.reason = hSub(head, r, re)
+        break
+    }
+    rs.ctype = hnFindHeader(head, hl, "Content-Type")
+    rs.location = hnFindHeader(head, hl, "Location")
+    var te = hnFindHeader(head, hl, "Transfer-Encoding")
+    var cl = hnFindHeader(head, hl, "Content-Length")
+    var body = strBufNew()
+    var brc: int64 = 0
+    if !(hnIEq(rq.method, "HEAD") || rs.status == 204 || rs.status == 304) {
+        var chunked = te != null && httpHasToken(te, "chunked")
+        var clen: int64 = -1
+        if !chunked && cl != null {
+            clen = hAtoll(cl)
+        }
+        brc = hnReadBody(a, deadline, chunked, clen, body)
+    }
+    c.close()
+    if brc != 0 {
+        body.release()
+        if brc == -2 {
+            return hnTimeoutMsg(rq.timeoutS)
+        }
+        return "Error while copying content to a stream."
+    }
+    rs.body = body.data
+    rs.blen = body.len
+    return null
+}
+
+// URL за правилами HttpClient (Uri RelativeOrAbsolute); null - гаразд, інакше текст помилки
+func hnClientUrl(s: ptr<uint8>, u: ptr<HnUrl>) -> ptr<uint8> {
+    var rc = hnUrlParse(s, u)
+    if rc == 1 || rc == 2 {
+        return "An invalid request URI was provided. Either the request URI must be an absolute URI or BaseAddress must be set."
+    }
+    if rc != 0 {
+        return hnUrlErrText(rc)
+    }
+    if !strEq(u.scheme, "http") && !strEq(u.scheme, "https") {
+        return hCat3("The '", u.scheme, "' scheme is not supported.")
+    }
+    return null
+}
+
+// відносна адреса Location -> абсолютна (RFC 3986 спрощено)
+func hnResolveLocation(base: ptr<HnUrl>, loc: ptr<uint8>) -> ptr<uint8> {
+    var t: HnUrl
+    if hnUrlParse(loc, t) == 0 && t.host != null {
+        return hDup(loc)
+    }
+    var sb = strBufNew()
+    sb.add(base.scheme)
+    sb.add("://")
+    if base.ipv6 {
+        sb.byte(91)
+        sb.add(base.host)
+        sb.byte(93)
+    } else {
+        sb.add(base.host)
+    }
+    sb.byte(58)
+    sb.addInt(base.port)
+    var tg = base.target
+    var ql: int64 = -1
+    var k: int64 = 0
+    while tg[k] != 0 {
+        if tg[k] == 63 {
+            ql = k
+            break
+        }
+        k = k + 1
+    }
+    var pl = ql
+    if ql < 0 {
+        pl = strLen(tg)
+    }
+    if loc[0] == 47 && loc[1] == 47 {
+        sb.clear()
+        sb.add(base.scheme)
+        sb.byte(58)
+        sb.add(loc)
+    } else if loc[0] == 47 {
+        sb.add(loc)
+    } else if loc[0] == 63 {
+        sb.addN(tg, pl)
+        sb.add(loc)
+    } else {
+        var kk = pl
+        while kk > 0 && tg[kk - 1] != 47 {
+            kk = kk - 1
+        }
+        sb.addN(tg, kk)
+        sb.add(loc)
+    }
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+// Запит з переспрямуваннями (як HttpClientHandler: до 50; 301/302 POST -> GET, 303 -> GET; з https на
+// http не йде; Authorization не переносить). null - гаразд (rs), інакше текст помилки.
+func hnExchange(url: ptr<uint8>, rq: ptr<HnReq>, rs: ptr<HnResp>) -> ptr<uint8> {
+    var u: HnUrl
+    var e = hnClientUrl(url, u)
+    if e != null {
+        return e
+    }
+    var deadline = monoNanos() / 1000000 + rq.timeoutS * 1000
+    var hop: int64 = 0
+    while true {
+        rs.status = 0
+        rs.reason = null
+        rs.body = null
+        rs.blen = 0
+        rs.ctype = null
+        rs.location = null
+        var err = hnOnce(u, rq, deadline, rs)
+        if err != null {
+            return err
+        }
+        var s = rs.status
+        var redir = (s == 300 || s == 301 || s == 302 || s == 303 || s == 307 || s == 308) && rs.location != null && hop < 50
+        if !redir {
+            break
+        }
+        var next = hnResolveLocation(u, rs.location)
+        var nu: HnUrl
+        var ok = hnUrlParse(next, nu) == 0 && nu.host != null && (strEq(nu.scheme, "http") || strEq(nu.scheme, "https")) && !(strEq(u.scheme, "https") && strEq(nu.scheme, "http"))
+        free(next)
+        if !ok {
+            break
+        }
+        u.scheme = nu.scheme
+        u.host = nu.host
+        u.port = nu.port
+        u.ipv6 = nu.ipv6
+        u.target = nu.target
+        if ((s == 301 || s == 302) && hnIEq(rq.method, "POST")) || (s == 303 && !hnIEq(rq.method, "HEAD")) {
+            rq.method = hDup("GET")
+            rq.body = null
+        }
+        var nk = vecNew()
+        var nv = vecNew()
+        for i in 0..rq.hk.len {
+            if !hnIEq(rq.hk.getPtr(i), "Authorization") {
+                nk.pushPtr(rq.hk.getPtr(i))
+                nv.pushPtr(rq.hv.getPtr(i))
+            }
+        }
+        rq.hk = nk
+        rq.hv = nv
+        free(rs.body)
+        hop = hop + 1
+    }
+    return null
+}
+
+// ReadAsStringAsync: кодування з charset (типово UTF-8), BOM прибирається; копія
+func hnBodyString(rs: ptr<HnResp>) -> ptr<uint8> {
+    var b: ptr<uint8> = rs.body
+    var n = rs.blen
+    var latin1 = false
+    if rs.ctype != null {
+        var ct = rs.ctype
+        var cs: int64 = -1
+        var i: int64 = 0
+        var ctl = strLen(ct)
+        while i + 8 <= ctl {
+            if strStarts(ct + i, "charset=") || strStarts(ct + i, "CHARSET=") {
+                cs = i + 8
+                break
+            }
+            i = i + 1
+        }
+        if cs >= 0 {
+            if ct[cs] == 34 {
+                cs = cs + 1
+            }
+            var nm: ptr<uint8> = asptr(alloc(32))
+            var k: int64 = 0
+            while ct[cs + k] != 0 && ct[cs + k] != 59 && ct[cs + k] != 34 && ct[cs + k] != 32 && k < 31 {
+                nm[k] = ct[cs + k]
+                k = k + 1
+            }
+            nm[k] = 0
+            if hnIEq(nm, "iso-8859-1") || hnIEq(nm, "latin1") || hnIEq(nm, "us-ascii") || hnIEq(nm, "ascii") {
+                latin1 = true
+            }
+            free(nm)
+        }
+    }
+    if n >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 {
+        b = b + 3
+        n = n - 3
+        latin1 = false
+    }
+    if latin1 {
+        var o = strBufNew()
+        for i in 0..n {
+            if b[i] < 128 {
+                o.byte(int64(b[i]))
+            } else {
+                o.byte(192 | (int64(b[i]) >> 6))
+                o.byte(128 | (int64(b[i]) & 63))
+            }
+        }
+        var r = o.dup()
+        o.release()
+        return r
+    }
+    return hnUtf8Fix(b, n)
+}
+
+// args[0].ToString()! - null дає NullReferenceException; null - помилку піднято
+func hnUrlArg(vm: ptr<VM>, v: int64) -> ptr<uint8> {
+    if nyx_type(v) == T_NULL {
+        hnNre(vm)
+        return null
+    }
+    return hnToStr(vm, v)
+}
+
+func n_httpGet(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var url = hnUrlArg(vm, argv[0])
+    if url == null {
+        return 2
+    }
+    var rq = hnReqNew(hDup("GET"), 100)
+    var rs = new(HnResp)
+    var err = hnExchange(url, rq, rs)
+    if err != null {
+        return nyx_raise(vm, err)
+    }
+    if rs.status < 200 || rs.status > 299 {
+        var sb = strBufNew()
+        sb.add("Response status code does not indicate success: ")
+        sb.addInt(rs.status)
+        if rs.reason[0] != 0 {
+            sb.add(" (")
+            sb.add(rs.reason)
+            sb.add(")")
+        }
+        sb.byte(46)
+        return nyx_raise(vm, sb.data)
+    }
+    var s = hnBodyString(rs)
+    ret[0] = nyx_string(vm, s)
+    free(s)
+    free(rs.body)
+    return 0
+}
+
+func n_httpPost(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var url = hnUrlArg(vm, argv[0])
+    if url == null {
+        return 2
+    }
+    var rq = hnReqNew(hDup("POST"), 100)
+    if argc > 1 {
+        rq.body = hnToStr(vm, argv[1])
+    } else {
+        rq.body = hDup("")
+    }
+    rq.ctype = hDup("application/json; charset=utf-8")
+    var rs = new(HnResp)
+    var err = hnExchange(url, rq, rs)
+    if err != null {
+        return nyx_raise(vm, err)
+    }
+    var s = hnBodyString(rs)
+    ret[0] = nyx_string(vm, s)
+    free(s)
+    free(rs.body)
+    return 0
+}
+
+// new HttpMethod(method): токен RFC 7230
+func hnValidMethod(m: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while m[i] != 0 {
+        var c = m[i]
+        var ok = hnUnreserved(c)
+        if !ok {
+            var sp = "!#$%&'*+^`|"
+            for k in 0..11 {
+                if sp[k] == c {
+                    ok = true
+                }
+            }
+        }
+        if !ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+func hnValidHeaderName(k: ptr<uint8>) -> bool {
+    if k[0] == 0 {
+        return false
+    }
+    return hnValidMethod(k)
+}
+
+func hnIsContentHeader(k: ptr<uint8>) -> bool {
+    var names: ptr<ptr<uint8>> = asptr(alloc(12 * 8))
+    names[0] = "Allow"
+    names[1] = "Content-Disposition"
+    names[2] = "Content-Encoding"
+    names[3] = "Content-Language"
+    names[4] = "Content-Length"
+    names[5] = "Content-Location"
+    names[6] = "Content-MD5"
+    names[7] = "Content-Range"
+    names[8] = "Content-Type"
+    names[9] = "Expires"
+    names[10] = "Last-Modified"
+    var r = false
+    for i in 0..11 {
+        if hnIEq(k, names[i]) {
+            r = true
+        }
+    }
+    free(names)
+    return r
+}
+
+func n_httpRequest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var url = hnUrlArg(vm, argv[0])
+    if url == null {
+        return 2
+    }
+    var method: ptr<uint8> = null
+    if argc > 1 && nyx_type(argv[1]) != T_NULL {
+        method = hnToStr(vm, argv[1])
+        var i: int64 = 0
+        while method[i] != 0 {
+            if method[i] >= 97 && method[i] <= 122 {
+                method[i] = method[i] - 32
+            }
+            i = i + 1
+        }
+    } else {
+        method = hDup("GET")
+    }
+    var body: ptr<uint8> = null
+    if argc > 2 {
+        body = hnToStr(vm, argv[2])
+    } else {
+        body = hDup("")
+    }
+    if hnBlank(method) {
+        return nyx_raise(vm, "The value cannot be an empty string or composed entirely of whitespace. (Parameter 'method')")
+    }
+    if !hnValidMethod(method) {
+        return nyx_raise(vm, "The format of the HTTP method is invalid.")
+    }
+    var rq = hnReqNew(method, 100)
+    if body[0] != 0 {
+        rq.body = body
+        rq.ctype = hDup("application/json; charset=utf-8")
+    }
+    if argc > 3 && nyx_type(argv[3]) == T_MAP {
+        var keys = nyx_map_keys(vm, argv[3])
+        var nk = int64(nyx_array_len(keys))
+        for i in 0..nk {
+            var kv = nyx_array_get(keys, int32(i))
+            var val: int64 = nyx_null()
+            var k = hnToStr(vm, kv)
+            nyx_field_get(vm, argv[3], k, addr(val))
+            var v = hnToStr(vm, val)
+            if hnIEq(k, "Content-Type") {
+                // свій Content-Type замінює типовий (лише якщо є вміст)
+                if rq.body != null {
+                    rq.ctype = v
+                }
+            } else if hnValidHeaderName(k) {
+                if !hnIsContentHeader(k) {
+                    rq.hk.pushPtr(k)
+                    rq.hv.pushPtr(v)
+                } else if rq.body != null && !hnIEq(k, "Content-Length") {
+                    rq.ck.pushPtr(k)
+                    rq.cv.pushPtr(v)
+                }
+            }
+        }
+    }
+    var rs = new(HnResp)
+    var err = hnExchange(url, rq, rs)
+    if err != null {
+        return nyx_raise(vm, err)
+    }
+    var s = hnBodyString(rs)
+    var m = nyx_map_new(vm)
+    nyx_field_set(vm, m, "status", nyx_number(float64(rs.status)))
+    nyx_field_set(vm, m, "body", nyx_string(vm, s))
+    free(s)
+    free(rs.body)
+    ret[0] = m
+    return 0
+}
+
+func n_urlStatus(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    ret[0] = nyx_number(-1.0)
+    if argc < 1 || nyx_type(argv[0]) == T_NULL {
+        return 0
+    }
+    var url = hnToStr(vm, argv[0])
+    var rq = hnReqNew(hDup("GET"), 5)
+    var rs = new(HnResp)
+    var err = hnExchange(url, rq, rs)
+    if err == null {
+        ret[0] = nyx_number(float64(rs.status))
+        free(rs.body)
+    }
+    return 0
+}
+
+// ---------- tcp* (TcpModule.cs) ----------
+// Хендл з'єднання. Клас - у кожній VM свій (воркер-потоки реєструють вбудовані заново), шукається
+// за іменем; хендл можна передати між VM (клас shareable): кожна копія тримає посилання, останній
+// finalize закриває з'єднання.
+struct HnTcp {
+    c: ptr<HttpConn>
+    disposed: bool
+    tls: bool          // після tcpStartTls потік - SslStream
+    refs: int64
+}
+
+func hnTcpRetain(p: ptr<void>, ud: ptr<void>) {
+    var t: ptr<HnTcp> = asptr(p)
+    atomicAdd(addr(t.refs), 1)
+}
+
+func hnTcpFinalize(p: ptr<void>, ud: ptr<void>) {
+    var t: ptr<HnTcp> = asptr(p)
+    if atomicAdd(addr(t.refs), -1) > 1 {
+        return
+    }
+    if !t.disposed && t.c != null {
+        t.c.close()
+    }
+    free(t)
+}
+
+// хендл зі значення скрипта; null - помилку піднято
+func hnTcpGet(vm: ptr<VM>, v: int64) -> ptr<HnTcp> {
+    var t: ptr<HnTcp> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "NxTcpConnection")))
+    if t == null {
+        nyx_raise(vm, "очікувалось TCP-з'єднання з tcpConnect()")
+    }
+    return t
+}
+
+func hnTcpDisposed(vm: ptr<VM>, t: ptr<HnTcp>) -> int32 {
+    var nm = "System.Net.Sockets.NetworkStream"
+    if t.tls {
+        nm = "System.Net.Security.SslStream"
+    }
+    return hRaise3(vm, "Cannot access a disposed object.\nObject name: '", nm, "'.")
+}
+
+func n_tcpConnect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var pv: int64 = 0
+    if !hnInt32(vm, argv[1], addr(pv)) {
+        return 2
+    }
+    if pv < 0 || pv > 65535 {
+        return nyx_raise(vm, "Specified argument was out of the range of valid values. (Parameter 'port')")
+    }
+    var host = hStr(vm, argv[0])
+    var cr: HnConnRes
+    var rc = hnSockConnect(host, pv, HN_TCP_TIMEOUT, cr)
+    if rc == 2 {
+        var sb = strBufNew()
+        sb.add("tcpConnect: тайм-аут підключення до ")
+        sb.add(host)
+        sb.byte(58)
+        sb.addInt(pv)
+        return nyx_raise(vm, sb.data)
+    }
+    if rc != 0 {
+        return hRaise3(vm, "One or more errors occurred. (", cr.err, ")")
+    }
+    var t = new(HnTcp)
+    t.c = httpConnNew(cr.fd, HN_TCP_TIMEOUT)
+    t.refs = 1
+    ret[0] = nyx_object(vm, nyx_class_find(vm, "NxTcpConnection"), asptr(t))
+    return 0
+}
+
+// текст помилки запису/читання сокета за останньою помилкою з'єднання
+func hnIoErr(c: ptr<HttpConn>) -> ptr<uint8> {
+    if c.err != 0 {
+        return hOsError(c.err)
+    }
+    if c.tls != null && c.tls.err != null {
+        return c.tls.err
+    }
+    return "Broken pipe"
+}
+
+func n_tcpSend(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var t = hnTcpGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    var n = int64(nyx_array_len(argv[1]))
+    if n < 0 {
+        return nyx_raise(vm, "tcpSend: очікувався масив байтів")
+    }
+    var b: ptr<uint8> = asptr(alloc(n + 1))
+    for i in 0..n {
+        var x: int64 = 0
+        if !hnInt32(vm, nyx_array_get(argv[1], int32(i)), addr(x)) {
+            free(b)
+            return 2
+        }
+        b[i] = uint8(x & 255)   // (byte) у C# - без перевірки меж
+    }
+    if t.disposed {
+        free(b)
+        return hnTcpDisposed(vm, t)
+    }
+    t.c.eof = false
+    var ok = t.c.write(b, n)
+    free(b)
+    if !ok {
+        return hRaise3(vm, "Unable to write data to the transport connection: ", hnIoErr(t.c), ".")
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_tcpReceive(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var t = hnTcpGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    var n: int64 = 0
+    if !hnInt32(vm, argv[1], addr(n)) {
+        return 2
+    }
+    if n < 0 {
+        return nyx_raise(vm, "Arithmetic operation resulted in an overflow.")
+    }
+    if n > 0 && t.disposed {
+        return hnTcpDisposed(vm, t)
+    }
+    var b: ptr<uint8> = asptr(alloc(n + 1))
+    var got: int64 = 0
+    var c = t.c
+    while got < n {
+        if c.pos < c.len {
+            var k = c.len - c.pos
+            if k > n - got {
+                k = n - got
+            }
+            memcpy(b + got, c.buf + c.pos, k)
+            c.pos = c.pos + k
+            got = got + k
+            continue
+        }
+        c.eof = false
+        c.timeoutMs = HN_TCP_TIMEOUT
+        if !c.fill() {
+            free(b)
+            if c.timedOut {
+                return hRaise3(vm, "Unable to read data from the transport connection: ", hOsError(110), ".")
+            }
+            if c.err != 0 {
+                return hRaise3(vm, "Unable to read data from the transport connection: ", hOsError(c.err), ".")
+            }
+            if c.tls != null && c.tls.failed && !c.tls.peerClosed && c.tls.err != null {
+                return hRaise3(vm, "Unable to read data from the transport connection: ", c.tls.err, ".")
+            }
+            var sb = strBufNew()
+            sb.add("tcpReceive: з'єднання закрито (отримано ")
+            sb.addInt(got)
+            sb.add(" з ")
+            sb.addInt(n)
+            sb.add(" байт)")
+            return nyx_raise(vm, sb.data)
+        }
+    }
+    var arr = nyx_array_new(vm)
+    for i in 0..n {
+        nyx_array_push(vm, arr, nyx_number(float64(b[i])))
+    }
+    free(b)
+    ret[0] = arr
+    return 0
+}
+
+func n_tcpStartTls(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var t = hnTcpGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    // verify = args.Length < 3 || args[2] is not bool b || b
+    var verify = argc < 3 || nyx_type(argv[2]) != T_BOOL || nyx_to_bool(argv[2]) != 0
+    if t.disposed {
+        return hnTcpDisposed(vm, t)
+    }
+    var host = hStr(vm, argv[1])
+    var err = hnTlsStart(t.c, host, verify)
+    free(host)
+    if err != null {
+        return nyx_raise(vm, err)
+    }
+    t.tls = true
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_tcpClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var t = hnTcpGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    if !t.disposed {
+        t.c.close()
+        t.c = null
+        t.disposed = true
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+// ---------- WebSocket (WebSocketModule.cs) ----------
+// Стан як у ClientWebSocket: Open, CloseReceived, CloseSent, Closed, Aborted. Кадри, маски,
+// ping/pong - sys/ws (WebSocket, autoClose=false: відповідь на close - рішення тут).
+struct HnWs {
+    w: ptr<WebSocket>
+    server: bool        // серверний бік (httpServer wsHandler)
+    state: int64
+    disposed: bool
+    refs: int64
+}
+
+func hnWsStateName(s: int64) -> ptr<uint8> {
+    if s == 0 {
+        return "Open"
+    }
+    if s == 1 {
+        return "CloseReceived"
+    }
+    if s == 2 {
+        return "CloseSent"
+    }
+    if s == 3 {
+        return "Closed"
+    }
+    return "Aborted"
+}
+
+func hnWsDispose(h: ptr<HnWs>) {
+    if h.disposed {
+        return
+    }
+    h.disposed = true
+    if h.w != null {
+        h.w.release()   // і закриває з'єднання (ownsConn)
+        h.w = null
+    }
+}
+
+func hnWsRetain(p: ptr<void>, ud: ptr<void>) {
+    var h: ptr<HnWs> = asptr(p)
+    atomicAdd(addr(h.refs), 1)
+}
+
+func hnWsFinalize(p: ptr<void>, ud: ptr<void>) {
+    var h: ptr<HnWs> = asptr(p)
+    if atomicAdd(addr(h.refs), -1) > 1 {
+        return
+    }
+    hnWsDispose(h)
+    free(h)
+}
+
+// (NxWebSocket)args[0]; null - помилку піднято
+func hnWsGet(vm: ptr<VM>, v: int64) -> ptr<HnWs> {
+    var h: ptr<HnWs> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "NxWebSocket")))
+    if h != null {
+        return h
+    }
+    if nyx_type(v) == T_NULL {
+        hnNre(vm)
+    } else {
+        hRaise3(vm, "Unable to cast object of type '", hnTypeName(v), "' to type 'NyxilumLang.Runtime.Modules.NxWebSocket'.")
+    }
+    return null
+}
+
+func hnWsDisposedErr(vm: ptr<VM>, h: ptr<HnWs>) -> int32 {
+    var nm = "System.Net.WebSockets.ClientWebSocket"
+    if h.server {
+        nm = "System.Net.WebSockets.ManagedWebSocket"
+    }
+    return hRaise3(vm, "Cannot access a disposed object.\nObject name: '", nm, "'.")
+}
+
+// об'єкт скрипта над WebSocket sys/ws (client - true: wsConnect, false: серверний бік)
+func hnWsObject(vm: ptr<VM>, w: ptr<WebSocket>, server: bool) -> int64 {
+    w.lenient = true
+    w.autoClose = false
+    w.ownsConn = true
+    var h = new(HnWs)
+    h.w = w
+    h.server = server
+    h.state = 0
+    h.refs = 1
+    return nyx_object(vm, nyx_class_find(vm, "NxWebSocket"), asptr(h))
+}
+
+func n_wsConnect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    if nyx_type(argv[0]) == T_NULL {
+        return hnNre(vm)
+    }
+    var url = hnToStr(vm, argv[0])
+    var u: HnUrl
+    var rc = hnUrlParse(url, u)
+    if rc != 0 {
+        return nyx_raise(vm, hnUrlErrText(rc))
+    }
+    if !strEq(u.scheme, "ws") && !strEq(u.scheme, "wss") {
+        return nyx_raise(vm, "Only Uris starting with 'ws://' or 'wss://' are supported. (Parameter 'uri')")
+    }
+    // нормалізована адреса для sys/ws (Host - як у HttpClient: хост малими, типовий порт без ":")
+    var hp = hnHostPort(u)
+    var sb = strBufNew()
+    sb.add(u.scheme)
+    sb.add("://")
+    sb.add(hp)
+    sb.add(u.target)
+    var w = wsConnectH(sb.data, null, HN_WS_TIMEOUT)
+    sb.release()
+    if w.err != null {
+        var e = w.err
+        if strStarts(e, "сервер відмовив") {
+            var m = strBufNew()
+            m.add("The server returned status code '")
+            m.addInt(w.httpStatus)
+            m.add("' when status code '101' was expected.")
+            return nyx_raise(vm, m.data)
+        }
+        if strStarts(e, "хибний Sec-WebSocket-Accept") {
+            var got = w.acceptGot
+            var gs = ""
+            if got != null {
+                gs = got
+                if strLen(got) > 60 {
+                    gs = hSub(got, 0, 60)
+                }
+            }
+            return hRaise3(vm, "The 'Sec-WebSocket-Accept' header value '", gs, "' is invalid.")
+        }
+        return nyx_raise(vm, "Unable to connect to the remote server")
+    }
+    ret[0] = hnWsObject(vm, w, false)
+    return 0
+}
+
+func n_wsSend(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var h = hnWsGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    var s = hnToStr(vm, argv[1])
+    if h.disposed {
+        free(s)
+        return hnWsDisposedErr(vm, h)
+    }
+    if h.state != 0 && h.state != 1 {
+        free(s)
+        return hRaise3(vm, "The WebSocket is in an invalid state ('", hnWsStateName(h.state), "') for this operation. Valid states are: 'Open, CloseReceived'")
+    }
+    var ok = h.w.sendTextN(s, strLen(s))
+    free(s)
+    if !ok {
+        h.state = 4
+        return hRaise3(vm, "Unable to write data to the transport connection: ", hnIoErr(h.w.conn), ".")
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+func hnWsBroken(vm: ptr<VM>, h: ptr<HnWs>, why: ptr<uint8>) -> int32 {
+    if h.state == 0 || h.state == 2 {
+        h.state = 4
+    }
+    return hRaise3(vm, "WebSocket-з'єднання розірвано: ", why, "")
+}
+
+func n_wsReceive(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hnWsGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    var timeout: int64 = 30000
+    if argc > 1 && !hnInt32(vm, argv[1], addr(timeout)) {
+        return 2
+    }
+    if timeout < -1 {
+        return nyx_raise(vm, "The value needs to be either -1 (signifying an infinite timeout), 0 or a positive integer. (Parameter 'millisecondsDelay')")
+    }
+    if h.disposed {
+        return hnWsDisposedErr(vm, h)
+    }
+    ret[0] = nyx_null()
+    if h.state != 0 && h.state != 2 {
+        var why = hCat3("The WebSocket is in an invalid state ('", hnWsStateName(h.state), "') for this operation. Valid states are: 'Open, CloseSent'")
+        return hRaise3(vm, "WebSocket-з'єднання розірвано: ", why, "")
+    }
+    var w = h.w
+    var r = w.recv(timeout)
+    if r == 0 {
+        return 0   // null - нічого не прийшло, з'єднання ціле
+    }
+    if r == 1 || r == 2 {
+        var s = hnUtf8Fix(w.msg.data, w.msg.len)
+        ret[0] = nyx_string(vm, s)
+        free(s)
+        return 0
+    }
+    if r == -1 {
+        // close від співрозмовника
+        var code = w.closeCode
+        if code == 1005 {
+            code = 1000
+        }
+        var reason = hnUtf8Fix(w.closeReason.data, w.closeReason.len)
+        if h.state == 2 {
+            h.state = 3
+        } else {
+            h.state = 1
+        }
+        var sb = strBufNew()
+        sb.add("WebSocket закрито сервером (код ")
+        sb.addInt(code)
+        sb.add(", причина: ")
+        sb.add(reason)
+        sb.byte(41)
+        return nyx_raise(vm, sb.data)
+    }
+    if w.closeCode == 1006 {
+        return hnWsBroken(vm, h, "The remote party closed the WebSocket connection without completing the close handshake.")
+    }
+    var why2 = w.err
+    if why2 == null {
+        why2 = "невідома помилка"
+    }
+    return hnWsBroken(vm, h, why2)
+}
+
+// CloseAsync(NormalClosure) з межею часу: надіслати close і дочекатися відповіді (кадри даних
+// між ними відкидаються)
+func hnWsCloseHandshake(h: ptr<HnWs>, timeoutMs: int64) {
+    if h.disposed {
+        return
+    }
+    var code = stackbuf(4)
+    code[0] = 3
+    code[1] = 232   // 1000 NormalClosure, без причини
+    var w = h.w
+    if h.state == 1 {
+        w.sendFrame(8, true, code, 2)
+        h.state = 3
+        return
+    }
+    if h.state != 0 {
+        return
+    }
+    if !w.sendFrame(8, true, code, 2) {
+        h.state = 4
+        return
+    }
+    h.state = 2
+    while true {
+        var r = w.recv(timeoutMs)
+        if r == -1 {
+            h.state = 3
+            return
+        }
+        if r != 1 && r != 2 {
+            return
+        }
+    }
+}
+
+func n_wsClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hnWsGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    hnWsCloseHandshake(h, 5000)   // помилки й тайм-аут - не помилка (catch у C#)
+    hnWsDispose(h)
+    ret[0] = nyx_null()
+    return 0
+}
+
+// ---------- httpServer (HttpListener, HttpModule.cs) ----------
+// Однопотоковий цикл подій (poll) у потоці VM: обробник викликається по черзі для кожного повного
+// запиту, як у C# (там цикл GetContext теж послідовний). WebSocket-запит (Upgrade) з wsHandler -
+// окремий потік з новою VM і копією глобальних (nyx_pack), як AcceptWebSocket у C#. Відповідь - як
+// у HttpListener: ті самі заголовки (Server, Date, Connection/Keep-Alive), сторінки помилок, 100
+// Continue, перевірка Host.
+
+struct HnSReq {
+    method: ptr<uint8>
+    target: ptr<uint8>
+    v10: bool              // HTTP/1.0 (або без версії)
+    hk: ptr<Vec>           // повтор заголовка - останнє значення, ім'я - як уперше
+    hv: ptr<Vec>
+    body: ptr<uint8>
+    blen: int64
+}
+
+struct HnSConn {
+    c: ptr<HttpConn>       // запис (і закриття)
+    acc: ptr<StrBuf>       // прочитане, ще не розібране
+    pos: int64
+    fd: int64
+    reuses: int64
+    sentContinue: bool
+}
+
+struct HnServer {
+    vm: ptr<VM>
+    handler: int64
+    wsHandler: int64
+    hasWs: bool
+    pin0: int64
+    pin1: int64
+    host: ptr<uint8>       // "localhost", "+" або як у NX_HTTP_HOST
+    lfd: ptr<int64>
+    nl: int64
+    conns: ptr<Vec>        // HnSConn
+    threads: ptr<Vec>      // потоки wsHandler (звільняємо стеки завершених)
+}
+
+func hnSReqHeader(r: ptr<HnSReq>, name: ptr<uint8>) -> ptr<uint8> {
+    for i in 0..r.hk.len {
+        if hnIEq(r.hk.getPtr(i), name) {
+            return r.hv.getPtr(i)
+        }
+    }
+    return null
+}
+
+func hnPrintln(vm: ptr<VM>, s: ptr<uint8>) {
+    nyx_flush(vm)
+    fdWriteStr(1, s)
+    fdWriteStr(1, NL)
+}
+
+// Відповідь із заголовками HttpListener. true - з'єднання закрити.
+func hnSrvRespond(sc: ptr<HnSConn>, rq: ptr<HnSReq>, code: int64, ctype: ptr<uint8>, body: ptr<uint8>, blen: int64) -> bool {
+    var conn: ptr<uint8> = null
+    var v10 = true
+    if rq != null {
+        conn = hnSReqHeader(rq, "Connection")
+        v10 = rq.v10
+    }
+    var keep = false
+    if v10 {
+        keep = conn != null && httpHasToken(conn, "keep-alive")
+    } else {
+        keep = !(conn != null && httpHasToken(conn, "close"))
+    }
+    var closeIt = code == 400 || code == 408 || code == 411 || code == 413 || code == 414 || code == 500 || code == 503 || !keep || sc.reuses >= 100
+    var date = hnHttpDate()
+    var b = strBufNew()
+    b.add("HTTP/1.1 ")
+    b.addInt(code)
+    b.byte(32)
+    b.add(hnReason(code))
+    b.add("\r\n")
+    if ctype != null {
+        b.add("Content-Type: ")
+        b.add(ctype)
+        b.add("\r\n")
+    }
+    b.add("Server: Microsoft-NetCore/2.0\r\nDate: ")
+    b.add(date)
+    b.add("\r\nContent-Length: ")
+    b.addInt(blen)
+    b.add("\r\n")
+    if closeIt {
+        b.add("Connection: close\r\n")
+    }
+    if v10 {
+        b.add("Keep-Alive: true\r\n")
+        if !closeIt {
+            b.add("Connection: keep-alive\r\n")
+        }
+    }
+    b.add("\r\n")
+    b.addN(body, blen)
+    var ok = sc.c.writeBuf(b)
+    b.release()
+    free(date)
+    sc.reuses = sc.reuses + 1
+    return closeIt || !ok
+}
+
+// сторінка помилки HttpListener: "<h1>Опис (деталі)</h1>"
+func hnSrvErrorPage(sc: ptr<HnSConn>, rq: ptr<HnSReq>, code: int64, detail: ptr<uint8>) -> bool {
+    var sb = strBufNew()
+    sb.add("<h1>")
+    sb.add(hnReason(code))
+    if detail[0] != 0 {
+        sb.add(" (")
+        sb.add(detail)
+        sb.byte(41)
+    }
+    sb.add("</h1>")
+    var r = hnSrvRespond(sc, rq, code, "text/html", sb.data, sb.len)
+    sb.release()
+    return r
+}
+
+func hnSReqFree(r: ptr<HnSReq>) {
+    free(r.method)
+    free(r.target)
+    free(r.body)
+    r.method = null
+    r.target = null
+    r.body = null
+    if r.hk != null {
+        for i in 0..r.hk.len {
+            free(r.hk.getPtr(i))
+            free(r.hv.getPtr(i))
+        }
+        r.hk.release()
+        r.hv.release()
+        r.hk = null
+        r.hv = null
+    }
+}
+
+func hnIndexOf(p: ptr<uint8>, n: int64, c: uint8) -> int64 {
+    for i in 0..n {
+        if p[i] == c {
+            return i
+        }
+    }
+    return -1
+}
+
+// Розбір запиту з буфера з'єднання. 1 - повний (r заповнено, байти спожито), 0 - ще не весь,
+// -1 - помилка (код і деталь - у ecode/edetail).
+func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: ptr<ptr<uint8>>) -> int64 {
+    r.method = null
+    r.target = null
+    r.v10 = false
+    r.hk = vecNew()
+    r.hv = vecNew()
+    r.body = null
+    r.blen = 0
+    var b = sc.acc.data + sc.pos
+    var n = sc.acc.len - sc.pos
+    // порожні рядки перед запитом пропускаються
+    var skip: int64 = 0
+    while skip < n && (b[skip] == 13 || b[skip] == 10) {
+        skip = skip + 1
+    }
+    b = b + skip
+    n = n - skip
+    var hl: int64 = 0
+    var i: int64 = 0
+    while i + 3 < n {
+        if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+            hl = i + 4
+            break
+        }
+        i = i + 1
+    }
+    if hl == 0 {
+        if n > 64 * 1024 {
+            ecode[0] = 400
+            edetail[0] = "Header too large"
+            return -1
+        }
+        return 0
+    }
+    // рядок запиту
+    var le = hnIndexOf(b, hl, 13)
+    var s1 = hnIndexOf(b, le, 32)
+    var s2: int64 = -1
+    if s1 >= 0 {
+        var t2 = hnIndexOf(b + s1 + 1, le - s1 - 1, 32)
+        if t2 >= 0 {
+            s2 = s1 + 1 + t2
+        }
+    }
+    var bad = s1 < 0 || s2 < 0
+    if !bad && hnIndexOf(b + s2 + 1, le - s2 - 1, 32) >= 0 {
+        bad = true
+    }
+    if bad {
+        r.v10 = true
+        ecode[0] = 400
+        edetail[0] = "Invalid request line (parts)."
+        sc.pos = sc.pos + skip + hl
+        return -1
+    }
+    r.method = hSub(b, 0, s1)
+    r.target = hSub(b, s1 + 1, s2)
+    var vl = le - s2 - 1
+    if vl > 15 {
+        vl = 15
+    }
+    var ver = hSub(b, s2 + 1, s2 + 1 + vl)
+    r.v10 = !strEq(ver, "HTTP/1.1")
+    var verOk = strStarts(ver, "HTTP/1.")
+    free(ver)
+    if !verOk {
+        ecode[0] = 400
+        edetail[0] = "Invalid request line (version)."
+        sc.pos = sc.pos + skip + hl
+        return -1
+    }
+    // заголовки: повтор - останнє значення, ім'я - як уперше
+    var p = le + 2
+    var end = hl - 2
+    while p < end {
+        var e = p
+        while e < end && b[e] != 13 {
+            e = e + 1
+        }
+        var col = hnIndexOf(b + p, e - p, 58)
+        if col > 0 {
+            var cp = p + col
+            var v = cp + 1
+            while v < e && (b[v] == 32 || b[v] == 9) {
+                v = v + 1
+            }
+            var ve = e
+            while ve > v && (b[ve - 1] == 32 || b[ve - 1] == 9) {
+                ve = ve - 1
+            }
+            var k = hSub(b, p, cp)
+            var found = false
+            for q in 0..r.hk.len {
+                if !found && hnIEq(r.hk.getPtr(q), k) {
+                    free(r.hv.getPtr(q))
+                    r.hv.set(q, int64(hSub(b, v, ve)))
+                    found = true
+                }
+            }
+            if found {
+                free(k)
+            } else {
+                r.hk.pushPtr(k)
+                r.hv.pushPtr(hSub(b, v, ve))
+            }
+        }
+        p = e + 2
+    }
+    // тіло
+    var te = hnSReqHeader(r, "Transfer-Encoding")
+    var cl = hnSReqHeader(r, "Content-Length")
+    var have = n - hl
+    var bp = b + hl
+    var need = false
+    if te != null && httpHasToken(te, "chunked") {
+        var body = strBufNew()
+        var ci: int64 = 0
+        var done = false
+        while !done && !need {
+            var nlp = hnIndexOf(bp + ci, have - ci, 10)
+            if nlp < 0 {
+                need = true
+                break
+            }
+            var sz: int64 = 0
+            var k2 = ci
+            var huge = false
+            while ci + nlp > k2 && _httpHex(bp[k2]) >= 0 {
+                sz = sz * 16 + _httpHex(bp[k2])
+                k2 = k2 + 1
+                if sz > 2147483647 {
+                    huge = true
+                    break
+                }
+            }
+            if huge {
+                // переповнення sz - крах (аудит 2.3)
+                body.release()
+                ecode[0] = 400
+                edetail[0] = "Bad chunk size"
+                sc.pos = sc.pos + skip + hl
+                return -1
+            }
+            ci = ci + nlp + 1
+            if sz == 0 {
+                while true {
+                    var nl3 = hnIndexOf(bp + ci, have - ci, 10)
+                    if nl3 < 0 {
+                        need = true
+                        break
+                    }
+                    var empty = nl3 == 0 || (nl3 == 1 && bp[ci] == 13)
+                    ci = ci + nl3 + 1
+                    if empty {
+                        break
+                    }
+                }
+                if !need {
+                    done = true
+                }
+            } else if have - ci < sz + 2 {
+                need = true
+            } else {
+                body.addN(bp + ci, sz)
+                ci = ci + sz + 2
+            }
+        }
+        if !need {
+            r.body = body.data
+            r.blen = body.len
+            sc.pos = sc.pos + skip + hl + ci
+            return 1
+        }
+        body.release()
+    } else if cl != null {
+        var len = hAtoll(cl)
+        if len < 0 {
+            len = 0
+        }
+        if have >= len {
+            r.body = hSub(bp, 0, len)
+            r.blen = len
+            sc.pos = sc.pos + skip + hl + len
+            return 1
+        }
+        need = true
+    } else if strEq(r.method, "POST") || strEq(r.method, "PUT") {
+        ecode[0] = 411
+        edetail[0] = ""
+        sc.pos = sc.pos + skip + hl
+        return -1
+    } else {
+        sc.pos = sc.pos + skip + hl
+        return 1
+    }
+    // Expect: 100-continue - відповісти раз, поки тіла ще нема
+    var ex = hnSReqHeader(r, "Expect")
+    if ex != null && hnIEq(ex, "100-continue") && !sc.sentContinue {
+        sc.sentContinue = true
+        sc.c.writeStr("HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    hnSReqFree(r)
+    return 0
+}
+
+func hnStrStr(h: ptr<uint8>, nd: ptr<uint8>) -> ptr<uint8> {
+    var i: int64 = 0
+    while h[i] != 0 {
+        if strStarts(h + i, nd) {
+            return h + i
+        }
+        i = i + 1
+    }
+    return null
+}
+
+// текст помилки скрипта з nyx_error без traceback; strip - без префікса "[файл: ]рядок N: "
+func hnScriptError(vm: ptr<VM>, strip: bool) -> ptr<uint8> {
+    var e = nyx_error(vm)
+    if strStarts(e, "Traceback") {
+        var nl = hnIndexOf(e, strLen(e), 10)
+        var at: ptr<uint8> = null
+        if nl >= 0 {
+            at = e + nl
+        }
+        while at != null && at[1] == 32 && at[2] == 32 {
+            var nx = hnIndexOf(at + 1, strLen(at + 1), 10)
+            if nx >= 0 {
+                at = at + 1 + nx
+            } else {
+                at = null
+            }
+        }
+        if at != null {
+            e = at + 1
+        } else {
+            e = e + strLen(e)
+        }
+    }
+    if strip {
+        var r = hnStrStr(e, "рядок ")
+        var nl2 = hnIndexOf(e, strLen(e), 10)
+        if r != null && (nl2 < 0 || r - e < nl2) && (r == e || (r - e >= 2 && r[-2] == 58 && r[-1] == 32)) {
+            var d = r + strLen("рядок ")
+            var d0 = d
+            while hnIsDigit(d[0]) {
+                d = d + 1
+            }
+            if d > d0 && d[0] == 58 && d[1] == 32 {
+                e = d + 2
+            }
+        }
+    }
+    return hDup(e)
+}
+
+// мапа запиту {path, method, body, query, headers}
+func hnRequestMap(vm: ptr<VM>, r: ptr<HnSReq>) -> int64 {
+    var t = r.target
+    // абсолютна форма "http://host/шлях"
+    if strStarts(t, "http://") || strStarts(t, "https://") {
+        var s = hnStrStr(t, "://") + 3
+        var sl = hnIndexOf(s, strLen(s), 47)
+        if sl >= 0 {
+            t = s + sl
+        } else {
+            t = "/"
+        }
+    }
+    var tn = strLen(t)
+    var hash = hnIndexOf(t, tn, 35)
+    if hash >= 0 {
+        tn = hash
+    }
+    var q = hnIndexOf(t, tn, 63)
+    var pn = tn
+    if q >= 0 {
+        pn = q
+    }
+    var path = hnNormPath(t, pn)
+    var query: ptr<uint8> = null
+    if q >= 0 {
+        query = hnEscapePart(t + q + 1, tn - pn - 1, true, false, false)
+    } else {
+        query = hDup("")
+    }
+    // тіло: UTF-8, BOM прибирає StreamReader
+    var bb: ptr<uint8> = r.body
+    var bl = r.blen
+    if bb == null {
+        bb = ""
+    }
+    if bl >= 3 && bb[0] == 239 && bb[1] == 187 && bb[2] == 191 {
+        bb = bb + 3
+        bl = bl - 3
+    }
+    var body = hnUtf8Fix(bb, bl)
+    var hm = nyx_map_new(vm)
+    for i in 0..r.hk.len {
+        var kp: ptr<uint8> = r.hk.getPtr(i)
+        var vp: ptr<uint8> = r.hv.getPtr(i)
+        var k = hnUtf8Fix(kp, strLen(kp))
+        var v = hnUtf8Fix(vp, strLen(vp))
+        nyx_field_set(vm, hm, k, nyx_string(vm, v))
+        free(k)
+        free(v)
+    }
+    var m = nyx_map_new(vm)
+    nyx_field_set(vm, m, "path", nyx_string(vm, path))
+    nyx_field_set(vm, m, "method", nyx_string(vm, r.method))
+    nyx_field_set(vm, m, "body", nyx_string(vm, body))
+    nyx_field_set(vm, m, "query", nyx_string(vm, query))
+    nyx_field_set(vm, m, "headers", hm)
+    free(path)
+    free(query)
+    free(body)
+    return m
+}
+
+func hnSrvDropConn(s: ptr<HnServer>, i: int64) {
+    var sc: ptr<HnSConn> = s.conns.getPtr(i)
+    sc.c.close()
+    sc.acc.release()
+    free(sc)
+    var last = s.conns.pop()
+    if i < s.conns.len {
+        s.conns.set(i, last)
+    }
+}
+
+// exit(n) з обробника - завершити процес, як у C#
+func hnCheckExit(vm: ptr<VM>) {
+    var code = nyx_exit_code(vm)
+    if code >= 0 {
+        nyx_flush(vm)
+        exit(int64(code))
+    }
+}
+
+func hnWsErrorLine(vm: ptr<VM>) {
+    var e = hnScriptError(vm, false)
+    hnPrintln(vm, hCat3("[Nx] wsHandler завершився з помилкою: ", e, ""))
+    free(e)
+}
+
+func hnIsWsRequest(r: ptr<HnSReq>) -> bool {
+    var c = hnSReqHeader(r, "Connection")
+    var u = hnSReqHeader(r, "Upgrade")
+    if c == null || c[0] == 0 || u == null || u[0] == 0 {
+        return false
+    }
+    return httpHasToken(c, "Upgrade") && httpHasToken(u, "websocket")
+}
+
+// ---------- wsHandler у потоці ----------
+struct HnWsJob {
+    c: ptr<HttpConn>
+    prog: ptr<uint8>
+    progLen: int64
+    globals: ptr<NyxPack>
+    fn: ptr<NyxPack>
+    req: ptr<NyxPack>
+}
+
+func hnWsJobFree(j: ptr<HnWsJob>) {
+    if j.c != null {
+        j.c.close()
+    }
+    nyx_bytes_free(j.prog)
+    nyx_pack_free(j.globals)
+    nyx_pack_free(j.fn)
+    nyx_pack_free(j.req)
+    free(j)
+}
+
+func hnWsJobRun(j: ptr<HnWsJob>) {
+    var vm = nyx_new()
+    nyx_allow(vm, 7)
+    nhRegisterAll(vm)
+    var fn: int64 = nyx_null()
+    var req: int64 = nyx_null()
+    var rc = nyx_load_bytes(vm, j.prog, j.progLen)
+    if rc == 0 {
+        rc = nyx_ready(vm)
+    }
+    if rc == 0 {
+        rc = nyx_unpack_globals(vm, j.globals, 1)
+    }
+    if rc == 0 {
+        rc = nyx_unpack(vm, j.fn, 1, addr(fn))
+    }
+    if rc == 0 {
+        rc = nyx_unpack(vm, j.req, 1, addr(req))
+    }
+    if rc == 0 {
+        nyx_pin(vm, fn)
+        nyx_pin(vm, req)
+        var w = _wsNew(j.c, false)
+        j.c = null   // тепер належить об'єкту ws
+        var ws = hnWsObject(vm, w, true)
+        nyx_pin(vm, ws)
+        var args = stackbuf(16)
+        var av: ptr<int64> = asptr(args)
+        av[0] = ws
+        av[1] = req
+        rc = nyx_call_value(vm, fn, 2, av, null)
+        if rc != 0 {
+            hnCheckExit(vm)
+            hnWsErrorLine(vm)
+        }
+        var hw: ptr<HnWs> = asptr(nyx_object_ptr(ws, nyx_class_find(vm, "NxWebSocket")))
+        if hw != null && !hw.disposed && hw.state == 0 {
+            hnWsCloseHandshake(hw, 5000)
+        }
+    } else {
+        hnWsErrorLine(vm)
+    }
+    nyx_flush(vm)
+    nyx_free(vm)   // finalize закриває з'єднання
+    hnWsJobFree(j)
+}
+
+func hnWsThread(arg: ptr<void>) -> int64 {
+    hnWsJobRun(asptr(arg))
+    return 0
+}
+
+// 1 - потік запущено (з'єднання передано), 0 - ні
+func hnWsSpawn(s: ptr<HnServer>, c: ptr<HttpConn>, req: int64) -> bool {
+    var j = new(HnWsJob)
+    j.fn = nyx_pack(s.vm, s.wsHandler)
+    if j.fn != null {
+        j.req = nyx_pack(s.vm, req)
+    }
+    if j.req != null {
+        j.globals = nyx_pack_globals(s.vm)
+    }
+    if j.globals != null {
+        j.prog = nyx_program_bytes(s.vm, addr(j.progLen))
+    }
+    if j.prog == null {
+        hnWsErrorLine(s.vm)   // текст - з nyx_error пакування
+        hnWsJobFree(j)
+        return false
+    }
+    j.c = c
+    nyx_flush(s.vm)
+    var th = spawn(funcaddr(hnWsThread), asptr(j))
+    if th != null {
+        s.threads.pushPtr(th)
+        return true
+    }
+    j.c = null
+    hnWsJobFree(j)
+    return false
+}
+
+// Upgrade: websocket. true - з'єднання забрано (з s.conns його вже прибрано).
+func hnSrvWebsocket(s: ptr<HnServer>, ci: int64, r: ptr<HnSReq>) -> bool {
+    var sc: ptr<HnSConn> = s.conns.getPtr(ci)
+    var ver = hnSReqHeader(r, "Sec-WebSocket-Version")
+    var key = hnSReqHeader(r, "Sec-WebSocket-Key")
+    var bad: ptr<uint8> = null
+    if ver == null || ver[0] == 0 {
+        bad = "The ValidateWebSocketHeaders operation was called on an incoming WebSocket request without required 'Sec-WebSocket-Version' header. "
+    } else if !strEq(ver, "13") {
+        bad = hCat3("The ValidateWebSocketHeaders operation was called on an incoming request with WebSocket version '", ver, "', expected '13'. ")
+    } else if key == null || key[0] == 0 {
+        bad = "The ValidateWebSocketHeaders operation was called on an incoming WebSocket request without required 'Sec-WebSocket-Key' header. "
+    }
+    if bad != null {
+        // як у C#: 500, тіло без Content-Type, chunked, з'єднання закрито
+        var date = hnHttpDate()
+        var b = strBufNew()
+        var pre = "WebSocket handshake failed: "
+        var bl = strLen(pre) + strLen(bad)
+        b.add("HTTP/1.1 500 Internal Server Error\r\nServer: Microsoft-NetCore/2.0\r\nDate: ")
+        b.add(date)
+        b.add("\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n")
+        hnPutHex(b, bl)
+        b.add("\r\n")
+        b.add(pre)
+        b.add(bad)
+        b.add("\r\n0\r\n\r\n")
+        sc.c.writeBuf(b)
+        b.release()
+        hnSrvDropConn(s, ci)
+        return true
+    }
+    var acc = stackbuf(40)
+    wsAcceptKey(key, acc)
+    var rsp = strBufNew()
+    rsp.add("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ")
+    rsp.add(acc)
+    rsp.add("\r\n\r\n")
+    var ok = sc.c.writeBuf(rsp)
+    rsp.release()
+    if !ok {
+        hnSrvDropConn(s, ci)
+        return true
+    }
+    // з'єднання тепер належить ws: прочитане наперед (поки не розібране) - у буфер HttpConn
+    var c = sc.c
+    var left = sc.acc.len - sc.pos
+    if left > 0 {
+        if left > c.cap {
+            c.buf = asptr(realloc(c.buf, left))
+            c.cap = left
+        }
+        memcpy(c.buf, sc.acc.data + sc.pos, left)
+        c.pos = 0
+        c.len = left
+    }
+    sc.acc.release()
+    free(sc)
+    var last = s.conns.pop()
+    if ci < s.conns.len {
+        s.conns.set(ci, last)
+    }
+    var req = hnRequestMap(s.vm, r)
+    if hnWsSpawn(s, c, req) {
+        return true
+    }
+    c.close()   // пакування не вдалося - помилку вже надруковано
+    return true
+}
+
+func hnPutHex(sb: ptr<StrBuf>, v: int64) {
+    var hex = "0123456789abcdef"
+    var tmp = stackbuf(24)
+    var t: int64 = 0
+    var x = v
+    while true {
+        tmp[t] = hex[x & 15]
+        t = t + 1
+        x = x >> 4
+        if x == 0 {
+            break
+        }
+    }
+    while t > 0 {
+        t = t - 1
+        sb.byte(int64(tmp[t]))
+    }
+}
+
+// Повний запит. 1 - з'єднання закрито/забрано, 0 - живе далі, -2 - помилка, що виходить зі
+// httpServer (текст у vm).
+func hnSrvRequest(s: ptr<HnServer>, ci: int64, r: ptr<HnSReq>) -> int64 {
+    var sc: ptr<HnSConn> = s.conns.getPtr(ci)
+    var host = hnSReqHeader(r, "Host")
+    if host == null {
+        var cl = false
+        if r.v10 {
+            cl = hnSrvErrorPage(sc, r, 404, "Not Found")
+        } else {
+            cl = hnSrvErrorPage(sc, r, 400, "Invalid host name")
+        }
+        if cl {
+            hnSrvDropConn(s, ci)
+            return 1
+        }
+        return 0
+    }
+    if !strEq(s.host, "+") {
+        var hn = strBufNew()
+        var k: int64 = 0
+        if host[0] == 91 {
+            k = 1
+            while host[k] != 0 && host[k] != 93 && hn.len < 255 {
+                hn.byte(int64(host[k]))
+                k = k + 1
+            }
+        } else {
+            while host[k] != 0 && host[k] != 58 && hn.len < 255 {
+                hn.byte(int64(host[k]))
+                k = k + 1
+            }
+        }
+        var same = hnIEq(hn.data, s.host)
+        hn.release()
+        if !same {
+            var cl2 = hnSrvErrorPage(sc, r, 404, "Not Found")
+            if cl2 {
+                hnSrvDropConn(s, ci)
+                return 1
+            }
+            return 0
+        }
+    }
+    if s.hasWs && hnIsWsRequest(r) {
+        if hnSrvWebsocket(s, ci, r) {
+            return 1
+        }
+        return 0
+    }
+    var vm = s.vm
+    var req = hnRequestMap(vm, r)
+    var res: int64 = nyx_null()
+    var status: int64 = 200
+    var body: ptr<uint8> = null
+    var ctype = hDup("text/html; charset=utf-8")
+    if nyx_call_value(vm, s.handler, 1, addr(req), addr(res)) != 0 {
+        hnCheckExit(vm)
+        var e = hnScriptError(vm, true)
+        body = hCat3("Internal Server Error: ", e, "")
+        status = 500
+    } else if nyx_type(res) == T_MAP {
+        var v: int64 = nyx_null()
+        if nyx_field_get(vm, res, "status", addr(v)) != 0 {
+            if !hnInt32(vm, v, addr(status)) {
+                return -2
+            }
+        }
+        if nyx_field_get(vm, res, "body", addr(v)) != 0 {
+            body = hnToStr(vm, v)
+        } else {
+            body = hDup("")
+        }
+        if nyx_field_get(vm, res, "contentType", addr(v)) != 0 && nyx_type(v) != T_NULL {
+            ctype = hnToStr(vm, v)
+        }
+    } else {
+        body = hnToStr(vm, res)
+    }
+    nyx_flush(vm)
+    if status < 100 || status > 999 {
+        nyx_raise(vm, "The status code must be exactly three digits.")
+        return -2
+    }
+    // HttpListener надсилає тіло й на HEAD
+    var cl3 = hnSrvRespond(sc, r, status, ctype, body, strLen(body))
+    free(body)
+    free(ctype)
+    if cl3 {
+        hnSrvDropConn(s, ci)
+        return 1
+    }
+    return 0
+}
+
+// слухати: 0 - є, інакше -1 (текст у errOut)
+func hnSrvListen(s: ptr<HnServer>, port: int64, errOut: ptr<ptr<uint8>>) -> bool {
+    var ip: uint32 = 0
+    if strEq(s.host, "+") {
+        ip = 0
+    } else if strEq(s.host, "localhost") {
+        ip = ipv4(127, 0, 0, 1)
+    } else {
+        var dr = dnsLookup(s.host, addr(ip))
+        if dr < 0 {
+            if dr == -1 || dr == -4 {
+                errOut[0] = "Name or service not known"
+            } else {
+                errOut[0] = "Temporary failure in name resolution"
+            }
+            return false
+        }
+    }
+    var fd = tcpListen(ip, port)
+    if fd < 0 {
+        errOut[0] = hOsError(0 - fd)
+        return false
+    }
+    hnNonblock(fd, true)   // неблокувальний слухач
+    s.lfd[s.nl] = fd
+    s.nl = s.nl + 1
+    return true
+}
+
+// неблокувальний режим сокета: Linux - fcntl O_NONBLOCK, Windows - ioctlsocket(FIONBIO)
+func hnNonblock(fd: int64, on: bool) {
+    if isWindows() {
+        var one: ptr<int32> = asptr(stackbuf(8))
+        one[0] = 0
+        if on {
+            one[0] = 1
+        }
+        wincall("ws2_32.dll!ioctlsocket", fd, 2147772030, one)
+    } else {
+        var fl = syscall(72, fd, 3, 0)
+        if on {
+            syscall(72, fd, 4, fl | 2048)
+        } else {
+            syscall(72, fd, 4, fl & -2049)
+        }
+    }
+}
+
+// масив pollfd: Linux {int32 fd; int16 events; int16 revents} (8 байтів), Windows WSAPOLLFD
+// {SOCKET fd; short events; short revents} (16 байтів, POLLRDNORM = 0x100)
+func hnPfStride() -> int64 {
+    if isWindows() {
+        return 16
+    }
+    return 8
+}
+
+func hnPfSet(pf: ptr<uint8>, i: int64, fd: int64) {
+    var o = pf + i * hnPfStride()
+    if isWindows() {
+        var f64: ptr<int64> = asptr(o)
+        f64[0] = fd
+        var ev: ptr<int16> = asptr(o + 8)
+        ev[0] = 256
+        ev[1] = 0
+    } else {
+        var f32: ptr<int32> = asptr(o)
+        f32[0] = int32(fd)
+        var ev: ptr<int16> = asptr(o + 4)
+        ev[0] = 1
+        ev[1] = 0
+    }
+}
+
+func hnPfReady(pf: ptr<uint8>, i: int64) -> bool {
+    var o = pf + i * hnPfStride()
+    var rv: ptr<int16> = asptr(o + 6)
+    if isWindows() {
+        rv = asptr(o + 10)
+    }
+    return rv[0] != 0
+}
+
+// чекати готовності fd-ів: >0 - є готові, 0 - час, <0 - помилка (tmo мс, -1 без кінця)
+func hnPoll(pf: ptr<uint8>, total: int64, tmo: int64) -> int64 {
+    if isWindows() {
+        return __nx_i32(wincall("ws2_32.dll!WSAPoll", pf, total, tmo))
+    } else {
+        return syscall(7, pf, total, tmo)
+    }
+    return -1
+}
+
+func hnSrvCloseAll(s: ptr<HnServer>) {
+    nyx_unpin(s.vm, int32(s.pin0))
+    if s.pin1 >= 0 {
+        nyx_unpin(s.vm, int32(s.pin1))
+    }
+    for i in 0..s.nl {
+        fdClose(s.lfd[i])
+    }
+    for i in 0..s.conns.len {
+        var sc: ptr<HnSConn> = s.conns.getPtr(i)
+        sc.c.close()
+    }
+}
+
+// звільнити стеки завершених потоків wsHandler
+func hnReapThreads(s: ptr<HnServer>) {
+    var i: int64 = 0
+    while i < s.threads.len {
+        var th: ptr<Thread> = s.threads.getPtr(i)
+        if atomicLoad(addr(th.tid)) == 0 {
+            join(th)
+            var last = s.threads.pop()
+            if i < s.threads.len {
+                s.threads.set(i, last)
+            }
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = new(HnServer)
+    s.vm = vm
+    var port: int64 = 0
+    if !hnInt32(vm, argv[0], addr(port)) {
+        return 2
+    }
+    if nyx_type(argv[1]) != 7 {
+        if nyx_type(argv[1]) == T_NULL {
+            return hnNre(vm)
+        }
+        return hRaise3(vm, "Unable to cast object of type '", hnTypeName(argv[1]), "' to type 'NyxilumLang.Runtime.NxFunctionRef'.")
+    }
+    // закріплені: сервер живе довше за звичайний виклик
+    s.handler = argv[1]
+    s.pin0 = int64(nyx_pin(vm, s.handler))
+    s.hasWs = argc > 2 && nyx_type(argv[2]) == 7
+    s.pin1 = -1
+    if s.hasWs {
+        s.wsHandler = argv[2]
+        s.pin1 = int64(nyx_pin(vm, s.wsHandler))
+    }
+    s.lfd = asptr(alloc(8 * 8))
+    s.conns = vecNew()
+    s.threads = vecNew()
+    var env = envGet("NX_HTTP_HOST")   // (Windows: alloc-рядок, живе до кінця сервера)
+    if env == null || hnBlank(env) {
+        s.host = hDup("localhost")
+    } else if strEq(env, "0.0.0.0") || strEq(env, "*") || strEq(env, "+") {
+        s.host = hDup("+")
+    } else {
+        var a: int64 = 0
+        while env[a] == 32 || (env[a] >= 9 && env[a] <= 13) {
+            a = a + 1
+        }
+        var n = strLen(env)
+        while n > a && (env[n - 1] == 32 || (env[n - 1] >= 9 && env[n - 1] <= 13)) {
+            n = n - 1
+        }
+        s.host = hSub(env, a, n)
+    }
+    var err: ptr<uint8> = "Invalid port in prefix."
+    if port < 0 || port > 65535 || !hnSrvListen(s, port, addr(err)) {
+        hnSrvCloseAll(s)
+        return nyx_raise(vm, err)
+    }
+    var bn = strBufNew()
+    bn.add("[Nx] Сервер запущено на порту ")
+    bn.addInt(port)
+    if !strEq(s.host, "localhost") {
+        bn.add(" (усі інтерфейси: ")
+        bn.add(env)
+        bn.byte(41)
+    }
+    hnPrintln(vm, bn.data)
+    bn.release()
+    // сервер не повертається: без цього збирач у вкладених викликах обробників стоїть і пам'ять
+    // росте з кожним запитом. Наші значення - лише закріплені обробники.
+    nyx_native_gc_safe(vm)
+    while true {
+        hnReapThreads(s)
+        var nc = s.conns.len
+        var total = s.nl + nc
+        var pf: ptr<uint8> = asptr(alloc(total * 16 + 16))
+        for i in 0..s.nl {
+            hnPfSet(pf, i, s.lfd[i])
+        }
+        var snap: ptr<int64> = asptr(alloc(nc * 8 + 8))
+        for i in 0..nc {
+            var sc0: ptr<HnSConn> = s.conns.getPtr(i)
+            snap[i] = int64(sc0)
+            hnPfSet(pf, s.nl + i, sc0.fd)
+        }
+        var tmo: int64 = -1
+        if s.threads.len > 0 {
+            tmo = 500
+        }
+        var pr = hnPoll(pf, total, tmo)
+        var lready = stackbuf(64)
+        for i in 0..8 {
+            lready[i] = 0
+        }
+        var ready: ptr<uint8> = asptr(alloc(nc + 1))
+        for i in 0..nc {
+            ready[i] = 0
+        }
+        if pr > 0 {
+            for i in 0..s.nl {
+                if hnPfReady(pf, i) {
+                    lready[i] = 1
+                }
+            }
+            for i in 0..nc {
+                if hnPfReady(pf, s.nl + i) {
+                    ready[i] = 1
+                }
+            }
+        }
+        free(pf)
+        for k in 0..nc {
+            if ready[k] == 0 {
+                continue
+            }
+            var want: ptr<HnSConn> = asptr(snap[k])
+            var ci: int64 = -1
+            for i in 0..s.conns.len {
+                if s.conns.getPtr(i) == want {
+                    ci = i
+                }
+            }
+            if ci < 0 {
+                continue
+            }
+            var tmp: ptr<uint8> = asptr(alloc(16384))
+            var rd = fdRead(want.fd, tmp, 16384)
+            if rd == -11 || rd == -4 {
+                free(tmp)
+                continue
+            }
+            if rd <= 0 {
+                free(tmp)
+                hnSrvDropConn(s, ci)
+                continue
+            }
+            if want.pos > 0 {
+                var rest = want.acc.len - want.pos
+                memmove(want.acc.data, want.acc.data + want.pos, rest)
+                want.acc.len = rest
+                want.acc.data[rest] = 0
+                want.pos = 0
+            }
+            want.acc.addN(tmp, rd)
+            free(tmp)
+            while true {
+                var rq: HnSReq
+                var ecode: int64 = 0
+                var edetail: ptr<uint8> = ""
+                var p2 = hnSrvParse(want, rq, addr(ecode), addr(edetail))
+                if p2 == 0 {
+                    hnSReqFree(rq)
+                    break
+                }
+                if p2 < 0 {
+                    var cl = hnSrvErrorPage(want, rq, ecode, edetail)
+                    hnSReqFree(rq)
+                    if cl {
+                        ci = -1
+                        for i in 0..s.conns.len {
+                            if s.conns.getPtr(i) == want {
+                                ci = i
+                            }
+                        }
+                        if ci >= 0 {
+                            hnSrvDropConn(s, ci)
+                        }
+                        break
+                    }
+                    continue
+                }
+                want.sentContinue = false
+                ci = -1
+                for i in 0..s.conns.len {
+                    if s.conns.getPtr(i) == want {
+                        ci = i
+                    }
+                }
+                var st = hnSrvRequest(s, ci, rq)
+                hnSReqFree(rq)
+                if st == -2 {
+                    free(snap)
+                    free(ready)
+                    hnSrvCloseAll(s)
+                    return 2
+                }
+                if st == 1 {
+                    break
+                }
+            }
+        }
+        free(snap)
+        free(ready)
+        for i in 0..s.nl {
+            if lready[i] == 0 {
+                continue
+            }
+            while true {
+                var fd = tcpAccept(s.lfd[i])
+                if fd < 0 {
+                    break
+                }
+                if isWindows() {
+                    hnNonblock(fd, false)   // на Windows прийнятий сокет успадковує неблокувальність слухача
+                }
+                var sc = new(HnSConn)
+                sc.fd = fd
+                sc.c = httpConnNew(fd, 30000)
+                sc.acc = strBufNew()
+                s.conns.pushPtr(sc)
+            }
+        }
+    }
+    return 2
+}
+
+func registerNet(vm: ptr<VM>) {
+    // запис у розірване з'єднання - помилка, а не смерть процесу (Tls.writeAll - write, не send)
+    __proc_signal(13, 1)
+    __proc_sigpipe_off = true
+    nyx_class_shareable(nyx_class_new(vm, "NxTcpConnection", funcaddr(hnTcpFinalize), asptr(0)), funcaddr(hnTcpRetain))
+    nyx_class_shareable(nyx_class_new(vm, "NxWebSocket", funcaddr(hnWsFinalize), asptr(0)), funcaddr(hnWsRetain))
+    hReg(vm, "tcpConnect", 0 - 1, funcaddr(n_tcpConnect))
+    hReg(vm, "tcpSend", 0 - 1, funcaddr(n_tcpSend))
+    hReg(vm, "tcpReceive", 0 - 1, funcaddr(n_tcpReceive))
+    hReg(vm, "tcpStartTls", 0 - 1, funcaddr(n_tcpStartTls))
+    hReg(vm, "tcpClose", 0 - 1, funcaddr(n_tcpClose))
+    hReg(vm, "httpServer", 0 - 1, funcaddr(n_httpServer))
+    hReg(vm, "httpGet", 0 - 1, funcaddr(n_httpGet))
+    hReg(vm, "urlStatus", 0 - 1, funcaddr(n_urlStatus))
+    hReg(vm, "httpPost", 0 - 1, funcaddr(n_httpPost))
+    hReg(vm, "httpRequest", 0 - 1, funcaddr(n_httpRequest))
+    hReg(vm, "wsConnect", 0 - 1, funcaddr(n_wsConnect))
+    hReg(vm, "wsSend", 0 - 1, funcaddr(n_wsSend))
+    hReg(vm, "wsReceive", 0 - 1, funcaddr(n_wsReceive))
+    hReg(vm, "wsClose", 0 - 1, funcaddr(n_wsClose))
+}

@@ -1,0 +1,638 @@
+// nxhost-nx: процеси ОС (nxhost/proc.c, Runtime/Modules/ProcessModule.cs):
+// procStart, procRun, procWait, procIsRunning, procKill, procPid, procExitCode, procOutput,
+// procErrorOutput, procWrite, procCloseInput.
+//
+// Тонка обгортка над lib/sys/proc.nx (fork/execve/канали/kill/wait, фонове читання виводу
+// Proc.pump - окремий потік на stdout і stderr, як у C-версії). Тут лише поведінка господаря:
+// пошук програми (hpResolve), аргументи з рядка (rawArgs), оточення, тексти помилок, текст потоку
+// з кінцями рядків ОС (hpText). Windows: запуск - lib/sys/proc.nx (CreateProcessW), пошук програми
+// лишається за ним (як у C: CreateProcessW сама шукає), тож hpResolve там віддає команду як є.
+// Без глобальних змінних: клас хендла шукається у VM за іменем, станом володіє сам хендл.
+
+struct HpProc {
+    p: ptr<Proc>
+    interactive: bool
+}
+
+
+func hpPoolFile(p: ptr<uint8>) -> bool {
+    return hKind(p) == 1
+}
+
+func hpJoin(d: ptr<uint8>, f: ptr<uint8>) -> ptr<uint8> {
+    var a = strLen(d)
+    if a > 0 && d[a - 1] != 47 {
+        return hCat3(d, "/", f)
+    }
+    return hCat3(d, "", f)
+}
+
+// Process.ResolvePath: абсолютний - як є; тека nx; поточна тека; PATH (лише виконувані). null - нема.
+func hpResolve(cmd: ptr<uint8>) -> ptr<uint8> {
+    if isWindows() {
+        return hDup(cmd)
+    } else {
+        if cmd[0] == 47 {
+            return hDup(cmd)
+        }
+        // проміжні рядки звільняються: procRun у довгому скрипті - тисячі разів (аудит 2.2)
+        var exe = exePath()
+        var dir: ptr<uint8> = null
+        if exe == null {
+            dir = hDup("")
+        } else {
+            dir = hDirName(exe)
+            free(exe)
+        }
+        var c = hpJoin(dir, cmd)
+        free(dir)
+        if hpPoolFile(c) {
+            return c
+        }
+        free(c)
+        var wd = hCwd()
+        if wd != null {
+            c = hpJoin(wd, cmd)
+            free(wd)
+            if hpPoolFile(c) {
+                return c
+            }
+            free(c)
+        }
+        var i: int64 = 0
+        while cmd[i] != 0 {
+            if cmd[i] == 47 {
+                return null
+            }
+            i = i + 1
+        }
+        var path = envGet("PATH")
+        if path == null {
+            return null
+        }
+        // (Linux: envGet - вказівник у середовище, не звільняємо)
+        var n = strLen(path)
+        var s: int64 = 0
+        while s < n {
+            while s < n && path[s] == 58 {
+                s = s + 1
+            }
+            if s >= n {
+                break
+            }
+            var e = s
+            while e < n && path[e] != 58 {
+                e = e + 1
+            }
+            var seg = hSub(path, s, e)
+            c = hpJoin(seg, cmd)
+            free(seg)
+            if hpPoolFile(c) && syscall(21, c, 1) == 0 {
+                return c
+            }
+            free(c)
+            s = e
+        }
+        return null
+    }
+    return null
+}
+
+// аргументи з рядка (ProcessStartInfo.Arguments на Unix): пробіли розділяють, "..." групує,
+// \" - лапка, правила зворотних скісних - як у Windows. Масив рядків, *count - скільки.
+func hpSplitRaw(s: ptr<uint8>, count: ptr<int64>) -> ptr<ptr<uint8>> {
+    var sl = strLen(s)
+    var v: ptr<ptr<uint8>> = asptr(alloc((sl + 2) * 8))
+    var n: int64 = 0
+    var cur: ptr<uint8> = asptr(alloc(sl + 1))
+    var i: int64 = 0
+    while i < sl {
+        while i < sl && (s[i] == 32 || s[i] == 9) {
+            i = i + 1
+        }
+        if i >= sl {
+            break
+        }
+        var cn: int64 = 0
+        var inq = false
+        while i < sl && (inq || (s[i] != 32 && s[i] != 9)) {
+            if s[i] == 92 {
+                var bs: int64 = 0
+                while i < sl && s[i] == 92 {
+                    bs = bs + 1
+                    i = i + 1
+                }
+                if i < sl && s[i] == 34 {
+                    var k: int64 = 0
+                    while k < bs / 2 {
+                        cur[cn] = 92
+                        cn = cn + 1
+                        k = k + 1
+                    }
+                    if bs % 2 == 1 {
+                        cur[cn] = 34
+                        cn = cn + 1
+                        i = i + 1
+                    }
+                } else {
+                    var k2: int64 = 0
+                    while k2 < bs {
+                        cur[cn] = 92
+                        cn = cn + 1
+                        k2 = k2 + 1
+                    }
+                }
+            } else if s[i] == 34 {
+                if inq && i + 1 < sl && s[i + 1] == 34 {
+                    cur[cn] = 34
+                    cn = cn + 1
+                    i = i + 2
+                } else {
+                    inq = !inq
+                    i = i + 1
+                }
+            } else {
+                cur[cn] = s[i]
+                cn = cn + 1
+                i = i + 1
+            }
+        }
+        v[n] = hSub(cur, 0, cn)
+        n = n + 1
+    }
+    free(cur)
+    count[0] = n
+    return v
+}
+
+// «Не вдалося запустити процес ...» (буфер C - 2048 байтів)
+func hpStartError(vm: ptr<VM>, cmd: ptr<uint8>, exe: ptr<uint8>, dir: ptr<uint8>, why: ptr<uint8>) -> int32 {
+    var wd = dir
+    var wdOwn = false
+    if wd == null {
+        wd = hCwd()
+        wdOwn = true
+        if wd == null {
+            wd = ""
+            wdOwn = false
+        }
+    }
+    var e = exe
+    if e == null {
+        e = cmd
+    }
+    var m1 = hCat3("Не вдалося запустити процес '", cmd, "': An error occurred trying to start process '")
+    var m2 = hCat3(m1, e, "' with working directory '")
+    var m3 = hCat3(m2, wd, "'. ")
+    var m = hCat3(m3, why, "")
+    if strLen(m) > 2047 {
+        m[2047] = 0
+    }
+    var rc = nyx_raise(vm, m)
+    free(m1)
+    free(m2)
+    free(m3)
+    free(m)
+    if wdOwn {
+        free(wd)
+    }
+    return rc
+}
+
+func hpFree(h: ptr<HpProc>) {
+    h.p.release()
+    free(h)
+}
+
+// фіналізатор хендла: якщо потоки читання ще працюють - пам'ять лишається їм (як у C)
+func hpFinalize(ptr_: ptr<void>, ud: ptr<void>) {
+    var h: ptr<HpProc> = asptr(ptr_)
+    if h.p.pumpActive() > 0 {
+        return
+    }
+    hpFree(h)
+}
+
+// хендл зі значення скрипта; null - помилку піднято
+func hpGet(vm: ptr<VM>, v: int64) -> ptr<HpProc> {
+    var h: ptr<HpProc> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "ProcHandle")))
+    if h != null {
+        return h
+    }
+    if nyx_type(v) == T_NULL {
+        nyx_raise(vm, "Object reference not set to an instance of an object.")
+    } else {
+        nyx_raise(vm, "Unable to cast object to type 'NyxilumLang.Runtime.Modules.ProcessModule+ProcHandle'.")
+    }
+    return null
+}
+
+// procStart / procRun: запуск; null - помилку піднято (повернути 2)
+// звільнити рядки й масиви, зібрані hpStart з аргументів скрипта
+func hpFreeStrs(a: ptr<ptr<uint8>>, n: int64) {
+    if a == null {
+        return
+    }
+    var i: int64 = 0
+    while i < n {
+        free(a[i])
+        i = i + 1
+    }
+    free(a)
+}
+
+func hpStart(vm: ptr<VM>, argc: int32, argv: ptr<int64>) -> ptr<HpProc> {
+    if !hNeed(vm, argc, 1) {
+        return null
+    }
+    if nyx_type(argv[0]) == T_NULL {
+        nyx_raise(vm, "procStart: порожня команда")
+        return null
+    }
+    var cmd = hStr(vm, argv[0])
+    var nargs: int64 = 0
+    var args: ptr<ptr<uint8>> = null
+    if argc > 1 && nyx_type(argv[1]) == T_ARRAY {
+        nargs = int64(nyx_array_len(argv[1]))
+        args = asptr(alloc((nargs + 1) * 8))
+        var i: int64 = 0
+        while i < nargs {
+            args[i] = hStr(vm, nyx_array_get(argv[1], int32(i)))
+            i = i + 1
+        }
+    }
+    var interactive = false
+    var dir: ptr<uint8> = null
+    var raw: ptr<uint8> = null
+    var nenv: int64 = 0
+    var ekeys: ptr<ptr<uint8>> = null
+    var evals: ptr<ptr<uint8>> = null
+    if argc > 2 && nyx_type(argv[2]) == T_MAP {
+        var opts = argv[2]
+        var v: int64 = 0
+        if nyx_field_get(vm, opts, "interactive", addr(v)) != 0 && nyx_type(v) == T_BOOL && nyx_to_bool(v) != 0 {
+            interactive = true
+        }
+        if nyx_field_get(vm, opts, "cwd", addr(v)) != 0 && nyx_type(v) != T_NULL {
+            dir = hStr(vm, v)
+        }
+        if nyx_field_get(vm, opts, "env", addr(v)) != 0 && nyx_type(v) == T_MAP {
+            var m = v
+            var keys = nyx_map_keys(vm, m)
+            nenv = int64(nyx_array_len(keys))
+            ekeys = asptr(alloc((nenv + 1) * 8))
+            evals = asptr(alloc((nenv + 1) * 8))
+            var j: int64 = 0
+            while j < nenv {
+                var k = nyx_array_get(keys, int32(j))
+                var val: int64 = nyx_null()
+                ekeys[j] = hStr(vm, k)
+                nyx_field_get(vm, m, ekeys[j], addr(val))
+                evals[j] = hStr(vm, val)
+                j = j + 1
+            }
+        }
+        if nyx_field_get(vm, opts, "rawArgs", addr(v)) != 0 && nyx_type(v) != T_NULL {
+            raw = hStr(vm, v)
+        }
+    }
+    if cmd[0] == 0 {
+        nyx_raise(vm, "Не вдалося запустити процес '': Cannot start process because a file name has not been provided.")
+        free(cmd)
+        hpFreeStrs(args, nargs)
+        hpFreeStrs(ekeys, nenv)
+        hpFreeStrs(evals, nenv)
+        free(dir)
+        free(raw)
+        return null
+    }
+    var exe = hpResolve(cmd)
+    if exe == null {
+        hpStartError(vm, cmd, null, dir, hOsError(2))
+        free(cmd)
+        hpFreeStrs(args, nargs)
+        hpFreeStrs(ekeys, nenv)
+        hpFreeStrs(evals, nenv)
+        free(dir)
+        free(raw)
+        return null
+    }
+    var c = procNew(exe)
+    c.setArg0(cmd)
+    if raw != null {
+        var nr: int64 = 0
+        var ra = hpSplitRaw(raw, addr(nr))
+        var r: int64 = 0
+        while r < nr {
+            c.arg(ra[r])
+            r = r + 1
+        }
+        hpFreeStrs(ra, nr)
+    } else {
+        var a: int64 = 0
+        while a < nargs {
+            c.arg(args[a])
+            a = a + 1
+        }
+    }
+    // оточення: як у C - з опцій (остання з однакових імен), NX_PARENT_PID - наш pid, останнім
+    var e1: int64 = 0
+    while e1 < nenv {
+        var skip = strEq(ekeys[e1], "NX_PARENT_PID")
+        var e2 = e1 + 1
+        while e2 < nenv && !skip {
+            if strEq(ekeys[e2], ekeys[e1]) {
+                skip = true
+            }
+            e2 = e2 + 1
+        }
+        if !skip {
+            c.env(ekeys[e1], evals[e1])
+        }
+        e1 = e1 + 1
+    }
+    var ppid = hInt(pid())
+    c.env("NX_PARENT_PID", ppid)
+    free(ppid)
+    if dir != null {
+        c.dir(dir)
+    }
+    c.stdout(PROC_PIPE)
+    c.stderr(PROC_PIPE)
+    if interactive {
+        c.stdin(PROC_PIPE)
+    }
+    var p = c.start()
+    var err = c.err
+    c.release()
+    if p == null {
+        var why = hOsError(err)
+        if isWindows() && err == -2 {
+            why = "The system cannot find the file specified."
+        } else if isWindows() && err == -13 {
+            why = "Access is denied."
+        }
+        hpStartError(vm, cmd, exe, dir, why)
+    }
+    free(exe)
+    free(cmd)
+    hpFreeStrs(args, nargs)
+    hpFreeStrs(ekeys, nenv)
+    hpFreeStrs(evals, nenv)
+    free(dir)
+    free(raw)
+    if p == null {
+        return null
+    }
+    var h = new(HpProc)
+    h.p = p
+    h.interactive = interactive
+    p.pump()
+    return h
+}
+
+// текст потоку для скрипта. Без interactive - рядки (\n, \r\n чи \r) з кінцем рядка ОС; незавершений
+// останній рядок - лише після кінця потоку. З interactive - як є, без обірваного символу UTF-8 в кінці.
+func hpText(h: ptr<HpProc>, which: int64) -> ptr<uint8> {
+    var n: int64 = 0
+    var eof = false
+    var raw = h.p.snap(which, addr(n), addr(eof))
+    if h.interactive {
+        if !eof && n > 0 {
+            var i = n
+            var k: int64 = 0
+            while i > 0 && k < 4 && (raw[i - 1] & 192) == 128 {
+                i = i - 1
+                k = k + 1
+            }
+            if i > 0 {
+                var c = raw[i - 1]
+                var need: int64 = 1
+                if c >= 240 {
+                    need = 4
+                } else if c >= 224 {
+                    need = 3
+                } else if c >= 192 {
+                    need = 2
+                }
+                if need > k + 1 {
+                    raw[i - 1] = 0
+                }
+            }
+        }
+        return raw
+    }
+    var o: ptr<uint8> = asptr(alloc(n * 2 + 3))
+    var on: int64 = 0
+    var start: int64 = 0
+    var i2: int64 = 0
+    while i2 < n {
+        if raw[i2] == 10 || raw[i2] == 13 {
+            if raw[i2] == 13 && i2 + 1 >= n && !eof {
+                break
+            }
+            memcpy(o + on, raw + start, i2 - start)
+            on = on + i2 - start
+            var nl = NL
+            var nll = strLen(nl)
+            memcpy(o + on, nl, nll)
+            on = on + nll
+            if raw[i2] == 13 && i2 + 1 < n && raw[i2 + 1] == 10 {
+                i2 = i2 + 1
+            }
+            start = i2 + 1
+        }
+        i2 = i2 + 1
+    }
+    if eof && start < n {
+        memcpy(o + on, raw + start, n - start)
+        on = on + n - start
+        var nl2 = NL
+        var nll2 = strLen(nl2)
+        memcpy(o + on, nl2, nll2)
+        on = on + nll2
+    }
+    o[on] = 0
+    free(raw)
+    return o
+}
+
+func n_procStart(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var h = hpStart(vm, argc, argv)
+    if h == null {
+        return 2
+    }
+    ret[0] = nyx_object(vm, nyx_class_find(vm, "ProcHandle"), h)
+    return 0
+}
+
+func n_procRun(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var h = hpStart(vm, argc, argv)
+    if h == null {
+        return 2
+    }
+    h.p.wait()
+    h.p.pumpWait()
+    var so = hpText(h, 0)
+    var se = hpText(h, 1)
+    var r = nyx_struct_new(vm)
+    nyx_field_set(vm, r, "exitCode", nyx_number(float64(h.p.code)))
+    nyx_field_set(vm, r, "stdout", nyx_string(vm, so))
+    nyx_field_set(vm, r, "stderr", nyx_string(vm, se))
+    free(so)
+    free(se)
+    hpFree(h)
+    ret[0] = r
+    return 0
+}
+
+func n_procWait(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    nyx_flush(vm)
+    h.p.wait()
+    if !h.interactive {
+        h.p.pumpWait()
+    }
+    ret[0] = nyx_number(float64(h.p.code))
+    return 0
+}
+
+func n_procIsRunning(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    var run: int32 = 0
+    if h.p.running() {
+        run = 1
+    }
+    ret[0] = nyx_bool(run)
+    return 0
+}
+
+func n_procKill(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    if h.p.running() {
+        h.p.killTree(9)
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_procPid(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    ret[0] = nyx_number(float64(h.p.pid))
+    return 0
+}
+
+func n_procExitCode(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    if h.p.running() {
+        ret[0] = nyx_null()
+    } else {
+        ret[0] = nyx_number(float64(h.p.code))
+    }
+    return 0
+}
+
+func hpOutput(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, which: int64) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    var s = hpText(h, which)
+    ret[0] = nyx_string(vm, s)
+    free(s)
+    return 0
+}
+
+func n_procOutput(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return hpOutput(vm, argc, argv, ret, 0)
+}
+
+func n_procErrorOutput(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return hpOutput(vm, argc, argv, ret, 1)
+}
+
+func n_procWrite(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    if !h.interactive {
+        return hRaise(vm, "procWrite: процес запущено без опції interactive: true")
+    }
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = hStr(vm, argv[1])
+    // процес закрив ввід - як IOException, яку C# ковтає
+    h.p.write(s, strLen(s))
+    free(s)
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_procCloseInput(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var h = hpGet(vm, argv[0])
+    if h == null {
+        return 2
+    }
+    h.p.closeIn()
+    ret[0] = nyx_null()
+    return 0
+}
+
+func registerProc(vm: ptr<VM>) {
+    // запис у закритий ввід процесу - не смерть nx (як signal(SIGPIPE, SIG_IGN) у C)
+    __proc_signal(13, 1)
+    __proc_sigpipe_off = true
+    nyx_class_new(vm, "ProcHandle", funcaddr(hpFinalize), asptr(0))
+    hReg(vm, "procStart", -1, funcaddr(n_procStart))
+    hReg(vm, "procRun", -1, funcaddr(n_procRun))
+    hReg(vm, "procWait", -1, funcaddr(n_procWait))
+    hReg(vm, "procIsRunning", -1, funcaddr(n_procIsRunning))
+    hReg(vm, "procKill", -1, funcaddr(n_procKill))
+    hReg(vm, "procPid", -1, funcaddr(n_procPid))
+    hReg(vm, "procExitCode", -1, funcaddr(n_procExitCode))
+    hReg(vm, "procOutput", -1, funcaddr(n_procOutput))
+    hReg(vm, "procErrorOutput", -1, funcaddr(n_procErrorOutput))
+    hReg(vm, "procWrite", -1, funcaddr(n_procWrite))
+    hReg(vm, "procCloseInput", -1, funcaddr(n_procCloseInput))
+}

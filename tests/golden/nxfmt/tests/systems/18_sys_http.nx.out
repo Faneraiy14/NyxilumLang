@@ -1,0 +1,709 @@
+// H4.1: sys/dns і sys/http у системному режимі. Сервер і клієнт в одному процесі (сервер -
+// у своїх потоках) на 127.0.0.1 з вільним портом. DNS - числові адреси, localhost, файл hosts,
+// resolv.conf і справжній обмін по UDP із власним маленьким DNS-сервером у потоці (CNAME,
+// стиснення імен, NXDOMAIN, повтор після втраченого запиту, тайм-аут) - без інтернету.
+import "sys/http"
+
+// ---------- маленький DNS-сервер для тесту ----------
+struct FakeDns {
+    fd: int64
+    port: int64
+    stop: int64
+    dropped: int64     // скільки запитів "drop.test" вже пропущено
+    silent: int64      // скільки запитів "silent.test" прийшло
+}
+
+var fdns: ptr<FakeDns> = null
+
+// дописати запис: власник - вказівник на ptrTo (якщо > 0) або ім'я owner; далі тип і дані
+func rrOwner(b: ptr<uint8>, p: int64, ptrTo: int64, owner: ptr<uint8>) -> int64 {
+    if ptrTo > 0 {
+        b[p] = uint8(192 | (ptrTo >> 8))
+        b[p + 1] = uint8(ptrTo & 255)
+        return p + 2
+    }
+    return p + dnsEncodeName(owner, b + p)
+}
+
+func rrAdd(b: ptr<uint8>, p: int64, ptrTo: int64, owner: ptr<uint8>, typ: int64, rd: ptr<uint8>) -> int64 {
+    var rdlen: int64 = 4
+    if typ == 5 {
+        rdlen = dnsEncodeName(asptr(rd + 128), rd)
+    }
+    p = rrOwner(b, p, ptrTo, owner)
+    memset(b + p, 0, 10)
+    b[p + 1] = uint8(typ)
+    b[p + 3] = 1
+    b[p + 7] = 60
+    b[p + 9] = uint8(rdlen)
+    memcpy(b + p + 10, rd, rdlen)
+    return p + 10 + rdlen
+}
+
+// ціль CNAME - у rd + 128 (rrAdd закодує її в rd)
+func cname(rd: ptr<uint8>, target: ptr<uint8>) -> ptr<uint8> {
+    memcpy(rd + 128, target, strLen(target) + 1)
+    return rd
+}
+
+func udpSendTo(fd: int64, p: ptr<uint8>, n: int64, to: ptr<uint8>) {
+    if isWindows() {
+        wincall("ws2_32.dll!sendto", fd, p, n, 0, to, 16)
+    } else {
+        syscall(44, fd, p, n, 0, to, 16)
+    }
+}
+
+func fakeDnsMain(arg: ptr<void>) -> int64 {
+    var q = stackbuf(512)
+    var b = stackbuf(1024)
+    var src = stackbuf(16)
+    var name = stackbuf(256)
+    var rd = stackbuf(256)
+    var slen: int32 = 16
+    while atomicLoad(addr(fdns.stop)) == 0 {
+        if !pollIn(fdns.fd, 50) {
+            continue
+        }
+        slen = 16
+        var n: int64 = 0
+        if isWindows() {
+            n = __nx_i32(wincall("ws2_32.dll!recvfrom", fdns.fd, q, 512, 0, src, addr(slen)))
+        } else {
+            n = syscall(45, fdns.fd, q, 512, 0, src, addr(slen))
+        }
+        if n < 12 {
+            continue
+        }
+        var qend = dnsDecodeName(q, n, 12, name)
+        if qend < 0 {
+            continue
+        }
+        qend = qend + 4
+        // відповідь: копія заголовка й питання, QR|RD|RA
+        memcpy(b, q, qend)
+        b[2] = 129
+        b[3] = 128
+        var p = qend
+        var an: int64 = 0
+        var reply = true
+        if strEq(name, "alias.test") {
+            // alias -> mid -> REAL (CNAME), A real; mid - вказівник на дані попереднього запису
+            var midAt = p + 12
+            p = rrAdd(b, p, 12, "", 5, cname(rd, "mid.test"))
+            p = rrAdd(b, p, midAt, "", 5, cname(rd, "REAL.test"))
+            rd[0] = 10
+            rd[1] = 1
+            rd[2] = 2
+            rd[3] = 3
+            p = rrAdd(b, p, 0, "real.TEST", 1, rd)
+            an = 3
+        } else if strEq(name, "chase.test") {
+            // лише CNAME - клієнт має спитати target.test окремо
+            p = rrAdd(b, p, 12, "", 5, cname(rd, "target.test"))
+            an = 1
+        } else if strEq(name, "target.test") {
+            rd[0] = 10
+            rd[1] = 9
+            rd[2] = 8
+            rd[3] = 7
+            p = rrAdd(b, p, 12, "", 1, rd)
+            an = 1
+        } else if strEq(name, "drop.test") {
+            if fdns.dropped == 0 {
+                fdns.dropped = 1
+                reply = false
+            } else {
+                rd[0] = 192
+                rd[1] = 0
+                rd[2] = 2
+                rd[3] = 1
+                p = rrAdd(b, p, 12, "", 1, rd)
+                an = 1
+            }
+        } else if strEq(name, "noise.test") {
+            // спершу датаграма з чужим номером - клієнт має її пропустити
+            var bad = stackbuf(64)
+            memcpy(bad, b, 12)
+            bad[0] = bad[0] ^ 255
+            udpSendTo(fdns.fd, bad, 12, src)
+            rd[0] = 172
+            rd[1] = 16
+            rd[2] = 0
+            rd[3] = 5
+            p = rrAdd(b, p, 12, "", 1, rd)
+            an = 1
+        } else if strEq(name, "silent.test") {
+            fdns.silent = fdns.silent + 1
+            reply = false
+        } else if strEq(name, "other.test") {
+            // відповідь з A для іншого імені - не наш запис
+            rd[0] = 1
+            rd[1] = 1
+            rd[2] = 1
+            rd[3] = 1
+            p = rrAdd(b, p, 0, "unrelated.test", 1, rd)
+            an = 1
+        } else {
+            b[3] = 131     // NXDOMAIN
+        }
+        b[6] = 0
+        b[7] = uint8(an)
+        if reply {
+            udpSendTo(fdns.fd, b, p, src)
+        }
+    }
+    return 0
+}
+
+func showIp(label: ptr<uint8>, r: int64, ip: uint32) {
+    put(label)
+    put(": ")
+    if r == 0 {
+        var s = stackbuf(16)
+        ipv4Format(ip, s)
+        print(s)
+    } else {
+        print(dnsErrorText(r))
+    }
+}
+
+func testDns() {
+    print("--- dns")
+    var ip: uint32 = 0
+    var s = stackbuf(16)
+    print(ipv4Parse("127.0.0.1", addr(ip)))
+    print(ip)
+    print(ipv4Parse("256.1.1.1", addr(ip)))
+    print(ipv4Parse("1.2.3", addr(ip)))
+    print(ipv4Parse("1.2.3.4.5", addr(ip)))
+    print(ipv4Parse("1.2.3.", addr(ip)))
+    print(ipv4Parse("a.b.c.d", addr(ip)))
+    print(ipv4Parse("0001.2.3.4", addr(ip)))
+    ipv4Format(ipv4(192, 168, 0, 255), s)
+    print(s)
+    showIp("числова", dnsLookup("10.20.30.40", addr(ip)), ip)
+    showIp("localhost", dnsLookup("localhost", addr(ip)), ip)
+    showIp("LocalHost.", dnsLookup("LocalHost.", addr(ip)), ip)
+    if isWindows() {
+        // у hosts Windows рядок localhost закоментовано (це ім'я розв'язує сама система) -
+        // перевіряємо лише, що шлях до системного hosts правильний
+        print(pathExists(dnsHostsPath()))
+    } else {
+        print(dnsHostsLookup(dnsHostsPath(), "localhost", addr(ip)) && ip == ipv4(127, 0, 0, 1))
+    }
+    print(dnsLookup("погане..ім'я", addr(ip)) == dnsErrBadName())
+
+    // свій файл hosts: коментарі, табуляції, псевдоніми, IPv6 - пропустити
+    var hosts = "# коментар\n::1 ip6host\n10.0.0.1\tfirst.local   alias1 # кінець\n\n  10.0.0.2 second.local\r\n10.0.0.3 Alias1 dup.local\n999.1.1.1 broken.local\n"
+    fileWriteAll("hosts", hosts, strLen(hosts))
+    print(dnsHostsLookup("hosts", "alias1", addr(ip)) && ip == ipv4(10, 0, 0, 1))
+    print(dnsHostsLookup("hosts", "FIRST.local.", addr(ip)) && ip == ipv4(10, 0, 0, 1))
+    print(dnsHostsLookup("hosts", "second.local", addr(ip)) && ip == ipv4(10, 0, 0, 2))
+    print(dnsHostsLookup("hosts", "dup.local", addr(ip)) && ip == ipv4(10, 0, 0, 3))
+    print(dnsHostsLookup("hosts", "ip6host", addr(ip)))
+    print(dnsHostsLookup("hosts", "broken.local", addr(ip)))
+    print(dnsHostsLookup("hosts", "кінець", addr(ip)))
+    print(dnsHostsLookup("нема-файлу", "first.local", addr(ip)))
+
+    var rc = "# resolv\nsearch example\nnameserver 1.1.1.1\nnameserver ::1\n  nameserver\t8.8.4.4 # x\nnameserverx 9.9.9.9\noptions ndots:1\n"
+    fileWriteAll("resolv.conf", rc, strLen(rc))
+    var srv: [uint32; 4]
+    var ns = dnsResolvConf("resolv.conf", srv, 4)
+    print(ns)
+    for i in 0..ns {
+        ipv4Format(srv[i], s)
+        print(s)
+    }
+
+    // імена в повідомленнях
+    var enc = stackbuf(300)
+    print(dnsEncodeName("www.example.com", enc))
+    print(dnsEncodeName("a..b", enc))
+    print(dnsEncodeName("", enc))
+
+    // справжній обмін по UDP з тестовим сервером
+    fdns = new(FakeDns)
+    var sa = stackbuf(16)
+    __nx_sockaddr(sa, ipv4(127, 0, 0, 1), 0)
+    if isWindows() {
+        fdns.fd = __nx_socket(2, 2, 17)
+        wincall("ws2_32.dll!bind", fdns.fd, sa, 16)
+    } else {
+        fdns.fd = syscall(41, 2, 2, 0)
+        syscall(49, fdns.fd, sa, 16)
+    }
+    fdns.port = sockPort(fdns.fd)
+    var t = spawn(funcaddr(fakeDnsMain), asptr(0))
+    var lo = ipv4(127, 0, 0, 1)
+    showIp("alias.test", dnsQueryServer(lo, fdns.port, "alias.test", 1000, 2, addr(ip)), ip)
+    showIp("chase.test", dnsQueryServer(lo, fdns.port, "chase.test", 1000, 2, addr(ip)), ip)
+    showIp("drop.test", dnsQueryServer(lo, fdns.port, "drop.test", 300, 3, addr(ip)), ip)
+    showIp("noise.test", dnsQueryServer(lo, fdns.port, "noise.test", 1000, 1, addr(ip)), ip)
+    showIp("nope.test", dnsQueryServer(lo, fdns.port, "nope.test", 1000, 2, addr(ip)), ip)
+    showIp("other.test", dnsQueryServer(lo, fdns.port, "other.test", 1000, 2, addr(ip)), ip)
+    var t0 = monoNanos()
+    showIp("silent.test", dnsQueryServer(lo, fdns.port, "silent.test", 200, 2, addr(ip)), ip)
+    var ms = (monoNanos() - t0) / 1000000
+    print(ms >= 380 && ms < 2000)
+    atomicStore(addr(fdns.stop), 1)
+    join(t)
+    print(fdns.silent)
+    fdClose(fdns.fd)
+}
+
+// ---------- HTTP-сервер для тесту ----------
+func handler(req: ptr<HttpRequest>, res: ptr<HttpResponse>, ctx: ptr<void>) -> int64 {
+    var p = req.path
+    if strEq(p, "/hello") {
+        res.text(200, "привіт, світ")
+    } else if strEq(p, "/echo") {
+        res.status = 200
+        res.headers.set("Content-Type", "text/plain")
+        res.headers.add("X-Multi", "1")
+        res.headers.add("X-Multi", "2")
+        var b = res.body
+        b.add(req.method)
+        b.byte(32)
+        b.add(req.path)
+        b.add(" q=")
+        b.add(req.query)
+        b.add(" x-test=")
+        var xt = req.headers.get("x-test")
+        if xt != null {
+            b.add(xt)
+        }
+        b.add(" ct=")
+        var ct = req.headers.get("Content-Type")
+        if ct != null {
+            b.add(ct)
+        }
+        b.add(" len=")
+        b.addInt(req.body.len)
+        b.add(" body=")
+        if req.body.len <= 64 {
+            b.addBuf(req.body)
+        } else {
+            var sum: int64 = 0
+            for i in 0..req.body.len {
+                sum = sum + int64(req.body.data[i]) * (i % 7 + 1)
+            }
+            b.add("sum")
+            b.addInt(sum)
+        }
+        var name = httpQueryGet(req.query, "name")
+        if name != null {
+            b.add(" name=")
+            b.add(name)
+            free(name)
+        }
+    } else if strEq(p, "/chunked") {
+        res.status = 200
+        res.chunkSize = 7
+        for i in 0..1000 {
+            res.body.byte(97 + i % 26)
+        }
+    } else if strEq(p, "/big") {
+        res.status = 200
+        for i in 0..300000 {
+            res.body.byte((i * 31 + i / 256) & 255)
+        }
+    } else if strStarts(p, "/redir/") {
+        var n = parseInt(p + 7)
+        if n == 0 {
+            res.text(200, "дійшли")
+        } else {
+            var loc = strBufNew()
+            loc.add("/redir/")
+            loc.addInt(n - 1)
+            res.status = 302
+            res.headers.set("Location", loc.cstr())
+            loc.release()
+        }
+    } else if strEq(p, "/rel/a/start") {
+        res.status = 301
+        res.headers.set("Location", "next?z=9")
+    } else if strEq(p, "/rel/a/next") {
+        res.text(200, "відносне ")
+        res.body.add(req.query)
+    } else if strEq(p, "/loop") {
+        res.status = 302
+        res.headers.set("Location", "/loop")
+    } else if strEq(p, "/see-other") {
+        res.status = 303
+        res.headers.set("Location", "/echo?from=303")
+    } else if strEq(p, "/temp") {
+        res.status = 307
+        res.headers.set("Location", "/echo?from=307")
+    } else if strEq(p, "/slow") {
+        sleepMs(1500)
+        res.text(200, "нарешті")
+    } else if strEq(p, "/nocontent") {
+        res.status = 204
+    } else if strEq(p, "/close") {
+        res.text(200, "закриваю")
+        res.closeConn = true
+    } else {
+        res.text(404, "нема: ")
+        res.body.add(p)
+    }
+    return 0
+}
+
+func url(port: int64, path: ptr<uint8>) -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add("http://127.0.0.1:")
+    sb.addInt(port)
+    sb.add(path)
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+func show(r: ptr<HttpResponse>) {
+    if r.err != null {
+        put("помилка: ")
+        print(r.err)
+    } else {
+        put(r.status)
+        put(" ")
+        print(r.body.cstr())
+    }
+}
+
+var gport: int64 = 0
+var okCount: int64 = 0
+
+// клієнт у потоці: 25 запитів поспіль
+func clientWorker(arg: ptr<void>) -> int64 {
+    var u = url(gport, "/echo?name=")
+    var n: int64 = 0
+    for i in 0..25 {
+        var sb = strBufNew()
+        sb.add(u)
+        sb.addInt(int64(arg) * 100 + i)
+        var r = httpGet(sb.cstr())
+        var want = strBufNew()
+        want.add("GET /echo q=name=")
+        want.addInt(int64(arg) * 100 + i)
+        want.add(" x-test= ct= len=0 body= name=")
+        want.addInt(int64(arg) * 100 + i)
+        if r.err == null && r.status == 200 && strEq(r.body.cstr(), want.cstr()) {
+            n = n + 1
+        }
+        r.release()
+        sb.release()
+        want.release()
+    }
+    atomicAdd(addr(okCount), n)
+    free(u)
+    return n
+}
+
+// сирий обмін по TCP: надіслати text, прочитати все до закриття (або тайм-ауту)
+func raw(port: int64, text: ptr<uint8>) -> ptr<StrBuf> {
+    var fd = tcpConnect(ipv4(127, 0, 0, 1), port)
+    var c = httpConnNew(fd, 3000)
+    c.writeStr(text)
+    var sb = strBufNew()
+    c.readRest(sb, 1000000)
+    c.close()
+    return sb
+}
+
+// скільки разів needle трапляється в sb
+func countOf(sb: ptr<StrBuf>, needle: ptr<uint8>) -> int64 {
+    var n = strLen(needle)
+    var k: int64 = 0
+    var i: int64 = 0
+    while i + n <= sb.len {
+        if memEq(sb.data + i, needle, n) {
+            k = k + 1
+            i = i + n
+        } else {
+            i = i + 1
+        }
+    }
+    return k
+}
+
+func testHttp() {
+    print("--- http: розбір")
+    var u: HttpUrl
+    print(httpUrlParse("http://example.com", u) == null)
+    print(u.host)
+    print(u.port)
+    print(u.target)
+    u.clear()
+    print(httpUrlParse("HTTP://user:pw@Host.Name:8080/a/b?c=d#frag", u) == null)
+    print(u.host)
+    print(u.port)
+    print(u.target)
+    print(u.hostHeader)
+    u.clear()
+    print(httpUrlParse("http://h?x=1", u) == null)
+    print(u.target)
+    u.clear()
+    print(httpUrlParse("ftp://x/", u))
+    print(httpUrlParse("http://:80/", u))
+    print(httpUrlParse("http://h:99999/", u))
+    print(httpUrlParse("http://h:/", u))
+    print(httpUrlParse("http://[::1]/", u))
+    var qv = httpQueryGet("a=1&b=x%20y+z%D1%8F&c&a=2", "b")
+    print(qv)
+    free(qv)
+    qv = httpQueryGet("a=1&b=x%20y+z&c&a=2", "a")
+    print(qv)
+    free(qv)
+    qv = httpQueryGet("a=1&b=x%20y+z&c&a=2", "c")
+    print(strLen(qv))
+    free(qv)
+    print(httpQueryGet("a=1", "d") == null)
+    var enc = strBufNew()
+    httpUrlEncodeTo(enc, "a b/я~")
+    print(enc.cstr())
+    enc.release()
+    print(httpHasToken("keep-alive, Upgrade", "upgrade"))
+    print(httpHasToken("keep-alive,close ", "close"))
+    print(httpHasToken("closed", "close"))
+    var h = httpHeadersNew()
+    h.add("X-A", "1")
+    h.add("x-b", "2")
+    h.add("X-a", "3")
+    print(h.get("x-A"))
+    h.set("X-B", "22")
+    print(h.get("X-B"))
+    h.remove("x-a")
+    print(h.count())
+    print(h.keyAt(0))
+    h.release()
+
+    print("--- http: сервер і клієнт")
+    var srv = httpServerNew(ipv4(127, 0, 0, 1), 0, funcaddr(handler), asptr(0))
+    print(srv != null && srv.port > 0)
+    srv.idleMs = 2000
+    print(srv.start())
+    var port = srv.port
+    gport = port
+
+    var r = httpGet(url(port, "/hello"))
+    show(r)
+    print(r.headers.get("Content-Type"))
+    print(r.headers.get("Content-Length"))
+    print(r.headers.get("server"))
+    print(r.reason)
+    r.release()
+
+    var hh = httpHeadersNew()
+    hh.add("X-Test", "значення")
+    hh.add("Content-Type", "text/plain; charset=utf-8")
+    r = httpRequest("PUT", url(port, "/echo?a=1&b=2"), hh, "дані PUT", strLen("дані PUT"))
+    show(r)
+    print(r.headers.get("X-Multi"))
+    print(r.headers.count() >= 5)
+    r.release()
+
+    r = httpPost(url(port, "/echo"), "{\"k\":1}", asptr(0))
+    show(r)
+    r.release()
+
+    r = httpRequest("DELETE", url(port, "/echo"), asptr(0), asptr(0), 0)
+    show(r)
+    r.release()
+
+    // тіло запиту шматками (chunked) - 40000 байтів
+    var bigBody: ptr<uint8> = asptr(alloc(40000))
+    var sum: int64 = 0
+    for i in 0..40000 {
+        bigBody[i] = uint8(i * 7 & 255)
+        sum = sum + int64(bigBody[i]) * (i % 7 + 1)
+    }
+    var ch = httpHeadersNew()
+    ch.add("Transfer-Encoding", "chunked")
+    r = httpRequest("POST", url(port, "/echo"), ch, bigBody, 40000)
+    show(r)
+    print(sum)
+    r.release()
+    ch.release()
+    // те саме з Content-Length
+    r = httpRequest("POST", url(port, "/echo"), asptr(0), bigBody, 40000)
+    show(r)
+    r.release()
+
+    // відповідь chunked
+    r = httpGet(url(port, "/chunked"))
+    print(r.status)
+    print(r.headers.get("Transfer-Encoding"))
+    print(r.body.len)
+    var okc = true
+    for i in 0..1000 {
+        if r.body.data[i] != uint8(97 + i % 26) {
+            okc = false
+        }
+    }
+    print(okc)
+    r.release()
+
+    // велике тіло
+    r = httpGet(url(port, "/big"))
+    print(r.body.len)
+    var okb = r.body.len == 300000
+    for i in 0..r.body.len {
+        if r.body.data[i] != uint8((i * 31 + i / 256) & 255) {
+            okb = false
+        }
+    }
+    print(okb)
+    r.release()
+
+    // переспрямування
+    r = httpGet(url(port, "/redir/4"))
+    show(r)
+    print(r.redirects)
+    print(strLen(r.url) > 0 && strStarts(r.url, "http://127.0.0.1:"))
+    r.release()
+    r = httpGet(url(port, "/redir/9"))
+    show(r)
+    print(r.redirects)
+    r.release()
+    r = httpGet(url(port, "/rel/a/start"))
+    show(r)
+    r.release()
+    r = httpGet(url(port, "/loop"))
+    show(r)
+    r.release()
+    var o = httpOptionsNew()
+    o.maxRedirects = 0
+    r = httpRequestOpts("GET", url(port, "/redir/2"), asptr(0), asptr(0), 0, o)
+    print(r.status)
+    print(r.headers.get("Location"))
+    r.release()
+    r = httpPost(url(port, "/see-other"), "загублене тіло", "text/plain")
+    show(r)
+    r.release()
+    r = httpPost(url(port, "/temp"), "тіло лишається", "text/plain")
+    show(r)
+    r.release()
+
+    // статуси, HEAD, 204
+    r = httpGet(url(port, "/нема"))
+    show(r)
+    r.release()
+    r = httpRequest("HEAD", url(port, "/hello"), asptr(0), asptr(0), 0)
+    print(r.status)
+    print(r.headers.get("Content-Length"))
+    print(r.body.len)
+    r.release()
+    r = httpGet(url(port, "/nocontent"))
+    print(r.status)
+    print(r.body.len)
+    print(r.headers.has("Content-Length"))
+    r.release()
+
+    // тайм-аут
+    o.timeoutMs = 300
+    o.maxRedirects = 5
+    r = httpRequestOpts("GET", url(port, "/slow"), asptr(0), asptr(0), 0, o)
+    show(r)
+    r.release()
+    free(o)
+
+    // помилки клієнта
+    // https:// на звичайний HTTP-сервер: наш TLS бачить не запис TLS і відмовляє
+    var su = strBufNew()
+    su.add("https://127.0.0.1:")
+    su.addInt(port)
+    su.add("/hello")
+    r = httpGet(su.cstr())
+    show(r)
+    su.release()
+    r.release()
+    r = httpGet("ftp://example.com/")
+    show(r)
+    r.release()
+    var dead = tcpListen(ipv4(127, 0, 0, 1), 0)
+    var deadPort = sockPort(dead)
+    fdClose(dead)
+    r = httpGet(url(deadPort, "/"))
+    print(r.status)
+    print(strStarts(r.err, "не вдалося з'єднатися з 127.0.0.1:"))
+    r.release()
+
+    print("--- http: сирі з'єднання")
+    // keep-alive: два запити в одному з'єднанні, третій закриває
+    var sb = raw(port, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /echo?k=2 HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 200 OK\r\n"))
+    print(countOf(sb, "Connection: close\r\n"))
+    print(countOf(sb, "GET /echo q=k=2"))
+    sb.release()
+    // HTTP/1.0 без keep-alive - одна відповідь і закриття
+    sb = raw(port, "GET /hello HTTP/1.0\r\n\r\nGET /hello HTTP/1.0\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 200 OK\r\n"))
+    sb.release()
+    // HTTP/1.0 з keep-alive
+    sb = raw(port, "GET /hello HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /hello HTTP/1.0\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 200 OK\r\n"))
+    print(countOf(sb, "Connection: keep-alive\r\n"))
+    sb.release()
+    // обробник просить закрити
+    sb = raw(port, "GET /close HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 200 OK\r\n"))
+    sb.release()
+    // Expect: 100-continue
+    sb = raw(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\nhello")
+    print(countOf(sb, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n"))
+    print(countOf(sb, "len=5 body=hello"))
+    sb.release()
+    // chunked з розширенням і кінцевими заголовками
+    sb = raw(port, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3;ext=1\r\nabc\r\nA\r\n0123456789\r\n0\r\nX-Trailer: t\r\n\r\n")
+    print(countOf(sb, "len=13 body=abc0123456789"))
+    sb.release()
+    // порожні рядки перед запитом пропускаються
+    sb = raw(port, "\r\n\r\nGET /hello HTTP/1.1\r\nConnection: close\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 200 OK\r\n"))
+    sb.release()
+    // хибні запити
+    sb = raw(port, "BAD\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 400 Bad Request\r\n"))
+    sb.release()
+    sb = raw(port, "GET / HTTP/2.0\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 400 Bad Request\r\n") + countOf(sb, "HTTP/1.1 505 "))
+    sb.release()
+    sb = raw(port, "GET / HTTP/1.1\r\nContent-Length: abc\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 400 Bad Request\r\n"))
+    sb.release()
+    sb = raw(port, "GET / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 501 Not Implemented\r\n"))
+    sb.release()
+    sb = raw(port, "GET / HTTP/1.1\r\nNoColon\r\n\r\n")
+    print(countOf(sb, "HTTP/1.1 400 Bad Request\r\n"))
+    sb.release()
+
+    print("--- http: кілька клієнтів разом")
+    var ts: [ptr<Thread>; 8]
+    for i in 0..8 {
+        ts[i] = spawn(funcaddr(clientWorker), asptr(i))
+    }
+    var total: int64 = 0
+    for i in 0..8 {
+        total = total + join(ts[i])
+    }
+    print(total)
+    print(okCount)
+
+    srv.stop()
+    print(atomicLoad(addr(srv.served)) > 200)
+    srv.release()
+    // після зупинки - відмова в з'єднанні
+    r = httpGet(url(port, "/hello"))
+    print(r.status)
+    r.release()
+    print("готово")
+}
+
+func main() {
+    testDns()
+    testHttp()
+}
+
+[код 0]

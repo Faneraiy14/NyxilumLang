@@ -1,0 +1,976 @@
+// Парсер NyxilumLang на звичайному діалекті (Фаза E8) - порядковий порт
+// src/NyxilumLang/Core/Parser.cs: ті самі правила, пріоритети, межі глибини
+// й тексти помилок. Вузли AST - мапи {"kind": ім'я C#-класу, властивості з
+// тими самими іменами} - рівно те, що друкує `nx dump-ast-json`.
+// Вхід: parseSource(text) -> ProgramNode; помилка - throw рядка ex.Message.
+import "lexer.nx"
+
+// Токени (паралельні масиви з лексера) + копія EOF у кінці (індекс psN),
+// щоб Peek() було просто psPos.
+var psT = []
+var psV = []
+var psL = []
+var psC = []
+var psN = 0
+var psPos = 0
+var psNoStructLiteral = false
+var psStatementDepth = 0
+var psExpressionDepth = 0
+var psPendingTypeGt = false
+
+var PS_MAX_STATEMENT_DEPTH = 500
+var PS_MAX_EXPRESSION_DEPTH = 500
+var psOverloadableOperators = ["+", "-", "*", "/", "%", "==", "!="]
+
+func parseSource(text) {
+    var toks = lxTokenize(text, 1, 1)
+    psT = mapGet(toks, "t")
+    psV = mapGet(toks, "v")
+    psL = mapGet(toks, "l")
+    psC = mapGet(toks, "c")
+    psN = len(psT)
+    append(psT, psT[psN - 1])
+    append(psV, psV[psN - 1])
+    append(psL, psL[psN - 1])
+    append(psC, psC[psN - 1])
+    psPos = 0
+    psNoStructLiteral = false
+    psStatementDepth = 0
+    psExpressionDepth = 0
+    psPendingTypeGt = false
+    return psParseProgram()
+}
+
+// ---------- Токени ----------
+func psAdvance() {
+    var k = psPos
+    if psPos < psN {
+        psPos++
+    }
+    return k
+}
+
+func psIsP(v) {
+    return psT[psPos] == LX_PUNCT && psV[psPos] == v
+}
+
+func psIsOp(v) {
+    return psT[psPos] == LX_OP && psV[psPos] == v
+}
+
+func psIsKw(v) {
+    return psT[psPos] == LX_KEYWORD && psV[psPos] == v
+}
+
+func psAt() {
+    return " на рядку " + psL[psPos] + ", стовпець " + psC[psPos]
+}
+
+func psConsume(type, msg) {
+    if psT[psPos] == type {
+        return psAdvance()
+    }
+    throw msg + psAt()
+}
+
+func psConsumeVarName(msg) {
+    if psT[psPos] == LX_KEYWORD {
+        var kw = psV[psPos]
+        if len(kw) > 0 && lxIsLetter(charCode(kw)) {
+            throw "«" + kw + "» - слово мови (вбудоване), змінну так назвати не можна - візьми іншу назву, напр. «мій_" + kw + "»," + psAt()
+        }
+    }
+    return psConsume(LX_IDENT, msg)
+}
+
+// ---------- Вузли ----------
+func psNode(kind) {
+    var m = newMap()
+    mapSet(m, "kind", kind)
+    return m
+}
+
+func psStmt(kind) {
+    var m = newMap()
+    mapSet(m, "kind", kind)
+    mapSet(m, "Line", 0)
+    return m
+}
+
+func psParam(name, type) {
+    var m = psNode("FunctionParameter")
+    mapSet(m, "Name", name)
+    mapSet(m, "Type", type)
+    return m
+}
+
+func psLiteral(value, raw, valueType) {
+    var m = psNode("LiteralExpression")
+    mapSet(m, "Value", value)
+    mapSet(m, "Raw", raw)
+    mapSet(m, "ValueType", valueType)
+    return m
+}
+
+func psBinary(left, op, right) {
+    var m = psNode("BinaryExpression")
+    mapSet(m, "Left", left)
+    mapSet(m, "Operator", op)
+    mapSet(m, "Right", right)
+    return m
+}
+
+func psBlock() {
+    var m = psStmt("BlockStatement")
+    mapSet(m, "Statements", [])
+    return m
+}
+
+// ---------- Оператори ----------
+func psParseProgram() {
+    var program = psNode("ProgramNode")
+    var stmts = []
+    mapSet(program, "Statements", stmts)
+    while psT[psPos] != LX_EOF {
+        var stmt = psParseStatement()
+        if stmt != null {
+            append(stmts, stmt)
+        }
+    }
+    return program
+}
+
+func psParseStatement() {
+    psStatementDepth++
+    if psStatementDepth > PS_MAX_STATEMENT_DEPTH {
+        throw "Занадто глибоко вкладені блоки (> " + PS_MAX_STATEMENT_DEPTH + " рівнів)" + psAt() + "."
+    }
+    var r = psParseStatementInner()
+    psStatementDepth--
+    return r
+}
+
+func psParseStatementInner() {
+    var k = psPos
+    var type = psT[k]
+    var v = psV[k]
+
+    if type == LX_PUNCT && v == ";" {
+        psAdvance()
+        return null
+    }
+
+    var stmt = null
+    if type == LX_KEYWORD && v == "func" {
+        stmt = psParseFunctionDeclaration(null)
+    } else if type == LX_KEYWORD && v == "extern" {
+        stmt = psParseExternDeclaration()
+    } else if type == LX_KEYWORD && v == "var" {
+        stmt = psParseVariableDeclaration()
+    } else if type == LX_KEYWORD && v == "if" {
+        stmt = psParseIfStatement()
+    } else if type == LX_KEYWORD && v == "while" {
+        stmt = psParseWhileStatement()
+    } else if type == LX_KEYWORD && v == "for" {
+        stmt = psParseForStatement()
+    } else if type == LX_KEYWORD && v == "return" {
+        stmt = psParseReturnStatement()
+    } else if type == LX_KEYWORD && v == "print" {
+        stmt = psParsePrintStatement()
+    } else if type == LX_KEYWORD && v == "struct" {
+        stmt = psParseStructDeclaration()
+    } else if type == LX_KEYWORD && v == "try" {
+        stmt = psParseTryStatement()
+    } else if type == LX_KEYWORD && v == "throw" {
+        stmt = psParseThrowStatement()
+    } else if type == LX_KEYWORD && v == "import" {
+        stmt = psParseImportStatement()
+    } else if type == LX_KEYWORD && v == "break" {
+        psAdvance()
+        stmt = psStmt("BreakStatement")
+    } else if type == LX_KEYWORD && v == "continue" {
+        psAdvance()
+        stmt = psStmt("ContinueStatement")
+    } else if type == LX_PUNCT && v == "{" {
+        stmt = psParseBlockStatement()
+    } else {
+        stmt = psStmt("ExpressionStatement")
+        mapSet(stmt, "Expression", psParseExpression())
+    }
+    mapSet(stmt, "Line", psL[k])
+    return stmt
+}
+
+// extern func ім'я(a, b: тип) [-> тип] - без тіла
+func psParseExternDeclaration() {
+    psAdvance()
+    var kw = psPos
+    if psT[kw] != LX_KEYWORD || psV[kw] != "func" {
+        throw "Рядок " + psL[kw] + ": після 'extern' очікується 'func'"
+    }
+    psAdvance()
+    var name = psConsume(LX_IDENT, "Очікується назва extern-функції")
+    psConsume(LX_PUNCT, "Очікується '('")
+    var parameters = []
+    while !psIsP(")") {
+        if psIsP(",") {
+            psAdvance()
+            continue
+        }
+        var pName = psConsumeVarName("Очікується назва параметра")
+        var pType = "any"
+        if psIsP(":") {
+            psAdvance()
+            pType = psParseType()
+        }
+        append(parameters, psParam(psV[pName], pType))
+    }
+    psConsume(LX_PUNCT, "Очікується ')'")
+    var returnType = null
+    if psIsOp("->") {
+        psAdvance()
+        returnType = psParseType()
+    }
+    if psIsP("{") {
+        throw "Рядок " + psL[psPos] + ": extern-функція '" + psV[name] + "' не має тіла - її дає програма-господар"
+    }
+    var m = psStmt("ExternFuncDeclaration")
+    mapSet(m, "Name", psV[name])
+    mapSet(m, "Parameters", parameters)
+    mapSet(m, "ReturnType", returnType)
+    return m
+}
+
+func psParseTryStatement() {
+    psAdvance()
+    var tryBlock = psParseBlockStatement()
+    if !psIsKw("catch") {
+        throw "Очікується 'catch'" + psAt()
+    }
+    psAdvance()
+    psConsume(LX_PUNCT, "Очікується '(' після catch")
+    var catchVar = psConsume(LX_IDENT, "Очікується назва змінної помилки")
+    psConsume(LX_PUNCT, "Очікується ')'")
+    var catchBlock = psParseBlockStatement()
+    var m = psStmt("TryStatement")
+    mapSet(m, "TryBlock", tryBlock)
+    mapSet(m, "CatchVariableName", psV[catchVar])
+    mapSet(m, "CatchBlock", catchBlock)
+    return m
+}
+
+func psParseThrowStatement() {
+    psAdvance()
+    var value = psParseExpression()
+    var m = psStmt("ThrowStatement")
+    mapSet(m, "Value", value)
+    return m
+}
+
+func psParseImportStatement() {
+    psAdvance()
+    var pathToken = psConsume(LX_STRING, "Очікується шлях до файлу (рядок) після import")
+    var names = null
+    if psIsP("{") {
+        psAdvance()
+        names = []
+        while !psIsP("}") {
+            var nameToken = psConsume(LX_IDENT, "Очікується назва в списку вибіркового import")
+            append(names, psV[nameToken])
+            if psIsP(",") {
+                psAdvance()
+            }
+        }
+        psConsume(LX_PUNCT, "Очікується '}' після списку вибіркового import")
+    }
+    var m = psStmt("ImportStatement")
+    mapSet(m, "Path", psV[pathToken])
+    mapSet(m, "Names", names)
+    return m
+}
+
+func psParseStructDeclaration() {
+    psAdvance()
+    var name = psConsume(LX_IDENT, "Очікується назва структури")
+    var parentName = null
+    if psIsKw("extends") {
+        psAdvance()
+        var parent = psConsume(LX_IDENT, "Очікується назва батьківської структури після 'extends'")
+        parentName = psV[parent]
+    }
+    psConsume(LX_PUNCT, "Очікується '{'")
+    var fields = []
+    var methods = []
+    while !psIsP("}") {
+        if psIsKw("func") {
+            // методи - в обхід ParseStatement, рядок ставиться тут
+            var methodLine = psL[psPos]
+            var method = psParseFunctionDeclaration(psV[name])
+            mapSet(method, "Line", methodLine)
+            append(methods, method)
+        } else {
+            var fieldName = psConsume(LX_IDENT, "Очікується назва поля")
+            if psIsP(":") {
+                psAdvance()
+            } else {
+                throw "Очікується ':' після назви поля" + psAt()
+            }
+            var fieldType = psParseType()
+            var f = psNode("StructField")
+            mapSet(f, "Name", psV[fieldName])
+            mapSet(f, "Type", fieldType)
+            append(fields, f)
+        }
+    }
+    psConsume(LX_PUNCT, "Очікується '}'")
+    var m = psStmt("StructDeclaration")
+    mapSet(m, "Name", psV[name])
+    mapSet(m, "ParentName", parentName)
+    mapSet(m, "Fields", fields)
+    mapSet(m, "Methods", methods)
+    return m
+}
+
+func psParseFunctionDeclaration(parentStructName) {
+    psAdvance()
+    var name = psConsume(LX_IDENT, "Очікується назва функції")
+    var structName = parentStructName
+    if psIsP(".") {
+        psAdvance()
+        structName = psV[name]
+        name = psConsume(LX_IDENT, "Очікується назва методу")
+    }
+
+    // перевантаження операторів: func Vec2.operator+(o)
+    var overloadedOp = null
+    if structName != null && psV[name] == "operator" && psT[psPos] == LX_OP {
+        var opTok = psAdvance()
+        overloadedOp = psV[opTok]
+        if indexOf(psOverloadableOperators, overloadedOp) < 0 {
+            throw "Оператор '" + overloadedOp + "' не можна перевантажити (можна: + - * / % == !=) на рядку " + psL[opTok] + ", стовпець " + psC[opTok]
+        }
+    }
+
+    psConsume(LX_PUNCT, "Очікується '('")
+    var parameters = []
+    if structName != null {
+        append(parameters, psParam("self", structName))
+    }
+    if !psIsP(")") {
+        while true {
+            if psIsP(",") {
+                psAdvance()
+            } else {
+                var pName = psConsumeVarName("Очікується назва параметра")
+                var pType = "any"
+                if psIsP(":") {
+                    psAdvance()
+                    pType = psParseType()
+                }
+                append(parameters, psParam(psV[pName], pType))
+                if psIsP(",") {
+                    psAdvance()
+                }
+            }
+            if psIsP(")") {
+                break
+            }
+        }
+    }
+    psConsume(LX_PUNCT, "Очікується ')'")
+
+    var returnType = null
+    if psIsOp("->") {
+        psAdvance()
+        returnType = psParseType()
+    }
+
+    // "naked" - звичайний Identifier, лише за позицією
+    var isNaked = false
+    if psT[psPos] == LX_IDENT && psV[psPos] == "naked" {
+        psAdvance()
+        isNaked = true
+    }
+
+    var body = psParseBlockStatement()
+    var methodName = psV[name]
+    if overloadedOp != null {
+        var n = len(parameters) - 1
+        if overloadedOp == "-" && n == 0 {
+            methodName = "operator neg"
+        } else if n != 1 {
+            var extra = ""
+            if overloadedOp == "-" {
+                extra = " (або 0 - унарний мінус)"
+            }
+            throw "operator" + overloadedOp + " у '" + structName + "' має приймати рівно 1 параметр" + extra + ", а не " + n + ", на рядку " + psL[name] + ", стовпець " + psC[name]
+        } else {
+            methodName = "operator" + overloadedOp
+        }
+    }
+    var fullName = methodName
+    if structName != null {
+        fullName = structName + "." + methodName
+    }
+    var m = psStmt("FunctionDeclaration")
+    mapSet(m, "Name", fullName)
+    mapSet(m, "Parameters", parameters)
+    mapSet(m, "Body", body)
+    mapSet(m, "ReturnType", returnType)
+    mapSet(m, "IsNaked", isNaked)
+    return m
+}
+
+func psParseType() {
+    if psIsP("[") {
+        psAdvance()
+        var elementType = "any"
+        if !psIsP("]") {
+            elementType = psParseType()
+        }
+        // [T; N] - масив фіксованої довжини
+        if psIsP(";") {
+            psAdvance()
+            var count = psConsume(LX_NUMBER, "Очікується довжина масиву після ';'")
+            psConsume(LX_PUNCT, "Очікується ']'")
+            return "[" + elementType + ";" + psV[count] + "]"
+        }
+        psConsume(LX_PUNCT, "Очікується ']'")
+        return "[" + elementType + "]"
+    } else if psT[psPos] == LX_KEYWORD || psT[psPos] == LX_IDENT {
+        var type = psV[psPos]
+        psAdvance()
+        // ptr<T> - лише за позицією
+        if type == "ptr" && psIsOp("<") {
+            psAdvance()
+            var elemType = psParseType()
+            // ptr<ptr<T>>: ">>" одним токеном - половина чекає в psPendingTypeGt
+            if psPendingTypeGt {
+                psPendingTypeGt = false
+            } else if psIsOp(">") {
+                psAdvance()
+            } else if psIsOp(">>") {
+                psAdvance()
+                psPendingTypeGt = true
+            } else {
+                throw "Очікується '>' після типу елемента вказівника" + psAt()
+            }
+            return "ptr<" + elemType + ">"
+        }
+        return type
+    }
+    throw "Очікується тип" + psAt()
+}
+
+func psParseVariableDeclaration() {
+    psAdvance()
+    var isVolatile = false
+    if psT[psPos] == LX_IDENT && psV[psPos] == "volatile" {
+        psAdvance()
+        isVolatile = true
+    }
+    // "var state x" - за позицією; "var state = 1" - звичайна змінна state
+    var isState = false
+    if !isVolatile && psT[psPos] == LX_IDENT && psV[psPos] == "state" && psPos + 1 < psN && psT[psPos + 1] == LX_IDENT {
+        psAdvance()
+        isState = true
+    }
+    var name = psConsumeVarName("Очікується назва змінної")
+    var type = null
+    if psIsP(":") {
+        psAdvance()
+        type = psParseType()
+    }
+    var init = null
+    if psIsOp("=") {
+        psAdvance()
+        init = psParseExpression()
+    }
+    var m = psStmt("VariableDeclaration")
+    mapSet(m, "Name", psV[name])
+    mapSet(m, "Initializer", init)
+    mapSet(m, "TypeAnnotation", type)
+    mapSet(m, "IsVolatile", isVolatile)
+    mapSet(m, "IsState", isState)
+    return m
+}
+
+func psParseIfStatement() {
+    psAdvance()
+    var cond = psParseConditionExpression()
+    var thenBlock = psParseBlockStatement()
+    var elseBlock = null
+    if psIsKw("else") {
+        psAdvance()
+        if psIsKw("if") {
+            var nestedIf = psParseIfStatement()
+            elseBlock = psBlock()
+            append(mapGet(elseBlock, "Statements"), nestedIf)
+        } else {
+            elseBlock = psParseBlockStatement()
+        }
+    }
+    var m = psStmt("IfStatement")
+    mapSet(m, "Condition", cond)
+    mapSet(m, "ThenBlock", thenBlock)
+    mapSet(m, "ElseBlock", elseBlock)
+    return m
+}
+
+func psParseWhileStatement() {
+    psAdvance()
+    var cond = psParseConditionExpression()
+    var body = psParseBlockStatement()
+    var m = psStmt("WhileStatement")
+    mapSet(m, "Condition", cond)
+    mapSet(m, "Body", body)
+    return m
+}
+
+// умова if/while без struct-літералів на верхньому рівні
+func psParseConditionExpression() {
+    var outer = psNoStructLiteral
+    psNoStructLiteral = true
+    var e = psParseExpression()
+    psNoStructLiteral = outer
+    return e
+}
+
+func psParseForStatement() {
+    psAdvance()
+    var varName = psConsumeVarName("Очікується назва змінної")
+    if psIsKw("in") {
+        psAdvance()
+    } else {
+        throw "Очікується 'in'" + psAt()
+    }
+    var outer = psNoStructLiteral
+    psNoStructLiteral = true
+    var start = psParseAddition()
+    var end = null
+    var isRange = psIsOp("..")
+    if isRange {
+        psAdvance()
+        end = psParseAddition()
+    }
+    psNoStructLiteral = outer
+    var body = psParseBlockStatement()
+    var m = psStmt("ForStatement")
+    mapSet(m, "VariableName", psV[varName])
+    mapSet(m, "Start", start)
+    mapSet(m, "End", end)
+    mapSet(m, "Body", body)
+    return m
+}
+
+func psParsePrintStatement() {
+    psAdvance()
+    psConsume(LX_PUNCT, "Очікується '('")
+    var expr = psParseExpression()
+    psConsume(LX_PUNCT, "Очікується ')'")
+    var m = psStmt("PrintStatement")
+    mapSet(m, "Expression", expr)
+    return m
+}
+
+func psParseReturnStatement() {
+    var ret = psAdvance()
+    var value = null
+    // значення - лише в тому ж рядку
+    var next = psPos
+    var bare = psT[next] == LX_EOF || (psT[next] == LX_PUNCT && psV[next] == "}") || psL[next] != psL[ret]
+    if !bare {
+        value = psParseExpression()
+    }
+    var m = psStmt("ReturnStatement")
+    mapSet(m, "Value", value)
+    return m
+}
+
+func psParseBlockStatement() {
+    psConsume(LX_PUNCT, "Очікується '{'")
+    var block = psBlock()
+    var stmts = mapGet(block, "Statements")
+    while psT[psPos] != LX_EOF && !psIsP("}") {
+        var stmt = psParseStatement()
+        if stmt != null {
+            append(stmts, stmt)
+        }
+    }
+    psConsume(LX_PUNCT, "Очікується '}'")
+    return block
+}
+
+// ---------- Вирази ----------
+func psDeepErr() {
+    return "Вираз занадто глибоко вкладений (> " + PS_MAX_EXPRESSION_DEPTH + " рівнів)" + psAt() + "."
+}
+
+func psParseExpression() {
+    psExpressionDepth++
+    if psExpressionDepth > PS_MAX_EXPRESSION_DEPTH {
+        throw psDeepErr()
+    }
+    var r = psParseAssignment()
+    psExpressionDepth--
+    return r
+}
+
+func psParseAssignment() {
+    psExpressionDepth++
+    if psExpressionDepth > PS_MAX_EXPRESSION_DEPTH {
+        throw psDeepErr()
+    }
+    var left = psParseOr()
+    var result = left
+    if psT[psPos] == LX_OP {
+        var v = psV[psPos]
+        if v == "=" {
+            psAdvance()
+            var right = psParseAssignment()
+            result = psBinary(left, "=", right)
+        } else if v == "+=" || v == "-=" || v == "*=" || v == "/=" {
+            // x += y -> x = x + y
+            var baseOp = substring(v, 0, 1)
+            psAdvance()
+            var right2 = psParseAssignment()
+            result = psBinary(left, "=", psBinary(left, baseOp, right2))
+        } else if v == "++" || v == "--" {
+            // x++ -> x = x + 1
+            var baseOp2 = "-"
+            if v == "++" {
+                baseOp2 = "+"
+            }
+            psAdvance()
+            result = psBinary(left, "=", psBinary(left, baseOp2, psLiteral(1.0, null, "Double")))
+        }
+    }
+    psExpressionDepth--
+    return result
+}
+
+func psChainCheck(chainLen) {
+    if chainLen > PS_MAX_EXPRESSION_DEPTH {
+        throw "Занадто довгий ланцюжок операторів (> " + PS_MAX_EXPRESSION_DEPTH + ")" + psAt() + "."
+    }
+}
+
+func psParseOr() {
+    var left = psParseAnd()
+    var n = 0
+    while psT[psPos] == LX_OP && psV[psPos] == "||" {
+        n++
+        psChainCheck(n)
+        psAdvance()
+        left = psBinary(left, "||", psParseAnd())
+    }
+    return left
+}
+
+func psParseAnd() {
+    var left = psParseBitOr()
+    var n = 0
+    while psT[psPos] == LX_OP && psV[psPos] == "&&" {
+        n++
+        psChainCheck(n)
+        psAdvance()
+        left = psBinary(left, "&&", psParseBitOr())
+    }
+    return left
+}
+
+func psParseBitOr() {
+    var left = psParseBitXor()
+    var n = 0
+    while psT[psPos] == LX_OP && psV[psPos] == "|" {
+        n++
+        psChainCheck(n)
+        psAdvance()
+        left = psBinary(left, "|", psParseBitXor())
+    }
+    return left
+}
+
+func psParseBitXor() {
+    var left = psParseBitAnd()
+    var n = 0
+    while psT[psPos] == LX_OP && psV[psPos] == "^" {
+        n++
+        psChainCheck(n)
+        psAdvance()
+        left = psBinary(left, "^", psParseBitAnd())
+    }
+    return left
+}
+
+func psParseBitAnd() {
+    var left = psParseEquality()
+    var n = 0
+    while psT[psPos] == LX_OP && psV[psPos] == "&" {
+        n++
+        psChainCheck(n)
+        psAdvance()
+        left = psBinary(left, "&", psParseEquality())
+    }
+    return left
+}
+
+func psParseEquality() {
+    var left = psParseComparison()
+    var n = 0
+    while psT[psPos] == LX_OP && (psV[psPos] == "==" || psV[psPos] == "!=") {
+        n++
+        psChainCheck(n)
+        var op = psV[psAdvance()]
+        left = psBinary(left, op, psParseComparison())
+    }
+    return left
+}
+
+func psParseComparison() {
+    var left = psParseShift()
+    var n = 0
+    while psT[psPos] == LX_OP && (psV[psPos] == "<" || psV[psPos] == "<=" || psV[psPos] == ">" || psV[psPos] == ">=") {
+        n++
+        psChainCheck(n)
+        var op = psV[psAdvance()]
+        left = psBinary(left, op, psParseShift())
+    }
+    return left
+}
+
+func psParseShift() {
+    var left = psParseAddition()
+    var n = 0
+    while psT[psPos] == LX_OP && (psV[psPos] == "<<" || psV[psPos] == ">>") {
+        n++
+        psChainCheck(n)
+        var op = psV[psAdvance()]
+        left = psBinary(left, op, psParseAddition())
+    }
+    return left
+}
+
+func psParseAddition() {
+    var left = psParseMultiplication()
+    var n = 0
+    while psT[psPos] == LX_OP && (psV[psPos] == "+" || psV[psPos] == "-") {
+        n++
+        psChainCheck(n)
+        var op = psV[psAdvance()]
+        left = psBinary(left, op, psParseMultiplication())
+    }
+    return left
+}
+
+func psParseMultiplication() {
+    var left = psParseUnary()
+    var n = 0
+    while psT[psPos] == LX_OP && (psV[psPos] == "*" || psV[psPos] == "/" || psV[psPos] == "%") {
+        n++
+        psChainCheck(n)
+        var op = psV[psAdvance()]
+        left = psBinary(left, op, psParseUnary())
+    }
+    return left
+}
+
+func psParseUnary() {
+    if psT[psPos] == LX_OP && (psV[psPos] == "!" || psV[psPos] == "-" || psV[psPos] == "~") {
+        var op = psV[psAdvance()]
+        psExpressionDepth++
+        if psExpressionDepth > PS_MAX_EXPRESSION_DEPTH {
+            throw psDeepErr()
+        }
+        var right = psParseUnary()
+        psExpressionDepth--
+        var m = psNode("UnaryExpression")
+        mapSet(m, "Operator", op)
+        mapSet(m, "Operand", right)
+        return m
+    }
+    return psParsePrimary()
+}
+
+// double.Parse(текст, InvariantCulture); char.IsDigit пропускає й не-ASCII
+// цифри, які double.Parse не приймає - той самий текст FormatException
+func psParseNumber(text) {
+    var i = 0
+    var n = len(text)
+    while i < n {
+        if charCode(text[i]) >= 128 {
+            throw "The input string '" + text + "' was not in a correct format."
+        }
+        i++
+    }
+    return toDouble(text)
+}
+
+func psParsePrimary() {
+    var k = psPos
+    var type = psT[k]
+    var v = psV[k]
+
+    if type == LX_NUMBER {
+        psAdvance()
+        return psLiteral(psParseNumber(v), v, "Double")
+    }
+    if type == LX_STRING {
+        psAdvance()
+        return psLiteral(v, null, "String")
+    }
+    if type == LX_BOOL {
+        psAdvance()
+        return psLiteral(v == "true", null, "Boolean")
+    }
+    if type == LX_KEYWORD && v == "null" {
+        psAdvance()
+        return psLiteral(null, null, null)
+    }
+    if type == LX_PUNCT && v == "[" {
+        psAdvance()
+        var array = psNode("ArrayLiteralExpression")
+        var elements = []
+        mapSet(array, "Elements", elements)
+        // усередині [...] struct-літерали знову дозволені
+        var outerNoStruct = psNoStructLiteral
+        psNoStructLiteral = false
+        while !psIsP("]") {
+            append(elements, psParseExpression())
+            if psIsP(",") {
+                psAdvance()
+            }
+        }
+        psNoStructLiteral = outerNoStruct
+        psConsume(LX_PUNCT, "Очікується ']'")
+        return array
+    }
+    if type == LX_KEYWORD && v == "func" {
+        // анонімна функція: func(a, b) { ... }
+        psAdvance()
+        psConsume(LX_PUNCT, "Очікується '('")
+        var lambdaParams = []
+        if !psIsP(")") {
+            while true {
+                if psIsP(",") {
+                    psAdvance()
+                } else {
+                    var pName = psConsumeVarName("Очікується назва параметра")
+                    append(lambdaParams, psParam(psV[pName], "any"))
+                    if psIsP(",") {
+                        psAdvance()
+                    }
+                }
+                if psIsP(")") {
+                    break
+                }
+            }
+        }
+        psConsume(LX_PUNCT, "Очікується ')'")
+        var lambdaBody = psParseBlockStatement()
+        var fe = psNode("FunctionExpression")
+        mapSet(fe, "Parameters", lambdaParams)
+        mapSet(fe, "Body", lambdaBody)
+        return fe
+    }
+    if type == LX_IDENT || type == LX_KEYWORD {
+        var name = v
+        psAdvance()
+        if !psNoStructLiteral && len(name) > 0 && lxIsUpper(charCode(name)) && psIsP("{") {
+            psAdvance()
+            var structInit = psNode("StructInitExpression")
+            var fields = []
+            mapSet(structInit, "StructName", name)
+            mapSet(structInit, "Fields", fields)
+            while !psIsP("}") {
+                var fieldName = psConsume(LX_IDENT, "Очікується назва поля")
+                psConsume(LX_PUNCT, "Очікується ':'")
+                var fieldValue = psParseExpression()
+                var fi = psNode("StructFieldInit")
+                mapSet(fi, "Name", psV[fieldName])
+                mapSet(fi, "Value", fieldValue)
+                append(fields, fi)
+                if psIsP(",") {
+                    psAdvance()
+                }
+            }
+            psConsume(LX_PUNCT, "Очікується '}'")
+            return structInit
+        }
+        var ve = psNode("VariableExpression")
+        mapSet(ve, "Name", name)
+        return psParsePostfix(ve)
+    }
+    if type == LX_PUNCT && v == "(" {
+        psAdvance()
+        var outerNoStruct2 = psNoStructLiteral
+        psNoStructLiteral = false
+        var expr = psParseExpression()
+        psNoStructLiteral = outerNoStruct2
+        psConsume(LX_PUNCT, "Очікується ')'")
+        return psParsePostfix(expr)
+    }
+    throw "Невідомий вираз на рядку " + psL[k] + ", стовпець " + psC[k]
+}
+
+// суфікси: .поле, .метод(...), (...), [...]
+func psParsePostfix(expr) {
+    while true {
+        if psIsP(".") {
+            psAdvance()
+            var fieldName = psConsume(LX_IDENT, "Очікується назва поля")
+            var ma = psNode("MemberAccessExpression")
+            mapSet(ma, "Object", expr)
+            mapSet(ma, "Member", psV[fieldName])
+            expr = ma
+        } else if psIsP("(") {
+            psAdvance()
+            var args = []
+            var outerNoStruct = psNoStructLiteral
+            psNoStructLiteral = false
+            while !psIsP(")") {
+                append(args, psParseExpression())
+                if psIsP(",") {
+                    psAdvance()
+                }
+            }
+            psNoStructLiteral = outerNoStruct
+            psConsume(LX_PUNCT, "Очікується ')'")
+            var kind = mapGet(expr, "kind")
+            if kind == "MemberAccessExpression" {
+                var mc = psNode("MethodCallExpression")
+                mapSet(mc, "Object", mapGet(expr, "Object"))
+                mapSet(mc, "MethodName", mapGet(expr, "Member"))
+                mapSet(mc, "Arguments", args)
+                expr = mc
+            } else if kind == "VariableExpression" {
+                var call = psNode("CallExpression")
+                mapSet(call, "FunctionName", mapGet(expr, "Name"))
+                mapSet(call, "Arguments", args)
+                expr = call
+            } else {
+                // f()(), arr[0]() - виклик значення-функції
+                var cv = psNode("CallValueExpression")
+                mapSet(cv, "Callee", expr)
+                mapSet(cv, "Arguments", args)
+                expr = cv
+            }
+        } else if psIsP("[") {
+            psAdvance()
+            var outerNoStruct3 = psNoStructLiteral
+            psNoStructLiteral = false
+            var index = psParseExpression()
+            psNoStructLiteral = outerNoStruct3
+            psConsume(LX_PUNCT, "Очікується ']'")
+            var ie = psNode("IndexExpression")
+            mapSet(ie, "Array", expr)
+            mapSet(ie, "Index", index)
+            expr = ie
+        } else {
+            break
+        }
+    }
+    return expr
+}
+
+[код 0]

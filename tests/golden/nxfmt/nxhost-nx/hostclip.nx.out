@@ -1,0 +1,336 @@
+// hostclip.nx - clipboardGet / clipboardSet у новому nx (Етап 3, GUI крок 4). Порт
+// src/NyxilumLang/Runtime/Canvas/NxClipboard.cs:
+//   Linux   - готові утиліти: wl-paste/wl-copy (Wayland, якщо задано WAYLAND_DISPLAY), xclip, xsel.
+//             Свій власник X11-selection (мусить жити й відповідати іншим програмам) - окрема
+//             велика річ; утиліти роблять саме це.
+//   Windows - буфер обміну user32 (CF_UNICODETEXT) напряму.
+// Нема жодної утиліти - буфер лише всередині процесу (копіювання/вставка в межах програми працює).
+
+import "../nyxvm-nx/api.nx"
+import "../lib/sys/proc.nx"
+import "hostutil.nx"
+
+var CLIP_INTERNAL: ptr<uint8> = null
+
+func clipWayland() -> bool {
+    var w = envGet("WAYLAND_DISPLAY")
+    var r = w != null && w[0] != 0
+    hEnvFree(w)
+    return r
+}
+
+// утиліти, що лишились жити у фоні (xclip/wl-copy - власники буфера): забирати їх, коли вийдуть,
+// щоб не копичились зомбі й Proc
+var CLIP_BG: ptr<Vec> = null
+
+func clipReap() {
+    if CLIP_BG == null {
+        return
+    }
+    var i: int64 = 0
+    while i < CLIP_BG.len {
+        var p: ptr<Proc> = asptr(CLIP_BG.data[i])
+        if !p.running() {
+            p.release()
+            CLIP_BG.data[i] = CLIP_BG.data[CLIP_BG.len - 1]
+            CLIP_BG.len = CLIP_BG.len - 1
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+func clipKeep(p: ptr<Proc>) {
+    if CLIP_BG == null {
+        CLIP_BG = vecNew()
+    }
+    CLIP_BG.push(int64(p))
+}
+
+func clipMs() -> int64 {
+    return monoNanos() / 1000000
+}
+
+// poll одного fd (Linux): events 1 - читання, 4 - запис; true - готовий
+func clipPoll(fd: int64, events: int64, ms: int64) -> bool {
+    if isWindows() {
+        return false
+    } else {
+        var b: ptr<uint8> = asptr(stackbuf(8))
+        var f: ptr<int32> = asptr(b)
+        var e: ptr<int16> = asptr(b + 4)
+        while true {
+            f[0] = int32(fd)
+            e[0] = int16(events)
+            e[1] = 0
+            var r = syscall(7, b, 1, ms)
+            if r == -4 {
+                continue
+            }
+            return r > 0
+        }
+    }
+    return false
+}
+
+// чекати виходу до ms; true - вийшла
+func clipWaitExit(p: ptr<Proc>, ms: int64) -> bool {
+    var t0 = clipMs()
+    while p.running() {
+        if clipMs() - t0 >= ms {
+            return false
+        }
+        sleepMs(5)
+    }
+    return true
+}
+
+// вивід утиліти (код 0) або null - нема, впала чи не відповіла за 5 с (тоді - вбита: вставка з
+// буфера не повинна вішати програму, як ReadToEnd у C#)
+func clipRunGet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, a3: ptr<uint8>) -> ptr<uint8> {
+    var c = procNew(prog)
+    if a1 != null {
+        c.arg(a1)
+    }
+    if a2 != null {
+        c.arg(a2)
+    }
+    if a3 != null {
+        c.arg(a3)
+    }
+    c.stdin(PROC_NULL)
+    c.stdout(PROC_PIPE)
+    c.stderr(PROC_NULL)
+    var p = c.start()
+    c.release()
+    if p == null {
+        return asptr(0)
+    }
+    var out = strBufNew()
+    var chunk: ptr<uint8> = asptr(alloc(65536))
+    var deadline = clipMs() + 5000
+    var ok = true
+    while true {
+        var left = deadline - clipMs()
+        if left <= 0 || !clipPoll(p.outFd, 1, left) {
+            ok = false
+            break
+        }
+        var g = fdRead(p.outFd, chunk, 65536)
+        if g == -4 || g == -11 {
+            continue
+        }
+        if g <= 0 {
+            break
+        }
+        out.addN(chunk, g)
+        if out.len > 268435456 {
+            ok = false
+            break
+        }
+    }
+    free(chunk)
+    if !ok {
+        p.kill(9)
+        p.wait()
+        p.release()
+        out.release()
+        return asptr(0)
+    }
+    // WaitForExit(1500): не вийшла - як виняток у C# (null); забрати пізніше
+    if !clipWaitExit(p, 1500) {
+        clipKeep(p)
+        out.release()
+        return asptr(0)
+    }
+    var r: ptr<uint8> = asptr(0)
+    if p.code == 0 {
+        r = out.dup()
+    }
+    out.release()
+    p.release()
+    return r
+}
+
+// записати text у stdin утиліти; true - вдалося (або утиліта лишилась у фоні власником буфера)
+func clipRunSet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, text: ptr<uint8>) -> bool {
+    var c = procNew(prog)
+    if a1 != null {
+        c.arg(a1)
+    }
+    if a2 != null {
+        c.arg(a2)
+    }
+    // stdout/stderr - нікуди: wl-copy/xclip лишаються у фоні власниками буфера, і їхній вивід не
+    // чекаємо (канал тримав би нас до кінця їхнього життя)
+    c.stdin(PROC_PIPE)
+    c.stdout(PROC_NULL)
+    c.stderr(PROC_NULL)
+    var p = c.start()
+    c.release()
+    if p == null {
+        return false
+    }
+    // запис порціями, коли канал готовий, і не довше 1,5 с: утиліта, що не читає stdin, не вішає
+    var n = strLen(text)
+    var sent: int64 = 0
+    var deadline = clipMs() + 1500
+    while sent < n {
+        var left = deadline - clipMs()
+        if left <= 0 || !clipPoll(p.inFd, 4, left) {
+            break
+        }
+        var m = n - sent
+        if m > 4096 {
+            m = 4096
+        }
+        var w = fdWrite(p.inFd, text + sent, m)
+        if w == -4 || w == -11 {
+            continue
+        }
+        if w <= 0 {
+            break
+        }
+        sent = sent + w
+    }
+    p.closeIn()
+    // WaitForExit(1500): не вийшла за 1,5 с - вважаємо, що працює (власник буфера)
+    if !clipWaitExit(p, 1500) {
+        clipKeep(p)
+        return true
+    }
+    var ok = p.code == 0
+    p.release()
+    return ok
+}
+
+// Windows: буфер відкривається від імені свого невидимого вікна (з NULL EmptyClipboard робить
+// власника NULL, і SetClipboardData може не спрацювати); зайнятий іншою програмою - 10 спроб,
+// як Clipboard у WinForms
+var CLIP_HWND: int64 = 0
+
+func clipOpen() -> bool {
+    if isWindows() {
+        if CLIP_HWND == 0 {
+            var cls = __nx_wide("STATIC")
+            var e = __nx_wide("")
+            // HWND_MESSAGE (-3): вікно лише для повідомлень, ніде не показується
+            CLIP_HWND = wincall("user32.dll!CreateWindowExW", 0, cls, e, 0, 0, 0, 0, 0, -3, 0, wincall("GetModuleHandleW", 0), 0)
+            free(cls)
+            free(e)
+        }
+        for k in 0..10 {
+            if (wincall("user32.dll!OpenClipboard", CLIP_HWND) & 4294967295) != 0 {
+                return true
+            }
+            sleepMs(10)
+        }
+    }
+    return false
+}
+
+func clipGet() -> ptr<uint8> {
+    clipReap()
+    if isWindows() {
+        var r: ptr<uint8> = asptr(0)
+        if clipOpen() {
+            var h = wincall("user32.dll!GetClipboardData", 13)   // CF_UNICODETEXT
+            if h != 0 {
+                var w = wincall("GlobalLock", h)
+                if w != 0 {
+                    r = __nx_utf8(asptr(w))
+                    wincall("GlobalUnlock", h)
+                }
+            }
+            wincall("user32.dll!CloseClipboard")
+        }
+        if r != null {
+            return r
+        }
+    } else {
+        var t: ptr<uint8> = asptr(0)
+        if clipWayland() {
+            t = clipRunGet("wl-paste", "--no-newline", asptr(0), asptr(0))
+        }
+        if t == null {
+            t = clipRunGet("xclip", "-selection", "clipboard", "-o")
+        }
+        if t == null {
+            t = clipRunGet("xsel", "--clipboard", "--output", asptr(0))
+        }
+        if t != null {
+            return t
+        }
+    }
+    if CLIP_INTERNAL == null {
+        return hDup("")
+    }
+    return hDup(CLIP_INTERNAL)
+}
+
+func clipSet(text: ptr<uint8>) {
+    clipReap()
+    if CLIP_INTERNAL != null {
+        free(CLIP_INTERNAL)
+    }
+    CLIP_INTERNAL = hDup(text)
+    if isWindows() {
+        // порожній текст - пробіл (Clipboard.SetText("") у WinForms кидає виняток)
+        var src = text
+        if src[0] == 0 {
+            src = " "
+        }
+        var w = __nx_wide(src)
+        var n: int64 = 0
+        while w[n] != 0 {
+            n = n + 1
+        }
+        if clipOpen() {
+            wincall("user32.dll!EmptyClipboard")
+            var h = wincall("GlobalAlloc", 2, (n + 1) * 2)      // GMEM_MOVEABLE
+            if h != 0 {
+                var d = wincall("GlobalLock", h)
+                if d != 0 {
+                    memcpy(asptr(d), asptr(w), (n + 1) * 2)
+                    wincall("GlobalUnlock", h)
+                    if wincall("user32.dll!SetClipboardData", 13, h) == 0 {
+                        wincall("GlobalFree", h)                 // буфер не взяв пам'ять - звільнити
+                    }
+                } else {
+                    wincall("GlobalFree", h)
+                }
+            }
+            wincall("user32.dll!CloseClipboard")
+        }
+        free(w)
+    } else {
+        if clipWayland() && clipRunSet("wl-copy", asptr(0), asptr(0), text) {
+            return
+        }
+        if clipRunSet("xclip", "-selection", "clipboard", text) {
+            return
+        }
+        clipRunSet("xsel", "--clipboard", "--input", text)
+    }
+}
+
+func n_clipboardGet(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var t = clipGet()
+    ret[0] = hString(vm, t)
+    free(t)
+    return 0
+}
+
+func n_clipboardSet(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var t: ptr<uint8> = asptr(0)
+    if argc < 1 || nyx_type(argv[0]) == T_NULL {
+        t = hDup("")
+    } else {
+        t = hStr(vm, argv[0])
+    }
+    clipSet(t)
+    free(t)
+    return 0
+}
+
+[код 0]
