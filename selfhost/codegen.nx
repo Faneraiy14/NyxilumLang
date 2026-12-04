@@ -334,6 +334,7 @@ var cg_depth: int64 = 0
 var cg_cur: ptr<Func> = null
 var cg_loops: ptr<Vec> = null
 var cg_line: int64 = 0
+var cg_file: int64 = 0      // номер файлу поточного рядка (Node.file) - для зрозумілих помилок
 var cg_regPlan: ptr<Map> = null   // ім'я -> номер регістра + 1
 var cg_usedRegs: ptr<int64> = null
 var cg_condJump: ptr<uint8> = null
@@ -358,7 +359,101 @@ func cgErr(msg: ptr<uint8>) {
     e.addInt(cg_line)
     e.add(": ")
     e.add(msg)
+    if __diag_friendly {
+        diagFailAt(cg_file, cg_line, 0, e)
+    }
     diagFail("", e)
+}
+
+// ---------- LEARN A4: «може, ти мав на увазі ...?» ----------
+// відстань Левенштейна за байтами (кирилиця - 2 байти на літеру, тож поріг рахується від довжини)
+func editDist(a: ptr<uint8>, b: ptr<uint8>) -> int64 {
+    var n = strLen(a)
+    var m = strLen(b)
+    if n > 64 || m > 64 {
+        return 99
+    }
+    var prev: ptr<int64> = asptr(stackbuf(8 * 66))
+    var cur: ptr<int64> = asptr(stackbuf(8 * 66))
+    for j in 0..(m + 1) {
+        prev[j] = j
+    }
+    for i in 1..(n + 1) {
+        cur[0] = i
+        for j in 1..(m + 1) {
+            var c: int64 = 1
+            if a[i - 1] == b[j - 1] {
+                c = 0
+            }
+            var v = prev[j - 1] + c
+            if prev[j] + 1 < v {
+                v = prev[j] + 1
+            }
+            if cur[j - 1] + 1 < v {
+                v = cur[j - 1] + 1
+            }
+            cur[j] = v
+        }
+        for j in 0..(m + 1) {
+            prev[j] = cur[j]
+        }
+    }
+    return prev[m]
+}
+
+var __sg_best: ptr<uint8> = null
+var __sg_dist: int64 = 0
+
+func suggestTry(name: ptr<uint8>, cand: ptr<uint8>) {
+    if cand == null || cand[0] == 0 || cand[0] == 95 || strEq(cand, name) {
+        return
+    }
+    var d = editDist(name, cand)
+    if d < __sg_dist {
+        __sg_dist = d
+        __sg_best = cand
+    }
+}
+
+func suggestMap(name: ptr<uint8>, m: ptr<Map>) {
+    if m == null {
+        return
+    }
+    var i: int64 = 0
+    while i < m.cap {
+        var s = m.slots + i
+        if s.key != null {
+            suggestTry(name, s.key)
+        }
+        i = i + 1
+    }
+}
+
+// « - може, «count»?» для схожого імені (змінні в області видимості, глобальні, функції) або ""
+func suggestName(name: ptr<uint8>, funcs: bool) -> ptr<uint8> {
+    if !__diag_friendly {
+        return ""
+    }
+    __sg_best = asptr(0)
+    // поріг: 1 правка на короткі імена, 2 - на довші (у байтах: кирилиця важить удвічі)
+    __sg_dist = 2
+    if strLen(name) >= 6 {
+        __sg_dist = 3
+    }
+    if funcs {
+        suggestMap(name, cg_funcs)
+    } else {
+        if cg_scopes != null {
+            for i in 0..cg_scopes.len {
+                suggestMap(name, asptr(cg_scopes.get(i)))
+            }
+        }
+        suggestMap(name, cg_globals)
+    }
+    if __sg_best == null {
+        return ""
+    }
+    return cat3(" - може, «", __sg_best, "»?")
 }
 
 // помилка без номера рядка
@@ -516,7 +611,9 @@ func alignOf(t: ptr<Ty>) -> int64 {
 
 func layout(s: ptr<Node>) {
     var saved = cg_line
+    var savedF = cg_file
     cg_line = s.line
+    cg_file = s.file
     if s.s2 != null {
         cgErr("extends у системному режимі ще немає")
     }
@@ -554,6 +651,7 @@ func layout(s: ptr<Node>) {
     }
     si.size = sz
     cg_line = saved
+    cg_file = savedF
 }
 
 func fieldOf(si: ptr<StructInfo>, name: ptr<uint8>) -> ptr<Field> {
@@ -624,6 +722,7 @@ func mangle(name: ptr<uint8>) -> ptr<uint8> {
 
 func declare(fd: ptr<Node>, owner: ptr<uint8>) {
     cg_line = fd.line
+    cg_file = fd.file
     var bare = fd.s1
     if owner != null && contains(fd.s1, 46) {
         bare = fd.s1 + lastIndexOf(fd.s1, 46) + 1
@@ -803,6 +902,7 @@ func f32BitsOf(dbits: int64) -> int64 {
 
 func declareGlobal(vd: ptr<Node>) {
     cg_line = vd.line
+    cg_file = vd.file
     var t: ptr<Ty> = asptr(0)
     if vd.s2 != null {
         t = parseType(vd.s2)
