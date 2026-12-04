@@ -50,7 +50,10 @@ rm -rf "$W"
 chmod +x "$A/nx/nx"
 "$A/nx/nx" --version || fail=1
 o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); rc=$?; echo "$o"; echo "mac_surface: код виходу $rc"
-case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1 ;; esac
+case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1
+    # де саме падає: backtrace і регістри (lldb з Xcode є на раннерах macOS)
+    NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 120 lldb --batch -o run -o "bt 25" -o "register read" -o "disassemble -c 12 --pc" -- "$A/nx/nx" tests/a64/mac_surface.nx 2>&1 | tail -80 ;;
+esac
 T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --macho\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
 # у macOS нема timeout (GNU coreutils), а набори тестів запускають через нього - заміна на perl alarm
