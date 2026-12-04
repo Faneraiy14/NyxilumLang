@@ -35,8 +35,6 @@ if tmo 60 "$A/mac_sig"; then :; else echo "❌ mac_sig: код $?"; fail=1; fi
 chmod +x "$A/mac_cocoa"
 if tmo 60 "$A/mac_cocoa"; then :; else echo "❌ mac_cocoa: код $?"; fail=1; fi
 # surface* у nx - справжнє вікно (без NX_HEADLESS)
-o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); echo "$o"
-case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1 ;; esac
 if tmo 20 "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; "$A/forms" 2>&1 | diff - "$A/forms.expected" | head; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx
 # ім'я файлу входить у підпис (ident) - кожна стадія пише nxc1 у свою теку
@@ -51,6 +49,8 @@ rm -rf "$W"
 # nx (nxhost-nx) для macOS ARM64 - мовні тести; nxc для інструментів - Mach-O-обгортка
 chmod +x "$A/nx/nx"
 "$A/nx/nx" --version || fail=1
+o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); echo "$o"
+case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1 ;; esac
 T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --macho\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
 # у macOS нема timeout (GNU coreutils), а набори тестів запускають через нього - заміна на perl alarm
