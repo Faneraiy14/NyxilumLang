@@ -31,6 +31,8 @@ rm -rf "$W"
 NXC="$NXC" bash nxhost-nx/build.sh "$OUT/nx" --macho > /dev/null
 # інструменти nx для macOS ARM64 (крок 3.25) - як в архіві релізу; arm/mac_run.sh кличе їх через NX_TOOLS
 NXC="$NXC" sh tools/build_tools.sh "$OUT/tools" --macho > /dev/null
+# lib/ поруч із nx - як в архіві релізу (compile-native передає nxc --lib <тека nx>/lib)
+cp -R lib "$OUT/nx/lib"
 # лістинг nx (адреси -> рядки AArch64) - для звітів про збої на macOS (mac_run.sh)
 "$NXC" nxhost-nx/main.nx -o "$OUT/nx_lst" --macho --listing "$OUT/nx.lst" --prelude $P --lib lib && rm -f "$OUT/nx_lst"
 echo "mac_build: $(ls "$OUT" | wc -l) файлів у $OUT"

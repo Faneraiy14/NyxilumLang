@@ -63,9 +63,10 @@ S="$(mktemp -d)"
 printf 'import "strings"\nprint("привіт, " + capitalize("nx"))\n' > "$S/h.nx"
 printf 'import "sys/std"\nfunc main() {\n    print("привіт, нативно")\n}\n' > "$S/n.nx"
 chmod +x "$A"/tools/nx* 2>/dev/null
-if [ "$(NX_TOOLS="$A/tools" "$A/nx/nx" check "$S/h.nx")" = OK ] && NX_TOOLS="$A/tools" "$A/nx/nx" format "$S/h.nx" > /dev/null &&
-   NX_TOOLS="$A/tools" "$A/nx/nx" lint "$S/h.nx" > /dev/null && NX_TOOLS="$A/tools" "$A/nx/nx" compile-native "$S/n.nx" -o "$S/n" &&
-   [ "$("$S/n")" = "привіт, нативно" ]; then echo "✅ nx check/format/lint/compile-native з інструментами"
+# з чужої теки (не з кореня репо): lib/ має знайтись поруч із nx, а не в поточній теці
+if (cd "$S" && [ "$(NX_TOOLS="$A/tools" "$A/nx/nx" check h.nx)" = OK ] && NX_TOOLS="$A/tools" "$A/nx/nx" format h.nx > /dev/null &&
+   NX_TOOLS="$A/tools" "$A/nx/nx" lint h.nx > /dev/null && NX_TOOLS="$A/tools" "$A/nx/nx" compile-native n.nx -o n &&
+   [ "$(./n)" = "привіт, нативно" ]); then echo "✅ nx check/format/lint/compile-native з інструментами"
 else echo "❌ nx з інструментами (check/format/lint/compile-native)"; fail=1; fi
 rm -rf "$S"
 # test_chacha20 - швидкість: на раннері macOS pbkdf2 близько межі 5 с, тому пропуск; замір - для журналу

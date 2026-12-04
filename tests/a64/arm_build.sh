@@ -30,4 +30,6 @@ rm -rf "$W"
 NXC="$NXC" bash nxhost-nx/build.sh "$OUT/nx" --elf-arm64 > /dev/null
 # інструменти nx для ARM64 Linux (крок 3.25) - як в архіві релізу; arm/mac_run.sh кличе їх через NX_TOOLS
 NXC="$NXC" sh tools/build_tools.sh "$OUT/tools" --arm64 > /dev/null
+# lib/ поруч із nx - як в архіві релізу (compile-native передає nxc --lib <тека nx>/lib)
+cp -R lib "$OUT/nx/lib"
 echo "arm_build: $(ls "$OUT" | wc -l) файлів у $OUT"
