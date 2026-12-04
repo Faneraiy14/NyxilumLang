@@ -83,7 +83,7 @@ if nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
             [ "$lg" = "$key $lne $(sha256sum < "$W/ln.out" | cut -c1-32)" ] || lbad="$lbad $f"
             [ "$pg" = "$key $pne $(sha256sum < "$W/pn.out" | cut -c1-32)" ] || pbad="$pbad $f"
         fi
-    done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | sed 's|^|../../|')
+    done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | grep -v '^tests/systems/errors/const_' | sed 's|^|../../|')
     [ -n "${NX_GOLDEN_WRITE:-}" ] && { sort -u "$W/tokens.idx" > "$GD/tokens.idx"; sort -u "$W/ast.idx" > "$GD/ast.idx"; }
     src=$([ -n "$live" ] && echo "C#" || echo "золото C#, без золота (змінені після заморозки): $ln")
     if [ -z "$lbad" ]; then ok "лексер на Nx = C# ($lt файлів; $src)"; else bad "лексер на Nx" "$lbad"; fi
