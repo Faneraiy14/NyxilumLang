@@ -49,7 +49,7 @@ TIMEOUT_SEC=25
 # Повільні тести зі своїм тайм-аутом: test_postgres.nx - перше підключення
 # SCRAM-SHA-256 рахує PBKDF2 (4096 ітерацій) на чистій NyxilumLang: ~9 с у
 # Release (CI), ~38 с у Debug-збірці.
-SLOW="test_postgres.nx"
+SLOW="test_postgres.nx test_lib_gzip.nx"   # gzip: ~22 с під qemu-aarch64
 SLOW_TIMEOUT_SEC=180
 
 cd "$TESTS_DIR" || exit 1
