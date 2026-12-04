@@ -50,8 +50,13 @@ command -v timeout > /dev/null || {
     chmod +x "$T/timeout"; export PATH="$T:$PATH"
 }
 export NXC="$T/nxc"
-# test_chacha20 - швидкість; test_os_process_disk - /proc (на macOS - sysctl, ще нема)
-NX_EXTRA_SKIP="test_chacha20.nx test_os_process_disk.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
+# відомості ОС без /proc (крок 3.21, lib/sys/macos.nx): правдоподібні числа і procKill усього дерева
+yes > /dev/null & YES=$!
+sleep 1
+if tmo 60 "$A/nx/nx" tests/a64/mac_os_check.nx $YES "$(sysctl -n hw.activecpu)" "$(uname -r)"; then :; else echo "❌ mac_os_check"; fail=1; fi
+kill $YES 2>/dev/null; wait $YES 2>/dev/null
+# test_chacha20 - швидкість
+NX_EXTRA_SKIP="test_chacha20.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 grep -E -A6 "^(Успішно|  test|Проблемні)|❌" "$T/ra.log" | head -40
 grep -A8 "❌ test_websocket_server" "$T/ra.log" | head -12; echo "--- ws server log:"; head -12 /tmp/nx_ws_server.log 2>/dev/null
 # test_pty - псевдотермінал Linux (/dev/ptmx, TIOCSPTLCK) - на macOS ще нема

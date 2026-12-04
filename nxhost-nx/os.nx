@@ -1,4 +1,6 @@
 // nxhost-nx: ОС і середовище (nxhost/os.c, Runtime/Modules/OsModule.cs)
+// macOS (Mach-O): /proc нема - процеси, пам'ять, диск, процесори і uname беруться з lib/sys/macos.nx
+import "../lib/sys/macos.nx"
 
 func n_scriptArgs(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     var a = nyx_array_new(vm)
@@ -56,8 +58,17 @@ func n_osEnv(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: pt
     return 0
 }
 
+// RuntimeInformation.OSArchitecture: "X64", на ARM64 (Linux "aarch64", macOS "arm64") - "Arm64", як nxhost/os.c
 func n_osArchitecture(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
-    ret[0] = hString(vm, "X64")
+    var a = "X64"
+    if !isWindows() {
+        var u: ptr<uint8> = stackbuf(390)
+        memset(u, 0, 390)
+        if syscall(63, u) == 0 && (strStarts(u + 260, "aarch64") || strStarts(u + 260, "arm64")) {
+            a = "Arm64"
+        }
+    }
+    ret[0] = hString(vm, a)
     return 0
 }
 
@@ -66,7 +77,9 @@ func n_osArchitecture(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64
 func osUname() -> ptr<uint8> {
     if !isWindows() {
         var u: ptr<uint8> = stackbuf(390)
-        if syscall(63, u) != 0 {
+        if macIsMac() {
+            macUname(u)
+        } else if syscall(63, u) != 0 {
             return null
         }
         var s = hCat3(u, " ", u + 130)
@@ -208,6 +221,14 @@ func n_osMemory(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
         }
         ret[0] = nyx_number(float64(wset / 1048576))
         return 0
+    } else if macIsMac() {
+        var mr: ptr<float64> = asptr(stackbuf(16))
+        var mb: int64 = 0
+        if macTaskInfo(pid(), mr) {
+            mb = int64(mr[1]) / 1048576
+        }
+        ret[0] = nyx_number(float64(mb))
+        return 0
     } else {
         var rss: int64 = 0
         var f = fileReadAll("/proc/self/statm", null)
@@ -277,6 +298,13 @@ func osCpuCount() -> int64 {
         wincall("GetSystemInfo", si)
         var np: ptr<uint32> = asptr(si + 32)
         return int64(np[0])
+    } else if macIsMac() {
+        // sysconf(_SC_NPROCESSORS_ONLN) у libSystem - hw.activecpu
+        var mc = macSysctlInt("hw.activecpu")
+        if mc > 0 {
+            return mc
+        }
+        return 1
     } else {
         var set: ptr<uint8> = asptr(alloc(128))
         memset(set, 0, 128)
@@ -338,6 +366,14 @@ func n_osDiskFree(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
         }
         freeb = float64(q[0])
         total = float64(q[1])
+    } else if macIsMac() {
+        var dr: ptr<float64> = asptr(stackbuf(16))
+        var r = macDiskFree("/", dr)
+        if r < 0 {
+            return hRaise(vm, hOsError(r))
+        }
+        freeb = dr[0]
+        total = dr[1]
     } else {
         // .NET на Unix: DriveInfo(Path.GetPathRoot(...)) - це завжди "/"
         var st: ptr<int64> = asptr(stackbuf(120))
@@ -394,6 +430,12 @@ func osReadStat(pid: int64, name: ptr<ptr<uint8>>, res: ptr<float64>) -> bool {
         }
         res[0] = float64(ft[2] + ft[3]) / 10000.0
         res[1] = float64(mem)
+        return true
+    } else if macIsMac() {
+        if !macTaskInfo(pid, res) {
+            return false
+        }
+        res[1] = float64(int64(res[1]) / 1048576)
         return true
     } else {
         var ps = hInt(pid)
@@ -515,6 +557,35 @@ func osWinListProcs(res: ptr<float64>, pa: ptr<ptr<ptr<OsProc>>>, pn: ptr<int64>
     }
 }
 
+// macOS: kern.proc.all (pid і ім'я), час процесора - proc_info; процеси без доступу (чужі без root)
+// відкидаються, як на Windows ті, яких не відкрити
+func osMacListProcs(res: ptr<float64>, pa: ptr<ptr<ptr<OsProc>>>, pn: ptr<int64>, pcap: ptr<int64>) {
+    var cnt: int64 = 0
+    var kp = macProcAll(addr(cnt))
+    if kp == null {
+        return
+    }
+    for i in 0..cnt {
+        var pid = macKpPid(kp, i)
+        if pid <= 0 || !osReadStat(pid, null, res) {
+            continue
+        }
+        var p = new(OsProc)
+        p.pid = pid
+        p.name = macKpName(kp, i)
+        p.cpu0 = res[0]
+        p.seen = false
+        if pn[0] == pcap[0] {
+            pcap[0] = pcap[0] * 2
+            pa[0] = asptr(realloc(pa[0], pcap[0] * 8))
+        }
+        var arr = pa[0]
+        arr[pn[0]] = p
+        pn[0] = pn[0] + 1
+    }
+    free(kp)
+}
+
 func n_osProcessList(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     var res: ptr<float64> = asptr(alloc(16))
     var cap: int64 = 256
@@ -523,6 +594,8 @@ func n_osProcessList(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>
     var d: ptr<Dir> = null
     if isWindows() {
         osWinListProcs(res, addr(a), addr(n), addr(cap))
+    } else if macIsMac() {
+        osMacListProcs(res, addr(a), addr(n), addr(cap))
     } else {
         d = dirOpen("/proc")
     }
