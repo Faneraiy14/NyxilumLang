@@ -25,6 +25,7 @@ done
 if [ -z "$bad" ]; then echo "✅ системні тести на ARM64: $ok з $n"; else echo "❌ системні тести на ARM64: $ok з $n, різне:$bad"; fail=1; fi
 c=$("$A/div0" > /dev/null 2>&1; echo $?) 2>/dev/null
 if [ "$c" = 136 ]; then echo "✅ div0: SIGFPE"; else echo "❌ div0: код $c"; fail=1; fi
+bash tests/a64/bench_cmp.sh "$A/nx_bench" "${CC:-cc}"
 if "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx
 if "$A/nxc1" selfhost/nxc.nx -o "$W/nxc2" --elf --arch arm64 --prelude $P && "$W/nxc2" selfhost/nxc.nx -o "$W/nxc3" --elf --arch arm64 --prelude $P &&
