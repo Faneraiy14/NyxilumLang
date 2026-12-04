@@ -867,6 +867,12 @@ func cgErr(msg: ptr<uint8>) {
     e.addInt(cg_line)
     e.add(": ")
     e.add(msg)
+    if __diag_friendly && cg_cur != null && contains(cg_cur.name, 60) {
+        // помилка в копії шаблону: рядок - у самому шаблоні, а типи - з виклику
+        e.add(" (у шаблоні з типами: ")
+        e.add(cg_cur.name)
+        e.add(")")
+    }
     if __diag_friendly {
         diagFailAt(cg_file, cg_line, 0, e)
     }
@@ -1302,6 +1308,193 @@ func declare(fd: ptr<Node>, owner: ptr<uint8>) {
     }
     cg_funcs.put(key, int64(f))
     cg_funcOrder.pushPtr(f)
+}
+
+// ---------- LEARN B5: шаблони функцій (мономорфізація) ----------
+var cg_generics: ptr<Map> = null   // "max" -> N_FUNC з ім'ям «max<T, U>»
+var cg_instCount: int64 = 0
+
+func genericBase(s: ptr<uint8>) -> ptr<uint8> {
+    var i: int64 = 0
+    while s[i] != 0 && s[i] != 60 {
+        i = i + 1
+    }
+    return strNDup(s, i)
+}
+
+// «max<T, U>» -> ["T", "U"]
+func genericParams(s: ptr<uint8>) -> ptr<Vec> {
+    var r = vecNew()
+    var i: int64 = 0
+    while s[i] != 60 {
+        i = i + 1
+    }
+    i = i + 1
+    while s[i] != 0 && s[i] != 62 {
+        while s[i] == 32 || s[i] == 44 {
+            i = i + 1
+        }
+        var st = i
+        while s[i] != 0 && s[i] != 44 && s[i] != 62 && s[i] != 32 {
+            i = i + 1
+        }
+        r.pushPtr(strNDup(s + st, i - st))
+    }
+    return r
+}
+
+func idByte(c: int64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c >= 128
+}
+
+func genIdx(names: ptr<Vec>, s: ptr<uint8>, n: int64) -> int64 {
+    for i in 0..names.len {
+        var nm: ptr<uint8> = asptr(names.get(i))
+        if strLen(nm) == n && memEq(nm, s, n) {
+            return i
+        }
+    }
+    return 0 - 1
+}
+
+// у записі типу замінити цілі слова-параметри: «ptr<T>» -> «ptr<int64>»
+func substType(t: ptr<uint8>, names: ptr<Vec>, vals: ptr<Vec>) -> ptr<uint8> {
+    if t == null {
+        return t
+    }
+    var sb = strBufNew()
+    var i: int64 = 0
+    while t[i] != 0 {
+        if idByte(int64(t[i])) {
+            var st = i
+            while t[i] != 0 && idByte(int64(t[i])) {
+                i = i + 1
+            }
+            var k = genIdx(names, t + st, i - st)
+            if k >= 0 {
+                sb.add(asptr(vals.get(k)))
+            } else {
+                sb.addN(t + st, i - st)
+            }
+        } else {
+            sb.byte(int64(t[i]))
+            i = i + 1
+        }
+    }
+    return sb.cstr()
+}
+
+func cloneVec(v: ptr<Vec>, names: ptr<Vec>, vals: ptr<Vec>) -> ptr<Vec> {
+    if v == null {
+        return v
+    }
+    var r = vecNew()
+    for i in 0..v.len {
+        r.pushPtr(cloneSubst(nodeAt(v, i), names, vals))
+    }
+    return r
+}
+
+func cloneSubst(n: ptr<Node>, names: ptr<Vec>, vals: ptr<Vec>) -> ptr<Node> {
+    if n == null {
+        return n
+    }
+    var c = new(Node)
+    memcpy(c, n, sizeof(Node))
+    var k = n.kind
+    if k == N_VAR || k == N_PARAM || k == N_FUNC {
+        c.s2 = substType(n.s2, names, vals)
+    }
+    if k == N_NAME || k == N_CALL || k == N_NEW {
+        // sizeof(T), new(T), T(x), alloc(sizeof(T) * n)
+        c.s1 = substType(n.s1, names, vals)
+    }
+    c.a = cloneSubst(n.a, names, vals)
+    c.b = cloneSubst(n.b, names, vals)
+    c.c = cloneSubst(n.c, names, vals)
+    c.list = cloneVec(n.list, names, vals)
+    c.list2 = cloneVec(n.list2, names, vals)
+    return c
+}
+
+// зразок типу параметра (з T) проти справжнього типу аргументу; прив'язки - у vals
+func unifyType(pat: ptr<uint8>, conc: ptr<uint8>, names: ptr<Vec>, vals: ptr<Vec>) {
+    var k = genIdx(names, pat, strLen(pat))
+    if k >= 0 {
+        if vals.get(k) == 0 {
+            vals.set(k, int64(conc))
+        }
+        return
+    }
+    var lp = lastIndexOf(pat, 60)
+    var lc = lastIndexOf(conc, 60)
+    var ip: int64 = 0
+    while pat[ip] != 0 && pat[ip] != 60 {
+        ip = ip + 1
+    }
+    var ic: int64 = 0
+    while conc[ic] != 0 && conc[ic] != 60 {
+        ic = ic + 1
+    }
+    if lp > 0 && lc > 0 && ip == ic && memEq(pat, conc, ip) && endsWith(pat, ">") && endsWith(conc, ">") {
+        var pl = strLen(pat)
+        var cl = strLen(conc)
+        unifyType(strNDup(pat + ip + 1, pl - ip - 2), strNDup(conc + ic + 1, cl - ic - 2), names, vals)
+    }
+}
+
+// виклик шаблону: вивести типи з аргументів, за потреби створити й оголосити копію «max<int64>»
+func instantiate(name: ptr<uint8>, c: ptr<Node>) -> ptr<Func> {
+    var g: ptr<Node> = asptr(cg_generics.get(name, 0))
+    var names = genericParams(g.s1)
+    var vals = vecNew()
+    for i in 0..names.len {
+        vals.push(0)
+    }
+    if c.list.len != g.list.len {
+        cgErr(cat6(name, " чекає ", its(g.list.len), " аргумент(и), а передано ", its(c.list.len), ""))
+    }
+    // спершу аргументи-змінні (їхній тип точний), потім літерали (3 - int64, 1.5 - float64)
+    for pass in 0..2 {
+        for i in 0..c.list.len {
+            var arg = nodeAt(c.list, i)
+            if isAnyLiteral(arg) == (pass == 1) {
+                var p = nodeAt(g.list, i)
+                if p.s2 != null {
+                    unifyType(p.s2, tyStr(typeOf(arg)), names, vals)
+                }
+            }
+        }
+    }
+    var key = strBufNew()
+    key.add(name)
+    key.byte(60)
+    for i in 0..names.len {
+        if vals.get(i) == 0 {
+            cgErr(cat5("шаблон ", name, ": не вдалося вивести тип ", asptr(names.get(i)), " з аргументів (він має бути в типі хоча б одного параметра)"))
+        }
+        if i > 0 {
+            key.add(", ")
+        }
+        key.add(asptr(vals.get(i)))
+    }
+    key.byte(62)
+    var f = funcGet(key.cstr())
+    if f != null {
+        return f
+    }
+    cg_instCount = cg_instCount + 1
+    if cg_instCount > 1000 {
+        cgErr(cat3("шаблон ", name, ": понад 1000 різних копій - мабуть, нескінченна рекурсія типів (f<ptr<T>> викликає себе)"))
+    }
+    var inst = cloneSubst(g, names, vals)
+    inst.s1 = key.cstr()
+    var sl = cg_line
+    var sf = cg_file
+    declare(inst, asptr(0))
+    cg_line = sl
+    cg_file = sf
+    return funcGet(key.cstr())
 }
 
 func isNumLit(e: ptr<Node>) -> bool {
