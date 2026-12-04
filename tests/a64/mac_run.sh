@@ -31,6 +31,9 @@ if [ "$c" = 136 ]; then echo "✅ div0: SIGFPE"; else echo "❌ div0: код $c"
 bash tests/a64/bench_cmp.sh "$A/nx_bench" cc
 chmod +x "$A/mac_sig"
 if tmo 60 "$A/mac_sig"; then :; else echo "❌ mac_sig: код $?"; fail=1; fi
+# GUI Cocoa (крок 3.26): вікно на справжньому Mac (раннер GitHub має сесію Aqua) - кадр, розмір, закриття
+chmod +x "$A/mac_cocoa"
+if tmo 60 "$A/mac_cocoa"; then :; else echo "❌ mac_cocoa: код $?"; fail=1; fi
 if tmo 20 "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; "$A/forms" 2>&1 | diff - "$A/forms.expected" | head; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx
 # ім'я файлу входить у підпис (ident) - кожна стадія пише nxc1 у свою теку

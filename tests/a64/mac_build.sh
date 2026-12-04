@@ -24,6 +24,8 @@ for t in div0 forms; do
 done
 # сигнали й монотонний годинник (крок 3.23) - системний режим з sys/proc
 "$NXC" tests/a64/mac_sig.nx -o "$OUT/mac_sig" --macho --prelude $P --lib lib
+# GUI Cocoa (крок 3.26): міст викликів C, рантайм Objective-C, вікно AppKit
+"$NXC" tests/a64/mac_cocoa.nx -o "$OUT/mac_cocoa" --macho --prelude $P --lib lib
 W="$(mktemp -d)"
 "$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
 "$W/fx" > "$OUT/forms.expected"
