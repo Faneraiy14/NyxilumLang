@@ -27,7 +27,7 @@ done
 if [ -n "$PE" ]; then "$NXC" selfhost/nxc.nx -o "$OUT/nxc.exe" --pe --target windows-x64 >/dev/null
 elif [ -n "$A64" ]; then "$NXC" selfhost/nxc.nx -o "$OUT/nxc" $A64 >/dev/null
 else cp "$NXC" "$OUT/nxc"; chmod +x "$OUT/nxc"; fi
-cp selfhost/prelude/X64Prelude.nx selfhost/prelude/X64WinPrelude.nx "$OUT/prelude/"
+cp selfhost/prelude/X64Prelude.nx selfhost/prelude/X64WinPrelude.nx selfhost/prelude/X64Check.nx "$OUT/prelude/"
 # nx update-self - скрипт мови (виконує сам nx), однаковий для всіх ОС
 cp tools/update-self.nx "$OUT/"
 echo "інструменти: $OUT"
