@@ -41,12 +41,12 @@ T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --arch arm64\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
 export NXC="$T/nxc"
 # швидкість: pbkdf2 600000 ітерацій (на x86 - близько 2 с); test_chacha20 вимагає < 5 с -
-# переклад x86 -> AArch64 поки повільніший (відоме, не провал)
+# з кроку 3.24 (bl/ret, b.cond, push/pop у регістрах) на ARM64 Linux ~3 с, тест не пропускається
 printf 'import "crypto"\nimport "bytes"\nvar t0 = timestamp()\npbkdf2Native(utf8Encode("p"), utf8Encode("salt"), 600000, 32)\nprint(timestamp() - t0)\n' > "$T/pb.nx"
 echo "pbkdf2 600000 на ARM64: $(cd tests && "$A/nx/nx" "$T/pb.nx") с"
-NX_EXTRA_SKIP=test_chacha20.nx NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
+NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 tail -3 "$T/ra.log"
-KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
+KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
 tail -4 "$T/cmp.log"
 rm -rf "$T"
 exit $fail

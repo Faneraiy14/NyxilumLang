@@ -58,7 +58,9 @@ yes > /dev/null & YES=$!
 sleep 1
 if tmo 60 "$A/nx/nx" tests/a64/mac_os_check.nx $YES "$(sysctl -n hw.activecpu)" "$(uname -r)"; then :; else echo "❌ mac_os_check"; fail=1; fi
 kill $YES 2>/dev/null; wait $YES 2>/dev/null
-# test_chacha20 - швидкість
+# test_chacha20 - швидкість: на раннері macOS pbkdf2 близько межі 5 с, тому пропуск; замір - для журналу
+printf 'import "crypto"\nimport "bytes"\nvar t0 = timestamp()\npbkdf2Native(utf8Encode("p"), utf8Encode("salt"), 600000, 32)\nprint(timestamp() - t0)\n' > "$T/pb.nx"
+echo "pbkdf2 600000 на macOS ARM64: $(cd tests && "$A/nx/nx" "$T/pb.nx") с"
 NX_EXTRA_SKIP="test_chacha20.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 grep -E -A6 "^(Успішно|  test|Проблемні)|❌" "$T/ra.log" | head -40
 grep -A8 "❌ test_websocket_server" "$T/ra.log" | head -12; echo "--- ws server log:"; head -12 /tmp/nx_ws_server.log 2>/dev/null

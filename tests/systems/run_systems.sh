@@ -89,6 +89,10 @@ if nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
     if [ -z "$pbad" ]; then ok "парсер на Nx = C# ($lt файлів; $src)"; else bad "парсер на Nx" "$pbad"; fi
 else bad "лексер/парсер на Nx" "selfhost/dump_*.nx не скомпілювались"; fi
 
+# .s від C# проти nxc: рядок «    # acquire» (мітка atomicLoad для перекладу в ARM64 ldar, крок 3.20) -
+# лише коментар, якого заморожений C# не пише; порівнюємо без нього
+cmp_cs() { cmp -s "$1" <(grep -vx '    # acquire' "$2"); }
+
 # S8 крок 5: компілятор на Nx (selfhost/nxc.nx) дає побайтово той самий .s, що C#, на всіх тестах;
 # розкрутка: nxc (з насіння, tests/common.sh) збирає себе -> стадія 2, вона знову себе -> стадія 3; .s однакові
 # (.s = C# і тексти помилок = C# - лише коли C#-nx є)
@@ -103,7 +107,7 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         case "$f" in */nyxvm-nx/api.nx) o="--obj" ;; esac
         "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 $o >/dev/null 2>&1
         "$W/nxc" "$f" -o "$W/nx_$n.s" $o --prelude "$PRE" >/dev/null 2>&1
-        cn=$((cn + 1)); cmp -s "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
+        cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
     for f in errors/*.nx; do
         c=$("$NX" compile-native "$f" -o "$W/ce" --target linux-x64 2>&1); n=$("$W/nxc" "$f" -o "$W/ne.s" --prelude "$PRE" 2>&1)
@@ -114,7 +118,7 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         n="tools_$(basename "${f%.nx}")"
         "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 >/dev/null 2>&1
         "$W/nxc" "$f" -o "$W/nx_$n.s" --prelude "$PRE" >/dev/null 2>&1
-        cn=$((cn + 1)); cmp -s "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
+        cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
     if [ -z "$cbad" ]; then ok "компілятор на Nx = C# ($cn файлів: .s і тексти помилок)"; else bad "компілятор на Nx" "$cbad"; fi
   fi
@@ -154,7 +158,7 @@ fi
 python3 gen_arith.py "$W/a.nx" "$W/a.c"
 if gcc -O0 -w "$W/a.c" -o "$W/a_c" && "$W/a_c" > "$W/a_c.out" && nxc_elf "$W/a.nx" "$W/a_nx" >/dev/null 2>&1 && "$W/a_nx" > "$W/a_nx.out" && cmp -s "$W/a_c.out" "$W/a_nx.out"; then
     ok "арифметика проти C ($(wc -l < "$W/a_c.out") результатів)"
-    if nx_have_cs; then "$NX" compile-native "$W/a.nx" -o "$W/a_cs" --target linux-x64 >/dev/null 2>&1; "$NXC" "$W/a.nx" -o "$W/a_n.s" --prelude "$PRE" >/dev/null 2>&1; cmp -s "$W/a_cs.s" "$W/a_n.s" && ok "арифметика: nxc = C# (.s)" || bad "арифметика: nxc != C# (.s)"; fi
+    if nx_have_cs; then "$NX" compile-native "$W/a.nx" -o "$W/a_cs" --target linux-x64 >/dev/null 2>&1; "$NXC" "$W/a.nx" -o "$W/a_n.s" --prelude "$PRE" >/dev/null 2>&1; cmp_cs "$W/a_cs.s" "$W/a_n.s" && ok "арифметика: nxc = C# (.s)" || bad "арифметика: nxc != C# (.s)"; fi
 else bad "арифметика проти C" "$(diff "$W/a_c.out" "$W/a_nx.out" 2>&1 | head -5)"; fi
 
 for seed in 1 2; do
