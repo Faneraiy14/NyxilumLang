@@ -694,7 +694,7 @@ func xInv(c: ptr<uint8>) -> ptr<uint8> {
     return ""
 }
 
-// умовний перехід: b.!c далі; b ціль (b.cond - лише ±1 МБ)
+// умовний перехід: на локальну мітку - b.cond (±1 МБ, перевіряє асемблер), на іншу - b.!c далі; b ціль
 func xJcc(cc: ptr<uint8>, target: ptr<uint8>) {
     // локальна мітка (.L...) - у тій самій функції: один b.cond (±1 МБ; якщо функція колись виросте
     // більшою, асемблер голосно відмовить - «умовний перехід задалекий»). Інша мітка - через b (крок 3.24)
@@ -2442,19 +2442,260 @@ func xRuntimeMac() {
     o.add(".Lm_uts:\n    .ascii \"Darwin\"\n    .space 59\n    .ascii \"localhost\"\n    .space 186\n    .ascii \"arm64\"\n    .space 125\n")
 }
 
+// ---------- push/pop у регістрах (крок 3.24) ----------
+// Кодогенератор - стекова машина: ліве значення бінарної операції йде через push/pop (дробове - через
+// sub $8,%rsp + movsd %xmm,(%rsp) ... movsd (%rsp),%xmm + add $8,%rsp). На x86 процесор перейменовує
+// такі звертання до стеку майже безкоштовно, на ARM кожна пара str/ldr [x28] - кілька тактів
+// store-forwarding на ланцюжку залежностей (fnv на ARM був у 4,6 раза повільніший за C, на x86 - 1,0).
+// Тож пару, між якою лише прямий код без звертань до стеку, тримаємо в регістрі: глибина d - x(22+d)
+// (ціле) або d(16+d) (дробове), d < XP_MAX. Бар'єр (будь-що, крім звичайних інструкцій: мітка,
+// директива, коментар, j*, call, ret, leave, syscall, rep, lock, інше згадування %rsp) скасовує всі
+// відкриті push - вони лишаються в пам'яті, як були. Рантайм: x22-x26 займає лише __nx_sys macOS
+// (syscall - бар'єр), d16-d20 не чіпає ніхто (__nx_fprem - d27-d31).
+var XP_MAX: int64 = 5
+var xa_pp: ptr<int64> = null   // на рядок: 0 - як є; 1 - пропустити; t*100+d (+ рег*1000) - пара
+
+func xpPre(s: ptr<uint8>, n: int64, p: ptr<uint8>) -> bool {
+    var k: int64 = 0
+    while p[k] != 0 {
+        if k >= n || s[k] != p[k] {
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+func xpHasRsp(s: ptr<uint8>, n: int64) -> bool {
+    for k in 0..n {
+        if k + 4 <= n && s[k] == 37 && s[k + 1] == 114 && s[k + 2] == 115 && s[k + 3] == 112 {
+            return true
+        }
+    }
+    return false
+}
+
+// номер xmm із цифр s[k0..] (або -1); *end - позиція після цифр
+func xpXmm(s: ptr<uint8>, k0: int64, n: int64, end: ptr<int64>) -> int64 {
+    var k = k0
+    var v: int64 = 0
+    while k < n && s[k] >= 48 && s[k] <= 57 {
+        v = v * 10 + int64(s[k]) - 48
+        k = k + 1
+    }
+    end[0] = k
+    if k == k0 || k - k0 > 2 || v > 15 {
+        return -1
+    }
+    return v
+}
+
+// вид рядка: 0 - звичайна інструкція або порожньо; 1 - бар'єр; 2 push %r; 3 pop %r; 4 sub $8,%rsp;
+// 5 movsd %xmmN,(%rsp); 6 movsd (%rsp),%xmmN; 7 add $8,%rsp. Регістр (AArch64 xN або dN) - *reg.
+func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
+    var n: int64 = 0
+    var s = a64Trim(s0, n0, addr(n))
+    if n == 0 {
+        return 0
+    }
+    if s[0] == 35 || s[0] == 46 || s[0] == 106 {
+        return 1
+    }
+    for k in 0..n {
+        if s[k] == 58 {
+            return 1
+        }
+    }
+    var e: int64 = 0
+    while e < n && !isSp(int64(s[e])) {
+        e = e + 1
+    }
+    var mn = strNDup(s, e)
+    if strEq(mn, "call") || strEq(mn, "ret") || strEq(mn, "leave") || strEq(mn, "syscall") || strEq(mn, "rep") || strEq(mn, "lock") {
+        return 1
+    }
+    if strEq(mn, "push") || strEq(mn, "pop") {
+        var on: int64 = 0
+        var os = a64Trim(s + e, n - e, addr(on))
+        if on < 3 || os[0] != 37 || xpHasRsp(os, on) {
+            return 1
+        }
+        var o = xOperand(os, on)
+        if !xIsReg(o, 8) || o.reg == 28 || o.reg == 29 {
+            return 1
+        }
+        reg[0] = o.reg
+        if strEq(mn, "push") {
+            return 2
+        }
+        return 3
+    }
+    if n == 12 && xpPre(s, n, "sub $8, %rsp") {
+        return 4
+    }
+    if n == 12 && xpPre(s, n, "add $8, %rsp") {
+        return 7
+    }
+    if xpPre(s, n, "movsd %xmm") {
+        var e1: int64 = 0
+        var x = xpXmm(s, 10, n, addr(e1))
+        if x >= 0 && n - e1 == 8 && xpPre(s + e1, 8, ", (%rsp)") {
+            reg[0] = x
+            return 5
+        }
+        return 1
+    }
+    if xpPre(s, n, "movsd (%rsp), %xmm") {
+        var e2: int64 = 0
+        var x2 = xpXmm(s, 18, n, addr(e2))
+        if x2 >= 0 && e2 == n {
+            reg[0] = x2
+            return 6
+        }
+        return 1
+    }
+    if xpHasRsp(s, n) {
+        return 1
+    }
+    return 0
+}
+
+func xpPlan(text: ptr<uint8>, n: int64) {
+    var lines: int64 = 1
+    for i in 0..n {
+        if text[i] == 10 {
+            lines = lines + 1
+        }
+    }
+    var kd: ptr<int64> = asptr(alloc(8 * lines))
+    var ann: ptr<int64> = asptr(alloc(8 * lines))
+    var st: int64 = 0
+    var li: int64 = 0
+    for i in 0..(n + 1) {
+        if i == n || text[i] == 10 {
+            var r: int64 = 0
+            var k = xpKind(text + st, i - st, addr(r))
+            kd[li] = k + r * 16
+            ann[li] = 0
+            li = li + 1
+            st = i + 1
+        }
+    }
+    // відкриті push: рядок значення, вид (1 ціле, 2 дробове), рядок sub $8 (дробове)
+    var cap: int64 = 64
+    var sl: ptr<int64> = asptr(alloc(8 * cap))
+    var sk: ptr<int64> = asptr(alloc(8 * cap))
+    var sx: ptr<int64> = asptr(alloc(8 * cap))
+    var top: int64 = 0
+    var i: int64 = 0
+    while i < lines {
+        var k = kd[i] % 16
+        var nk: int64 = -1
+        if i + 1 < lines {
+            nk = kd[i + 1] % 16
+        }
+        if k == 0 {
+            i = i + 1
+        } else if k == 2 || (k == 4 && nk == 5) {
+            if top == cap {
+                top = 0
+            }
+            if k == 2 {
+                sl[top] = i
+                sk[top] = 1
+                sx[top] = -1
+                i = i + 1
+            } else {
+                sl[top] = i + 1
+                sk[top] = 2
+                sx[top] = i
+                i = i + 2
+            }
+            top = top + 1
+        } else if (k == 3 && top > 0 && sk[top - 1] == 1) || (k == 6 && nk == 7 && top > 0 && sk[top - 1] == 2) {
+            var d = top - 1
+            var pl = sl[d]
+            if d < XP_MAX {
+                if k == 3 {
+                    ann[pl] = 100 + d + (kd[pl] / 16) * 1000
+                    ann[i] = 200 + d + (kd[i] / 16) * 1000
+                } else {
+                    ann[pl] = 300 + d + (kd[pl] / 16) * 1000
+                    ann[sx[d]] = 1
+                    ann[i] = 400 + d + (kd[i] / 16) * 1000
+                    ann[i + 1] = 1
+                }
+            }
+            top = d
+            if k == 3 {
+                i = i + 1
+            } else {
+                i = i + 2
+            }
+        } else {
+            top = 0
+            i = i + 1
+        }
+    }
+    free(kd)
+    free(sl)
+    free(sk)
+    free(sx)
+    xa_pp = ann
+}
+
+func xpEmit(a: int64) {
+    var r = a / 1000
+    var t = (a % 1000) / 100
+    var d = a % 100
+    var o = xa_out
+    if t == 1 || t == 2 {
+        o.add("    mov x")
+        if t == 1 {
+            o.addInt(22 + d)
+            o.add(", x")
+            o.addInt(r)
+        } else {
+            o.addInt(r)
+            o.add(", x")
+            o.addInt(22 + d)
+        }
+    } else {
+        o.add("    fmov d")
+        if t == 3 {
+            o.addInt(16 + d)
+            o.add(", d")
+            o.addInt(r)
+        } else {
+            o.addInt(r)
+            o.add(", d")
+            o.addInt(16 + d)
+        }
+    }
+    o.add("\n")
+}
+
 func translateX86(text: ptr<uint8>, n: int64) -> ptr<StrBuf> {
     xa_out = strBufNew()
     xa_ln = strBufNew()
     xa_out.add("// перекладено з x86-64 (selfhost/x86_a64.nx) - НЕ редагувати вручну\n")
+    xpPlan(text, n)
     var st: int64 = 0
     xa_line = 0
     for i in 0..(n + 1) {
         if i == n || text[i] == 10 {
+            var a = xa_pp[xa_line]
             xa_line = xa_line + 1
-            xLineOf(text + st, i - st)
+            if a == 0 {
+                xLineOf(text + st, i - st)
+            } else if a > 1 {
+                xpEmit(a)
+                xa_acq = false
+            }
             st = i + 1
         }
     }
+    free(xa_pp)
     if xa_mac {
         xRuntimeMac()
     } else {
