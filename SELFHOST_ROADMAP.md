@@ -312,6 +312,8 @@ H1 і H2 — найближчі (E8, компілятор у VM, — перед 
 | 2.7 | реліз: `nx` = nxhost-nx на Linux і Windows (macOS — C nxhost до Mach-O в Етапі 3) | ✅ NyxilumNode v2.1.0-beta (02.12.2026, prerelease; Latest лишається v1.10.5): release-v2.yml збирає nx через nxhost-nx/build.sh; аудит перед релізом ✅ (зловив double free, виправлено в 29cbd27); перевірено install.sh --beta, update-self, архіви Linux/Windows. C nxhost НЕ прибираємо: еталон диференціальних тестів і nx для macOS (.arch/decisions.txt) |
 
 **Етап 3 — нове.**
+Порядок решти (рішення С 04.12.2026, .arch/decisions.txt): хвости ARM64 (macOS /proc-диск і процеси,
+pty, сигнали; швидкість перекладу; релізи linux-arm64/osx-arm64) → GUI macOS (Cocoa) → LEARN_ROADMAP.
 - **GUI свій**: Linux — перенести наш X11-клієнт (C# `Runtime/X11/` — уже свій протокол, без
   Xlib) на Nyx; Windows — Win32 (user32/gdi32) через `wincall` замість WinForms; macOS — Cocoa
   через рантайм Objective-C (наостанок). З GUI — IDE без C#.
