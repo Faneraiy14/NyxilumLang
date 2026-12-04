@@ -1,0 +1,116 @@
+// hostcocoa.nx - вікно полотна surface* на macOS (Етап 3, крок 3.26 - GUI Cocoa): lib/sys/cocoa.nx
+// (AppKit через рантайм Objective-C) -> ті самі події, що у вікнах X11 і Win32 (hostx11.nx, hostwin32.nx):
+// mousemove/mousedown/mouseup (x, y, button, shift/ctrl/alt), wheel (dx, dy), key/keyup (key), text,
+// resize (width, height), close. Command (⌘) у подіях не передається - як Super у X11.
+
+import "../nyxvm-nx/api.nx"
+import "../lib/sys/cocoa.nx"
+import "hostutil.nx"
+
+struct MWin {
+    cw: ptr<CWin>
+    ev: ptr<CEv>
+    closePosted: bool
+}
+
+func mwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<MWin> {
+    var cw = cwOpen(title, w, h)
+    if cw == null {
+        err[0] = hDup("surfaceOpen: не вдалося відкрити вікно AppKit (нема сесії вікон?)")
+        return asptr(0)
+    }
+    var m = new(MWin)
+    m.cw = cw
+    m.ev = new(CEv)
+    memset(asptr(m.ev), 0, 88)
+    m.closePosted = false
+    return m
+}
+
+func mwClose(m: ptr<MWin>) {
+    if m == null {
+        return
+    }
+    cwClose(m.cw)
+    if m.ev.key != null {
+        free(m.ev.key)
+    }
+    if m.ev.text != null {
+        free(m.ev.text)
+    }
+    free(m.ev)
+    free(m)
+}
+
+func mwSetTitle(m: ptr<MWin>, title: ptr<uint8>) {
+    cwSetTitle(m.cw, title)
+}
+
+func mwPresent(m: ptr<MWin>, c: ptr<Canvas>) {
+    cwPresent(m.cw, c.px, c.w, c.h)
+}
+
+func mwMods(vm: ptr<VM>, e: int64, m: int64) {
+    nyx_field_set(vm, e, "shift", nyx_bool(int32(m & 1)))
+    nyx_field_set(vm, e, "ctrl", nyx_bool(int32((m >> 1) & 1)))
+    nyx_field_set(vm, e, "alt", nyx_bool(int32((m >> 2) & 1)))
+}
+
+func mwMouse(vm: ptr<VM>, e: int64, ce: ptr<CEv>) {
+    nyx_field_set(vm, e, "x", nyx_number(float64(ce.x)))
+    nyx_field_set(vm, e, "y", nyx_number(float64(ce.y)))
+    mwMods(vm, e, ce.mods)
+}
+
+// події AppKit -> черга полотна; ms - скільки чекати першої
+func mwPump(vm: ptr<VM>, s: ptr<Surf>, m: ptr<MWin>, ms: int64) {
+    var ce = m.ev
+    var wait = ms
+    while cwNext(m.cw, wait, ce) {
+        wait = 0
+        var k = ce.kind
+        if k == CE_MOVE {
+            var e = xwEvent(vm, "mousemove")
+            mwMouse(vm, e, ce)
+            sfPost(vm, s, e)
+        } else if k == CE_DOWN || k == CE_UP {
+            var typ: ptr<uint8> = "mouseup"
+            if k == CE_DOWN {
+                typ = "mousedown"
+            }
+            var e2 = xwEvent(vm, typ)
+            mwMouse(vm, e2, ce)
+            nyx_field_set(vm, e2, "button", nyx_number(float64(ce.button)))
+            sfPost(vm, s, e2)
+        } else if k == CE_WHEEL {
+            var e3 = xwEvent(vm, "wheel")
+            mwMouse(vm, e3, ce)
+            nyx_field_set(vm, e3, "dy", nyx_number(ce.dy))
+            nyx_field_set(vm, e3, "dx", nyx_number(ce.dx))
+            sfPost(vm, s, e3)
+        } else if k == CE_KEY || k == CE_KEYUP {
+            var typ2: ptr<uint8> = "keyup"
+            if k == CE_KEY {
+                typ2 = "key"
+            }
+            var e4 = xwEvent(vm, typ2)
+            nyx_field_set(vm, e4, "key", hString(vm, ce.key))
+            mwMods(vm, e4, ce.mods)
+            sfPost(vm, s, e4)
+        } else if k == CE_TEXT {
+            var e5 = xwEvent(vm, "text")
+            nyx_field_set(vm, e5, "text", hString(vm, ce.text))
+            sfPost(vm, s, e5)
+        } else if k == CE_RESIZE {
+            var e6 = xwEvent(vm, "resize")
+            nyx_field_set(vm, e6, "width", nyx_number(float64(ce.w)))
+            nyx_field_set(vm, e6, "height", nyx_number(float64(ce.h)))
+            sfPost(vm, s, e6)
+        } else if k == CE_CLOSE {
+            if !m.closePosted {
+                m.closePosted = true
+                sfPost(vm, s, xwEvent(vm, "close"))
+            }
+        }
+    }
+}
