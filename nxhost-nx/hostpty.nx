@@ -2,6 +2,7 @@
 // ptyResize, ptyIsRunning, ptyExitCode, ptyKill. Порт src/NyxilumLang/Runtime/Modules/PtyModule.cs.
 // Процес думає, що працює у справжньому терміналі: bash показує запрошувач, ls фарбує вивід, vim і
 // top малюють на весь екран, Ctrl+C зупиняє програму.
+//   macOS   - те саме, але slave - /dev/ttysNNN (TIOCPTYGNAME); TIOCSWINSZ/TIOCSCTTY перекладає рантайм XNU
 //   Linux   - /dev/ptmx (master) і /dev/pts/N; дитина - lib/sys/proc.nx з ptySlave (setsid, slave -
 //             керівний термінал). Без фонового потоку: ptyRead дочитує все, що є в master зараз
 //             (поки його не читають, дитина чекає на повному буфері терміналу - як у справжньому).
@@ -11,6 +12,7 @@
 
 import "../nyxvm-nx/api.nx"
 import "../lib/sys/proc.nx"
+import "../lib/sys/macos.nx"
 import "hostutil.nx"
 
 struct Pty {
@@ -187,17 +189,33 @@ func ptyStartLinux(h: ptr<Pty>, cmd: ptr<uint8>, args: ptr<Vec>, cwd: ptr<uint8>
             err[0] = -3000000 + m
             return false
         }
-        var zero: ptr<int32> = asptr(stackbuf(8))
-        zero[0] = 0
-        var n: ptr<uint32> = asptr(stackbuf(8))
-        if syscall(16, m, 1074025521, zero) < 0 || syscall(16, m, 2147767344, n) < 0 {   // TIOCSPTLCK, TIOCGPTN
-            syscall(3, m)
-            err[0] = -1000
-            return false
-        }
         var sb = strBufNew()
-        sb.add("/dev/pts/")
-        sb.addInt(int64(n[0]))
+        if macIsMac() {
+            // macOS (grantpt/unlockpt/ptsname з libSystem): TIOCPTYGRANT, TIOCPTYUNLK, TIOCPTYGNAME -
+            // ім'я slave на кшталт /dev/ttys003 (128 байтів); рантайм XNU пропускає ці коди як є
+            var nm: ptr<uint8> = stackbuf(136)
+            memset(nm, 0, 136)
+            if syscall(16, m, 536900692, 0) < 0 || syscall(16, m, 536900690, 0) < 0 || syscall(16, m, 1082160211, nm) < 0 || nm[0] == 0 {
+                syscall(3, m)
+                sb.release()
+                err[0] = -1000
+                return false
+            }
+            nm[127] = 0
+            sb.add(nm)
+        } else {
+            var zero: ptr<int32> = asptr(stackbuf(8))
+            zero[0] = 0
+            var n: ptr<uint32> = asptr(stackbuf(8))
+            if syscall(16, m, 1074025521, zero) < 0 || syscall(16, m, 2147767344, n) < 0 {   // TIOCSPTLCK, TIOCGPTN
+                syscall(3, m)
+                sb.release()
+                err[0] = -1000
+                return false
+            }
+            sb.add("/dev/pts/")
+            sb.addInt(int64(n[0]))
+        }
         ptyWinsize(m, cols, rows)
         var c = procNew(cmd)
         for i in 0..args.len {
