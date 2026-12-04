@@ -849,7 +849,12 @@ var cg_condJump: ptr<uint8> = null
 var cg_condFused: bool = false
 
 func structInfo(name: ptr<uint8>) -> ptr<StructInfo> {
-    return asptr(cg_structs.get(name, 0))
+    var si: ptr<StructInfo> = asptr(cg_structs.get(name, 0))
+    if si == null && cg_genStructs != null && contains(name, 60) && cg_genStructs.has(genericBase(name)) {
+        instantiateStruct(name)
+        si = asptr(cg_structs.get(name, 0))
+    }
+    return si
 }
 
 func funcGet(name: ptr<uint8>) -> ptr<Func> {
@@ -1317,6 +1322,7 @@ func declare(fd: ptr<Node>, owner: ptr<uint8>) {
 
 // ---------- LEARN B5: шаблони функцій (мономорфізація) ----------
 var cg_generics: ptr<Map> = null   // "max" -> N_FUNC з ім'ям «max<T, U>»
+var cg_genStructs: ptr<Map> = null // "List" -> N_STRUCT з ім'ям «List<T>»
 var cg_instCount: int64 = 0
 
 func genericBase(s: ptr<uint8>) -> ptr<uint8> {
@@ -1448,6 +1454,75 @@ func unifyType(pat: ptr<uint8>, conc: ptr<uint8>, names: ptr<Vec>, vals: ptr<Vec
     }
 }
 
+// «int64, ptr<Map<K, V>>» -> ["int64", "ptr<Map<K, V>>"] (коми лише верхнього рівня)
+func splitTypeArgs(s: ptr<uint8>) -> ptr<Vec> {
+    var r = vecNew()
+    var depth: int64 = 0
+    var st: int64 = 0
+    var i: int64 = 0
+    while s[i] != 0 {
+        var c = int64(s[i])
+        if c == 60 {
+            depth = depth + 1
+        } else if c == 62 {
+            depth = depth - 1
+        } else if c == 44 && depth == 0 {
+            r.pushPtr(strNDup(s + st, i - st))
+            st = i + 1
+            while s[st] == 32 {
+                st = st + 1
+            }
+            i = st - 1
+        }
+        i = i + 1
+    }
+    r.pushPtr(strNDup(s + st, i - st))
+    return r
+}
+
+// тип «List<int64>»: копія шаблону структури (поля й методи з T = int64) - оголосити, розкласти, методи - в чергу
+func instantiateStruct(key: ptr<uint8>) {
+    var base = genericBase(key)
+    var g: ptr<Node> = asptr(cg_genStructs.get(base, 0))
+    var names = genericParams(g.s1)
+    var n = strLen(key)
+    var bl = strLen(base)
+    var vals = splitTypeArgs(strNDup(key + bl + 1, n - bl - 2))
+    if vals.len != names.len {
+        cgErr(cat6("шаблон ", g.s1, " чекає типів: ", its(names.len), ", а дано: ", its(vals.len)))
+    }
+    cg_instCount = cg_instCount + 1
+    if cg_instCount > 300 || n > 200 {
+        cgErr(cat3("шаблон ", base, ": забагато різних копій або завеликий тип - мабуть, тип містить сам себе з щоразу більшим T"))
+    }
+    var inst = cloneSubst(g, names, vals)
+    inst.s1 = key
+    var si = new(StructInfo)
+    si.name = key
+    si.fields = vecNew()
+    si.size = 0
+    si.align = 1
+    cg_structs.put(key, int64(si))
+    cg_structDecls.put(key, int64(inst))
+    var sl = cg_line
+    var sf = cg_file
+    layoutByName(key)
+    for i in 0..inst.list2.len {
+        var m = nodeAt(inst.list2, i)
+        var bare = m.s1
+        if contains(m.s1, 46) {
+            bare = m.s1 + lastIndexOf(m.s1, 46) + 1
+        }
+        m.s1 = cat3(key, ".", bare)
+        if m.list.len > 0 && strEq(nodeAt(m.list, 0).s1, "self") {
+            nodeAt(m.list, 0).s2 = key
+        }
+        declare(m, key)
+    }
+    cg_line = sl
+    cg_file = sf
+}
+
 // перевірка шаблону при оголошенні: параметри типу різні й не збігаються з назвами змінних у ньому
 func genericCheck(g: ptr<Node>) {
     var names = genericParams(g.s1)
@@ -1475,6 +1550,11 @@ func genericNames(n: ptr<Node>, names: ptr<Vec>) {
     if n.list != null {
         for i in 0..n.list.len {
             genericNames(nodeAt(n.list, i), names)
+        }
+    }
+    if n.list2 != null {
+        for i in 0..n.list2.len {
+            genericNames(nodeAt(n.list2, i), names)
         }
     }
 }

@@ -39,6 +39,11 @@ struct Parser {
         return self.is(TK_PUNCT, s)
     }
 
+    func Parser.peekAtOp(k: int64, s: ptr<uint8>) -> bool {
+        var t: ptr<Token> = asptr(self.toks.get(self.pos + k))
+        return t.kind == TK_OP && strEq(t.val, s)
+    }
+
     func Parser.isOp(s: ptr<uint8>) -> bool {
         return self.is(TK_OP, s)
     }
@@ -363,6 +368,9 @@ struct Parser {
         self.advance()
         var s = nodeNew(N_STRUCT)
         s.s1 = self.consume(TK_IDENT, "Очікується назва структури").val
+        if self.isOp("<") {
+            s.s1 = self.typeParams(s.s1)
+        }
         if self.isKw("extends") {
             self.advance()
             s.s2 = self.consume(TK_IDENT, "Очікується назва батьківської структури після 'extends'").val
@@ -391,6 +399,35 @@ struct Parser {
         }
         self.consume(TK_PUNCT, "Очікується '}'")
         return s
+    }
+
+    // LEARN B5: «<T, U>» після назви шаблону -> «назва<T, U>»
+    func Parser.typeParams(name: ptr<uint8>) -> ptr<uint8> {
+        self.advance()
+        var gn = strBufNew()
+        gn.add(name)
+        gn.byte(60)
+        var cntT: int64 = 0
+        while true {
+            var tp = self.consume(TK_IDENT, "Очікується назва параметра типу (func max<T>(...), struct List<T>)")
+            if cntT > 0 {
+                gn.add(", ")
+            }
+            gn.add(tp.val)
+            cntT = cntT + 1
+            if self.isP(",") {
+                self.advance()
+            } else {
+                break
+            }
+        }
+        if !self.isOp(">") {
+            var gt = self.peek()
+            parseFailAt("Очікується '>' після параметрів типу", gt.line, gt.col, ".")
+        }
+        self.advance()
+        gn.byte(62)
+        return gn.cstr()
     }
 
     func Parser.param(name: ptr<uint8>, type: ptr<uint8>) -> ptr<Node> {
@@ -476,31 +513,7 @@ struct Parser {
             parseFailAt("шаблонів-методів (func S.m<T>) поки немає - зроби шаблон-функцію func m<T>(s: ptr<S>, ...)", mt.line, mt.col, ".")
         }
         if structName == null && op == null && self.isOp("<") {
-            self.advance()
-            var gn = strBufNew()
-            gn.add(name)
-            gn.byte(60)
-            var cntT: int64 = 0
-            while true {
-                var tp = self.consume(TK_IDENT, "Очікується назва параметра типу (func max<T>(...))")
-                if cntT > 0 {
-                    gn.add(", ")
-                }
-                gn.add(tp.val)
-                cntT = cntT + 1
-                if self.isP(",") {
-                    self.advance()
-                } else {
-                    break
-                }
-            }
-            if !self.isOp(">") {
-                var gt = self.peek()
-                parseFailAt("Очікується '>' після параметрів типу", gt.line, gt.col, ".")
-            }
-            self.advance()
-            gn.byte(62)
-            name = gn.cstr()
+            name = self.typeParams(name)
         }
         self.consume(TK_PUNCT, "Очікується '('")
         var f = nodeNew(N_FUNC)
@@ -622,6 +635,41 @@ struct Parser {
                 pb.add(inner)
                 pb.byte(62)
                 return pb.cstr()
+            }
+            if t.kind == TK_IDENT && self.isOp("<") {
+                // LEARN B5: тип із шаблону - List<int64>, Map<K, V>
+                self.advance()
+                var gb = strBufNew()
+                gb.add(t.val)
+                gb.byte(60)
+                var first = true
+                while true {
+                    if !first {
+                        gb.add(", ")
+                    }
+                    first = false
+                    gb.add(self.type())
+                    if self.pendingGt {
+                        break
+                    }
+                    if self.isP(",") {
+                        self.advance()
+                    } else {
+                        break
+                    }
+                }
+                if self.pendingGt {
+                    self.pendingGt = false
+                } else if self.isOp(">") {
+                    self.advance()
+                } else if self.isOp(">>") {
+                    self.advance()
+                    self.pendingGt = true
+                } else {
+                    self.fail("Очікується '>' після типів шаблону")
+                }
+                gb.byte(62)
+                return gb.cstr()
             }
             return t.val
         }
@@ -1255,7 +1303,17 @@ struct Parser {
                 e = m
             } else if self.isP("(") {
                 self.advance()
-                var args = self.args()
+                var args: ptr<Vec> = asptr(0)
+                if e.kind == N_NAME && (strEq(e.s1, "new") || strEq(e.s1, "sizeof")) && self.peek().kind == TK_IDENT && self.pos + 1 < self.toks.len && self.peekAtOp(1, "<") {
+                    // new(List<int64>), sizeof(List<int64>): аргумент - тип, а не порівняння
+                    var tn = nodeNew(N_NAME)
+                    tn.s1 = self.type()
+                    self.consume(TK_PUNCT, "Очікується ')'")
+                    args = vecNew()
+                    args.pushPtr(tn)
+                } else {
+                    args = self.args()
+                }
                 if e.kind == N_MEMBER {
                     var mc = nodeNew(N_MCALL)
                     mc.a = e.a
