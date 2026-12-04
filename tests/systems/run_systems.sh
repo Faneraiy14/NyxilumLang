@@ -6,6 +6,7 @@
 #   gen_float.py - друк float64/float32 проти Python (найкоротший запис);
 #   gen_java.py - ділення, d2i/f2l, %, float32, зсуви - побітово проти справжньої Java;
 #   errors/*.nx - компіляція має впасти з "// expect-error: текст".
+#   learn/*.nx - нові фішки (LEARN_ROADMAP B), лише nxc: вивід = learn/*.expected.
 # Запуск: bash tests/systems/run_systems.sh   (NXC=... - інший nxc; NX=... - C#-nx для порівнянь «= C#»,
 #   без нього вони пропускаються; H8: компілює лише nxc, .NET не потрібен)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
@@ -82,7 +83,7 @@ if nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
             [ "$lg" = "$key $lne $(sha256sum < "$W/ln.out" | cut -c1-32)" ] || lbad="$lbad $f"
             [ "$pg" = "$key $pne $(sha256sum < "$W/pn.out" | cut -c1-32)" ] || pbad="$pbad $f"
         fi
-    done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | sed 's|^|../../|')
+    done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | sed 's|^|../../|')
     [ -n "${NX_GOLDEN_WRITE:-}" ] && { sort -u "$W/tokens.idx" > "$GD/tokens.idx"; sort -u "$W/ast.idx" > "$GD/ast.idx"; }
     src=$([ -n "$live" ] && echo "C#" || echo "золото C#, без золота (змінені після заморозки): $ln")
     if [ -z "$lbad" ]; then ok "лексер на Nx = C# ($lt файлів; $src)"; else bad "лексер на Nx" "$lbad"; fi
@@ -183,6 +184,13 @@ for f in errors/*.nx; do
     want=$(grep -oP '^// expect-error: \K.+' "$f")
     out=$(nxc_elf "$f" "$W/e" 2>&1)
     if [ $? -ne 0 ] && printf '%s' "$out" | grep -qF "$want"; then ok "помилка: $(basename "$f" .nx)"; else bad "помилка: $(basename "$f" .nx)" "чекав «$want», отримав: $out"; fi
+done
+# LEARN (LEARN_ROADMAP, B): нові фішки мови, яких C# не знає (const...) - лише nxc, вивід як .expected
+for f in learn/*.nx; do
+    n="learn_$(basename "${f%.nx}")"
+    if ! out=$(nxc_elf "$f" "$W/$n" 2>&1); then bad "$n" "$out"; continue; fi
+    "$W/$n" > "$W/$n.out" 2>&1
+    if cmp -s "${f%.nx}.expected" "$W/$n.out"; then ok "$n"; else bad "$n" "$(diff "${f%.nx}.expected" "$W/$n.out")"; fi
 done
 echo "======================================"
 echo "Успішно: $pass | Провалено: $fail"
