@@ -2,7 +2,7 @@
 //
 // Програма для macOS збирається з тією самою прелюдією X64Prelude (номери syscall Linux x86-64), а
 // рантайм __nx_sys (selfhost/x86_a64.nx, xRuntimeMac) перекладає їх у XNU. /proc на macOS нема, тож
-// список процесів, пам'ять, диск і процесори беруться з викликів XNU напряму: номер MAC_SYS + n
+// список процесів, пам'ять, диск і процесори беруться з викликів XNU напряму: номер __MAC_SYS + n
 // рантайм пропускає до XNU як виклик n без перекладу (аргументи як є, помилка - -errno Linux).
 // На Linux і в x86-коді такі номери дають -ENOSYS, тому все тут спершу питає macIsMac().
 //
@@ -14,8 +14,8 @@
 //                             тож множаться на 10^9 / hw.tbfrequency (24 МГц - 125/3 нс за тік)
 //   statfs64 (2168):          f_bsize +0 (uint32), f_blocks +8, f_bfree +16, f_bavail +24
 
-var MAC_SYS: int64 = 33554432     // 0x2000000
-var MAC_KP_SIZE: int64 = 648
+var __MAC_SYS: int64 = 33554432     // 0x2000000
+var __MAC_KP_SIZE: int64 = 648
 var __mac_is: int64 = 0           // 0 - ще не знаємо, 1 - macOS, 2 - ні
 var __mac_tbns: float64 = 0.0     // наносекунд в одному тіку mach (0 - ще не знаємо)
 
@@ -44,7 +44,7 @@ func macSysctl(mib: ptr<int32>, n: int64, out: ptr<void>, len: ptr<int64>) -> in
     if isWindows() {
         return -38
     } else {
-        return syscall(MAC_SYS + 202, mib, n, out, len, 0, 0)
+        return syscall(__MAC_SYS + 202, mib, n, out, len, 0, 0)
     }
     return -38
 }
@@ -58,7 +58,7 @@ func macSysctlName(name: ptr<uint8>, out: ptr<void>, len: ptr<int64>) -> int64 {
     var ml: int64 = 48
     var r: int64 = -38
     if !isWindows() {
-        r = syscall(MAC_SYS + 202, q, 2, mib, addr(ml), name, strLen(name))
+        r = syscall(__MAC_SYS + 202, q, 2, mib, addr(ml), name, strLen(name))
     }
     if r < 0 {
         return r
@@ -107,26 +107,29 @@ func macSysctlStr(a: int64, b: int64, dst: ptr<uint8>, cap: int64) {
     free(buf)
 }
 
-// справжній struct utsname (6 полів по 65 байтів): рантайм XNU віддає лише сталий "Darwin localhost arm64",
-// а тут - kern.ostype, kern.hostname, kern.osrelease, kern.version, hw.machine
-func macUname(u: ptr<uint8>) {
-    memset(u, 0, 390)
-    macSysctlStr(1, 1, u, 65)
-    macSysctlStr(1, 10, u + 65, 65)
-    macSysctlStr(1, 2, u + 130, 65)
-    macSysctlStr(1, 4, u + 195, 65)
-    macSysctlStr(6, 1, u + 260, 65)
+// RuntimeInformation.OSDescription на macOS: "Darwin <kern.osrelease> <kern.version>" (uname з libc, поля
+// по 256 байтів - kern.version довший за 65 байтів struct utsname Linux). Нова копія (alloc)
+func macOsDescription() -> ptr<uint8> {
+    var r: ptr<uint8> = asptr(alloc(800))
+    macSysctlStr(1, 1, r, 256)
+    var k = strLen(r)
+    r[k] = 32
+    macSysctlStr(1, 2, r + k + 1, 256)
+    k = strLen(r)
+    r[k] = 32
+    macSysctlStr(1, 4, r + k + 1, 256)
+    return r
 }
 
 // наносекунд в одному тіку mach (proc_taskinfo рахує час у тіках): 10^9 / hw.tbfrequency
 func macTickNs() -> float64 {
     if __mac_tbns == 0.0 {
         var f = macSysctlInt("hw.tbfrequency")
-        var t: float64 = 1.0
-        if f > 0 {
-            t = 1000000000.0 / float64(f)
+        if f <= 0 {
+            // збій sysctl не запам'ятовується - наступний виклик спробує знову
+            return 1.0
         }
-        __mac_tbns = t
+        __mac_tbns = 1000000000.0 / float64(f)
     }
     return __mac_tbns
 }
@@ -139,7 +142,7 @@ func macTaskInfo(pid: int64, res: ptr<float64>) -> bool {
     // proc_info(PROC_INFO_CALL_PIDINFO 2, pid, PROC_PIDTASKINFO 4, 0, буфер, розмір) - записані байти
     var r: int64 = -38
     if !isWindows() {
-        r = syscall(MAC_SYS + 336, 2, pid, 4, 0, ti, 96)
+        r = syscall(__MAC_SYS + 336, 2, pid, 4, 0, ti, 96)
     }
     if r < 96 {
         return false
@@ -165,11 +168,11 @@ func macProcAll(pn: ptr<int64>) -> ptr<uint8> {
             return null
         }
         // між двома викликами можуть з'явитися нові процеси - запас
-        len = len + len / 8 + MAC_KP_SIZE * 16
+        len = len + len / 8 + __MAC_KP_SIZE * 16
         var buf: ptr<uint8> = asptr(alloc(len))
         var r = macSysctl(mib, 3, buf, addr(len))
         if r == 0 {
-            pn[0] = len / MAC_KP_SIZE
+            pn[0] = len / __MAC_KP_SIZE
             return buf
         }
         free(buf)
@@ -182,18 +185,18 @@ func macProcAll(pn: ptr<int64>) -> ptr<uint8> {
 }
 
 func macKpPid(kp: ptr<uint8>, i: int64) -> int64 {
-    var p: ptr<int32> = asptr(kp + i * MAC_KP_SIZE + 40)
+    var p: ptr<int32> = asptr(kp + i * __MAC_KP_SIZE + 40)
     return int64(p[0])
 }
 
 func macKpPpid(kp: ptr<uint8>, i: int64) -> int64 {
-    var p: ptr<int32> = asptr(kp + i * MAC_KP_SIZE + 560)
+    var p: ptr<int32> = asptr(kp + i * __MAC_KP_SIZE + 560)
     return int64(p[0])
 }
 
 // ім'я процесу (p_comm, до 16 байтів) - нова копія (alloc)
 func macKpName(kp: ptr<uint8>, i: int64) -> ptr<uint8> {
-    var s = kp + i * MAC_KP_SIZE + 243
+    var s = kp + i * __MAC_KP_SIZE + 243
     var k: int64 = 0
     while k < 16 && s[k] != 0 {
         k = k + 1
@@ -210,7 +213,7 @@ func macDiskFree(path: ptr<uint8>, res: ptr<float64>) -> int64 {
     memset(st, 0, 2176)
     var r: int64 = -38
     if !isWindows() {
-        r = syscall(MAC_SYS + 345, path, st)
+        r = syscall(__MAC_SYS + 345, path, st)
     }
     if r < 0 {
         free(st)
