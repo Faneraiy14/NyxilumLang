@@ -135,6 +135,8 @@ func prSt(s: ptr<Node>, d: int64) {
         prEx(s.a, d)
     } else if k == N_PRINT {
         prEx(s.a, d)
+    } else if k == N_DEFER {
+        prBl(s.b, d)
     }
 }
 
@@ -358,6 +360,7 @@ func compileFunc(f: ptr<Func>) {
     cg_frame = 0
     cg_depth = 0
     cg_loops = vecNew()
+    cg_defers = vecNew()
     cg_line = f.decl.line
     cg_file = f.decl.file
     // System V: перші 6 цілих - rdi..r9, перші 8 дробових - xmm0-7 (лічать окремо); решта - на стеку
@@ -402,11 +405,16 @@ func compileFunc(f: ptr<Func>) {
         i = i + 1
     }
     var body = f.decl.b
+    cg_defers = vecNew()
     i = 0
     while i < body.list.len {
         stmt(nodeAt(body.list, i))
         i = i + 1
     }
+    if cg_defers.len > 0 {
+        emitDefers(0)
+    }
+    popDefers(0)
     cg_termOwner = f.owner
     if __diag_friendly && f.ret.kind != K_VOID && !termList(body.list, true) {
         cg_line = f.decl.line
@@ -543,12 +551,14 @@ func stmt(st: ptr<Node>) {
             cgErr("break поза циклом")
         }
         var lb: ptr<LoopL> = asptr(cg_loops.last())
+        emitDefers(lb.defers)
         E(cat("jmp ", lb.brk))
     } else if k == N_CONTINUE {
         if cg_loops.len == 0 {
             cgErr("continue поза циклом")
         }
         var lc: ptr<LoopL> = asptr(cg_loops.last())
+        emitDefers(lc.defers)
         E(cat("jmp ", lc.cont))
     } else if k == N_RETURN {
         if st.a == null {
@@ -561,7 +571,27 @@ func stmt(st: ptr<Node>) {
             }
             convert(gen(st.a, cg_cur.ret), cg_cur.ret, "return")
         }
+        if cg_defers.len > 0 {
+            // значення return - уже в %rax/%xmm0: зберегти, поки виконуються defer
+            if st.a != null {
+                pushT(cg_cur.ret)
+            }
+            emitDefers(0)
+            if st.a != null {
+                if isFloat(cg_cur.ret) {
+                    popXmm(0)
+                } else {
+                    popTo("%rax")
+                }
+            }
+        }
         E(cat("jmp .Lret_", cg_cur.label))
+    } else if k == N_DEFER {
+        deferJumpCheck(st.b, false)
+        var de = new(DeferE)
+        de.body = st.b
+        de.scopes = cg_scopes.len
+        cg_defers.pushPtr(de)
     } else if k == N_PRINT {
         printE(st.a, true)
     } else if k == N_TRY || k == N_THROW {
@@ -573,10 +603,71 @@ func stmt(st: ptr<Node>) {
     }
 }
 
+// у тілі defer - без return, і без break/continue, що виходять за його межі
+func deferJumpCheck(s: ptr<Node>, inLoop: bool) {
+    if s == null {
+        return
+    }
+    var k = s.kind
+    if k == N_RETURN {
+        cg_line = s.line
+        cgErr("у defer не можна return - defer і так виконується на виході, а куди повертати, вирішує сам блок")
+    }
+    if (k == N_BREAK || k == N_CONTINUE) && !inLoop {
+        cg_line = s.line
+        cgErr("у defer не можна break/continue за межі defer - він виконується на виході з блоку")
+    }
+    if k == N_WHILE || k == N_FOR {
+        deferJumpCheck(s.b, true)
+        deferJumpCheck(s.c, true)
+        return
+    }
+    if k == N_IF || k == N_BLOCK || k == N_DEFER || k == N_MATCH || k == N_ARM {
+        deferJumpCheck(s.b, inLoop)
+        deferJumpCheck(s.c, inLoop)
+        if s.list != null {
+            for i in 0..s.list.len {
+                deferJumpCheck(nodeAt(s.list, i), inLoop)
+            }
+        }
+    }
+}
+
+// виконати (вставити код) усі defer від найновішого до номера down; області видимості - як у місці defer
+func emitDefers(down: int64) {
+    var i = cg_defers.len - 1
+    while i >= down {
+        var de: ptr<DeferE> = asptr(cg_defers.get(i))
+        var saveLine = cg_line
+        var saveFile = cg_file
+        var hidden = vecNew()
+        while cg_scopes.len > de.scopes {
+            hidden.pushPtr(asptr(cg_scopes.last()))
+            cg_scopes.pop()
+        }
+        block(de.body)
+        var j = hidden.len - 1
+        while j >= 0 {
+            cg_scopes.pushPtr(asptr(hidden.get(j)))
+            j = j - 1
+        }
+        cg_line = saveLine
+        cg_file = saveFile
+        i = i - 1
+    }
+}
+
+func popDefers(down: int64) {
+    while cg_defers.len > down {
+        cg_defers.pop()
+    }
+}
+
 func pushLoop(cont: ptr<uint8>, brk: ptr<uint8>) {
     var l = new(LoopL)
     l.cont = cont
     l.brk = brk
+    l.defers = cg_defers.len
     cg_loops.pushPtr(l)
 }
 
@@ -827,10 +918,16 @@ func tryJumpTable(first: ptr<Node>) -> bool {
 
 func block(b: ptr<Node>) {
     cg_scopes.pushPtr(mapNew())
+    var base = cg_defers.len
     var i: int64 = 0
     while i < b.list.len {
         stmt(nodeAt(b.list, i))
         i = i + 1
+    }
+    if cg_defers.len > base {
+        // кінець блоку (після return/break/continue цей код просто недосяжний)
+        emitDefers(base)
+        popDefers(base)
     }
     cg_scopes.pop()
 }
