@@ -36,6 +36,16 @@ else
 fi
 rm -rf "$W"
 "$A/nx/nx" --version
+# крок 3.25: nx з інструментами, як в архіві релізу - check, format, lint, compile-native (типова ціль - ця машина)
+S="$(mktemp -d)"
+printf 'import "strings"\nprint("привіт, " + capitalize("nx"))\n' > "$S/h.nx"
+printf 'import "sys/std"\nfunc main() {\n    print("привіт, нативно")\n}\n' > "$S/n.nx"
+chmod +x "$A"/tools/nx* 2>/dev/null
+if [ "$(NX_TOOLS="$A/tools" "$A/nx/nx" check "$S/h.nx")" = OK ] && NX_TOOLS="$A/tools" "$A/nx/nx" format "$S/h.nx" > /dev/null &&
+   NX_TOOLS="$A/tools" "$A/nx/nx" lint "$S/h.nx" > /dev/null && NX_TOOLS="$A/tools" "$A/nx/nx" compile-native "$S/n.nx" -o "$S/n" &&
+   [ "$("$S/n")" = "привіт, нативно" ]; then echo "✅ nx check/format/lint/compile-native з інструментами"
+else echo "❌ nx з інструментами (check/format/lint/compile-native)"; fail=1; fi
+rm -rf "$S"
 # nxc для run_all (інструменти nx): насіння - x86, тож ARM-nxc, що одразу пише ELF ARM64
 T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --arch arm64\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"

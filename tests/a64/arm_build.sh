@@ -28,4 +28,6 @@ W="$(mktemp -d)"
 "$W/fx" > "$OUT/forms.expected"
 rm -rf "$W"
 NXC="$NXC" bash nxhost-nx/build.sh "$OUT/nx" --elf-arm64 > /dev/null
+# інструменти nx для ARM64 Linux (крок 3.25) - як в архіві релізу; arm/mac_run.sh кличе їх через NX_TOOLS
+NXC="$NXC" sh tools/build_tools.sh "$OUT/tools" --arm64 > /dev/null
 echo "arm_build: $(ls "$OUT" | wc -l) файлів у $OUT"
