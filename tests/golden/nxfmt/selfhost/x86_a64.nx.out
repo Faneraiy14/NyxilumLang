@@ -694,11 +694,17 @@ func xInv(c: ptr<uint8>) -> ptr<uint8> {
     return ""
 }
 
+// функція довша за XP_BIGFN рядків x86 (навіть по 12 інструкцій AArch64 на рядок це < 1 МБ) - у ній
+// умовні переходи через «b.!c; b» (±128 МБ), бо b.cond сягає лише ±1 МБ. xa_far[рядок] = 1 - така функція
+var XP_BIGFN: int64 = 20000
+var xa_far: ptr<uint8> = null
+var xa_nearok = true
+
 // умовний перехід: на локальну мітку - b.cond (±1 МБ, перевіряє асемблер), на іншу - b.!c далі; b ціль
 func xJcc(cc: ptr<uint8>, target: ptr<uint8>) {
     // локальна мітка (.L...) - у тій самій функції: один b.cond (±1 МБ; якщо функція колись виросте
     // більшою, асемблер голосно відмовить - «умовний перехід задалекий»). Інша мітка - через b (крок 3.24)
-    var near = target[0] == 46 && target[1] == 76
+    var near = xa_nearok && target[0] == 46 && target[1] == 76
     var skip = xNewLab()
     if xa_fcmp && (strEq(cc, "e") || strEq(cc, "z")) {
         // ZF після ucomisd: рівні або unordered (на ARM unordered - V)
@@ -2511,10 +2517,14 @@ func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
         e = e + 1
     }
     var mn = strNDup(s, e)
-    if strEq(mn, "call") || strEq(mn, "ret") || strEq(mn, "leave") || strEq(mn, "syscall") || strEq(mn, "rep") || strEq(mn, "lock") {
+    var bar = strEq(mn, "call") || strEq(mn, "ret") || strEq(mn, "leave") || strEq(mn, "syscall") || strEq(mn, "rep") || strEq(mn, "lock")
+    var isPush = strEq(mn, "push")
+    var isPop = strEq(mn, "pop")
+    free(mn)
+    if bar {
         return 1
     }
-    if strEq(mn, "push") || strEq(mn, "pop") {
+    if isPush || isPop {
         var on: int64 = 0
         var os = a64Trim(s + e, n - e, addr(on))
         if on < 3 || os[0] != 37 || xpHasRsp(os, on) {
@@ -2522,10 +2532,12 @@ func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
         }
         var o = xOperand(os, on)
         if !xIsReg(o, 8) || o.reg == 28 || o.reg == 29 {
+            free(o)
             return 1
         }
         reg[0] = o.reg
-        if strEq(mn, "push") {
+        free(o)
+        if isPush {
             return 2
         }
         return 3
@@ -2543,7 +2555,11 @@ func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
             reg[0] = x
             return 5
         }
-        return 1
+        // інший movsd без %rsp (у -8(%rbp), (%rax), між xmm) значень у d16-d20 не чіпає
+        if xpHasRsp(s, n) {
+            return 1
+        }
+        return 0
     }
     if xpPre(s, n, "movsd (%rsp), %xmm") {
         var e2: int64 = 0
@@ -2574,11 +2590,38 @@ func xpPlan(text: ptr<uint8>, n: int64) {
     for i in 0..(n + 1) {
         if i == n || text[i] == 10 {
             var r: int64 = 0
+            xa_line = li + 1
+            xa_src = null
             var k = xpKind(text + st, i - st, addr(r))
             kd[li] = k + r * 16
             ann[li] = 0
             li = li + 1
             st = i + 1
+        }
+    }
+    // межі функцій: мітка з першого стовпця, не .L (глобальна) - початок; довжина > XP_BIGFN - «далека»
+    xa_far = asptr(alloc(lines + 1))
+    memset(xa_far, 0, lines + 1)
+    var fs: int64 = 0
+    var ln: int64 = 0
+    var ls: int64 = 0
+    for j in 0..(n + 1) {
+        if j == n || text[j] == 10 {
+            var gl = j > ls && text[ls] != 32 && text[ls] != 9 && text[ls] != 46 && text[j - 1] == 58
+            if gl || j == n {
+                var fe = ln
+                if j == n {
+                    fe = ln + 1
+                }
+                if fe - fs > XP_BIGFN {
+                    for q in fs..fe {
+                        xa_far[q] = 1
+                    }
+                }
+                fs = ln
+            }
+            ln = ln + 1
+            ls = j + 1
         }
     }
     // відкриті push: рядок значення, вид (1 ціле, 2 дробове), рядок sub $8 (дробове)
@@ -2685,6 +2728,7 @@ func translateX86(text: ptr<uint8>, n: int64) -> ptr<StrBuf> {
     for i in 0..(n + 1) {
         if i == n || text[i] == 10 {
             var a = xa_pp[xa_line]
+            xa_nearok = xa_far[xa_line] == 0
             xa_line = xa_line + 1
             if a == 0 {
                 xLineOf(text + st, i - st)
@@ -2696,6 +2740,9 @@ func translateX86(text: ptr<uint8>, n: int64) -> ptr<StrBuf> {
         }
     }
     free(xa_pp)
+    free(xa_far)
+    xa_far = null
+    xa_nearok = true
     if xa_mac {
         xRuntimeMac()
     } else {
