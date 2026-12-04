@@ -160,6 +160,8 @@ _start:
     brk #1
     hlt #0x2a
     mrs x0, tpidr_el0
+    mrs x16, cntvct_el0
+    mrs x3, cntfrq_el0
     msr tpidr_el0, x1
     br x16
     blr x17

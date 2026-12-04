@@ -2107,6 +2107,8 @@ func xRuntimeMac() {
     xMacCase(o, 202, ".Lm_futex")
     xMacCase(o, 217, ".Lm_getdents")
     xMacCase(o, 228, ".Lm_clock")
+    xMacCase(o, 62, ".Lm_kill")
+    xMacCase(o, 61, ".Lm_wait4")
     xMacCase(o, 318, ".Lm_getrandom")
     // номери від 0x2000000 - сирі виклики XNU без перекладу (lib/sys/macos.nx: sysctl, proc_info,
     // statfs64): x16 = номер - 0x2000000, аргументи вже на місцях, errno перекладається як завжди
@@ -2334,7 +2336,21 @@ func xRuntimeMac() {
     o.add("    cbz x4, .Lm_gd9\n    add x2, x2, x4\n    b .Lm_gd1\n")
     o.add(".Lm_gd9:\n    mov x0, x10\n    b .Lm_out\n")
     // clock_gettime(clk, ts) -> gettimeofday (секунди/мкс - у регістрах або в буфері)
-    o.add(".Lm_clock:\n    mov x9, x1\n    sub x28, x28, #16\n    stp xzr, xzr, [x28]\n    mov x0, x28\n    mov x1, #0\n    mov x2, #0\n    mov x16, #116\n    svc #0x80\n")
+    // CLOCK_REALTIME (0) і _COARSE (5) - gettimeofday; решта (MONOTONIC, _RAW, BOOTTIME...) - лічильник
+    // cntvct_el0 / cntfrq_el0, як mach_absolute_time у libSystem (не стрибає при зміні часу)
+    o.add(".Lm_clock:\n    cbz x0, .Lm_ckw\n    cmp x0, #5\n    b.eq .Lm_ckw\n    mrs x16, cntvct_el0\n    mrs x17, cntfrq_el0\n")
+    o.add("    udiv x10, x16, x17\n    msub x16, x10, x17, x16\n    movz x9, #51712\n    movk x9, #15258, lsl #16\n")
+    o.add("    mul x16, x16, x9\n    udiv x16, x16, x17\n    stp x10, x16, [x1]\n    mov x0, #0\n    b .Lm_out\n")
+    // сигнали: номери Linux -> XNU у kill (.Lm_sigto), XNU -> Linux у статусі wait4 (.Lm_sigfrom)
+    o.add(".Lm_kill:\n    cmp x1, #32\n    b.hs .Lm_einval\n    adrp x16, .Lm_sigto\n    add x16, x16, :lo12:.Lm_sigto\n    ldrb w17, [x16, x1]\n")
+    o.add("    cbz x1, .Lm_kl1\n    cbz x17, .Lm_einval\n.Lm_kl1:\n    mov x1, x17\n    mov x16, #37\n    b .Lm_call\n")
+    o.add(".Lm_einval:\n    mov x0, #-22\n    b .Lm_out\n")
+    o.add(".Lm_wait4:\n    mov x9, x1\n    mov x16, #7\n    svc #0x80\n    b.hs .Lm_err\n    cbz x9, .Lm_out\n")
+    o.add("    ldr w17, [x9]\n    and w10, w17, #127\n    cbz w10, .Lm_out\n    adrp x16, .Lm_sigfrom\n    add x16, x16, :lo12:.Lm_sigfrom\n")
+    o.add("    cmp w10, #127\n    b.eq .Lm_w4s\n    ldrb w10, [x16, x10]\n    and w17, w17, #4294967168\n    orr w17, w17, w10\n    str w17, [x9]\n    b .Lm_out\n")
+    o.add(".Lm_w4s:\n    lsr w10, w17, #8\n    and w10, w10, #255\n    cmp w10, #32\n    b.hs .Lm_out\n    ldrb w10, [x16, x10]\n    lsl w10, w10, #8\n")
+    o.add("    and w17, w17, #4294902015\n    orr w17, w17, w10\n    str w17, [x9]\n    b .Lm_out\n")
+    o.add(".Lm_ckw:\n    mov x9, x1\n    sub x28, x28, #16\n    stp xzr, xzr, [x28]\n    mov x0, x28\n    mov x1, #0\n    mov x2, #0\n    mov x16, #116\n    svc #0x80\n")
     o.add("    b.lo .Lm_ck1\n    add x28, x28, #16\n    b .Lm_err\n")
     o.add(".Lm_ck1:\n    ldr x16, [x28]\n    ldrsw x17, [x28, #8]\n    add x28, x28, #16\n    cbnz x16, .Lm_ck2\n    mov x16, x0\n    mov x17, x1\n")
     o.add(".Lm_ck2:\n    mov x10, #1000\n    mul x17, x17, x10\n    stp x16, x17, [x9]\n    mov x0, #0\n    b .Lm_out\n")
@@ -2344,6 +2360,9 @@ func xRuntimeMac() {
     o.add(".Lm_gr2:\n    mov x4, x1\n    add x0, x9, x3\n    mov x16, #500\n    svc #0x80\n    b.hs .Lm_err\n    add x3, x3, x4\n    b .Lm_gr1\n")
     o.add(".Lm_gr9:\n    mov x0, x10\n    b .Lm_out\n")
     // таблиці
+    // сигнали 0..31: Linux -> XNU (0 - у XNU нема: SIGSTKFLT 16, SIGPWR 30) і XNU -> Linux
+    o.add(".section .rodata\n.Lm_sigto:\n    .byte 0, 1, 2, 3, 4, 5, 6, 10, 8, 9, 30, 11, 31, 13, 14, 15, 0, 20, 19, 17, 18, 21, 22, 16, 24, 25, 26, 27, 28, 23, 0, 12\n")
+    o.add(".Lm_sigfrom:\n    .byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 7, 11, 31, 13, 14, 15, 23, 19, 20, 18, 17, 21, 22, 29, 24, 25, 26, 27, 28, 29, 10, 12\n")
     o.add(".section .rodata\n.balign 8\n.Lm_tab:\n")
     var t = xMacSysTable()
     for i in 0..335 {

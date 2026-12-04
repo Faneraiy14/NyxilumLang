@@ -20,6 +20,8 @@ done
 for t in div0 forms; do
     "$NXC" tests/a64/$t.nx -o "$OUT/$t" --macho --prelude $P
 done
+# сигнали й монотонний годинник (крок 3.23) - системний режим з sys/proc
+"$NXC" tests/a64/mac_sig.nx -o "$OUT/mac_sig" --macho --prelude $P --lib lib
 W="$(mktemp -d)"
 "$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
 "$W/fx" > "$OUT/forms.expected"

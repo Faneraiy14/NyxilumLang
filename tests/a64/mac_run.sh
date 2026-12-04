@@ -28,6 +28,8 @@ done
 if [ -z "$bad" ]; then echo "✅ системні тести на macOS ARM64: $ok з $n"; else echo "❌ системні тести на macOS ARM64: $ok з $n, різне:$bad"; fail=1; fi
 c=$(tmo 20 "$A/div0" > /dev/null 2>&1; echo $?) 2>/dev/null
 if [ "$c" = 136 ]; then echo "✅ div0: SIGFPE"; else echo "❌ div0: код $c"; fail=1; fi
+chmod +x "$A/mac_sig"
+if tmo 60 "$A/mac_sig"; then :; else echo "❌ mac_sig: код $?"; fail=1; fi
 if tmo 20 "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; "$A/forms" 2>&1 | diff - "$A/forms.expected" | head; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx
 # ім'я файлу входить у підпис (ident) - кожна стадія пише nxc1 у свою теку
