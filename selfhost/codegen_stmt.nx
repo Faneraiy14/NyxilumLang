@@ -35,6 +35,9 @@ func isRegOff(off: int64) -> bool {
 }
 
 func loc(off: int64) -> ptr<uint8> {
+    if off >= 1100 {
+        return cat("%xmm", its(8 + off - 1100))
+    }
     if isRegOff(off) {
         return savedReg(off - 1000)
     }
@@ -182,6 +185,10 @@ func planRegisters(f: ptr<Func>) {
         a = a + 1
     }
     cg_regPlan = mapNew()
+    cg_fregCand = mapNew()
+    for q in 0..cand.len {
+        cg_fregCand.put(asptr(pr_names.get(cand.get(q))), 1)
+    }
     i = 0
     while i < cand.len && i < 5 {
         cg_regPlan.put(asptr(pr_names.get(cand.get(i))), i + 1)
@@ -351,7 +358,49 @@ func termList(l: ptr<Vec>, ret: bool) -> bool {
 }
 
 // ---------- функції ----------
+var cf_saveReg: ptr<Vec> = null
+var cf_saveOff: ptr<Vec> = null
+
 func compileFunc(f: ptr<Func>) {
+    if cg_opt && !cg_win && !cg_arm {
+        var sl = cg_label
+        var sro = cg_rodata.len
+        var sstr = cg_strCount
+        cg_fregOn = true
+        cg_fregNext = 0
+        compileFuncBody(f)
+        cg_fregOn = false
+        if cg_fregNext > 0 && bufHasCall(cg_b) {
+            // у функції є виклик - дробові змінні в xmm8+ він би зіпсував: ще раз, у пам'яті
+            cg_b.release()
+            cg_label = sl
+            cg_rodata.len = sro
+            cg_rodata.data[sro] = 0
+            cg_strCount = sstr
+            compileFuncBody(f)
+        }
+    } else {
+        compileFuncBody(f)
+    }
+    compileFuncHead(f)
+}
+
+// чи є в тексті функції інструкція call
+func bufHasCall(b: ptr<StrBuf>) -> bool {
+    if b.len >= 8 && strNEqual(b.data, "    call", 8) {
+        return true
+    }
+    var i: int64 = 0
+    while i + 9 <= b.len {
+        if b.data[i] == 10 && b.data[i + 1] == 32 && b.data[i + 5] == 99 && strNEqual(b.data + i + 1, "    call", 8) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func compileFuncBody(f: ptr<Func>) {
     cg_cur = f
     cg_b = strBufNew()
     planRegisters(f)
@@ -443,6 +492,14 @@ func compileFunc(f: ptr<Func>) {
     }
     E("leave")
     E("ret")
+    cf_saveReg = saveReg
+    cf_saveOff = saveOff
+}
+
+func compileFuncHead(f: ptr<Func>) {
+    var saveReg = cf_saveReg
+    var saveOff = cf_saveOff
+    var i: int64 = 0
     var frame = (cg_frame + 15) / 16 * 16
     T(cat(".globl ", f.label))
     T(cat3(".type ", f.label, ", @function"))
@@ -531,25 +588,7 @@ func phIsBarrier(l: ptr<uint8>) -> bool {
     if strLen(l) < 5 || l[0] != 32 || l[4] == 46 || l[4] == 35 {
         return true
     }
-    return strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") || strStarts(l, "    syscall") || strStarts(l, "    rep") || strStarts(l, "    lock") || strStarts(l, "    push") || strStarts(l, "    pop") || contains2(l, "%rsp") || phHighXmm(l)
-}
-
-// чи згадано %xmm8..%xmm15
-func phHighXmm(l: ptr<uint8>) -> bool {
-    var i: int64 = 0
-    while l[i] != 0 {
-        if l[i] == 37 && strNEqual(l + i, "%xmm", 4) {
-            var c = l[i + 4]
-            if c == 56 || c == 57 {
-                return true
-            }
-            if c == 49 && l[i + 5] >= 48 && l[i + 5] <= 57 {
-                return true
-            }
-        }
-        i = i + 1
-    }
-    return false
+    return strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") || strStarts(l, "    syscall") || strStarts(l, "    rep") || strStarts(l, "    lock") || strStarts(l, "    push") || strStarts(l, "    pop") || contains2(l, "%rsp")
 }
 
 // $N у «mov $N, %rcx» - десяткове число, що вміщається в imm32 (op $N, %rax)
@@ -578,8 +617,35 @@ func phReg64(a: ptr<uint8>, n: int64) -> bool {
     return c != 100 && c != 119 && c != 98
 }
 
+// найбільший k із %xmm8..15, згаданих у тексті функції (7 - жодного): там дробові змінні (cg_fregOn)
+func phMaxHighXmm(ls: ptr<Vec>) -> int64 {
+    var mx: int64 = 7
+    for j in 0..ls.len {
+        var l: ptr<uint8> = asptr(ls.get(j))
+        var i: int64 = 0
+        while l[i] != 0 {
+            if l[i] == 37 && strNEqual(l + i, "%xmm", 4) {
+                var c = l[i + 4]
+                var k: int64 = 0 - 1
+                if c == 49 && l[i + 5] >= 48 && l[i + 5] <= 57 {
+                    k = 10 + int64(l[i + 5]) - 48
+                } else if c >= 48 && c <= 57 {
+                    k = int64(c) - 48
+                }
+                if k > mx {
+                    mx = k
+                }
+            }
+            i = i + 1
+        }
+    }
+    return mx
+}
+
 func phXmmPairs(ls: ptr<Vec>) -> ptr<Vec> {
     var n = ls.len
+    // пари - у регістрах вище за зайняті дробовими змінними
+    var base = phMaxHighXmm(ls) + 1
     var mark = vecNew()       // на рядок: 0 - як є, 1 - пропустити, 2+d - push у xmm(8+d), 20+d - pop з xmm(8+d)
     for z in 0..n {
         mark.push(0)
@@ -614,7 +680,7 @@ func phXmmPairs(ls: ptr<Vec>) -> ptr<Vec> {
         }
         if nl != null && strStarts(l, "    movsd (%rsp), %xmm") && phLine(nl, "    add $8, %rsp") && open.len > 0 {
             var d = open.len - 1
-            if d < 8 {
+            if base + d <= 15 {
                 var st = open.get(d)
                 mark.set(st, 2 + d)
                 mark.set(st + 1, 1)
@@ -638,12 +704,12 @@ func phXmmPairs(ls: ptr<Vec>) -> ptr<Vec> {
             out.pushPtr(l2)
         } else if m >= 20 {
             // movsd (%rsp), %xmmB -> movapd %xmm(8+d), %xmmB
-            out.pushPtr(cat4("    movapd %xmm", its(8 + m - 20), ", ", l2 + strLen("    movsd (%rsp), ")))
+            out.pushPtr(cat4("    movapd %xmm", its(base + m - 20), ", ", l2 + strLen("    movsd (%rsp), ")))
         } else if m >= 2 {
             // наступний рядок - movsd %xmmA, (%rsp)
             var src: ptr<uint8> = asptr(ls.get(j + 1))
             var a = strNDup(src + strLen("    movsd "), strLen(src) - strLen("    movsd ") - strLen(", (%rsp)"))
-            out.pushPtr(cat4("    movapd ", a, ", %xmm", its(8 + m - 2)))
+            out.pushPtr(cat4("    movapd ", a, ", %xmm", its(base + m - 2)))
         }
     }
     return out
@@ -763,6 +829,12 @@ func slot(name: ptr<uint8>, type: ptr<Ty>) -> int64 {
         cg_usedRegs[reg - 1] = 1
         addLocal(name, type, 1000 + reg - 1)
         return 1000 + reg - 1
+    }
+    if cg_fregOn && isFloat(type) && cg_fregNext < 8 && cg_fregCand.has(name) {
+        var fo = 1100 + cg_fregNext
+        cg_fregNext = cg_fregNext + 1
+        addLocal(name, type, fo)
+        return fo
     }
     cg_frame = cg_frame + 8
     addLocal(name, type, 0 - cg_frame)
