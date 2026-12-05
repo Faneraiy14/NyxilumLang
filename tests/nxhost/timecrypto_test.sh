@@ -11,9 +11,9 @@
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-C="${NX_NEXT_C:?NX_NEXT_C - nx-next на C}"
+C="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"
 N="${NX_NEXT_NX:?NX_NEXT_NX - nx на Nyx}"
-[ -x "$C" ] || { echo "Не знайдено: $C"; exit 1; }
+CREF_TEST=timecrypto; . "$ROOT/tests/nxhost/cref.sh"   # без C - його вивід із золота
 [ -x "$N" ] || { echo "Не знайдено: $N"; exit 1; }
 export NX_NO_CACHE=1
 W="$(mktemp -d)"
@@ -202,7 +202,13 @@ check() {   # $1 - підпис, $2 - TZ (значення або -)
     local tz="$2"
     local envc=(env)
     if [ "$tz" = "-" ]; then envc+=(-u TZ); else envc+=("TZ=$tz"); fi
-    "${envc[@]}" "$C" "$W/t.nx" > "$W/c.out" 2>&1; local rc=$?
+    if [ "$tz" = "-" ] && ! have_c; then
+        echo "ПРОПУЩЕНО $1: /etc/localtime у кожної машини свій, а C nx нема"; return
+    fi
+    local rc=0
+    if have_c; then "${envc[@]}" "$C" "$W/t.nx" > "$W/c.out" 2>&1; rc=$?; echo "[код $rc]" >> "$W/c.out"; fi
+    cref "tz-$(printf %s "${tz:-empty}" | tr -c 'A-Za-z0-9_.-' _)" "$W/c.out"
+    rc=$(tail -1 "$W/c.out" | sed -n 's/^\[код \([0-9]*\)\]$/\1/p'); sed -i '$d' "$W/c.out"
     "${envc[@]}" "$N" "$W/t.nx" > "$W/n.out" 2>&1; local rn=$?
     if [ "$(wc -l < "$W/c.out")" -lt 500 ] || grep -q '^Runtime Error' "$W/c.out"; then
         echo "ПОМИЛКА $1: сценарій не відпрацював на C:"; head -3 "$W/c.out"; fail=1; return
@@ -252,6 +258,7 @@ ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43
 c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a
 348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9"
 for who in "$C" "$N"; do
+    [ "$who" = "$C" ] && ! have_c && continue
     got="$("$who" "$W/v.nx" 2>&1)"
     if [ "$got" = "$exp" ]; then echo "OK   pbkdf2 вектори (PBKDF2-HMAC-SHA256, відомі значення): $(basename "$who")"
     else echo "ПОМИЛКА pbkdf2 вектори: $who"; echo "$got"; fail=1; fi

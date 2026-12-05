@@ -5,7 +5,7 @@
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"
 N="${NX_NEXT_NX:-/tmp/osfs-out/nx}"
-[ -x "$C" ] || { echo "нема $C"; exit 1; }
+CREF_TEST=osfs; . "$ROOT/tests/nxhost/cref.sh"   # без C - його вивід із золота
 [ -x "$N" ] || { echo "нема $N"; exit 1; }
 export NX_NO_CACHE=1 NX_HEADLESS=1 TZ=UTC
 WORK="$(mktemp -d)"
@@ -94,12 +94,12 @@ func main() {
     t("del tree exists", func() { return dirExists("a") })
     t("del noargs", func() { return deleteDir() })
     // --- os ---
-    t("platform", func() { return osPlatform() })
+    t("platform", func() { return typeOf(osPlatform()) + " " + toString(len(osPlatform()) > 0) })   // Етап 4: без імені машини - золото
     t("arch", func() { return osArchitecture() })
-    t("cpu", func() { return osCpuCount() })
+    t("cpu", func() { return osCpuCount() > 0 })
     t("mem>0", func() { return osMemory() > 0 })
     t("memtype", func() { return typeOf(osMemory()) })
-    t("disk", func() { var d = osDiskFree("."); return typeOf(d.freeGB) + typeOf(d.totalGB) + toString(d.totalGB) })
+    t("disk", func() { var d = osDiskFree("."); return typeOf(d.freeGB) + typeOf(d.totalGB) + toString(d.totalGB > 0) })
     t("disk noargs", func() { var d = osDiskFree(); return d.totalGB > 0 })
     t("proc", func() {
         var ps = osProcessList()
@@ -135,11 +135,13 @@ prep_perm() {
 fail=0
 for w in c n; do
     bin=$C; [ $w = n ] && bin=$N
+    [ $w = c ] && ! have_c && continue
     mkdir -p "$WORK/$w/r" "$WORK/$w/p"; ln -sfn "$ROOT/lib" "$WORK/$w/lib"
     prep_perm "$WORK/$w/p"
     (cd "$WORK/$w/r" && timeout 60 "$bin" "$WORK/t.nx" 2>&1 </dev/null) | sed -e "s#$WORK/$w#@W@#g" > "$WORK/$w.t.out"
     (cd "$WORK/$w/p" && timeout 60 "$bin" "$WORK/perm.nx" 2>&1 </dev/null) | sed -e "s#$WORK/$w#@W@#g" > "$WORK/$w.perm.out"
 done
+for s in t perm; do cref "$s.out" "$WORK/c.$s.out"; done
 for s in t perm; do
     if cmp -s "$WORK/c.$s.out" "$WORK/n.$s.out"; then echo "OK $s ($(wc -l < "$WORK/c.$s.out") рядків)"
     else echo "РІЗНЕ $s"; diff "$WORK/c.$s.out" "$WORK/n.$s.out" | head -30; fail=1; fi

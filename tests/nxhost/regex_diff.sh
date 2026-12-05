@@ -5,7 +5,10 @@
 #   NX_NEXT_C=/tmp/rx-c/nx-next NX_NEXT_NX=/tmp/rx-out/nx bash tests/nxhost/regex_diff.sh
 #   SEEDS="syntax:1:300 ..." (режим:зерно:кількість); кожен випадок - regexTest/Match/FindAll/Replace.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-: "${NX_NEXT_C:?шлях до nx-next (C)}" "${NX_NEXT_NX:?шлях до nx на мові}"
+ROOT="$(cd "$HERE/../.." && pwd)"
+: "${NX_NEXT_NX:?шлях до nx на мові}"
+# Етап 4: без C nx (nxhost/) його вивід - золото tests/golden/cref/regex (лише для типових SEEDS)
+C="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"; CREF_TEST=regex; . "$ROOT/tests/nxhost/cref.sh"
 SEEDS="${SEEDS:-syntax:1:400 syntax:2:400 errors:11:600 unicode:21:400 unicode:22:400}"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 : > "$TMP/cases.txt"
@@ -34,7 +37,8 @@ for p, s, r in rows:
     print(enc(p) + '\t' + enc(s) + '\t' + enc(r))
 PY
 python3 "$HERE/regex_diff_gen.py" "$TMP/cases.txt" > "$TMP/diff.nx" || exit 1
-"$NX_NEXT_C" "$TMP/diff.nx" > "$TMP/c.out" 2>&1; echo "C: код $?"
+if have_c; then "$C" "$TMP/diff.nx" > "$TMP/c.out" 2>&1; echo "C: код $?"; else echo "C: золото"; fi
+cref "out-$(printf %s "$SEEDS" | cksum | cut -d' ' -f1)" "$TMP/c.out"
 "$NX_NEXT_NX" "$TMP/diff.nx" > "$TMP/nx.out" 2>&1; echo "nx: код $?"
 echo "випадків: $(wc -l < "$TMP/cases.txt"), рядків виводу: $(wc -l < "$TMP/c.out")"
 if cmp -s "$TMP/c.out" "$TMP/nx.out"; then echo "✅ regex_diff: вивід C і nx побайтово однаковий"; else

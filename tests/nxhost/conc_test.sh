@@ -15,9 +15,11 @@
 # Запуск:  NX_NEXT_C=/шлях/до/nx-next NX_NEXT_NX=/шлях/до/nx bash tests/nxhost/conc_test.sh
 # ============================================================
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-C="${NX_NEXT_C:?NX_NEXT_C - nx-next на C}"
+ROOT="$(cd "$HERE/../.." && pwd)"
+C="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"
 N="${NX_NEXT_NX:?NX_NEXT_NX - nx на Nyx}"
-[ -x "$C" ] || { echo "Не знайдено: $C"; exit 1; }
+# Етап 4: без C nx його вивід - золото tests/golden/cref/conc
+CREF_TEST=conc; . "$ROOT/tests/nxhost/cref.sh"
 [ -x "$N" ] || { echo "Не знайдено: $N"; exit 1; }
 export NX_NO_CACHE=1 NX_HEADLESS=1
 W="$(mktemp -d)"
@@ -29,7 +31,8 @@ bad() { fail=$((fail+1)); echo "  ПРОВАЛ $1"; }
 # cmp_run <назва> <файл.nx> [аргументи...]: C і nx в одній теці, вивід+код однакові
 cmp_run() {
     local name="$1" f="$2"; shift 2
-    (cd "$W" && timeout 120 "$C" "$f" "$@" >"$W/c.out" 2>&1; echo "[код $?]" >>"$W/c.out")
+    if have_c; then (cd "$W" && timeout 120 "$C" "$f" "$@" >"$W/c.out" 2>&1; echo "[код $?]" >>"$W/c.out"); fi
+    cref "run-${f%.nx}" "$W/c.out"
     (cd "$W" && timeout 120 "$N" "$f" "$@" >"$W/n.out" 2>&1; echo "[код $?]" >>"$W/n.out")
     if cmp -s "$W/c.out" "$W/n.out"; then ok "$name ($(wc -l <"$W/c.out") рядків, $(tail -1 "$W/c.out"))"
     else bad "$name"; diff "$W/c.out" "$W/n.out" | head -8 | sed 's/^/        /'; fi
@@ -138,7 +141,8 @@ dt=$(( ($(date +%s%N) - t0) / 1000000 ))
 echo "-- стрес: 200 воркерів одночасно (regex, zip, crypto, time, fs)"
 for tz in UTC Europe/Kyiv America/New_York; do
     rm -rf "$W/dc" "$W/dn"; mkdir -p "$W/dc" "$W/dn"
-    (cd "$W" && TZ=$tz timeout 300 "$C" conc_stress.nx "$W/dc" 200 >"$W/sc.out" 2>&1; echo "[код $?]" >>"$W/sc.out")
+    if have_c; then (cd "$W" && TZ=$tz timeout 300 "$C" conc_stress.nx "$W/dc" 200 >"$W/sc.out" 2>&1; echo "[код $?]" >>"$W/sc.out"); fi
+    cref "stress-${tz//\//_}" "$W/sc.out"
     good=1
     for run in 1 2 3; do
         rm -rf "$W/dn"; mkdir -p "$W/dn"
@@ -150,7 +154,8 @@ for tz in UTC Europe/Kyiv America/New_York; do
 done
 echo "-- стрес під NX_GC_STRESS=1 (30 воркерів) і зі спільним каталогом"
 rm -rf "$W/dc" "$W/dn"; mkdir -p "$W/dc" "$W/dn"
-(cd "$W" && NX_GC_STRESS=1 TZ=Europe/Kyiv timeout 300 "$C" conc_stress.nx "$W/dc" 30 >"$W/sc.out" 2>&1; echo "[код $?]" >>"$W/sc.out")
+if have_c; then (cd "$W" && NX_GC_STRESS=1 TZ=Europe/Kyiv timeout 300 "$C" conc_stress.nx "$W/dc" 30 >"$W/sc.out" 2>&1; echo "[код $?]" >>"$W/sc.out"); fi
+cref stress-gc "$W/sc.out"
 (cd "$W" && NX_GC_STRESS=1 TZ=Europe/Kyiv timeout 300 "$N" conc_stress.nx "$W/dn" 30 >"$W/sn.out" 2>&1; echo "[код $?]" >>"$W/sn.out")
 if cmp -s "$W/sc.out" "$W/sn.out" && grep -q "^готово 30$" "$W/sn.out"; then ok "GC-стрес, 30 воркерів: nx = C"
 else bad "GC-стрес, 30 воркерів"; diff "$W/sc.out" "$W/sn.out" | head -4 | sed 's/^/        /'; fi
@@ -194,7 +199,8 @@ func main() {
 }
 main()
 NXEOF
-(cd "$W" && NX_GC_STRESS=1 timeout 120 "$C" g1.nx >"$W/c.out" 2>&1; echo "[код $?]" >>"$W/c.out")
+if have_c; then (cd "$W" && NX_GC_STRESS=1 timeout 120 "$C" g1.nx >"$W/c.out" 2>&1; echo "[код $?]" >>"$W/c.out"); fi
+cref gc-g1 "$W/c.out"
 (cd "$W" && NX_GC_STRESS=1 timeout 120 "$N" g1.nx >"$W/n.out" 2>&1; echo "[код $?]" >>"$W/n.out")
 cmp -s "$W/c.out" "$W/n.out" && ok "GC-стрес: воркери й канал ($(tr '\n' ' ' <"$W/n.out"))" || bad "GC-стрес: воркери й канал"
 

@@ -40,10 +40,35 @@ export NX_NO_CACHE=1 NX_HEADLESS=1 NX_LIB="$ROOT/lib"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 T=${T:-30}
 
-if [ -z "$NYXVM_C" ]; then
+# Етап 4 (SELFHOST_ROADMAP): NX_NO_C=1 - без C nyxvm; її вивід - відбитки (sha256) у золоті
+# tests/golden/cref/nyxvm_equiv.txt («ключ відбиток»). NX_GOLDEN_WRITE=1 з C nyxvm - оновити відбитки.
+GOLD="$ROOT/tests/golden/cref/nyxvm_equiv.txt"
+declare -A GH NEWG
+[ -f "$GOLD" ] && while IFS=' ' read -r k v; do GH[$k]=$v; done < "$GOLD"
+HAVE_C=1; [ -n "${NX_NO_C:-}" ] && HAVE_C=0
+if [ $HAVE_C = 1 ] && [ -z "$NYXVM_C" ]; then
     NYXVM_C="$W/nyxvm-c"
     "${CC:-cc}" -std=c11 -O2 -o "$NYXVM_C" "$ROOT"/nyxvm/src/*.c "$ROOT"/nyxvm/tools/nyxvm_main.c -lm || { echo "C nyxvm не зібралась"; exit 1; }
 fi
+hsh() { printf '%s' "$1" | sha256sum | cut -c1-20; }
+MK="${ALL:+all}${SOURCE:+src}v$(printf %s "${VMOPTS:-}" | cksum | cut -d' ' -f1)"
+# cvm КЛЮЧ команда... - вивід C nyxvm у out1 (з C) або «@відбиток» із золота; same "$out2" - чи збіглось
+cvm() {
+    CK="$1"; shift
+    if [ $HAVE_C = 1 ]; then out1=$("$@" 2>&1 </dev/null; echo "[код $?]")
+    else out1="@${GH[$CK]:-нема-золота}"; fi
+}
+cvm_skip() {   # ALL=1: тест, якого C nyxvm не вміє (або тайм-аут) - пропуск; пам'ятаємо як SKIP
+    if [ $HAVE_C = 1 ]; then
+        if printf '%s' "$out1" | grep -q "недоступна в nyxvm\|\[код 124\]"; then NEWG[$CK]=SKIP; return 0; fi
+        return 1
+    fi
+    [ "${GH[$CK]:-}" = SKIP ]
+}
+same() {
+    if [ $HAVE_C = 1 ]; then NEWG[$CK]=$(hsh "$out1"); [ "$out1" == "$1" ]
+    else [ "${out1#@}" = "$(hsh "$1")" ]; fi
+}
 if [ -z "$NYXVM_NX" ]; then
     NYXVM_NX="$W/nyxvm-nx"
     if [ "${BUILD:-}" = cs ]; then
@@ -66,11 +91,11 @@ for f in $LIST; do
     [ -n "$f" ] || continue
     b="${f%.nx}.h6.nxb"    # поруч із .nx: відносні шляхи ті самі
     if [ "${SOURCE:-}" = 1 ]; then
-        out1=$(timeout $T "$NYXVM_C" $VMOPTS "$f" 2>&1 </dev/null; echo "[код $?]")
-        if [ "${ALL:-}" = 1 ] && printf '%s' "$out1" | grep -q "недоступна в nyxvm\|\[код 124\]"; then continue; fi
+        cvm "$MK:$f" timeout $T "$NYXVM_C" $VMOPTS "$f"
+        if [ "${ALL:-}" = 1 ] && cvm_skip; then continue; fi
         out2=$(timeout $T "$NYXVM_NX" $VMOPTS "$f" 2>&1 </dev/null; echo "[код $?]")
         total=$((total+1))
-        if [ "$out1" == "$out2" ]; then
+        if same "$out2"; then
             echo "✅ $f"; pass=$((pass+1))
         else
             echo "❌ $f — вивід різний (< C nyxvm, > nyxvm-nx):"
@@ -84,12 +109,12 @@ for f in $LIST; do
         total=$((total+1)); fail=$((fail+1)); failed+=("$f (не скомпілювався)")
         echo "❌ $f — не скомпілювався: $(head -c 200 "$W/build.log")"; continue
     fi
-    out1=$(timeout $T "$NYXVM_C" $VMOPTS "$b" 2>&1 </dev/null; echo "[код $?]")
-    if [ "${ALL:-}" = 1 ] && printf '%s' "$out1" | grep -q "недоступна в nyxvm\|\[код 124\]"; then rm -f "$b"; continue; fi
+    cvm "$MK:$f" timeout $T "$NYXVM_C" $VMOPTS "$b"
+    if [ "${ALL:-}" = 1 ] && cvm_skip; then rm -f "$b"; continue; fi
     out2=$(timeout $T "$NYXVM_NX" $VMOPTS "$b" 2>&1 </dev/null; echo "[код $?]")
     rm -f "$b"
     total=$((total+1))
-    if [ "$out1" == "$out2" ]; then
+    if same "$out2"; then
         echo "✅ $f"; pass=$((pass+1))
     else
         echo "❌ $f — вивід різний (< C nyxvm, > nyxvm-nx):"
@@ -102,10 +127,10 @@ done
 for ((s = 1; s <= ${GEN:-0}; s++)); do
     python3 "$ROOT/tests/fuzz/gen_program.py" "$s" > "$W/g.nx"
     nxb "$W/g.nx" "$W/g.nxb" >/dev/null 2>&1 || continue
-    out1=$(timeout $T "$NYXVM_C" "$W/g.nxb" 2>&1 </dev/null; echo "[код $?]")
+    cvm "gen:$s" timeout $T "$NYXVM_C" "$W/g.nxb"
     out2=$(timeout $T "$NYXVM_NX" "$W/g.nxb" 2>&1 </dev/null; echo "[код $?]")
     total=$((total+1))
-    if [ "$out1" == "$out2" ]; then pass=$((pass+1))
+    if same "$out2"; then pass=$((pass+1))
     else echo "❌ gen_program.py $s"; diff <(echo "$out1") <(echo "$out2") | head -${DIFF_LINES:-8}; fail=$((fail+1)); failed+=("gen $s"); fi
 done
 [ "${GEN:-0}" -gt 0 ] && echo "gen_program.py: $GEN програм"
@@ -119,11 +144,14 @@ if [ "${MUTATE:-0}" -gt 0 ]; then
     for f in "$ROOT"/tests/fuzz/regress/nxb-*; do seeds+=("$f"); done
     for ((s = 1; s <= MUTATE; s++)); do
         python3 "$HERE/mutate_nxb.py" "${seeds[$((s % ${#seeds[@]}))]}" "$W/m.nxb" "$s"
-        out1=$(timeout 5 "$NYXVM_C" "$W/m.nxb" 2>&1 </dev/null); c1=$?
-        out2=$(timeout 5 "$NYXVM_NX" "$W/m.nxb" 2>&1 </dev/null); c2=$?
+        cvm "mut:$s" timeout 5 "$NYXVM_C" "$W/m.nxb"
+        out2=$(timeout 5 "$NYXVM_NX" "$W/m.nxb" 2>&1 </dev/null; echo "[код $?]"); c2=${out2##*\[код }; c2=${c2%\]}
+        c1=124; [ $HAVE_C = 1 ] && { c1=${out1##*\[код }; c1=${c1%\]}; }
         total=$((total+1))
         if [ $c2 -gt 128 ] && [ $c2 != 124 ]; then echo "❌ mutate $s: nyxvm-nx упала (код $c2)"; fail=$((fail+1)); failed+=("mutate $s (падіння)")
-        elif { [ $c1 = 124 ] && [ $c2 = 124 ]; } || { [ $c1 = $c2 ] && [ "$out1" == "$out2" ]; }; then pass=$((pass+1))
+        elif [ $HAVE_C = 1 ] && [ $c1 = 124 ] && [ $c2 = 124 ]; then NEWG[$CK]=T124; pass=$((pass+1))
+        elif [ $HAVE_C = 0 ] && [ "${out1#@}" = T124 ] && [ $c2 = 124 ]; then pass=$((pass+1))
+        elif same "$out2"; then pass=$((pass+1))
         else echo "❌ mutate $s: коди $c1/$c2"; diff <(echo "$out1") <(echo "$out2") | head -4; fail=$((fail+1)); failed+=("mutate $s"); fi
     done
     echo "mutate_nxb.py: $MUTATE файлів"
@@ -135,9 +163,10 @@ if [ "${PROFILE:-}" = 1 ]; then
     pnorm() { sed -E 's/[0-9]+\.[0-9]{3}/T/g; s/ +/ /g' | sort; }
     for f in $(grep -v '^#' "$ROOT/tests/nyxvm/tests.txt" | tr -d '\r'); do
         np=$((np+1))
-        p1=$(timeout $T "$NYXVM_C" --profile "$f" 2>&1 >/dev/null </dev/null | pnorm)
+        if [ $HAVE_C = 1 ]; then out1=$(timeout $T "$NYXVM_C" --profile "$f" 2>&1 >/dev/null </dev/null | pnorm); else out1="@${GH[prof:$f]:-нема-золота}"; fi
+        CK="prof:$f"; p1=$out1
         p2=$(timeout $T "$NYXVM_NX" --profile "$f" 2>&1 >/dev/null </dev/null | pnorm)
-        if [ "$p1" == "$p2" ]; then npok=$((npok+1)); else echo "❌ --profile $f"; diff <(echo "$p1") <(echo "$p2") | head -4; failed+=("--profile $f"); fi
+        if same "$p2"; then npok=$((npok+1)); else echo "❌ --profile $f"; diff <(echo "$p1") <(echo "$p2") | head -4; failed+=("--profile $f"); fi
     done
     echo "--profile: однаково $npok з $np"
     total=$((total+1))
@@ -149,9 +178,16 @@ if [ "${BUILDS:-}" = 1 ]; then
     nb=0; nbok=0
     for f in $(cd "$ROOT" && ls tests/*.nx compiler/*.nx selfhost/*.nx lib/*.nx); do
         nb=$((nb+1))
-        o1=$(cd "$ROOT" && timeout $T "$NYXVM_C" --build "$f" -o "$W/b1.nxb" 2>&1; echo "[код $?]")
+        if [ $HAVE_C = 1 ]; then
+            o1=$(cd "$ROOT" && timeout $T "$NYXVM_C" --build "$f" -o "$W/b1.nxb" 2>&1; echo "[код $?]")
+            o1="$o1 $( [ -f "$W/b1.nxb" ] && sha256sum < "$W/b1.nxb" | cut -c1-20)"
+            out1=$o1
+        else out1="@${GH[build:$f]:-нема-золота}"; fi
+        CK="build:$f"
         o2=$(cd "$ROOT" && timeout $T "$NYXVM_NX" --build "$f" -o "$W/b2.nxb" 2>&1; echo "[код $?]")
-        if [ "$o1" == "$o2" ] && { { [ ! -f "$W/b1.nxb" ] && [ ! -f "$W/b2.nxb" ]; } || cmp -s "$W/b1.nxb" "$W/b2.nxb"; }; then nbok=$((nbok+1))
+        o2="$o2 $( [ -f "$W/b2.nxb" ] && sha256sum < "$W/b2.nxb" | cut -c1-20)"
+        o1=$out1
+        if same "$o2"; then nbok=$((nbok+1))
         else echo "❌ --build $f"; diff <(echo "$o1") <(echo "$o2") | head -4; failed+=("--build $f"); fi
         rm -f "$W/b1.nxb" "$W/b2.nxb"
     done
@@ -172,6 +208,13 @@ elif [ "${COMPILER:-}" = 1 ]; then
     if [ -n "$a" ] && [ "$a" = "$m" ]; then pass=$((pass+1)); else fail=$((fail+1)); failed+=("компілятор мови в nyxvm-nx: $k"); fi
 fi
 
+if [ $HAVE_C = 1 ] && [ -n "${NX_GOLDEN_WRITE:-}" ]; then
+    for k in "${!NEWG[@]}"; do GH[$k]=${NEWG[$k]}; done
+    mkdir -p "$(dirname "$GOLD")"
+    for k in "${!GH[@]}"; do printf '%s %s\n' "$k" "${GH[$k]}"; done | LC_ALL=C sort > "$GOLD"
+    echo "золото: $GOLD (${#GH[@]} відбитків)"
+fi
+[ $HAVE_C = 0 ] && echo "(без C nyxvm: порівняння з відбитками золота tests/golden/cref/nyxvm_equiv.txt)"
 echo
 echo "збіглось $pass з $total"
 [ $fail -eq 0 ] || { printf '  %s\n' "${failed[@]}"; exit 1; }

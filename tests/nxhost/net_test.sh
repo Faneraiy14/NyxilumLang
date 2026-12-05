@@ -21,7 +21,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 CN="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"
 NN="${NX_NEXT_NX:-${NX_NEXT:-}}"
-[ -x "$CN" ] || { echo "Не знайдено C-версію: $CN (NX_NEXT_C)"; exit 1; }
+# Етап 4: без C nx його роль грає Nyx, а логи «C» звіряються із золотом tests/golden/cref/net (cgold)
+C="$CN"; CREF_TEST=net; . "$ROOT/tests/nxhost/cref.sh"
 [ -x "$NN" ] || { echo "Не знайдено новий nx: $NN (NX_NEXT_NX)"; exit 1; }
 command -v python3 >/dev/null || { echo "потрібен python3"; exit 1; }
 export NX_NO_CACHE=1
@@ -32,7 +33,7 @@ trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$W"' EXIT
 cp "$HERE"/net_test_*.nx "$HERE"/net_test_srv.py "$W/"
 cd "$W" || exit 1
 pass=0; fail=0
-bin() { [ "$1" = c ] && echo "$CN" || echo "$NN"; }
+bin() { if [ "$1" = c ] && have_c; then echo "$CN"; else echo "$NN"; fi; }
 
 free_port() {   # вільний порт і гарантовано закритий
     local p
@@ -78,6 +79,7 @@ if [ $HAVE_TLS = 1 ]; then
         timeout 900 "$(bin $who)" net_test_client.nx "$HP" "$TP" "$DEAD" > cl_$who.log 2>&1
         sed -i "s/$HP/HTTPPORT/g; s/$TP/TCPPORT/g; s/$DEAD/DEAD/g" cl_$who.log
     done
+    cgold client.log cl_c.log
     check "клієнт http/tcp/ws" cl_c.log cl_n.log
     has_nl cl_c.log || { fail=$((fail + 1)); echo "  ПРОВАЛ клієнт C не дійшов до кінця"; }
     has_nl cl_n.log || { fail=$((fail + 1)); echo "  ПРОВАЛ клієнт nx не дійшов до кінця"; }
@@ -90,6 +92,7 @@ if [ $HAVE_TLS = 1 ]; then
             sed -i "s/$SP/TLSPORT/g; s/$HP/HTTPPORT/g; s/$DEAD/DEAD/g" tl_${mode}_$who.log
         done
         unset SSL_CERT_FILE
+        cgold tls_$mode.log tl_${mode}_c.log
         check "tls ($([ $mode = ca ] && echo 'з SSL_CERT_FILE' || echo 'без довіри'))" tl_${mode}_c.log tl_${mode}_n.log
         has_nl tl_${mode}_c.log || { fail=$((fail + 1)); echo "  ПРОВАЛ TLS-клієнт C не дійшов до кінця ($mode)"; }
     done
@@ -113,6 +116,7 @@ for sv in c n; do
         sed -i "s/$port/PORT/g; s/$DEAD/DEAD/g" srv_$sv$cl.log cl2_$sv$cl.log
     done
 done
+cgold client2.log cl2_cc.log; cgold server.log srv_cc.log
 for p in cn nc nn; do
     check "клієнт ($p)" cl2_cc.log "cl2_$p.log"
     check "сервер ($p)" srv_cc.log "srv_$p.log"
@@ -122,7 +126,7 @@ grep -q "паралельні 3 => one:c" cl2_nn.log || { fail=$((fail + 1)); ec
 
 # переповнення розміру chunk (аудит 2.3): сервер відповідає 400 і живе, клієнт - помилка, не крах
 for who in c n; do
-    B=$CN; [ $who = n ] && B=$NN
+    B=$(bin $who)
     P=$(free_port); "$B" "$HERE/net_test_server.nx" "$P" > "chs_$who.srv" 2>&1 & sp=$!
     for _ in $(seq 1 300); do python3 -c "import socket;socket.create_connection(('127.0.0.1',$P),1)" 2>/dev/null && break; sleep 1; done
     python3 "$HERE/net_chunk_evil.py" srv "$P" > "chs_$who.log" 2>&1
@@ -131,6 +135,7 @@ for who in c n; do
     printf 'func main() {\n    for i in 0..2 {\n        try {\n            print(len(httpGet("http://127.0.0.1:%s/")))\n        } catch (e) {\n            print("ПОМИЛКА " + toString(e))\n        }\n    }\n}\nmain()\n' "$P2" > "chc_$who.nx"
     timeout 60 "$B" "chc_$who.nx" >> "chs_$who.log" 2>&1; echo "код $?" >> "chs_$who.log"; kill $pp 2>/dev/null; wait $pp 2>/dev/null
 done
+cgold chunk.log chs_c.log
 check "chunk-переповнення (C == nx)" chs_c.log chs_n.log
 [ "$(grep -c '400 Bad Request' chs_n.log)" = 3 ] && grep -q "сервер живий" chs_n.log && grep -q "^код 0" chs_n.log \
     || { fail=$((fail + 1)); echo "  ПРОВАЛ chunk-переповнення: крах або не 400"; cat chs_n.log; }

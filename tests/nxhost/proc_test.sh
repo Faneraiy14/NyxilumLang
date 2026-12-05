@@ -4,7 +4,7 @@
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 C="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"
 N="${NX_NEXT_NX:-/tmp/proc-out/nx}"
-[ -x "$C" ] || { echo "нема $C"; exit 1; }
+CREF_TEST=proc; . "$ROOT/tests/nxhost/cref.sh"   # без C - його вивід із золота
 [ -x "$N" ] || { echo "нема $N"; exit 1; }
 export NX_NO_CACHE=1 NX_HEADLESS=1 TZ=UTC
 WORK="$(mktemp -d)"
@@ -178,9 +178,11 @@ fi
 fail=0
 for w in c n; do
     bin=$C; [ $w = n ] && bin=$N
+    [ $w = c ] && ! have_c && continue
     mkdir -p "$WORK/$w"; ln -sfn "$ROOT/lib" "$WORK/$w/lib"
     (cd "$WORK/$w" && timeout 500 "$bin" "$WORK/t.nx" 2>&1 </dev/null; echo "exit=$?") | sed -e "s#$WORK/$w#@W@#g" > "$WORK/$w.out"
 done
+cref "out${NX_GC_STRESS:+.gcstress}" "$WORK/c.out"
 if cmp -s "$WORK/c.out" "$WORK/n.out"; then echo "OK proc ($(wc -l < "$WORK/c.out") рядків)"
 else echo "РІЗНЕ proc"; diff "$WORK/c.out" "$WORK/n.out" | head -40; fail=1; fi
 [ $(wc -l < "$WORK/c.out") -gt 100 ] || { echo "підозріло короткий вивід C:"; tail "$WORK/c.out"; fail=1; }
