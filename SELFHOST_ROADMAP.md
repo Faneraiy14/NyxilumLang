@@ -430,6 +430,12 @@ pty, сигнали; швидкість перекладу; релізи linux-a
   переходить на заморожені золоті виводи (як tests/golden для nxfmt/nxlint/nxcheck); CI, збірки й релізи без .NET
   і без C-коду (крім системних тестів, що навмисно лінкуються з C). Фізичне видалення тек src/, nxhost/, nyxvm/,
   compiler/ — лише після «так» С (видалення).
+  - **4.1 (05.12, гілка etap4): job no-dotnet — без C.** На початку ховає nxhost/*.c, *.h, CMakeLists і nyxvm/src;
+    nx = nxhost-nx, nyxvm = nyxvm-nx (обидва від nxc). Тести «C проти Nyx» (tests/nxhost/*_test.sh, regex_diff)
+    без C беруть вивід C із золота tests/golden/cref/ (tests/nxhost/cref.sh; NX_NO_C=1), входи — з насінням;
+    nyxvm-nx/run_equiv.sh — відбитки виводу C nyxvm (cref/nyxvm_equiv.txt). Оновити золото — з C:
+    NX_GOLDEN_WRITE=1. Далі: 4.2 job linux (Postgres/MySQL, санітайзери — на nxhost-nx/nyxvm-nx; C-частини —
+    за розкладом, як csharp-reference), 4.3 windows/macos, 4.4 реліз osx-x64 (єдиний nx на C).
 - **Після швидкості (С, 04.12): прохід по вузьких місцях, гонках умов і вразливостях** — рантайм і потоки, nxhost-nx, lib/sys, nyxvm; кожна знахідка — виправлення + тест.
 
 ### Q3 — Пошук багів

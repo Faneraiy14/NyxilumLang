@@ -619,10 +619,22 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc && echo "NXC=$NXC"
-      - name: Two frontends - E8 (nx-next) = nxc --bytecode (H8 step 5)
+      # Етап 4: у цьому job нема ні .NET, ні C-реалізацій (nxhost/, nyxvm/src - сховано): nx = nxhost-nx,
+      # nyxvm = nyxvm-nx, еталони C# і C - заморожене золото tests/golden/ (cref/ - для C). C компілюють лише
+      # системні тести, що навмисно лінкуються з C (tests/systems/c).
+      - name: Hide C implementations (Stage 4)
         run: |
-          cmake -S nxhost -B nxhost/build -DCMAKE_BUILD_TYPE=Release && cmake --build nxhost/build -j4
-          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash selfhost/test_frontends.sh | tail -4
+          mkdir -p /tmp/hidden/nxhost && mv nxhost/*.c nxhost/*.h nxhost/CMakeLists.txt /tmp/hidden/nxhost/ && mv nyxvm/src /tmp/hidden/
+          echo "NX_NO_C=1" >> "$GITHUB_ENV"
+      - name: nx and nyxvm on the language itself (nxhost-nx, nyxvm-nx)
+        run: |
+          set -o pipefail
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc
+          bash nxhost-nx/build.sh /tmp/hn
+          ln -sfn "$(pwd)/lib" /tmp/hn/lib
+          "$NXC" nyxvm-nx/nyxvm.nx -o /tmp/nyxvm-nx --elf -O --prelude "$PRELUDE" --lib "$LIB"
+      - name: Two frontends - E8 (nx) = nxc --bytecode (H8 step 5)
+        run: NX_NEXT=/tmp/hn/nx NYXVM=/tmp/nyxvm-nx bash selfhost/test_frontends.sh | tail -4
       - name: System dialect (nxc) + OpenSSL cross-checks
         run: |
           set -o pipefail
@@ -631,50 +643,35 @@ jobs:
             out=$(bash tests/systems/$s.sh 2>&1) || { echo "$out" | tail -40; exit 1; }
             echo "$out" | tail -1
           done
-      - name: nyxvm vs C# golden, GC, differential
+      - name: nyxvm-nx vs C# golden, C golden, differential
         run: |
           set -o pipefail
-          cc -std=c11 -O2 -Inyxvm/include -o /tmp/nyxvm nyxvm/src/*.c nyxvm/tools/nyxvm_main.c -lm
-          python3 nyxvm/tools/gen_compiler_blob.py --check
-          python3 nyxvm-nx/gen_compiler_blob.py --check
+          python3 nyxvm-nx/gen_compiler_blob.py --check --nyxvm /tmp/nyxvm-nx
           python3 nxhost-nx/gen_fonts.py --check
-          NYXVM=/tmp/nyxvm bash tests/nyxvm/run_nyxvm.sh | tail -1
-          NYXVM=/tmp/nyxvm SOURCE=1 bash tests/nyxvm/run_nyxvm.sh | tail -1
-          # gc_stress - у test-linux (у контейнері паузи збирача довші: критерій «<=1% понад бюджет» нестабільний)
-          NYXVM=/tmp/nyxvm NX_NEXT="$(pwd)/nxhost/build/nx-next" bash tests/fuzz/run_diff.sh 100
-      - name: nyxvm-nx (H6) without .NET
-        run: |
-          set -o pipefail
-          ALL=1 GEN=30 MUTATE=100 bash nyxvm-nx/run_equiv.sh > /tmp/h6.log || { tail -30 /tmp/h6.log; exit 1; }
+          NYXVM=/tmp/nyxvm-nx bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NYXVM=/tmp/nyxvm-nx SOURCE=1 bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NYXVM=/tmp/nyxvm-nx NX_NEXT=/tmp/hn/nx bash tests/fuzz/run_diff.sh 100
+          NYXVM_NX=/tmp/nyxvm-nx ALL=1 GEN=30 MUTATE=100 bash nyxvm-nx/run_equiv.sh > /tmp/h6.log || { tail -30 /tmp/h6.log; exit 1; }
           tail -1 /tmp/h6.log
+          NYXVM_NX=/tmp/nyxvm-nx SOURCE=1 BUILDS=1 bash nyxvm-nx/run_equiv.sh > /tmp/h6s.log || { tail -30 /tmp/h6s.log; exit 1; }
+          tail -1 /tmp/h6s.log
           bash nyxvm-nx/multi_test.sh | tail -1
-          bash nyxvm-nx/api_test.sh | tail -1
-          CROSS=0 bash nyxvm-nx/nxhost_test.sh | tail -1
-      - name: nxhost-nx - nx on the language itself (Stage 2)
+      - name: nxhost-nx = C golden (os/fs, time/crypto, proc, zip, regex, db, net, sandbox, concurrency)
         run: |
           set -o pipefail
-          bash nxhost-nx/build.sh /tmp/hn
-          ln -sfn "$(pwd)/lib" /tmp/hn/lib
           NX_NEXT=/tmp/hn/nx bash nxhost/run_compare.sh | tail -2
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/osfs_test.sh | tail -1
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/timecrypto_test.sh | tail -1
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/proc_test.sh | tail -1
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/zip_test.sh | tail -1
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/regex_diff.sh | tail -1
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/db_test.sh | tail -1
+          for t in osfs_test timecrypto_test proc_test zip_test regex_diff db_test net_test sandbox_test conc_test; do
+            NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/$t.sh | tail -1
+          done
           NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/leak_test.sh | tail -1
           NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/x11_check.sh | tail -1
           NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/stage_check.sh
           NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/pty_check.sh
           NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/debug_check.sh
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/net_test.sh | tail -1
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/sandbox_test.sh | tail -1
-          NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/conc_test.sh | tail -1
-      - name: Language tests on nx-next (run_all) + C# golden (compare, tools) (H8 steps 7-8)
+      - name: Language tests on nx (run_all) + C# golden (compare, tools)
         run: |
           set -o pipefail
-          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash tests/run_all.sh | tail -3
-          NX_NEXT="$(pwd)/nxhost/build/nx-next" bash nxhost/run_compare.sh | tail -2
+          NX_NEXT=/tmp/hn/nx bash tests/run_all.sh | tail -3
           for t in nxfmt nxlint nxrepl nxpkg nxcheck; do bash tools/${t}_cross.sh | tail -1; done
       - name: Windows target - nxc1.exe and system tests as .exe (for windows-nxc)
         run: |
@@ -852,7 +849,7 @@ jobs:
           export TZ=UTC
           fail=0
           for t in test_date.nx test_process.nx test_timestamp_number.nx test_exit.nx test_throw_uncaught.nx test_bytes_crypto.nx test_chacha20.nx test_bytecode_cache.nx test_concurrency.nx test_nyxilumdb.nx test_archive.nx; do
-            c=0; "$NEXT" "$t" < /dev/null > nn.out 2>&1 || c=$?
+            c=0; timeout 300 "$NEXT" "$t" < /dev/null > nn.out 2>&1 || c=$?
             { tr -d '\r' < nn.out; echo "[код $c]"; } > nn.txt
             if cmp -s nn.txt "golden/compare/$t.out"; then echo "однаково: $t"; else echo "РІЗНЕ: $t (код $c)"; diff "golden/compare/$t.out" nn.txt | head -20 || true; fail=1; fi
           done
