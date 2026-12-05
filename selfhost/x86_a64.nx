@@ -1676,71 +1676,77 @@ func xLineOf(s0: ptr<uint8>, n0: int64) {
         xa_out.byte(10)
         if i == 6 && memEq(s, "_start", 6) {
             if xa_mac {
-                // dyld кличе main(argc, argv, envp, apple). Емульований стек x28 - НИЖЧЕ справжнього sp
-                // на вході: вище лежать кадри dyld (start()), де dyld тримає свій стан на весь час
-                // процесу (RuntimeLocks та ін.). Раніше x28 починався з argv (вище тих кадрів) і ріс
-                // донизу крізь них - програма затирала замки dyld; 3.26: nx падав у dlopen AppKit
-                // (pc = 0 у RuntimeLocks::takeDlopenLockBeforeFork, з DYLD_PRINT_APIS -
-                // _os_unfair_lock_corruption_abort). Розкладка Linux копіюється вниз:
-                // [x28] argc, argv..., 0, envp..., 0
-                xE("mov x10, x2")
-                xE("mov x11, #0")
-                xa_out.add(".Lm_av1:\n")
-                xE("ldr x12, [x10], #8")
-                xE("add x11, x11, #1")
-                xE("cbnz x12, .Lm_av1")
-                xE("add x11, x11, x0")
-                xE("add x11, x11, #2")
-                xE("mov x9, sp")
-                xE("sub x9, x9, #256")
-                xE("lsl x11, x11, #3")
-                xE("sub x28, x9, x11")
-                xE("and x28, x28, #-16")
-                xE("str x0, [x28]")
-                xE("add x13, x28, #8")
-                xE("mov x10, x1")
-                xE("add x14, x0, #1")
-                xa_out.add(".Lm_av2:\n")
-                xE("ldr x12, [x10], #8")
-                xE("str x12, [x13], #8")
-                xE("sub x14, x14, #1")
-                xE("cbnz x14, .Lm_av2")
-                xE("mov x10, x2")
-                xa_out.add(".Lm_av3:\n")
-                xE("ldr x12, [x10], #8")
-                xE("str x12, [x13], #8")
-                xE("cbnz x12, .Lm_av3")
+                // dyld кличе main(argc, argv, envp, apple). C-код (dlopen, AppKit, pthread) лишається на рідному
+                // стеку головного потоку - sp не чіпаємо (межі стеку, які знають pthread/CoreFoundation/libunwind,
+                // правдиві). Емульований стек x28 - власний регіон mmap 64 МБ, нижня сторінка 16 КБ - PROT_NONE
+                // (переповнення - SIGSEGV, а не тихе затирання). Раніше x28 починався з argv і ріс донизу крізь кадр
+                // start() dyld, де той тримає свій стан на весь час процесу (RuntimeLocks), - програма затирала
+                // замки dyld; 3.26: nx падав у dlopen AppKit (pc = 0 у RuntimeLocks::takeDlopenLockBeforeFork).
+                // mmap не вдався (не має бути) - x28 нижче sp на вході, sp = x28 - 56 МБ (LC_MAIN stacksize 64 МБ).
+                // Розкладка Linux копіюється на верх x28: [x28] argc, argv..., 0, envp..., 0
+                xE("mov x21, x0")
+                xE("mov x22, x1")
+                xE("mov x23, x2")
                 // x20 = 0 - головний потік (exit 60 завершує процес), x27 - TLS (arch_prctl)
                 xE("mov x20, #0")
                 xE("mov x27, #0")
                 // x3 - вектор apple від dyld (executable_path=... для readlink /proc/self/exe)
                 xE("adrp x16, .Lm_apple")
                 xE("str x3, [x16, :lo12:.Lm_apple]")
-                // справжній sp (C-виклики: dlopen, AppKit, pthread_create) - власний стек 8 МБ з mmap:
-                // кадри C не мають ділити стек з емульованим x28, що росте вниз з того самого місця.
-                // Раніше sp ставився на 56 МБ нижче x28 у розрахунку на 64 МБ LC_MAIN stacksize - але
-                // жорсткий ліміт стеку macOS трохи менший за 64 МБ; якщо стек вийшов меншим, кадри C
-                // писали в чужу пам'ять (dyld): 3.26 - nx падав у dlopen AppKit (pc = 0 у
-                // dyld4::APIs::dlopen, з DYLD_PRINT_APIS - _os_unfair_lock_corruption_abort).
-                // Не вдалось (не має бути) - стара схема.
                 xE("mov x0, #0")
-                xE("movz x1, #128, lsl #16")
+                xE("movz x1, #1024, lsl #16")
                 xE("mov x2, #3")
                 xE("mov x3, #4098")
                 xE("mov x4, #-1")
                 xE("mov x5, #0")
                 xE("mov x16, #197")
                 xE("svc #0x80")
-                xE("b.hs .Lm_cstk1")
-                xE("movz x17, #128, lsl #16")
-                xE("add x16, x0, x17")
-                xE("b .Lm_cstk2")
-                xa_out.add(".Lm_cstk1:\n")
+                xE("b.hs .Lm_es1")
+                xE("mov x24, x0")
+                xE("mov x1, #16384")
+                xE("mov x2, #0")
+                xE("mov x16, #74")
+                xE("svc #0x80")
+                xE("movz x9, #1024, lsl #16")
+                xE("add x9, x24, x9")
+                xE("b .Lm_es2")
+                xa_out.add(".Lm_es1:\n")
+                xE("mov x24, #0")
+                xE("mov x9, sp")
+                xE("sub x9, x9, #256")
+                xa_out.add(".Lm_es2:\n")
+                // слотів: argc + (argc + 1) argv + (envc + 1) envp
+                xE("mov x10, x23")
+                xE("mov x11, #0")
+                xa_out.add(".Lm_envn:\n")
+                xE("ldr x12, [x10], #8")
+                xE("add x11, x11, #1")
+                xE("cbnz x12, .Lm_envn")
+                xE("add x11, x11, x21")
+                xE("add x11, x11, #2")
+                xE("lsl x11, x11, #3")
+                xE("sub x28, x9, x11")
+                xE("and x28, x28, #-16")
+                xE("str x21, [x28]")
+                xE("add x13, x28, #8")
+                xE("mov x10, x22")
+                xE("add x14, x21, #1")
+                xa_out.add(".Lm_argcp:\n")
+                xE("ldr x12, [x10], #8")
+                xE("str x12, [x13], #8")
+                xE("sub x14, x14, #1")
+                xE("cbnz x14, .Lm_argcp")
+                xE("mov x10, x23")
+                xa_out.add(".Lm_envcp:\n")
+                xE("ldr x12, [x10], #8")
+                xE("str x12, [x13], #8")
+                xE("cbnz x12, .Lm_envcp")
+                xE("cbnz x24, .Lm_es3")
                 xE("movz x16, #896, lsl #16")
                 xE("sub x16, x28, x16")
-                xa_out.add(".Lm_cstk2:\n")
                 xE("and x16, x16, #-16")
                 xE("mov sp, x16")
+                xa_out.add(".Lm_es3:\n")
             } else {
                 xE("mov x28, sp")
             }
