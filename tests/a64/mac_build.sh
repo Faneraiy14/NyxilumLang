@@ -26,6 +26,8 @@ done
 "$NXC" tests/a64/mac_sig.nx -o "$OUT/mac_sig" --macho --prelude $P --lib lib
 # GUI Cocoa (крок 3.26): міст викликів C, рантайм Objective-C, вікно AppKit
 "$NXC" tests/a64/mac_cocoa.nx -o "$OUT/mac_cocoa" --macho --prelude $P --lib lib
+# діагностика mac_surface (падіння в dlopen AppKit лише в nx): режим потоків / VM перед AppKit
+for t in mac_bisA mac_bisB; do "$NXC" tests/a64/$t.nx -o "$OUT/$t" --macho --prelude $P --lib lib; done
 W="$(mktemp -d)"
 "$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
 "$W/fx" > "$OUT/forms.expected"

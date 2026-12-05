@@ -34,6 +34,8 @@ if tmo 60 "$A/mac_sig"; then :; else echo "❌ mac_sig: код $?"; fail=1; fi
 # GUI Cocoa (крок 3.26): вікно на справжньому Mac (раннер GitHub має сесію Aqua) - кадр, розмір, закриття
 chmod +x "$A/mac_cocoa"
 if tmo 60 "$A/mac_cocoa"; then :; else echo "❌ mac_cocoa: код $?"; fail=1; fi
+# діагностика mac_surface (не впливає на результат): що з nx ламає dlopen AppKit
+for t in mac_bisA mac_bisB; do chmod +x "$A/$t"; tmo 60 "$A/$t" 2>&1; echo "$t: код $?"; done
 # surface* у nx - справжнє вікно (без NX_HEADLESS)
 if tmo 20 "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; "$A/forms" 2>&1 | diff - "$A/forms.expected" | head; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx
