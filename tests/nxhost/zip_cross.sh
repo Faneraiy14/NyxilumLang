@@ -51,7 +51,16 @@ content() {   # лише вміст (unzip ставить свої права)
 echo "== 1. Дерево -> архів обома -> розпакування навхрест"
 S="$W/src"
 mkdir -p "$S/a/b/c" "$S/порожня" "$S/a/порожня2" "$S/тека з пробілом"
-for i in $(seq 1 40); do cat "$ROOT/nxhost/"*.c; done | head -c 6000000 > "$S/a/text.txt"
+# стисливий текст 6 МБ (раніше - nxhost/*.c, які Етап 4 прибирає): слова з насінням
+python3 -I - "$S/a/text.txt" <<'PY'
+import sys, random
+r = random.Random(42)
+w = ["func", "var", "return", "if", "while", "{", "}", "nyx", "буфер", "привіт", "0x1f", "(", ")"]
+t = []; n = 0
+while n < 6000000:
+    x = r.choice(w) + (" " if r.random() < 0.85 else "\n"); t.append(x); n += len(x.encode())
+open(sys.argv[1], "wb").write("".join(t).encode()[:6000000])
+PY
 head -c 2000000 /dev/urandom > "$S/a/b/random.bin"
 : > "$S/empty.txt"
 printf 'привіт' > "$S/тека з пробілом/файл ї.txt"
