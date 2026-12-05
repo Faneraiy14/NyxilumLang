@@ -206,10 +206,11 @@ check() {   # $1 - підпис, $2 - TZ (значення або -)
         echo "ПРОПУЩЕНО $1: /etc/localtime у кожної машини свій, а C nx нема"; return
     fi
     local rc=0
-    if have_c; then "${envc[@]}" "$C" "$W/t.nx" > "$W/c.out" 2>&1; rc=$?; echo "[код $rc]" >> "$W/c.out"; fi
+    if have_c; then "${envc[@]}" "$C" "$W/t.nx" > "$W/c.out" 2>&1; rc=$?; python3 -I "$HERE/normdate.py" "$W/c.out" "$tz"; echo "[код $rc]" >> "$W/c.out"; fi
     cref "tz-$(printf %s "${tz:-empty}" | tr -c 'A-Za-z0-9_.-' _)" "$W/c.out"
     rc=$(tail -1 "$W/c.out" | sed -n 's/^\[код \([0-9]*\)\]$/\1/p'); sed -i '$d' "$W/c.out"
     "${envc[@]}" "$N" "$W/t.nx" > "$W/n.out" 2>&1; local rn=$?
+    python3 -I "$HERE/normdate.py" "$W/n.out" "$tz"
     if [ "$(wc -l < "$W/c.out")" -lt 500 ] || grep -q '^Runtime Error' "$W/c.out"; then
         echo "ПОМИЛКА $1: сценарій не відпрацював на C:"; head -3 "$W/c.out"; fail=1; return
     fi

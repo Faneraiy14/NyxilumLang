@@ -11,7 +11,9 @@ CB="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"; NB="${NX_NEXT_NX:?NX_NEXT_NX}"
 C="$CB"; CREF_TEST=sandbox; . "$ROOT/tests/nxhost/cref.sh"
 wb() { if [ "$1" = c ] && have_c; then echo "$CB"; else echo "$NB"; fi; }
 export NX_NO_CACHE=1 NX_HEADLESS=1 TZ=UTC
-W="$(mktemp -d)"; trap 'chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"' EXIT
+# на tmpfs: порядок readdir визначений (zipCreate теки в архів усередині неї самої - чи потрапить туди
+# недописаний архів, залежить від порядку; на ext4 він за хешем ФС, і box.tree розходився б із золотом)
+W="$(mktemp -d /dev/shm/nx_sandbox_test.XXXXXX 2>/dev/null || mktemp -d)"; trap 'chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"' EXIT
 pass=0; fail=0
 ok() { pass=$((pass+1)); echo "  OK    $1"; }
 bad() { fail=$((fail+1)); echo "  ПРОВАЛ $1"; }
@@ -40,7 +42,7 @@ for who in c nx; do
     [ "$(ls "$W/$who")" = "$(printf 'box\nout')" ] && ok "$who: батьківська тека чиста" || bad "$who: щось з'явилось поруч з box/out: $(ls "$W/$who")"
 done
 # дерево всередині box теж однакове
-for who in c nx; do (cd "$W/$who/box" && find . -printf '%p %y %s\n' | LC_ALL=C sort > "$W/$who.box"); done
+for who in c nx; do (cd "$W/$who/box" && find . -printf '%p %y %s\n' | awk '$2 == "d" {$3 = "-"} {print}' | LC_ALL=C sort > "$W/$who.box"); done
 cgold box.tree "$W/c.box"
 cmp -s "$W/c.box" "$W/nx.box" && ok "вміст box: C == Nyx" || { bad "вміст box розбігається"; diff "$W/c.box" "$W/nx.box" | head; }
 # без NX_SANDBOX пісочниця не діє
