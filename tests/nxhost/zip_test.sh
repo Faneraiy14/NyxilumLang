@@ -9,6 +9,7 @@ CB="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"; NB="${NX_NEXT_NX:?NX_NEXT_NX}"
 # Етап 4: без C nx його виводи - із золота tests/golden/cref/zip (архіви - лише sha256); тоді «архів C» для
 # читання навхрест - архів Nyx (байти той самий, крім часу записів-тек), а незалежна перевірка читання - unzip
 C="$CB"; CREF_TEST=zip; . "$ROOT/tests/nxhost/cref.sh"
+export TZ=UTC   # дати входів (touch -d, ZipInfo) - у UTC, як у золоті
 export NX_NO_CACHE=1
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 pass=0; fail=0

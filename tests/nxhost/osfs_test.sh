@@ -141,8 +141,11 @@ for w in c n; do
     (cd "$WORK/$w/r" && timeout 60 "$bin" "$WORK/t.nx" 2>&1 </dev/null) | sed -e "s#$WORK/$w#@W@#g" > "$WORK/$w.t.out"
     (cd "$WORK/$w/p" && timeout 60 "$bin" "$WORK/perm.nx" 2>&1 </dev/null) | sed -e "s#$WORK/$w#@W@#g" > "$WORK/$w.perm.out"
 done
-for s in t perm; do cref "$s.out" "$WORK/c.$s.out"; done
-for s in t perm; do
+SETS="t perm"
+# root обходить chmod 000/555 - перевірка прав без C (золото записано не від root) не має сенсу
+if ! have_c && [ "$(id -u)" = 0 ]; then SETS="t"; echo "ПРОПУЩЕНО perm: root, а еталон C - золото не від root"; fi
+for s in $SETS; do cref "$s.out" "$WORK/c.$s.out"; done
+for s in $SETS; do
     if cmp -s "$WORK/c.$s.out" "$WORK/n.$s.out"; then echo "OK $s ($(wc -l < "$WORK/c.$s.out") рядків)"
     else echo "РІЗНЕ $s"; diff "$WORK/c.$s.out" "$WORK/n.$s.out" | head -30; fail=1; fi
 done

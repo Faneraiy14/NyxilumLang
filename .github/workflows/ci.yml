@@ -419,9 +419,118 @@ jobs:
           git diff --exit-code --stat -- tests/golden "${X[@]}"
 
 
-  # H8 крок 9: основна перевірка Linux БЕЗ .NET (dotnet з раннера видаляється): живі Postgres/MySQL,
-  # санітайзери, TSan, C API, кубик. Еталон C# - золото tests/golden/. Решта без .NET - у no-dotnet.
+  # Етап 4.2: основна перевірка Linux без .NET і без C-реалізацій: nx = nxhost-nx, nyxvm = nyxvm-nx (обидва від
+  # nxc), живі Postgres/MySQL, GC-стрес, диференційне, C API на libnyxvm-nx (C-господарі лінкуються навмисно),
+  # кубик у Xvfb. C-реалізації (nxhost/, nyxvm/src) сховано. Їхні власні перевірки - job c-reference (за розкладом).
   linux:
+    defaults:
+      run:
+        shell: bash
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: nxpass
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: nxpass
+          MYSQL_DATABASE: nxtest
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pnxpass --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    env:
+      NX_NO_CS: '1'
+      NX_NO_CACHE: '1'
+      NX_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Remove .NET, tools; hide C implementations
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/bin/dotnet "$HOME/.dotnet"
+          if command -v dotnet; then echo "dotnet досі є"; exit 1; fi
+          sudo apt-get update && sudo apt-get install -y libx11-dev xvfb
+          python3 -c "import cryptography" 2>/dev/null || pip install --user --break-system-packages cryptography
+          mkdir -p /tmp/hidden/nxhost && mv nxhost/*.c nxhost/*.h nxhost/CMakeLists.txt /tmp/hidden/nxhost/ && mv nyxvm/src /tmp/hidden/
+          echo "NX_NO_C=1" >> "$GITHUB_ENV"
+      - name: nxc from seed; nx and nyxvm on the language itself
+        run: |
+          set -o pipefail
+          ROOT="$(pwd)"; . tests/common.sh; nx_need_nxc && echo "nxc = $NXC"
+          bash nxhost-nx/build.sh /tmp/hn
+          ln -sfn "$(pwd)/lib" /tmp/hn/lib
+          "$NXC" nyxvm-nx/nyxvm.nx -o /tmp/nyxvm-nx --elf -O --prelude "$PRELUDE" --lib "$LIB"
+      - name: nyxvm-nx = C# golden + GC torture + stress
+        run: |
+          set -o pipefail
+          NYXVM=/tmp/nyxvm-nx bash tests/nyxvm/run_nyxvm.sh | tail -1
+          SOURCE=1 NYXVM=/tmp/nyxvm-nx bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NX_GC_STRESS=2 NX_TIMEOUT=300 NYXVM=/tmp/nyxvm-nx bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NX_GC_STRESS=1 NX_TIMEOUT=300 NYXVM=/tmp/nyxvm-nx bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NX_GC_STRESS=2 NX_TIMEOUT=300 SOURCE=1 NYXVM=/tmp/nyxvm-nx bash tests/nyxvm/run_nyxvm.sh | tail -1
+          NYXVM_NX=/tmp/nyxvm-nx SOURCE=1 BUILDS=1 bash nyxvm-nx/run_equiv.sh > /tmp/h6s.log || { tail -30 /tmp/h6s.log; exit 1; }
+          tail -1 /tmp/h6s.log
+      # мовні тести з живими БД: lib/postgres.nx і lib/mysql.nx (TCP + TLS nx)
+      - name: nx language tests + Postgres/MySQL (run_all, compare = C# golden)
+        env:
+          NX_NEXT: /tmp/hn/nx
+        run: |
+          set -o pipefail
+          bash nxhost/run_compare.sh | tail -2
+          NX_TEST_PG_URL=postgres://postgres:nxpass@127.0.0.1:5432/postgres NX_TEST_MYSQL_URL='mysql://root:nxpass@127.0.0.1:3306/nxtest?ssl=true' bash tests/run_all.sh | tail -3
+      - name: nx db + zip + net (C# golden), lib/sys cross
+        env:
+          NX_NEXT: /tmp/hn/nx
+        run: |
+          set -o pipefail
+          bash tests/nxhost/db_cross.sh | tail -1
+          bash tests/nxhost/zip_cross.sh | tail -1
+          bash tests/nxhost/net_cross.sh | tail -1
+          bash tests/systems/json_cross.sh | tail -1
+          bash tests/systems/sys_net_cross.sh | tail -1
+          bash tests/systems/regex_cross.sh | tail -1
+          bash tests/systems/zip_sys_cross.sh | tail -1
+      - name: nx concurrency (20 runs)
+        working-directory: tests
+        run: |
+          for t in test_concurrency.nx stress_concurrency.nx; do
+            /tmp/hn/nx $t > /tmp/first.out 2>&1 || true
+            for i in $(seq 1 20); do
+              /tmp/hn/nx $t > /tmp/nn.out 2>&1 || true
+              cmp -s /tmp/first.out /tmp/nn.out || { echo "$t: запуск $i різниться"; diff /tmp/first.out /tmp/nn.out | head; exit 1; }
+            done
+            echo "$t: 20 з 20 однаково"
+          done
+          grep -q "стрес-тест конкурентності пройдено" /tmp/first.out
+      - name: Differential (Q3)
+        run: NYXVM=/tmp/nyxvm-nx NX_NEXT=/tmp/hn/nx bash tests/fuzz/run_diff.sh 150 | tail -1
+      - name: C API on libnyxvm-nx (= C golden) + cube in Xvfb
+        run: |
+          set -o pipefail
+          bash nyxvm-nx/api_test.sh | tail -3
+          ROOT="$(pwd)"; . tests/common.sh
+          bash nyxvm-nx/build_lib.sh /tmp/nxlib nxc >/dev/null
+          cd embed-examples/cube
+          NX_PATH=api nxb кубик.nx /tmp/cube.nxb
+          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -I"$ROOT/nyxvm/include" -o /tmp/cube main.c plat_x11.c /tmp/nxlib/libnyxvm-nx.a -lX11 -lm
+          xvfb-run -a -s "-screen 0 800x600x24" /tmp/cube --frames 120 /tmp/cube.nxb
+
+  # Етап 4.2: C-реалізації (nyxvm/src, nxhost/) - їхні збірки з -Werror, санітайзери, TSan, libFuzzer і живе
+  # порівняння «C = Nyx» (без золота) - лише за розкладом і вручну, як csharp-reference.
+  c-reference:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     defaults:
       run:
         shell: bash   # явний bash = -eo pipefail: інакше «скрипт | tail -1» ховає провал
@@ -595,6 +704,20 @@ jobs:
           NYXVM=/tmp/nyxvm-nx NX_GC_STRESS=2 bash tests/nyxvm/run_nyxvm.sh | tail -1
           SOURCE=1 BUILDS=1 bash nyxvm-nx/run_equiv.sh > /tmp/h6s.log || { tail -30 /tmp/h6s.log; exit 1; }
           tail -1 /tmp/h6s.log
+
+      # Етап 4: живе порівняння «C = Nyx» тестів, що в linux/no-dotnet ідуть проти золота tests/golden/cref
+      - name: C = Nyx live (golden tests/golden/cref still valid)
+        run: |
+          set -o pipefail
+          bash nxhost-nx/build.sh /tmp/hn
+          ln -sfn "$(pwd)/lib" /tmp/hn/lib
+          for t in osfs_test timecrypto_test proc_test zip_test regex_diff db_test net_test sandbox_test conc_test; do
+            NX_NEXT_C="$(pwd)/nxhost/build/nx-next" NX_NEXT_NX=/tmp/hn/nx bash tests/nxhost/$t.sh | tail -1
+          done
+          ALL=1 GEN=30 MUTATE=100 bash nyxvm-nx/run_equiv.sh > /tmp/h6.log || { tail -30 /tmp/h6.log; exit 1; }
+          tail -1 /tmp/h6.log
+          bash nyxvm-nx/api_test.sh | tail -1
+          CROSS=0 bash nyxvm-nx/nxhost_test.sh | tail -1
 
   # H8 крок 6: усе, що вже не потребує .NET, - у чистому контейнері, де dotnet НЕМАЄ.
   # nxc - з насіння (tests/common.sh), еталони C# - заморожене золото tests/golden/.

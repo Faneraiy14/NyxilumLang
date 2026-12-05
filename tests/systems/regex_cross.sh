@@ -237,15 +237,26 @@ PY
 done
 
 # ---- 3. проти nxhost/regex.c ----
-if "$CC" -std=c11 -O2 -o "$W/cfuzz" "$ROOT/tests/nxhost/regex_fuzz.c" "$ROOT/nxhost/regex.c" "$ROOT"/nyxvm/src/*.c -lm 2>"$W/cc.log"; then
+# Етап 4: без C (NX_NO_C=1 або нема nxhost/regex.c) вивід regex.c - золото tests/golden/cref/regex_sys/
+G3="$ROOT/tests/golden/cref/regex_sys"
+if [ -z "${NX_NO_C:-}" ] && [ -f "$ROOT/nxhost/regex.c" ]; then
+    if "$CC" -std=c11 -O2 -o "$W/cfuzz" "$ROOT/tests/nxhost/regex_fuzz.c" "$ROOT/nxhost/regex.c" "$ROOT"/nyxvm/src/*.c -lm 2>"$W/cc.log"; then
+        HAVE_CF=1
+    else HAVE_CF=0; bad "regex_fuzz.c не зібрався" "$(head -5 "$W/cc.log")"; fi
+else HAVE_CF=2; fi
+if [ $HAVE_CF != 0 ]; then
     for f in "$W"/fz_*.txt "$W/tables_cases.txt"; do
         b=$(basename "$f" .txt); b=${b#fz_}
-        "$W/cfuzz" "$f" > "$W/c.out" 2>&1
+        if [ $HAVE_CF = 1 ]; then
+            "$W/cfuzz" "$f" > "$W/c.out" 2>&1
+            [ -n "${NX_GOLDEN_WRITE:-}" ] && { mkdir -p "$G3"; gzip -9n < "$W/c.out" > "$G3/$b.out.gz"; }
+        elif [ -f "$G3/$b.out.gz" ]; then gzip -dc "$G3/$b.out.gz" > "$W/c.out"
+        else echo "[нема золота tests/golden/cref/regex_sys/$b.out.gz]" > "$W/c.out"; fi
         "$W/drv" hex "$f" > "$W/n.out" 2>&1
-        if cmp -s "$W/c.out" "$W/n.out"; then ok "= regex.c: $b ($(wc -l < "$f") випадків: позиції груп, заміни, помилки)"
+        if cmp -s "$W/c.out" "$W/n.out"; then ok "= regex.c$([ $HAVE_CF = 2 ] && echo ' (золото)'): $b ($(wc -l < "$f") випадків: позиції груп, заміни, помилки)"
         else bad "!= regex.c: $b" "$(diff "$W/c.out" "$W/n.out" | head -6 | cut -c1-300)"; fi
     done
-else bad "regex_fuzz.c не зібрався" "$(head -5 "$W/cc.log")"; fi
+fi
 
 # ---- 4. ліміт кроків ----
 cat > "$W/limit.nx" <<'NX'

@@ -51,10 +51,16 @@ nxb "$T/sandbox/моди.nx" "$W/mods.nxb" >/dev/null &&
 for v in v1 v2 v3_bad_extern; do nxb "$T/reload/$v.nx" "$W/$v.nxb" >/dev/null || exit 1; done ||
     { echo "байткод тестів не зібрався"; exit 1; }
 
-# збірка тесту двічі: $W/<t>_c (C nyxvm) і $W/<t>_nx (nyxvm-nx)
+# Етап 4: без C nyxvm (NX_NO_C=1 або нема nyxvm/src) її вивід і код - золото tests/golden/cref/api/
+# (NX_GOLDEN_WRITE=1 з C nyxvm - записати)
+HAVE_C=1; { [ -n "${NX_NO_C:-}" ] || [ ! -d "$ROOT/nyxvm/src" ]; } && HAVE_C=0
+G="$ROOT/tests/golden/cref/api"
+# збірка тесту: $W/<t>_c (C nyxvm, якщо є), $W/<t>_nx (libnyxvm-nx.a), $W/<t>_so (.so)
 build() {
     local t="$1" src="$T/$1/$1_test.c"
-    gcc -std=c11 -O1 $INC -o "$W/${t}_c" "$src" "$ROOT"/nyxvm/src/*.c -lm -pthread 2>"$W/err" || { bad "$t: не зібрався з C nyxvm" "$(cat "$W/err")"; return 1; }
+    if [ $HAVE_C = 1 ]; then
+        gcc -std=c11 -O1 $INC -o "$W/${t}_c" "$src" "$ROOT"/nyxvm/src/*.c -lm -pthread 2>"$W/err" || { bad "$t: не зібрався з C nyxvm" "$(cat "$W/err")"; return 1; }
+    fi
     gcc -std=c11 -O1 $INC -o "$W/${t}_nx" "$src" "$ALIB" -lm -pthread 2>"$W/err" || { bad "$t: не зібрався з libnyxvm-nx.a" "$(cat "$W/err")"; return 1; }
     gcc -std=c11 -O1 $INC -o "$W/${t}_so" "$src" $SO_LINK -lm -pthread 2>"$W/err" || { bad "$t: не зібрався з libnyxvm-nx.so" "$(cat "$W/err")"; return 1; }
 }
@@ -62,12 +68,24 @@ build() {
 # запуск обох з однаковими аргументами: вивід (stdout+stderr) і код однакові
 cmp_run() {
     local name="$1" t="$2"; shift 2
-    (cd "$W" && eval "${PRE:-}" && timeout 300 stdbuf -o0 "./${t}_c" "$@") > "$W/c.out" 2>&1; local ce=$?
+    local key; key=$(printf %s "$name" | tr -c 'A-Za-z0-9_.-' _)
+    local ce
+    if [ $HAVE_C = 1 ]; then
+        (cd "$W" && eval "${PRE:-}" && timeout 300 stdbuf -o0 "./${t}_c" "$@") > "$W/c.out" 2>&1; ce=$?
+        sed -i "s#$W#@W@#g" "$W/c.out"
+        if [ -n "${NX_GOLDEN_WRITE:-}" ]; then mkdir -p "$G"; { cat "$W/c.out"; echo "[код $ce]"; } > "$G/$key.out"; fi
+    elif [ -f "$G/$key.out" ]; then
+        sed '$d' "$G/$key.out" > "$W/c.out"; ce=$(tail -1 "$G/$key.out" | sed 's/^\[код \([0-9]*\)\]$/\1/')
+    else
+        bad "$name: нема золота tests/golden/cref/api/$key.out"; return
+    fi
     (cd "$W" && eval "${PRE:-}" && timeout 300 stdbuf -o0 "./${t}_nx" "$@") > "$W/n.out" 2>&1; local ne=$?
+    sed -i "s#$W#@W@#g" "$W/n.out"
     if [ $ce != $ne ]; then bad "$name: код $ne, у C nyxvm $ce" "$(tail -5 "$W/n.out")"
     elif ! cmp -s "$W/c.out" "$W/n.out"; then bad "$name: вивід різний" "$(diff "$W/c.out" "$W/n.out")"
     else ok "$name = C nyxvm ($(tail -1 "$W/n.out"))"; fi
     (cd "$W" && eval "${PRE:-}" && timeout 300 stdbuf -o0 "./${t}_so" "$@") > "$W/s.out" 2>&1; local se=$?
+    sed -i "s#$W#@W@#g" "$W/s.out"
     if [ $ce != $se ]; then bad "$name (.so): код $se, у C nyxvm $ce" "$(tail -5 "$W/s.out")"
     elif ! cmp -s "$W/c.out" "$W/s.out"; then bad "$name (.so): вивід різний" "$(diff "$W/c.out" "$W/s.out")"
     else ok "$name (.so) = C nyxvm"; fi
