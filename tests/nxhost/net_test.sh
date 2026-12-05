@@ -106,10 +106,16 @@ fi
 echo "3. httpServer на nx + клієнт (C/nx)"
 for sv in c n; do
     for cl in c n; do
-        port=$(free_port)
-        "$(bin $sv)" net_test_server.nx "$port" > srv_$sv$cl.log 2>&1 &
-        spid=$!; pids+=("$spid")
-        wait_ready "grep -q 'Сервер запущено' srv_$sv$cl.log" 300 || echo "  сервер $sv не запустився"
+        # дві спроби: порт від free_port між перевіркою й bind може зайняти хтось інший (раз у CI)
+        for try in 1 2; do
+            port=$(free_port)
+            "$(bin $sv)" net_test_server.nx "$port" > srv_$sv$cl.log 2>&1 &
+            spid=$!; pids+=("$spid")
+            wait_ready "grep -q 'Сервер запущено' srv_$sv$cl.log || ! kill -0 $spid 2>/dev/null" 300
+            grep -q 'Сервер запущено' srv_$sv$cl.log && break
+            echo "  сервер $sv не запустився (спроба $try, порт $port):"; head -5 srv_$sv$cl.log | sed 's/^/    /'
+            kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+        done
         timeout 900 "$(bin $cl)" net_test_client2.nx "$port" "$DEAD" > cl2_$sv$cl.log 2>&1
         sleep 1
         kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
