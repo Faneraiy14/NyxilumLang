@@ -440,6 +440,11 @@ pty, сигнали; швидкість перекладу; релізи linux-a
     run_diff, C API тести на libnyxvm-nx проти золота cref/api, кубик у Xvfb на libnyxvm-nx). Старий job із C
     став c-reference (лише за розкладом і вручну): -Werror-збірки, ASan/TSan, libFuzzer, gc_stress C nyxvm і живе
     «C = Nyx» для всіх тестів із золотом cref (щоб золото не застаріло непомітно).
+  - **4.3 (05.12): job windows — без C**: лише nx.exe на самій мові (nxhost-nx, PE від nxc): мовні тести проти
+    золота C#, вікно Win32, ConPTY, відлагоджувач, підкоманди (check/ast/compile-native у розкладці релізу
+    nx + lib/ + tools/). C nyxvm і nx-next на MSVC, C API, кубик — job c-reference-windows (за розкладом).
+    C API на Windows без C поки нема: nxc не пише COFF-об'єкт (--obj лише ELF) — окрема задача.
+    Job macos (Intel) збирає nx-next на C — це й є реліз osx-x64; рішення про нього — крок 4.4.
 - **Після швидкості (С, 04.12): прохід по вузьких місцях, гонках умов і вразливостях** — рантайм і потоки, nxhost-nx, lib/sys, nyxvm; кожна знахідка — виправлення + тест.
 
 ### Q3 — Пошук багів
