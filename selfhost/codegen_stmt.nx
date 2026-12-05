@@ -456,7 +456,138 @@ func compileFunc(f: ptr<Func>) {
         T(cat5("    mov ", asptr(saveReg.get(i)), ", ", its(saveOff.get(i)), "(%rbp)"))
         i = i + 1
     }
+    if cg_opt {
+        cg_b = peephole(cg_b)
+    }
     cg_text.addBuf(cg_b)
+}
+
+// ---------- Q2: локальні заміни в тексті функції (лише з -O) ----------
+// push %rax + pop %rX -> mov; mov $N, %rcx + add/sub/cmp/and/or/xor %rcx, %rax -> OP $N, %rax (якщо %rcx
+// далі не читається); mov %rA, %rB + mov %rB, %rA -> без другого
+func phLine(l: ptr<uint8>, s: ptr<uint8>) -> bool {
+    return strEq(l, s)
+}
+
+func phUsesRcx(l: ptr<uint8>) -> bool {
+    return contains2(l, "%rcx") || contains2(l, "%ecx") || contains2(l, "%cx") || contains2(l, "%cl")
+}
+
+func contains2(s: ptr<uint8>, sub: ptr<uint8>) -> bool {
+    var n = strLen(sub)
+    var i: int64 = 0
+    while s[i] != 0 {
+        if s[i] == sub[0] && strNEqual(s + i, sub, n) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func strNEqual(a: ptr<uint8>, b: ptr<uint8>, n: int64) -> bool {
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// чи %rcx після рядка k мертвий: до мітки/переходу/виклику немає читання, або перший запис - «mov X, %rcx»
+func phRcxDead(ls: ptr<Vec>, k0: int64) -> bool {
+    var k = k0
+    while k < ls.len {
+        var l: ptr<uint8> = asptr(ls.get(k))
+        if l[0] != 32 || strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") {
+            return true
+        }
+        if phUsesRcx(l) {
+            if strStarts(l, "    mov ") && endsWith(l, ", %rcx") {
+                var src = strNDup(l + 8, strLen(l) - 8 - 6)
+                return !phUsesRcx(src)
+            }
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
+    var ls = vecNew()
+    var st: int64 = 0
+    for i in 0..b.len {
+        if b.data[i] == 10 {
+            ls.pushPtr(strNDup(b.data + st, i - st))
+            st = i + 1
+        }
+    }
+    if st < b.len {
+        ls.pushPtr(strNDup(b.data + st, b.len - st))
+    }
+    var out = vecNew()
+    var i: int64 = 0
+    while i < ls.len {
+        var l: ptr<uint8> = asptr(ls.get(i))
+        var nl: ptr<uint8> = asptr(0)
+        if i + 1 < ls.len {
+            nl = asptr(ls.get(i + 1))
+        }
+        if nl != null && phLine(l, "    push %rax") && strStarts(nl, "    pop %r") && !contains2(nl, ",") {
+            var dst = nl + 8
+            if !strEq(dst, "%rax") {
+                out.pushPtr(cat("    mov %rax, ", dst))
+            }
+            i = i + 2
+            continue
+        }
+        if nl != null && strStarts(l, "    mov $") && endsWith(l, ", %rcx") && endsWith(nl, " %rcx, %rax") {
+            var op = nl + 4
+            var opn = strLen(op) - strLen(" %rcx, %rax")
+            var opName = strNDup(op, opn)
+            var ok = strEq(opName, "add") || strEq(opName, "sub") || strEq(opName, "cmp") || strEq(opName, "and") || strEq(opName, "or") || strEq(opName, "xor")
+            if ok && phRcxDead(ls, i + 2) {
+                var imm = strNDup(l + 8, strLen(l) - 8 - 6)
+                out.pushPtr(cat5("    ", opName, " ", imm, ", %rax"))
+                i = i + 2
+                continue
+            }
+        }
+        if nl != null && strStarts(l, "    mov %r") && strStarts(nl, "    mov %r") && !contains2(l, "(") && !contains2(nl, "(") {
+            // mov %rA, %rB ; mov %rB, %rA
+            var a1 = l + 8
+            var c1 = 0 - 1
+            for q in 0..strLen(a1) {
+                if c1 < 0 && a1[q] == 44 {
+                    c1 = q
+                }
+            }
+            var a2 = nl + 8
+            var c2 = 0 - 1
+            for q2 in 0..strLen(a2) {
+                if c2 < 0 && a2[q2] == 44 {
+                    c2 = q2
+                }
+            }
+            if c1 > 0 && c2 > 0 && strEq(strNDup(a1, c1), a2 + c2 + 2) && strEq(strNDup(a2, c2), a1 + c1 + 2) {
+                out.pushPtr(l)
+                i = i + 2
+                continue
+            }
+        }
+        out.pushPtr(l)
+        i = i + 1
+    }
+    var r = strBufNew()
+    for j in 0..out.len {
+        r.add(asptr(out.get(j)))
+        r.byte(10)
+    }
+    return r
 }
 
 func addLocal(name: ptr<uint8>, t: ptr<Ty>, off: int64) {
