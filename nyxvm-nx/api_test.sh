@@ -25,7 +25,8 @@ bad() { echo "❌ $1"; [ -n "$2" ] && printf '%s\n' "$2" | head -12 | sed 's/^/ 
 bash "$ROOT/nyxvm-nx/build_lib.sh" "$W/lib" nxc >/dev/null || { echo "libnyxvm-nx.a не зібралась (nxc)"; exit 1; }
 if nx_have_cs; then
     bash "$ROOT/nyxvm-nx/build_lib.sh" "$W/libcs" cs >/dev/null || { echo "libnyxvm-nx.a не зібралась (C#)"; exit 1; }
-    if cmp -s "$W/lib/nyxvm-nx.s" "$W/libcs/nyxvm-nx.s"; then ok "api.nx: .s від nxc = .s від C#"; else bad "api.nx: .s від nxc != C#"; fi
+    # «# acquire» - коментар nxc біля атомарного читання (крок 3.20), C# його не пише
+    if grep -vx "    # acquire" "$W/lib/nyxvm-nx.s" | cmp -s - "$W/libcs/nyxvm-nx.s"; then ok "api.nx: .s від nxc = .s від C#"; else bad "api.nx: .s від nxc != C#"; fi
 fi
 ALIB="$W/lib/libnyxvm-nx.a"
 SLIB="$W/lib/libnyxvm-nx.so"
