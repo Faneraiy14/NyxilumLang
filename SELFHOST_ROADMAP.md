@@ -445,6 +445,16 @@ pty, сигнали; швидкість перекладу; релізи linux-a
     nx + lib/ + tools/). C nyxvm і nx-next на MSVC, C API, кубик — job c-reference-windows (за розкладом).
     C API на Windows без C поки нема: nxc не пише COFF-об'єкт (--obj лише ELF) — окрема задача.
     Job macos (Intel) збирає nx-next на C — це й є реліз osx-x64; рішення про нього — крок 4.4.
+    Свідома втрата (аудит 05.12): на PR під Windows нема жодної VM — nyxvm-nx під PE не збирається, тож
+    золото nyxvm на MSVC-математиці, C API, sandbox/reload/threads і кубик на Windows перевіряє лише
+    c-reference-windows (понеділок і вручну; якщо no-dotnet того дня впаде, він пропуститься — needs).
+  - **Золото cref не залежить від машини й дня (05.12, після перших прогонів CI):** у раннера /tmp — ext4
+    (порядок readdir за хешем ФС), у ноута — tmpfs. listDir у osfs_test сортується; zip_test і sandbox_test
+    працюють на /dev/shm (zip_test без неї падає явно); розмір тек не порівнюється. timecrypto: parseDate
+    без дати/року бере поточний день — tests/nxhost/normdate.py пише «сьогодні HH:MM:SS» (лише для входу з
+    самого часу) і «поточний рік-MM-DD». Лишилось: osfs `arch => X64` (на ARM osfs_test не ганяється),
+    без C не перевіряється поведінка без TZ (/etc/localtime). Разом із цим — TLS: сервери без X25519
+    (MySQL 8.4) через HelloRetryRequest -> secp256r1 і порожній Certificate на CertificateRequest.
 - **Після швидкості (С, 04.12): прохід по вузьких місцях, гонках умов і вразливостях** — рантайм і потоки, nxhost-nx, lib/sys, nyxvm; кожна знахідка — виправлення + тест.
 
 ### Q3 — Пошук багів

@@ -114,6 +114,7 @@ for sv in c n; do
             wait_ready "grep -q 'Сервер запущено' srv_$sv$cl.log || ! kill -0 $spid 2>/dev/null" 300
             grep -q 'Сервер запущено' srv_$sv$cl.log && break
             echo "  сервер $sv не запустився (спроба $try, порт $port):"; head -5 srv_$sv$cl.log | sed 's/^/    /'
+            if [ $try = 1 ]; then echo "::warning::net_test: сервер $sv$cl не запустився з першої спроби"; else fail=$((fail + 1)); fi
             kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
         done
         timeout 900 "$(bin $cl)" net_test_client2.nx "$port" "$DEAD" > cl2_$sv$cl.log 2>&1

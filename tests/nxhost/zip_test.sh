@@ -14,7 +14,8 @@ export NX_NO_CACHE=1
 W="$(mktemp -d)"
 # вхідні дерева - на tmpfs: порядок readdir там визначений (новіші першими), а на ext4 - за хешем із
 # зерном конкретної ФС, тож порядок записів у архіві (і золото) залежав би від машини
-SH="$(mktemp -d /dev/shm/nx_zip_test.XXXXXX)"; trap 'rm -rf "$W" "$SH"' EXIT
+SH="$(mktemp -d /dev/shm/nx_zip_test.XXXXXX)" || { echo "zip_test: потрібна /dev/shm (tmpfs) - золото залежить від порядку readdir"; exit 1; }
+trap 'rm -rf "$W" "$SH"' EXIT
 pass=0; fail=0
 ok() { pass=$((pass+1)); echo "  OK    $1"; }
 bad() { fail=$((fail+1)); echo "  ПРОВАЛ $1"; }
