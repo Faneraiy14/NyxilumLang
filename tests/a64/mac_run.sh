@@ -31,6 +31,10 @@ if [ "$c" = 136 ]; then echo "✅ div0: SIGFPE"; else echo "❌ div0: код $c"
 bash tests/a64/bench_cmp.sh "$A/nx_bench" cc
 chmod +x "$A/mac_sig"
 if tmo 60 "$A/mac_sig"; then :; else echo "❌ mac_sig: код $?"; fail=1; fi
+# GUI Cocoa (крок 3.26): вікно на справжньому Mac (раннер GitHub має сесію Aqua) - кадр, розмір, закриття
+chmod +x "$A/mac_cocoa"
+if tmo 60 "$A/mac_cocoa"; then :; else echo "❌ mac_cocoa: код $?"; fail=1; fi
+# surface* у nx - справжнє вікно (без NX_HEADLESS)
 if tmo 20 "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; "$A/forms" 2>&1 | diff - "$A/forms.expected" | head; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx
 # ім'я файлу входить у підпис (ident) - кожна стадія пише nxc1 у свою теку
@@ -45,6 +49,14 @@ rm -rf "$W"
 # nx (nxhost-nx) для macOS ARM64 - мовні тести; nxc для інструментів - Mach-O-обгортка
 chmod +x "$A/nx/nx"
 "$A/nx/nx" --version || fail=1
+o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); rc=$?; echo "$o"; echo "mac_surface: код виходу $rc"
+case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1
+    # де саме падає: backtrace і регістри (lldb з Xcode є на раннерах macOS)
+    NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 120 lldb --batch -o run -k "bt 40" -k "register read" -k 'image lookup -a $lr' -k 'disassemble -s $lr-64 -c 20' \
+        -k "frame select 1" -k "register read x0 x1 x8 x9 x16 x17 x19 x20 x21 x22 x28 fp sp" -k "frame select 2" -k "frame info" -k "frame select 3" -k "frame info" \
+        -- "$A/nx/nx" tests/a64/mac_surface.nx > "$A/lldb.txt" 2>&1
+    grep -v '^dyld\[' "$A/lldb.txt" | head -150 ;;
+esac
 T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --macho\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
 # у macOS нема timeout (GNU coreutils), а набори тестів запускають через нього - заміна на perl alarm
