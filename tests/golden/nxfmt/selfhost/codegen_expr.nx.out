@@ -381,6 +381,35 @@ func unary(u: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
     return asptr(0)
 }
 
+// вираз без побічних ефектів і викликів (його можна обчислити раніше за сусідню змінну)
+func floatPure(e: ptr<Node>) -> bool {
+    if e == null {
+        return true
+    }
+    var k = e.kind
+    if k == N_NAME || k == N_NUM {
+        return true
+    }
+    if k == N_UNARY {
+        return strEq(e.s1, "-") && floatPure(e.a)
+    }
+    if k == N_BIN {
+        var o = e.s1
+        var ar = strEq(o, "+") || strEq(o, "-") || strEq(o, "*") || strEq(o, "/")
+        return ar && floatPure(e.a) && floatPure(e.b)
+    }
+    if k == N_MEMBER {
+        return floatPure(e.a)
+    }
+    if k == N_CALL && e.list != null && e.list.len == 1 {
+        var c = e.s1
+        if strEq(c, "float64") || strEq(c, "float32") || strEq(c, "int64") || strEq(c, "int32") {
+            return floatPure(nodeAt(e.list, 0))
+        }
+    }
+    return false
+}
+
 func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     var want = want0
     var op = bin.s1
@@ -456,17 +485,59 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
 
     var jumpFalse = cg_condJump
     cg_condJump = asptr(0)
-    var lt = gen(bin.a, lh)
+    // Q2: ліворуч - дробова змінна в пам'яті, праворуч - складний вираз без побічних ефектів:
+    // спершу правий (у %xmm0 -> %xmm1), потім лівий прямо з пам'яті - без push/pop
+    var lt: ptr<Ty> = asptr(0)
+    var fswap = false
+    var rtSwap: ptr<Ty> = asptr(0)
+    if cg_opt && bin.a.kind == N_NAME && bin.b.kind != N_NAME && !isAnyLiteral(bin.b) && floatPure(bin.b) {
+        var llv = tryLocal(bin.a.s1)
+        if llv != null && isFloat(llv.type) && !isRegOff(llv.off) {
+            rtSwap = gen(bin.b, llv.type)
+            if isFloat(rtSwap) && rtSwap.size == llv.type.size {
+                fswap = true
+                lt = llv.type
+                E("movapd %xmm0, %xmm1")
+                if lt.size == 4 {
+                    E(cat3("movss ", loc(llv.off), ", %xmm0"))
+                } else {
+                    E(cat3("movsd ", loc(llv.off), ", %xmm0"))
+                }
+            } else {
+                cgErr(cat6(op, ": ", tyStr(llv.type), " і ", tyStr(rtSwap), cat3(" - перетвори явно ", tyStr(llv.type), "(...)")))
+            }
+        }
+    }
+    if !fswap {
+        lt = gen(bin.a, lh)
+    }
     var srtv: int64 = 0
     var simple: ptr<uint8> = asptr(0)
     if !isFloat(lt) {
         simple = simpleOperand(bin.b, rh, addr(srtv))
     }
     var rt: ptr<Ty> = asptr(0)
+    if fswap {
+        rt = rtSwap
+    }
+    // Q2: дробовий правий операнд - локальна змінна в пам'яті: прямо в %xmm1, без push/pop лівого
+    var fsimple: ptr<uint8> = asptr(0)
+    var fLit = false
+    if cg_opt && isFloat(lt) && !fswap && bin.b.kind == N_NUM && bin.b.s2 == null && !isIntText(bin.b) {
+        fLit = true
+        rt = lt
+    }
+    if cg_opt && isFloat(lt) && !fswap && bin.b.kind == N_NAME {
+        var flv = tryLocal(bin.b.s1)
+        if flv != null && isFloat(flv.type) && flv.type.size == lt.size && !isRegOff(flv.off) {
+            fsimple = loc(flv.off)
+            rt = flv.type
+        }
+    }
     if simple != null {
         E(cat3("mov ", simple, ", %rcx"))
         rt = asptr(srtv)
-    } else {
+    } else if fsimple == null && !fLit && !fswap {
         pushT(lt)
         rt = gen(bin.b, rh)
     }
@@ -479,13 +550,28 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
             }
             cgErr(cat6(op, ": ", tyStr(lt), " і ", tyStr(rt), cat3(" - перетвори явно ", tyStr(which), "(...)")))
         }
-        E("movapd %xmm0, %xmm1")
-        popXmm(0)
         var x: ptr<uint8> = "sd"
         var x1: ptr<uint8> = "d"
         if lt.size == 4 {
             x = "ss"
             x1 = "s"
+        }
+        if fswap {
+            // уже: лівий у %xmm0, правий у %xmm1
+        } else if fsimple != null {
+            E(cat4("movs", x1, cat(" ", fsimple), ", %xmm1"))
+        } else if fLit {
+            var dbl = parseDoubleBits(bin.b.s1)
+            if lt.size == 4 {
+                E(cat3("mov $", its(int64(int32(f32BitsOf(dbl)))), ", %eax"))
+                E("movd %eax, %xmm1")
+            } else {
+                E(cat3("movabs $", its(dbl), ", %rax"))
+                E("movq %rax, %xmm1")
+            }
+        } else {
+            E("movapd %xmm0, %xmm1")
+            popXmm(0)
         }
         if strEq(op, "+") {
             E(cat3("add", x, " %xmm1, %xmm0"))
