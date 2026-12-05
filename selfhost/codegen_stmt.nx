@@ -502,6 +502,9 @@ func phRcxDead(ls: ptr<Vec>, k0: int64) -> bool {
     var k = k0
     while k < ls.len {
         var l: ptr<uint8> = asptr(ls.get(k))
+        if strStarts(l, "    #nxasm{") {
+            return false
+        }
         if l[0] != 32 || strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") {
             return true
         }
@@ -515,6 +518,134 @@ func phRcxDead(ls: ptr<Vec>, k0: int64) -> bool {
         k = k + 1
     }
     return true
+}
+
+// дробова пара pushT/popXmm (sub $8,%rsp; movsd %xmmA,(%rsp) ... movsd (%rsp),%xmmB; add $8,%rsp), між
+// якою лише прямий код: значення - у %xmm(8+d), а не в стеку (як x86_a64.nx на ARM, d16+). Бар'єр (мітка,
+// директива, j*, call, ret, leave, syscall, rep, lock, push/pop, будь-яке інше згадування %rsp) скасовує всі
+// відкриті пари. Лише не Windows і не ARM64: там xmm6-15 (d8-d15) зберігає викликаний, а функції Nx кличе й C
+// (WndProc, AppKit); ARM і так тримає такі пари в d16+ (x86_a64.nx).
+// Кодоген xmm8-15 не вживає ніде; між парою немає викликів, тож їх ніхто не псує.
+func phIsBarrier(l: ptr<uint8>) -> bool {
+    if strLen(l) < 5 || l[0] != 32 || l[4] == 46 || l[4] == 35 {
+        return true
+    }
+    return strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") || strStarts(l, "    syscall") || strStarts(l, "    rep") || strStarts(l, "    lock") || strStarts(l, "    push") || strStarts(l, "    pop") || contains2(l, "%rsp") || phHighXmm(l)
+}
+
+// чи згадано %xmm8..%xmm15
+func phHighXmm(l: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while l[i] != 0 {
+        if l[i] == 37 && strNEqual(l + i, "%xmm", 4) {
+            var c = l[i + 4]
+            if c == 56 || c == 57 {
+                return true
+            }
+            if c == 49 && l[i + 5] >= 48 && l[i + 5] <= 57 {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// $N у «mov $N, %rcx» - десяткове число, що вміщається в imm32 (op $N, %rax)
+func phImm32(s: ptr<uint8>) -> bool {
+    var k: int64 = 0
+    if s[0] == 45 {
+        k = 1
+    }
+    var d: int64 = 0
+    while s[k] != 0 {
+        if s[k] < 48 || s[k] > 57 {
+            return false
+        }
+        d = d + 1
+        k = k + 1
+    }
+    return d > 0 && d <= 9
+}
+
+// операнд a[0..n) - повний 64-бітний регістр (%rax, %rsi, %r8, %r15 - не %r8d/%r9w/%r10b)
+func phReg64(a: ptr<uint8>, n: int64) -> bool {
+    if n < 3 || a[0] != 37 || a[1] != 114 {
+        return false
+    }
+    var c = a[n - 1]
+    return c != 100 && c != 119 && c != 98
+}
+
+func phXmmPairs(ls: ptr<Vec>) -> ptr<Vec> {
+    var n = ls.len
+    var mark = vecNew()       // на рядок: 0 - як є, 1 - пропустити, 2+d - push у xmm(8+d), 20+d - pop з xmm(8+d)
+    for z in 0..n {
+        mark.push(0)
+    }
+    var open = vecNew()       // індекси рядків «sub $8, %rsp» відкритих пар
+    var inAsm = false
+    var i: int64 = 0
+    while i < n {
+        var l: ptr<uint8> = asptr(ls.get(i))
+        if phLine(l, "    #nxasm{") || phLine(l, "    #nxasm}") || inAsm {
+            if phLine(l, "    #nxasm{") {
+                inAsm = true
+            } else if phLine(l, "    #nxasm}") {
+                inAsm = false
+            }
+            mark.set(i, 1)
+            if inAsm && !phLine(l, "    #nxasm{") {
+                mark.set(i, 0)
+            }
+            open.len = 0
+            i = i + 1
+            continue
+        }
+        var nl: ptr<uint8> = asptr(0)
+        if i + 1 < n {
+            nl = asptr(ls.get(i + 1))
+        }
+        if nl != null && phLine(l, "    sub $8, %rsp") && strStarts(nl, "    movsd %xmm") && endsWith(nl, ", (%rsp)") {
+            open.push(i)
+            i = i + 2
+            continue
+        }
+        if nl != null && strStarts(l, "    movsd (%rsp), %xmm") && phLine(nl, "    add $8, %rsp") && open.len > 0 {
+            var d = open.len - 1
+            if d < 8 {
+                var st = open.get(d)
+                mark.set(st, 2 + d)
+                mark.set(st + 1, 1)
+                mark.set(i, 20 + d)
+                mark.set(i + 1, 1)
+            }
+            open.len = d
+            i = i + 2
+            continue
+        }
+        if phIsBarrier(l) {
+            open.len = 0
+        }
+        i = i + 1
+    }
+    var out = vecNew()
+    for j in 0..n {
+        var m = mark.get(j)
+        var l2: ptr<uint8> = asptr(ls.get(j))
+        if m == 0 {
+            out.pushPtr(l2)
+        } else if m >= 20 {
+            // movsd (%rsp), %xmmB -> movapd %xmm(8+d), %xmmB
+            out.pushPtr(cat4("    movapd %xmm", its(8 + m - 20), ", ", l2 + strLen("    movsd (%rsp), ")))
+        } else if m >= 2 {
+            // наступний рядок - movsd %xmmA, (%rsp)
+            var src: ptr<uint8> = asptr(ls.get(j + 1))
+            var a = strNDup(src + strLen("    movsd "), strLen(src) - strLen("    movsd ") - strLen(", (%rsp)"))
+            out.pushPtr(cat4("    movapd ", a, ", %xmm", its(8 + m - 2)))
+        }
+    }
+    return out
 }
 
 func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
@@ -533,6 +664,18 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
     var i: int64 = 0
     while i < ls.len {
         var l: ptr<uint8> = asptr(ls.get(i))
+        if phLine(l, "    #nxasm{") {
+            // текст asm() - як є, разом із маркерами (їх бачить phXmmPairs і прибирає в кінці)
+            while i < ls.len && !phLine(asptr(ls.get(i)), "    #nxasm}") {
+                out.pushPtr(asptr(ls.get(i)))
+                i = i + 1
+            }
+            if i < ls.len {
+                out.pushPtr(asptr(ls.get(i)))
+                i = i + 1
+            }
+            continue
+        }
         var nl: ptr<uint8> = asptr(0)
         if i + 1 < ls.len {
             nl = asptr(ls.get(i + 1))
@@ -550,8 +693,8 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
             var opn = strLen(op) - strLen(" %rcx, %rax")
             var opName = strNDup(op, opn)
             var ok = strEq(opName, "add") || strEq(opName, "sub") || strEq(opName, "cmp") || strEq(opName, "and") || strEq(opName, "or") || strEq(opName, "xor")
-            if ok && phRcxDead(ls, i + 2) {
-                var imm = strNDup(l + 8, strLen(l) - 8 - 6)
+            var imm = strNDup(l + 8, strLen(l) - 8 - 6)
+            if ok && phImm32(imm) && phRcxDead(ls, i + 2) {
                 out.pushPtr(cat5("    ", opName, " ", imm, ", %rax"))
                 i = i + 2
                 continue
@@ -573,7 +716,7 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
                     c2 = q2
                 }
             }
-            if c1 > 0 && c2 > 0 && strEq(strNDup(a1, c1), a2 + c2 + 2) && strEq(strNDup(a2, c2), a1 + c1 + 2) {
+            if c1 > 0 && c2 > 0 && phReg64(a1, c1) && phReg64(a2, c2) && strEq(strNDup(a1, c1), a2 + c2 + 2) && strEq(strNDup(a2, c2), a1 + c1 + 2) {
                 out.pushPtr(l)
                 i = i + 2
                 continue
@@ -582,10 +725,16 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
         out.pushPtr(l)
         i = i + 1
     }
+    if !cg_win && !cg_arm {
+        out = phXmmPairs(out)
+    }
     var r = strBufNew()
     for j in 0..out.len {
-        r.add(asptr(out.get(j)))
-        r.byte(10)
+        var lj: ptr<uint8> = asptr(out.get(j))
+        if !phLine(lj, "    #nxasm{") && !phLine(lj, "    #nxasm}") {
+            r.add(lj)
+            r.byte(10)
+        }
     }
     return r
 }
