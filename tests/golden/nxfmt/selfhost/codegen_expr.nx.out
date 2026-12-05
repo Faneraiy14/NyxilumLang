@@ -13,7 +13,17 @@ func gen(e: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     var want = want0
     var k = e.kind
     if k == N_NUM {
+        if e.s2 != null {
+            // варіант переліку: завжди свого типу (тоді convert не дасть змішати з int64 чи іншим переліком)
+            var et = enumTy(e.s2)
+            E(cat3("movabs $", e.s1, ", %rax"))
+            return et
+        }
         if want != null && !isInt(want) && !isFloat(want) {
+            want = asptr(0)
+        }
+        // число не стає переліком саме: Color - не int64 (явно: Color(1))
+        if want != null && want.kind == K_INT && want.sname != null {
             want = asptr(0)
         }
         if isIntText(e) && (want == null || isInt(want)) {
@@ -60,7 +70,10 @@ func gen(e: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
         if cg_funcs.has(e.s1) {
             cgErr(cat5("«", e.s1, "» - функція; адресу дає funcaddr(", e.s1, ")"))
         }
-        cgErr(cat3("невідома змінна «", e.s1, "»"))
+        if strEq(e.s1, "defer") {
+            cgErr("після defer на тому ж рядку має бути дія: defer free(p) або defer { ... }")
+        }
+        cgErr(cat("невідома змінна «", cat3(e.s1, "»", suggestName(e.s1, false))))
     }
     if k == N_UNARY {
         return unary(e, want)
@@ -109,8 +122,14 @@ func gen(e: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
         if info == null {
             cgErr(cat("невідома структура ", e.s1))
         }
-        E(cat3("mov $", its(info.size), ", %edi"))
-        callLabel(funcGet("__nx_alloc").label)
+        if dbgHere() {
+            var na2 = vecNew()
+            na2.pushPtr(dbgSizeNode(info.size))
+            dbgCall("__nx_dbg_alloc", na2, T_VOIDPTR)
+        } else {
+            E(cat3("mov $", its(info.size), ", %edi"))
+            callLabel(funcGet("__nx_alloc").label)
+        }
         pushT(T_VOIDPTR)
         var i: int64 = 0
         while i < e.list.len {
@@ -181,7 +200,13 @@ func address(e: ptr<Node>) -> ptr<Ty> {
                 var stt: ptr<Ty> = asptr(sit)
                 if isInt(stt) {
                     E(cat3("mov ", sidx, ", %rcx"))
+                    if dbgHere() {
+                        E(cat("mov %rax, ", dbgG("__nx_dbg_base")))
+                    }
                     E(cat3("lea (%rax,%rcx,", its(esz), "), %rax"))
+                    if dbgHere() {
+                        dbgChk(dbgSz(e, esz), true)
+                    }
                     return pt.elem
                 }
             }
@@ -197,7 +222,13 @@ func address(e: ptr<Node>) -> ptr<Ty> {
         }
         popTo("%rcx")
         var sc = scale(elemSize(pt))
+        if dbgHere() {
+            E(cat("mov %rcx, ", dbgG("__nx_dbg_base")))
+        }
         E(cat3("lea (%rcx,%rax,", sc, "), %rax"))
+        if dbgHere() {
+            dbgChk(dbgSz(e, elemSize(pt)), true)
+        }
         return pt.elem
     }
     if e.kind == N_MEMBER {
@@ -210,8 +241,18 @@ func address(e: ptr<Node>) -> ptr<Ty> {
         if f == null {
             cgErr(cat4("у ", info.name, " немає поля ", e.s2))
         }
+        if dbgHere() {
+            E(cat("mov %rax, ", dbgG("__nx_dbg_base")))
+        }
         if f.off != 0 {
             E(cat3("add $", its(f.off), ", %rax"))
+        }
+        if dbgHere() {
+            var fsz = f.type.size
+            if f.type.kind == K_STRUCT || f.type.kind == K_ARRAY {
+                fsz = 1
+            }
+            dbgChk(dbgSz(e, fsz), false)
         }
         return f.type
     }
@@ -232,17 +273,23 @@ func assign(asg: ptr<Node>) -> ptr<Ty> {
         var name = asg.a.s1
         var lv = tryLocal(name)
         if lv != null {
+            if lv.cst {
+                constErr(name)
+            }
             convert(gen(asg.b, lv.type), lv.type, cat("присвоєння ", name))
             storeLocal(lv.off, lv.type)
             return lv.type
         }
         var g = globalGet(name)
         if g != null {
+            if g.cst {
+                constErr(name)
+            }
             convert(gen(asg.b, g.type), g.type, cat("присвоєння ", name))
             storeMem(cat(g.label, "(%rip)"), g.type)
             return g.type
         }
-        cgErr(cat5("невідома змінна «", name, "» (оголоси: var ", name, " = ...)"))
+        cgErr(cat3(cat5("невідома змінна «", name, "» (оголоси: var ", name, " = ...)"), suggestName(name, false), ""))
     }
     var t = address(asg.a)
     if isAggregate(t) {
@@ -334,12 +381,53 @@ func unary(u: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
     return asptr(0)
 }
 
+// вираз без побічних ефектів і викликів (його можна обчислити раніше за сусідню змінну).
+// fswap у binary() безпечний лише доки це правда: з'являться вирази з присвоєнням чи ++ - оновити тут
+func floatPure(e: ptr<Node>) -> bool {
+    if e == null {
+        return true
+    }
+    var k = e.kind
+    if k == N_NAME || k == N_NUM {
+        return true
+    }
+    if k == N_UNARY {
+        return strEq(e.s1, "-") && floatPure(e.a)
+    }
+    if k == N_BIN {
+        var o = e.s1
+        var ar = strEq(o, "+") || strEq(o, "-") || strEq(o, "*") || strEq(o, "/")
+        return ar && floatPure(e.a) && floatPure(e.b)
+    }
+    if k == N_MEMBER {
+        return floatPure(e.a)
+    }
+    if k == N_CALL && e.list != null && e.list.len == 1 {
+        var c = e.s1
+        if strEq(c, "float64") || strEq(c, "float32") || strEq(c, "int64") || strEq(c, "int32") {
+            return floatPure(nodeAt(e.list, 0))
+        }
+    }
+    return false
+}
+
 func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     var want = want0
     var op = bin.s1
+    if __diag_friendly && strEq(op, "+") && interpLeft(bin) {
+        cgErr("рядок із \${...} поки можна лише одразу друкувати: print(\"x = \${x}\") або put(...); щоб зібрати рядок у пам'яті - StrBuf: var b = strBufNew(), b.add(\"x = \"), b.addInt(x), b.cstr()")
+    }
     var cmp = isCmpOp(op)
     var lh: ptr<Ty> = asptr(0)
     var rh: ptr<Ty> = asptr(0)
+    // варіант переліку (N_NUM з s2) - не «просто число»: інший бік має бути того самого переліку
+    if bin.b.kind == N_NUM && bin.b.s2 != null && !(bin.a.kind == N_NUM && bin.a.s2 != null) {
+        enumSideCheck(op, typeOf(bin.a), bin.b.s2)
+    } else if bin.a.kind == N_NUM && bin.a.s2 != null && !(bin.b.kind == N_NUM && bin.b.s2 != null) {
+        enumSideCheck(op, typeOf(bin.b), bin.a.s2)
+    } else if bin.a.kind == N_NUM && bin.a.s2 != null && !strEq(bin.a.s2, bin.b.s2) {
+        cgErr(cat5(op, ": різні переліки ", bin.a.s2, " і ", bin.b.s2))
+    }
     var ll = isIntLit(bin.a) || isFloatLit(bin.a)
     var rl = isIntLit(bin.b) || isFloatLit(bin.b)
     var plusMinus = strEq(op, "+") || strEq(op, "-")
@@ -398,17 +486,59 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
 
     var jumpFalse = cg_condJump
     cg_condJump = asptr(0)
-    var lt = gen(bin.a, lh)
+    // Q2: ліворуч - дробова змінна в пам'яті, праворуч - складний вираз без побічних ефектів:
+    // спершу правий (у %xmm0 -> %xmm1), потім лівий прямо з пам'яті - без push/pop
+    var lt: ptr<Ty> = asptr(0)
+    var fswap = false
+    var rtSwap: ptr<Ty> = asptr(0)
+    if cg_opt && bin.a.kind == N_NAME && bin.b.kind != N_NAME && !isAnyLiteral(bin.b) && floatPure(bin.b) {
+        var llv = tryLocal(bin.a.s1)
+        if llv != null && isFloat(llv.type) && (!isRegOff(llv.off) || llv.off >= 1100) {
+            rtSwap = gen(bin.b, llv.type)
+            if isFloat(rtSwap) && rtSwap.size == llv.type.size {
+                fswap = true
+                lt = llv.type
+                E("movapd %xmm0, %xmm1")
+                if lt.size == 4 {
+                    E(cat3("movss ", loc(llv.off), ", %xmm0"))
+                } else {
+                    E(cat3("movsd ", loc(llv.off), ", %xmm0"))
+                }
+            } else {
+                cgErr(cat6(op, ": ", tyStr(llv.type), " і ", tyStr(rtSwap), cat3(" - перетвори явно ", tyStr(llv.type), "(...)")))
+            }
+        }
+    }
+    if !fswap {
+        lt = gen(bin.a, lh)
+    }
     var srtv: int64 = 0
     var simple: ptr<uint8> = asptr(0)
     if !isFloat(lt) {
         simple = simpleOperand(bin.b, rh, addr(srtv))
     }
     var rt: ptr<Ty> = asptr(0)
+    if fswap {
+        rt = rtSwap
+    }
+    // Q2: дробовий правий операнд - локальна змінна в пам'яті: прямо в %xmm1, без push/pop лівого
+    var fsimple: ptr<uint8> = asptr(0)
+    var fLit = false
+    if cg_opt && isFloat(lt) && !fswap && bin.b.kind == N_NUM && bin.b.s2 == null && !isIntText(bin.b) {
+        fLit = true
+        rt = lt
+    }
+    if cg_opt && isFloat(lt) && !fswap && bin.b.kind == N_NAME {
+        var flv = tryLocal(bin.b.s1)
+        if flv != null && isFloat(flv.type) && flv.type.size == lt.size && (!isRegOff(flv.off) || flv.off >= 1100) {
+            fsimple = loc(flv.off)
+            rt = flv.type
+        }
+    }
     if simple != null {
         E(cat3("mov ", simple, ", %rcx"))
         rt = asptr(srtv)
-    } else {
+    } else if fsimple == null && !fLit && !fswap {
         pushT(lt)
         rt = gen(bin.b, rh)
     }
@@ -421,13 +551,28 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
             }
             cgErr(cat6(op, ": ", tyStr(lt), " і ", tyStr(rt), cat3(" - перетвори явно ", tyStr(which), "(...)")))
         }
-        E("movapd %xmm0, %xmm1")
-        popXmm(0)
         var x: ptr<uint8> = "sd"
         var x1: ptr<uint8> = "d"
         if lt.size == 4 {
             x = "ss"
             x1 = "s"
+        }
+        if fswap {
+            // уже: лівий у %xmm0, правий у %xmm1
+        } else if fsimple != null {
+            E(cat4("movs", x1, cat(" ", fsimple), ", %xmm1"))
+        } else if fLit {
+            var dbl = parseDoubleBits(bin.b.s1)
+            if lt.size == 4 {
+                E(cat3("mov $", its(int64(int32(f32BitsOf(dbl)))), ", %eax"))
+                E("movd %eax, %xmm1")
+            } else {
+                E(cat3("movabs $", its(dbl), ", %rax"))
+                E("movq %rax, %xmm1")
+            }
+        } else {
+            E("movapd %xmm0, %xmm1")
+            popXmm(0)
         }
         if strEq(op, "+") {
             E(cat3("add", x, " %xmm1, %xmm0"))
@@ -563,6 +708,9 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     }
     if cmp {
         return compare(op, lt.signed, jumpFalse)
+    }
+    if lt.sname != null {
+        cgErr(cat5(op, ": з переліком ", lt.sname, " рахувати не можна - лише порівнювати; число: int64(x)", ""))
     }
     var w32 = lt.size <= 4
     if strEq(op, "+") {
@@ -742,6 +890,14 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
     if isCastName(n) && cnt == 1 {
         return castE(argAt(c, 0), parseType(n))
     }
+    // LEARN B2: Назва(число) - число -> варіант переліку (явно; без перевірки меж, як int8(...))
+    if cg_enums != null && cg_enums.has(n) && cnt == 1 {
+        var at = gen(argAt(c, 0), asptr(0))
+        if !isInt(at) {
+            cgErr(cat5(n, "(...): чекає ціле, а тут ", tyStr(at), "", ""))
+        }
+        return enumTy(n)
+    }
     if strEq(n, "sizeof") {
         if cnt != 1 || argAt(c, 0).kind != N_NAME {
             cgErr("sizeof(тип)")
@@ -772,6 +928,12 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
             cgErr("new(Структура)")
         }
         var info = structInfo(argAt(c, 0).s1)
+        if dbgHere() {
+            var na = vecNew()
+            na.pushPtr(dbgSizeNode(info.size))
+            dbgCall("__nx_dbg_alloc", na, T_VOIDPTR)
+            return tyPtr(parseType(argAt(c, 0).s1))
+        }
         E(cat3("mov $", its(info.size), ", %edi"))
         callLabel(funcGet("__nx_alloc").label)
         return tyPtr(parseType(argAt(c, 0).s1))
@@ -985,6 +1147,9 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
         if cnt != 1 {
             cgErr("alloc(байтів)")
         }
+        if dbgHere() {
+            return dbgCall("__nx_dbg_alloc", a, T_VOIDPTR)
+        }
         var af = funcGet("__nx_alloc")
         return emitCall(a, paramTypes(af), af.label, T_VOIDPTR, false)
     }
@@ -995,6 +1160,9 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
         var a0 = argAt(c, 0)
         if a0.kind == N_NAME {
             var lv = tryLocal(a0.s1)
+            if lv != null && lv.cst {
+                constAddrErr(a0.s1)
+            }
             if lv != null {
                 if isRegOff(lv.off) {
                     cgErr(cat3("внутрішня помилка: addr(", a0.s1, ") для змінної в регістрі"))
@@ -1003,13 +1171,21 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
                 return tyPtr(lv.type)
             }
             var gv = globalGet(a0.s1)
+            if gv != null && gv.cst {
+                constAddrErr(a0.s1)
+            }
             if gv != null {
                 E(cat3("lea ", gv.label, "(%rip), %rax"))
                 return tyPtr(gv.type)
             }
             cgErr(cat3("невідома змінна «", a0.s1, "»"))
         }
+        // addr(a[n]) - лише адреса (можна й одразу за кінцем блоку, як кінцевий вказівник у C): перевірка
+        // зовнішнього звертання - з розміром 0
+        var saveEnd = cg_dbgEnd
+        cg_dbgEnd = a0
         var at = address(a0)
+        cg_dbgEnd = saveEnd
         return ptrTo(at)
     }
     if strEq(n, "offsetof") {
@@ -1089,11 +1265,17 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
         if cnt != 1 {
             cgErr("free(вказівник з alloc/new)")
         }
+        if dbgHere() {
+            return dbgCall("__nx_dbg_free", a, T_VOID)
+        }
         return emitCall(a, types2(T_VOIDPTR, asptr(0)), funcGet("__nx_release").label, T_VOID, false)
     }
     if strEq(n, "realloc") {
         if cnt != 2 {
             cgErr("realloc(вказівник, байтів)")
+        }
+        if dbgHere() {
+            return dbgCall("__nx_dbg_realloc", a, T_VOIDPTR)
         }
         return emitCall(a, types2(T_VOIDPTR, T_I64), funcGet("__nx_realloc").label, T_VOIDPTR, false)
     }
@@ -1187,7 +1369,14 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
         if cnt != 1 || argAt(c, 0).kind != N_STR {
             cgErr("asm(\"інструкції\") - лише рядковий літерал")
         }
+        if cg_opt {
+            // peephole (-O) текст asm() не чіпає: межі - маркери, які він сам прибирає
+            E("#nxasm{")
+        }
         emitAsm(argAt(c, 0).s1, argAt(c, 0).len)
+        if cg_opt {
+            E("#nxasm}")
+        }
         return T_I64
     }
     if strEq(n, "put") {
@@ -1205,8 +1394,11 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
         return T_VOID
     }
     var f = funcGet(n)
+    if f == null && cg_generics.has(n) {
+        f = instantiate(n, c)
+    }
     if f == null || f.owner != null {
-        cgErr(cat3("невідома функція «", n, "»"))
+        cgErr(cat3("невідома функція «", n, cat("»", suggestName(n, true))))
     }
     if cnt != f.params.len {
         cgErr(cat6(n, " чекає ", its(f.params.len), " аргумент(и), а передано ", its(cnt), ""))

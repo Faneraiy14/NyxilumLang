@@ -14,6 +14,17 @@ var TK_OP: int64 = 5
 var TK_PUNCT: int64 = 6
 var TK_EOF: int64 = 7
 
+// LEARN B7: значення порожнього рядка, з якого лексер починає розгорнуту інтерполяцію "a${b}"
+var __lex_interp: ptr<uint8> = null
+
+func lexInterpMark() -> ptr<uint8> {
+    if __lex_interp == null {
+        __lex_interp = asptr(alloc(1))
+        __lex_interp[0] = 0
+    }
+    return __lex_interp
+}
+
 struct Token {
     kind: int64
     val: ptr<uint8>   // з нулем у кінці; рядок може мати й \0 усередині - тоді дивитись len
@@ -71,7 +82,9 @@ var __diag_fd: int64 = 2
 
 func diagFail(kindHead: ptr<uint8>, b: ptr<StrBuf>) {
     var e = strBufNew()
-    if __diag_head != null {
+    if __diag_friendly {
+        e.add("Помилка компіляції: ")
+    } else if __diag_head != null {
         e.add(__diag_head)
     } else {
         e.add(kindHead)
@@ -80,6 +93,145 @@ func diagFail(kindHead: ptr<uint8>, b: ptr<StrBuf>) {
         e.add(__diag_file)
     }
     e.addBuf(b)
+    e.byte(10)
+    fdWrite(__diag_fd, e.data, e.len)
+    exit(1)
+}
+
+// ---------- зрозумілі помилки (LEARN A1/A2, лише nxc; NX_DIAG_PLAIN=1 - як раніше) ----------
+// nxc реєструє кожен розібраний файл (ім'я, текст), вузли AST пам'ятають номер файлу (Node.file), тож
+// помилка показує файл, сам рядок коду і «^» під місцем. Інструменти (nxcheck, nxfmt...) - як у C#.
+var __diag_friendly = false
+var __diag_files: ptr<Vec> = null   // по 3 значення на файл: ім'я, текст, довжина
+var __parse_file: int64 = 0          // номер файлу, що зараз розбирається (0 - невідомий)
+
+func diagAddFile(name: ptr<uint8>, src: ptr<uint8>, n: int64) -> int64 {
+    if __diag_files == null {
+        __diag_files = vecNew()
+    }
+    // BOM лексер пропускає - тут теж, інакше «^» першого рядка зсунеться
+    if n >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+        src = src + 3
+        n = n - 3
+    }
+    __diag_files.pushPtr(asptr(name))
+    __diag_files.pushPtr(asptr(src))
+    __diag_files.push(n)
+    return __diag_files.len / 3
+}
+
+func diagFileName(f: int64) -> ptr<uint8> {
+    if __diag_files == null || f < 1 || f * 3 > __diag_files.len {
+        return asptr(0)
+    }
+    return asptr(__diag_files.get(f * 3 - 3))
+}
+
+// початок рядка line (1..) у тексті файлу f і його довжина без \n (*len); null - нема
+func diagLine(f: int64, line: int64, len: ptr<int64>) -> ptr<uint8> {
+    if __diag_files == null || f < 1 || f * 3 > __diag_files.len || line < 1 {
+        return asptr(0)
+    }
+    var src: ptr<uint8> = asptr(__diag_files.get(f * 3 - 2))
+    var n = __diag_files.get(f * 3 - 1)
+    var i: int64 = 0
+    var ln: int64 = 1
+    while ln < line && i < n {
+        if src[i] == 10 {
+            ln = ln + 1
+        }
+        i = i + 1
+    }
+    if ln != line {
+        return asptr(0)
+    }
+    var e = i
+    while e < n && src[e] != 10 && src[e] != 13 {
+        e = e + 1
+    }
+    len[0] = e - i
+    return src + i
+}
+
+// відступ рядка (пробіли; таб = 4); -1 - рядка нема
+func diagIndent(f: int64, line: int64) -> int64 {
+    var n: int64 = 0
+    var p = diagLine(f, line, addr(n))
+    if p == null {
+        return 0 - 1
+    }
+    var w: int64 = 0
+    var i: int64 = 0
+    while i < n && (p[i] == 32 || p[i] == 9) {
+        if p[i] == 9 {
+            w = w + 4
+        } else {
+            w = w + 1
+        }
+        i = i + 1
+    }
+    return w
+}
+
+// «  5 |     print(x» і (col > 0) «    |          ^» - стовпець, як у лексера, у символах UTF-8
+func diagShowLine(e: ptr<StrBuf>, f: int64, line: int64, col: int64) {
+    var n: int64 = 0
+    var p = diagLine(f, line, addr(n))
+    if p == null {
+        return
+    }
+    var num = strBufNew()
+    num.addInt(line)
+    e.add("\n")
+    for k in 0..(5 - num.len) {
+        e.byte(32)
+    }
+    e.addBuf(num)
+    e.add(" | ")
+    for i in 0..n {
+        e.byte(int64(p[i]))
+    }
+    if col > 0 {
+        e.add("\n")
+        for k in 0..5 {
+            e.byte(32)
+        }
+        e.add(" | ")
+        var i: int64 = 0
+        var chars: int64 = 0
+        while i < n {
+            var c = int64(p[i])
+            if c < 128 || c >= 192 {
+                // початок символу
+                if chars >= col - 1 {
+                    break
+                }
+                chars = chars + 1
+                if c == 9 {
+                    e.byte(9)
+                } else {
+                    e.byte(32)
+                }
+            }
+            i = i + 1
+        }
+        e.byte(94)
+    }
+}
+
+// помилка з місцем: «Помилка компіляції (файл.nx): повідомлення» + рядок коду з «^»
+func diagFailAt(f: int64, line: int64, col: int64, msg: ptr<StrBuf>) {
+    var e = strBufNew()
+    e.add("Помилка компіляції")
+    var fn = diagFileName(f)
+    if fn != null {
+        e.add(" (")
+        e.add(fn)
+        e.add(")")
+    }
+    e.add(": ")
+    e.addBuf(msg)
+    diagShowLine(e, f, line, col)
     e.byte(10)
     fdWrite(__diag_fd, e.data, e.len)
     exit(1)
@@ -425,6 +577,12 @@ struct Lexer {
             s.byte(c)
             self.pos = self.pos + 1
         }
+        if self.pos >= self.n && __diag_friendly {
+            // C# мовчки доводить рядок до кінця файлу - і помилка вилазить далеко, про дужки
+            var ue = strBufNew()
+            ue.add("рядок не закрито лапкою - додай «\"» у кінці тексту")
+            diagFailAt(__parse_file, sLine, sCol, ue)
+        }
         self.pos = self.pos + 1
         var afterCol = self.colOf(self.pos, lastNl, sStart, sCol)
 
@@ -437,9 +595,12 @@ struct Lexer {
             return
         }
         parts.pushPtr(s)
-        // "a${b}c" -> ( "" + "a" + ( b ) + "c" )
+        // "a${b}c" -> ( "" + "a" + ( b ) + "c" ); перший "" - позначка інтерполяції (lexInterpMark: та сама
+        // адреса, за нею системний бекенд відрізняє "${...}" від звичайного "" + x)
         self.emitAt(TK_PUNCT, "(", 1, sLine, sCol)
         self.emitAt(TK_STRING, "", 0, sLine, sCol)
+        var mt: ptr<Token> = asptr(self.out.last())
+        mt.val = lexInterpMark()
         var i: int64 = 0
         while i < parts.len {
             var p: ptr<StrBuf> = asptr(parts.get(i))

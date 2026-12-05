@@ -26,7 +26,7 @@ filt() {
 GOLDEN_FILTER=filt
 "$NXC" tools/nxcheck.nx -o "$T/nxcheck" --elf >/dev/null || { echo "nxc не зібрав nxcheck"; exit 1; }
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$T/files"; else
-  git -c core.quotePath=false ls-files '*.nx' > "$T/files"; echo "$T/немає.nx" >> "$T/files"
+  git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | while IFS= read -r nf; do grep -q '^// friendly-only: C# не знає' "$nf" || printf '%s\n' "$nf"; done > "$T/files"; echo "$T/немає.nx" >> "$T/files"
 fi
 ok=0; bad=0; depth=0
 while IFS= read -r f; do

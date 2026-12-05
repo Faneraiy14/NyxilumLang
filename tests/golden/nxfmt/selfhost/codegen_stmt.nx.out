@@ -35,6 +35,9 @@ func isRegOff(off: int64) -> bool {
 }
 
 func loc(off: int64) -> ptr<uint8> {
+    if off >= 1100 {
+        return cat("%xmm", its(8 + off - 1100))
+    }
     if isRegOff(off) {
         return savedReg(off - 1000)
     }
@@ -135,6 +138,8 @@ func prSt(s: ptr<Node>, d: int64) {
         prEx(s.a, d)
     } else if k == N_PRINT {
         prEx(s.a, d)
+    } else if k == N_DEFER {
+        prBl(s.b, d)
     }
 }
 
@@ -180,6 +185,10 @@ func planRegisters(f: ptr<Func>) {
         a = a + 1
     }
     cg_regPlan = mapNew()
+    cg_fregCand = mapNew()
+    for q in 0..cand.len {
+        cg_fregCand.put(asptr(pr_names.get(cand.get(q))), 1)
+    }
     i = 0
     while i < cand.len && i < 5 {
         cg_regPlan.put(asptr(pr_names.get(cand.get(i))), i + 1)
@@ -192,17 +201,218 @@ func planRegisters(f: ptr<Func>) {
     }
 }
 
+// ---------- LEARN A3: функція з результатом мусить дійти до return ----------
+// Без цього кінець тіла тихо повертає 0 (як у C#). Перевірка лише в зрозумілому режимі nxc. «Завершує»:
+// return, throw, виклик exit або функції, що сама ніколи не повертається (memo: 1 так, 2 ні, 3 рахується),
+// if з else, де обидві гілки завершують, while true без break усередині.
+var cg_noret: ptr<Map> = null
+var cg_termOwner: ptr<uint8> = null   // власник методу, тіло якого аналізуємо (для self.m())
+var cg_noretOpen: int64 = 0      // скільки разів натрапили на функцію «в процесі» (тоді «ні» - не остаточне)
+
+func termHasBreak(s: ptr<Node>) -> bool {
+    if s == null {
+        return false
+    }
+    var k = s.kind
+    if k == N_BREAK {
+        return true
+    }
+    if k == N_WHILE || k == N_FOR || k == N_FUNC || k == N_LAMBDA {
+        return false
+    }
+    if k == N_BLOCK {
+        for i in 0..s.list.len {
+            if termHasBreak(nodeAt(s.list, i)) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == N_IF || k == N_TRY {
+        return termHasBreak(s.a) || termHasBreak(s.b) || termHasBreak(s.c)
+    }
+    return false
+}
+
+func termIsTrue(e: ptr<Node>) -> bool {
+    return e != null && e.kind == N_BOOL && e.flag == 1
+}
+
+// функція з таким ключем у cg_funcs ніколи не повертається (тіло завжди кінчається exit/throw/...)
+func funcNoret(key: ptr<uint8>) -> bool {
+    if strEq(key, "exit") || strEq(key, "abort") {
+        return true
+    }
+    var f = funcGet(key)
+    if f == null || f.decl == null || f.decl.b == null {
+        return false
+    }
+    if cg_noret == null {
+        cg_noret = mapNew()
+    }
+    var m = cg_noret.get(key, 0)
+    if m == 3 {
+        cg_noretOpen = cg_noretOpen + 1
+        return false
+    }
+    if m != 0 {
+        return m == 1
+    }
+    cg_noret.put(key, 3)
+    var opened = cg_noretOpen
+    var savedOwner = cg_termOwner
+    cg_termOwner = f.owner
+    var r = termList(f.decl.b.list, false)
+    cg_termOwner = savedOwner
+    if r {
+        cg_noret.put(key, 1)
+    } else if cg_noretOpen == opened {
+        cg_noret.put(key, 2)
+    } else {
+        // залежало від функції, що ще рахується (взаємна рекурсія) - не кешувати
+        cg_noret.put(key, 0)
+    }
+    return r
+}
+
+// виклик, після якого керування не повертається
+func termCall(e: ptr<Node>) -> bool {
+    if e == null {
+        return false
+    }
+    if e.kind == N_CALL {
+        return funcNoret(e.s1)
+    }
+    if e.kind == N_MCALL && e.a != null && e.a.kind == N_NAME && strEq(e.a.s1, "self") && cg_termOwner != null {
+        return funcNoret(cat3(cg_termOwner, ".", e.s2))
+    }
+    return false
+}
+
+// ret: true - «завершує» з return (тіло функції з результатом); false - «ніколи не повертається»
+func termStmt(s: ptr<Node>, ret: bool) -> bool {
+    if s == null {
+        return false
+    }
+    var k = s.kind
+    if k == N_RETURN {
+        return ret
+    }
+    if k == N_THROW {
+        return true
+    }
+    if k == N_EXPR {
+        return termCall(s.a)
+    }
+    if k == N_BLOCK {
+        return termList(s.list, ret)
+    }
+    if k == N_IF {
+        return s.c != null && termStmt(s.b, ret) && termStmt(s.c, ret)
+    }
+    if k == N_TRY {
+        return termStmt(s.a, ret) && termStmt(s.b, ret)
+    }
+    if k == N_WHILE {
+        // нескінченний цикл: виходить лише через return (для ret - це й треба) або break
+        return termIsTrue(s.a) && !termHasBreak(s.b) && (ret || !termHasReturn(s.b))
+    }
+    return false
+}
+
+func termHasReturn(s: ptr<Node>) -> bool {
+    if s == null {
+        return false
+    }
+    var k = s.kind
+    if k == N_RETURN {
+        return true
+    }
+    if k == N_FUNC || k == N_LAMBDA {
+        return false
+    }
+    if k == N_BLOCK {
+        for i in 0..s.list.len {
+            if termHasReturn(nodeAt(s.list, i)) {
+                return true
+            }
+        }
+        return false
+    }
+    if k == N_IF || k == N_TRY || k == N_WHILE || k == N_FOR {
+        return termHasReturn(s.a) || termHasReturn(s.b) || termHasReturn(s.c)
+    }
+    return false
+}
+
+func termList(l: ptr<Vec>, ret: bool) -> bool {
+    if l == null {
+        return false
+    }
+    for i in 0..l.len {
+        if termStmt(nodeAt(l, i), ret) {
+            return true
+        }
+    }
+    return false
+}
+
 // ---------- функції ----------
+var cf_saveReg: ptr<Vec> = null
+var cf_saveOff: ptr<Vec> = null
+
 func compileFunc(f: ptr<Func>) {
+    if cg_opt && !cg_win && !cg_arm {
+        var sl = cg_label
+        var sro = cg_rodata.len
+        var sstr = cg_strCount
+        cg_fregOn = true
+        cg_fregNext = 0
+        compileFuncBody(f)
+        cg_fregOn = false
+        if cg_fregNext > 0 && bufHasCall(cg_b) {
+            // у функції є виклик - дробові змінні в xmm8+ він би зіпсував: ще раз, у пам'яті
+            cg_b.release()
+            cg_label = sl
+            cg_rodata.len = sro
+            cg_rodata.data[sro] = 0
+            cg_strCount = sstr
+            compileFuncBody(f)
+        }
+    } else {
+        compileFuncBody(f)
+    }
+    compileFuncHead(f)
+}
+
+// чи є в тексті функції інструкція call
+func bufHasCall(b: ptr<StrBuf>) -> bool {
+    if b.len >= 8 && strNEqual(b.data, "    call", 8) {
+        return true
+    }
+    var i: int64 = 0
+    while i + 9 <= b.len {
+        if b.data[i] == 10 && b.data[i + 1] == 32 && b.data[i + 5] == 99 && strNEqual(b.data + i + 1, "    call", 8) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func compileFuncBody(f: ptr<Func>) {
     cg_cur = f
     cg_b = strBufNew()
     planRegisters(f)
     cg_scopes = vecNew()
     cg_scopes.pushPtr(mapNew())
+    cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
     cg_frame = 0
     cg_depth = 0
     cg_loops = vecNew()
+    cg_defers = vecNew()
     cg_line = f.decl.line
+    cg_file = f.decl.file
     // System V: перші 6 цілих - rdi..r9, перші 8 дробових - xmm0-7 (лічать окремо); решта - на стеку
     // викликача в порядку появи, по 8 байтів: перший такий - 16(%rbp)
     var ni: int64 = 0
@@ -215,6 +425,7 @@ func compileFunc(f: ptr<Func>) {
         if type.kind == K_STRUCT {
             cgErr(cat5("параметр ", p.name, ": структуру передавай як ptr<", tyStr(type), ">"))
         }
+        enumNameCheck(p.name, "параметр")
         var off = slot(p.name, type)
         if isFloat(type) {
             if nf < 8 {
@@ -244,10 +455,21 @@ func compileFunc(f: ptr<Func>) {
         i = i + 1
     }
     var body = f.decl.b
+    cg_defers = vecNew()
     i = 0
     while i < body.list.len {
         stmt(nodeAt(body.list, i))
         i = i + 1
+    }
+    if cg_defers.len > 0 {
+        emitDefers(0)
+    }
+    popDefers(0)
+    cg_termOwner = f.owner
+    if __diag_friendly && f.ret.kind != K_VOID && !termList(body.list, true) {
+        cg_line = f.decl.line
+        cg_file = f.decl.file
+        cgErr(cat5("функція ", f.name, " має повертати ", tyStr(f.ret), ", але може дійти до кінця без return - додай return у кінці (або в кожній гілці if/else)"))
     }
     E("xor %eax, %eax")
     E("pxor %xmm0, %xmm0")
@@ -270,6 +492,14 @@ func compileFunc(f: ptr<Func>) {
     }
     E("leave")
     E("ret")
+    cf_saveReg = saveReg
+    cf_saveOff = saveOff
+}
+
+func compileFuncHead(f: ptr<Func>) {
+    var saveReg = cf_saveReg
+    var saveOff = cf_saveOff
+    var i: int64 = 0
     var frame = (cg_frame + 15) / 16 * 16
     T(cat(".globl ", f.label))
     T(cat3(".type ", f.label, ", @function"))
@@ -284,14 +514,305 @@ func compileFunc(f: ptr<Func>) {
         T(cat5("    mov ", asptr(saveReg.get(i)), ", ", its(saveOff.get(i)), "(%rbp)"))
         i = i + 1
     }
+    if cg_opt {
+        cg_b = peephole(cg_b)
+    }
     cg_text.addBuf(cg_b)
+}
+
+// ---------- Q2: локальні заміни в тексті функції (лише з -O) ----------
+// push %rax + pop %rX -> mov; mov $N, %rcx + add/sub/cmp/and/or/xor %rcx, %rax -> OP $N, %rax (якщо %rcx
+// далі не читається); mov %rA, %rB + mov %rB, %rA -> без другого
+func phLine(l: ptr<uint8>, s: ptr<uint8>) -> bool {
+    return strEq(l, s)
+}
+
+func phUsesRcx(l: ptr<uint8>) -> bool {
+    return contains2(l, "%rcx") || contains2(l, "%ecx") || contains2(l, "%cx") || contains2(l, "%cl")
+}
+
+func contains2(s: ptr<uint8>, sub: ptr<uint8>) -> bool {
+    var n = strLen(sub)
+    var i: int64 = 0
+    while s[i] != 0 {
+        if s[i] == sub[0] && strNEqual(s + i, sub, n) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func strNEqual(a: ptr<uint8>, b: ptr<uint8>, n: int64) -> bool {
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+        if a[i] == 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// чи %rcx після рядка k мертвий: до мітки/переходу/виклику немає читання, або перший запис - «mov X, %rcx»
+func phRcxDead(ls: ptr<Vec>, k0: int64) -> bool {
+    var k = k0
+    while k < ls.len {
+        var l: ptr<uint8> = asptr(ls.get(k))
+        if strStarts(l, "    #nxasm{") {
+            return false
+        }
+        if l[0] != 32 || strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") {
+            return true
+        }
+        if phUsesRcx(l) {
+            if strStarts(l, "    mov ") && endsWith(l, ", %rcx") {
+                var src = strNDup(l + 8, strLen(l) - 8 - 6)
+                return !phUsesRcx(src)
+            }
+            return false
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// дробова пара pushT/popXmm (sub $8,%rsp; movsd %xmmA,(%rsp) ... movsd (%rsp),%xmmB; add $8,%rsp), між
+// якою лише прямий код: значення - у %xmm(8+d), а не в стеку (як x86_a64.nx на ARM, d16+). Бар'єр (мітка,
+// директива, j*, call, ret, leave, syscall, rep, lock, push/pop, будь-яке інше згадування %rsp) скасовує всі
+// відкриті пари. Лише не Windows і не ARM64: там xmm6-15 (d8-d15) зберігає викликаний, а функції Nx кличе й C
+// (WndProc, AppKit); ARM і так тримає такі пари в d16+ (x86_a64.nx).
+// Кодоген xmm8-15 не вживає ніде; між парою немає викликів, тож їх ніхто не псує.
+func phIsBarrier(l: ptr<uint8>) -> bool {
+    if strLen(l) < 5 || l[0] != 32 || l[4] == 46 || l[4] == 35 {
+        return true
+    }
+    return strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") || strStarts(l, "    syscall") || strStarts(l, "    rep") || strStarts(l, "    lock") || strStarts(l, "    push") || strStarts(l, "    pop") || contains2(l, "%rsp")
+}
+
+// $N у «mov $N, %rcx» - десяткове число, що вміщається в imm32 (op $N, %rax)
+func phImm32(s: ptr<uint8>) -> bool {
+    var k: int64 = 0
+    if s[0] == 45 {
+        k = 1
+    }
+    var d: int64 = 0
+    while s[k] != 0 {
+        if s[k] < 48 || s[k] > 57 {
+            return false
+        }
+        d = d + 1
+        k = k + 1
+    }
+    return d > 0 && d <= 9
+}
+
+// операнд a[0..n) - повний 64-бітний регістр (%rax, %rsi, %r8, %r15 - не %r8d/%r9w/%r10b)
+func phReg64(a: ptr<uint8>, n: int64) -> bool {
+    if n < 3 || a[0] != 37 || a[1] != 114 {
+        return false
+    }
+    var c = a[n - 1]
+    return c != 100 && c != 119 && c != 98
+}
+
+// найбільший k із %xmm8..15, згаданих у тексті функції (7 - жодного): там дробові змінні (cg_fregOn)
+func phMaxHighXmm(ls: ptr<Vec>) -> int64 {
+    var mx: int64 = 7
+    for j in 0..ls.len {
+        var l: ptr<uint8> = asptr(ls.get(j))
+        var i: int64 = 0
+        while l[i] != 0 {
+            if l[i] == 37 && strNEqual(l + i, "%xmm", 4) {
+                var c = l[i + 4]
+                var k: int64 = 0 - 1
+                if c == 49 && l[i + 5] >= 48 && l[i + 5] <= 57 {
+                    k = 10 + int64(l[i + 5]) - 48
+                } else if c >= 48 && c <= 57 {
+                    k = int64(c) - 48
+                }
+                if k > mx {
+                    mx = k
+                }
+            }
+            i = i + 1
+        }
+    }
+    return mx
+}
+
+func phXmmPairs(ls: ptr<Vec>) -> ptr<Vec> {
+    var n = ls.len
+    // пари - у регістрах вище за зайняті дробовими змінними
+    var base = phMaxHighXmm(ls) + 1
+    var mark = vecNew()       // на рядок: 0 - як є, 1 - пропустити, 2+d - push у xmm(8+d), 20+d - pop з xmm(8+d)
+    for z in 0..n {
+        mark.push(0)
+    }
+    var open = vecNew()       // індекси рядків «sub $8, %rsp» відкритих пар
+    var inAsm = false
+    var i: int64 = 0
+    while i < n {
+        var l: ptr<uint8> = asptr(ls.get(i))
+        if phLine(l, "    #nxasm{") || phLine(l, "    #nxasm}") || inAsm {
+            if phLine(l, "    #nxasm{") {
+                inAsm = true
+            } else if phLine(l, "    #nxasm}") {
+                inAsm = false
+            }
+            mark.set(i, 1)
+            if inAsm && !phLine(l, "    #nxasm{") {
+                mark.set(i, 0)
+            }
+            open.len = 0
+            i = i + 1
+            continue
+        }
+        var nl: ptr<uint8> = asptr(0)
+        if i + 1 < n {
+            nl = asptr(ls.get(i + 1))
+        }
+        if nl != null && phLine(l, "    sub $8, %rsp") && strStarts(nl, "    movsd %xmm") && endsWith(nl, ", (%rsp)") {
+            open.push(i)
+            i = i + 2
+            continue
+        }
+        if nl != null && strStarts(l, "    movsd (%rsp), %xmm") && phLine(nl, "    add $8, %rsp") && open.len > 0 {
+            var d = open.len - 1
+            if base + d <= 15 {
+                var st = open.get(d)
+                mark.set(st, 2 + d)
+                mark.set(st + 1, 1)
+                mark.set(i, 20 + d)
+                mark.set(i + 1, 1)
+            }
+            open.len = d
+            i = i + 2
+            continue
+        }
+        if phIsBarrier(l) {
+            open.len = 0
+        }
+        i = i + 1
+    }
+    var out = vecNew()
+    for j in 0..n {
+        var m = mark.get(j)
+        var l2: ptr<uint8> = asptr(ls.get(j))
+        if m == 0 {
+            out.pushPtr(l2)
+        } else if m >= 20 {
+            // movsd (%rsp), %xmmB -> movapd %xmm(8+d), %xmmB
+            out.pushPtr(cat4("    movapd %xmm", its(base + m - 20), ", ", l2 + strLen("    movsd (%rsp), ")))
+        } else if m >= 2 {
+            // наступний рядок - movsd %xmmA, (%rsp)
+            var src: ptr<uint8> = asptr(ls.get(j + 1))
+            var a = strNDup(src + strLen("    movsd "), strLen(src) - strLen("    movsd ") - strLen(", (%rsp)"))
+            out.pushPtr(cat4("    movapd ", a, ", %xmm", its(base + m - 2)))
+        }
+    }
+    return out
+}
+
+func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
+    var ls = vecNew()
+    var st: int64 = 0
+    for i in 0..b.len {
+        if b.data[i] == 10 {
+            ls.pushPtr(strNDup(b.data + st, i - st))
+            st = i + 1
+        }
+    }
+    if st < b.len {
+        ls.pushPtr(strNDup(b.data + st, b.len - st))
+    }
+    var out = vecNew()
+    var i: int64 = 0
+    while i < ls.len {
+        var l: ptr<uint8> = asptr(ls.get(i))
+        if phLine(l, "    #nxasm{") {
+            // текст asm() - як є, разом із маркерами (їх бачить phXmmPairs і прибирає в кінці)
+            while i < ls.len && !phLine(asptr(ls.get(i)), "    #nxasm}") {
+                out.pushPtr(asptr(ls.get(i)))
+                i = i + 1
+            }
+            if i < ls.len {
+                out.pushPtr(asptr(ls.get(i)))
+                i = i + 1
+            }
+            continue
+        }
+        var nl: ptr<uint8> = asptr(0)
+        if i + 1 < ls.len {
+            nl = asptr(ls.get(i + 1))
+        }
+        if nl != null && phLine(l, "    push %rax") && strStarts(nl, "    pop %r") && !contains2(nl, ",") {
+            var dst = nl + 8
+            if !strEq(dst, "%rax") {
+                out.pushPtr(cat("    mov %rax, ", dst))
+            }
+            i = i + 2
+            continue
+        }
+        if nl != null && strStarts(l, "    mov $") && endsWith(l, ", %rcx") && endsWith(nl, " %rcx, %rax") {
+            var op = nl + 4
+            var opn = strLen(op) - strLen(" %rcx, %rax")
+            var opName = strNDup(op, opn)
+            var ok = strEq(opName, "add") || strEq(opName, "sub") || strEq(opName, "cmp") || strEq(opName, "and") || strEq(opName, "or") || strEq(opName, "xor")
+            var imm = strNDup(l + 8, strLen(l) - 8 - 6)
+            if ok && phImm32(imm) && phRcxDead(ls, i + 2) {
+                out.pushPtr(cat5("    ", opName, " ", imm, ", %rax"))
+                i = i + 2
+                continue
+            }
+        }
+        if nl != null && strStarts(l, "    mov %r") && strStarts(nl, "    mov %r") && !contains2(l, "(") && !contains2(nl, "(") {
+            // mov %rA, %rB ; mov %rB, %rA
+            var a1 = l + 8
+            var c1 = 0 - 1
+            for q in 0..strLen(a1) {
+                if c1 < 0 && a1[q] == 44 {
+                    c1 = q
+                }
+            }
+            var a2 = nl + 8
+            var c2 = 0 - 1
+            for q2 in 0..strLen(a2) {
+                if c2 < 0 && a2[q2] == 44 {
+                    c2 = q2
+                }
+            }
+            if c1 > 0 && c2 > 0 && phReg64(a1, c1) && phReg64(a2, c2) && strEq(strNDup(a1, c1), a2 + c2 + 2) && strEq(strNDup(a2, c2), a1 + c1 + 2) {
+                out.pushPtr(l)
+                i = i + 2
+                continue
+            }
+        }
+        out.pushPtr(l)
+        i = i + 1
+    }
+    if !cg_win && !cg_arm {
+        out = phXmmPairs(out)
+    }
+    var r = strBufNew()
+    for j in 0..out.len {
+        var lj: ptr<uint8> = asptr(out.get(j))
+        if !phLine(lj, "    #nxasm{") && !phLine(lj, "    #nxasm}") {
+            r.add(lj)
+            r.byte(10)
+        }
+    }
+    return r
 }
 
 func addLocal(name: ptr<uint8>, t: ptr<Ty>, off: int64) {
     var l = new(Local)
     l.type = t
     l.off = off
+    l.cst = false
     topScope().put(name, int64(l))
+    cg_tyEp = cg_tyEp + 1   // нова назва (напр. змінна for посеред оператора) - пам'ять typeOf недійсна
 }
 
 func slot(name: ptr<uint8>, type: ptr<Ty>) -> int64 {
@@ -309,6 +830,12 @@ func slot(name: ptr<uint8>, type: ptr<Ty>) -> int64 {
         addLocal(name, type, 1000 + reg - 1)
         return 1000 + reg - 1
     }
+    if cg_fregOn && isFloat(type) && cg_fregNext < 8 && cg_fregCand.has(name) {
+        var fo = 1100 + cg_fregNext
+        cg_fregNext = cg_fregNext + 1
+        addLocal(name, type, fo)
+        return fo
+    }
     cg_frame = cg_frame + 8
     addLocal(name, type, 0 - cg_frame)
     return 0 - cg_frame
@@ -325,7 +852,9 @@ func stmtTypeName(k: int64) -> ptr<uint8> {
 }
 
 func stmt(st: ptr<Node>) {
+    cg_tyEp = cg_tyEp + 1
     cg_line = st.line
+    cg_file = st.file
     var k = st.kind
     if k == N_EXPR {
         gen(st.a, asptr(0))
@@ -377,12 +906,14 @@ func stmt(st: ptr<Node>) {
             cgErr("break поза циклом")
         }
         var lb: ptr<LoopL> = asptr(cg_loops.last())
+        emitDefers(lb.defers)
         E(cat("jmp ", lb.brk))
     } else if k == N_CONTINUE {
         if cg_loops.len == 0 {
             cgErr("continue поза циклом")
         }
         var lc: ptr<LoopL> = asptr(cg_loops.last())
+        emitDefers(lc.defers)
         E(cat("jmp ", lc.cont))
     } else if k == N_RETURN {
         if st.a == null {
@@ -395,7 +926,28 @@ func stmt(st: ptr<Node>) {
             }
             convert(gen(st.a, cg_cur.ret), cg_cur.ret, "return")
         }
+        if cg_defers.len > 0 {
+            // значення return - уже в %rax/%xmm0: зберегти, поки виконуються defer
+            if st.a != null {
+                pushT(cg_cur.ret)
+            }
+            emitDefers(0)
+            if st.a != null {
+                if isFloat(cg_cur.ret) {
+                    popXmm(0)
+                } else {
+                    popTo("%rax")
+                }
+            }
+        }
         E(cat("jmp .Lret_", cg_cur.label))
+    } else if k == N_DEFER {
+        deferJumpCheck(st.b, false)
+        var de = new(DeferE)
+        de.body = st.b
+        de.scopes = cg_scopes.len
+        de.top = mapCopy(asptr(cg_scopes.last()))
+        cg_defers.pushPtr(de)
     } else if k == N_PRINT {
         printE(st.a, true)
     } else if k == N_TRY || k == N_THROW {
@@ -407,14 +959,86 @@ func stmt(st: ptr<Node>) {
     }
 }
 
+// у тілі defer - без return, і без break/continue, що виходять за його межі
+func deferJumpCheck(s: ptr<Node>, inLoop: bool) {
+    if s == null {
+        return
+    }
+    var k = s.kind
+    if k == N_RETURN {
+        cg_line = s.line
+        cgErr("у defer не можна return - defer і так виконується на виході, а куди повертати, вирішує сам блок")
+    }
+    if (k == N_BREAK || k == N_CONTINUE) && !inLoop {
+        cg_line = s.line
+        cgErr("у defer не можна break/continue за межі defer - він виконується на виході з блоку")
+    }
+    if k == N_WHILE || k == N_FOR {
+        deferJumpCheck(s.b, true)
+        deferJumpCheck(s.c, true)
+        return
+    }
+    if k == N_IF || k == N_BLOCK || k == N_DEFER || k == N_MATCH || k == N_ARM {
+        deferJumpCheck(s.b, inLoop)
+        deferJumpCheck(s.c, inLoop)
+        if s.list != null {
+            for i in 0..s.list.len {
+                deferJumpCheck(nodeAt(s.list, i), inLoop)
+            }
+        }
+    }
+}
+
+// виконати (вставити код) усі defer від найновішого до номера down; області видимості - як у місці defer
+func emitDefers(down: int64) {
+    var i = cg_defers.len - 1
+    while i >= down {
+        var de: ptr<DeferE> = asptr(cg_defers.get(i))
+        var saveLine = cg_line
+        var saveFile = cg_file
+        var hidden = vecNew()
+        while cg_scopes.len > de.scopes {
+            hidden.pushPtr(asptr(cg_scopes.last()))
+            cg_scopes.pop()
+            cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
+        }
+        var realTop = cg_scopes.get(de.scopes - 1)
+        cg_scopes.set(de.scopes - 1, int64(de.top))
+        block(de.body)
+        cg_scopes.set(de.scopes - 1, realTop)
+        var j = hidden.len - 1
+        while j >= 0 {
+            cg_scopes.pushPtr(asptr(hidden.get(j)))
+            cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
+            j = j - 1
+        }
+        cg_line = saveLine
+        cg_file = saveFile
+        i = i - 1
+    }
+}
+
+func popDefers(down: int64) {
+    while cg_defers.len > down {
+        cg_defers.pop()
+    }
+}
+
 func pushLoop(cont: ptr<uint8>, brk: ptr<uint8>) {
     var l = new(LoopL)
     l.cont = cont
     l.brk = brk
+    l.defers = cg_defers.len
     cg_loops.pushPtr(l)
 }
 
 func stmtVar(vd: ptr<Node>) {
+    enumNameCheck(vd.s1, "змінна")
+    // повторне оголошення в тому ж блоці: для var дозволене (як у C#), але сталу так «перевизначити» не можна
+    var prev: ptr<Local> = asptr(topScope().get(vd.s1, 0))
+    if prev != null && (prev.cst || vd.flag == 3) {
+        cgErr(cat3("«", vd.s1, "» уже оголошено в цьому блоці - стала має одне значення; візьми іншу назву"))
+    }
     var t: ptr<Ty> = asptr(0)
     if vd.s2 != null {
         t = parseType(vd.s2)
@@ -459,6 +1083,8 @@ func stmtVar(vd: ptr<Node>) {
         }
     }
     storeLocal(slot(vd.s1, t), t)
+    // завжди: «var k» після «const k» у тому ж блоці може дістати той самий слот
+    tryLocal(vd.s1).cst = vd.flag == 3
 }
 
 func stmtFor(fs: ptr<Node>) {
@@ -480,6 +1106,8 @@ func stmtFor(fs: ptr<Node>) {
     }
     convert(gen(fs.a, t), t, "for")
     cg_scopes.pushPtr(mapNew())
+    cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
+    enumNameCheck(fs.s1, "змінна циклу")
     var iv = slot(fs.s1, t)
     storeLocal(iv, t)
     var endName = cat("$for_end", its(cg_label))
@@ -509,6 +1137,7 @@ func stmtFor(fs: ptr<Node>) {
     E(cat("jmp ", top))
     L(end)
     cg_scopes.pop()
+    cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
 }
 
 // S4: if-ланцюжок по одній цілій змінній і сталих -> таблиця переходів
@@ -554,6 +1183,9 @@ func tryJumpTable(first: ptr<Node>) -> bool {
             }
         } else if !strEq(name, varName) {
             return false
+        }
+        if rhs.kind == N_NUM && rhs.s2 != null && !tySame(vt, enumTy(rhs.s2)) {
+            return false      // звичайний шлях дасть помилку типів
         }
         var c: int64 = 0
         if constIntTry(rhs, vt, addr(c)) != null {
@@ -649,12 +1281,20 @@ func tryJumpTable(first: ptr<Node>) -> bool {
 
 func block(b: ptr<Node>) {
     cg_scopes.pushPtr(mapNew())
+    cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
+    var base = cg_defers.len
     var i: int64 = 0
     while i < b.list.len {
         stmt(nodeAt(b.list, i))
         i = i + 1
     }
+    if cg_defers.len > base {
+        // кінець блоку (після return/break/continue цей код просто недосяжний)
+        emitDefers(base)
+        popDefers(base)
+    }
     cg_scopes.pop()
+    cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
 }
 
 // простий операнд для rcx: ціла стала (32 біти) або змінна цілого/bool/ptr типу в локальних
@@ -731,7 +1371,40 @@ func isCmpOp(op: ptr<uint8>) -> bool {
     return strEq(op, "==") || strEq(op, "!=") || strEq(op, "<") || strEq(op, "<=") || strEq(op, ">") || strEq(op, ">=")
 }
 
+// LEARN B7: лексер робить з "a ${x} b" вираз ("" + "a" + (x) + " b"): ліворуч у ланцюжку «+» - порожній рядок
+func interpLeft(e0: ptr<Node>) -> bool {
+    var e = e0
+    while e.kind == N_BIN && strEq(e.s1, "+") {
+        e = e.a
+    }
+    return e.kind == N_STR && e.len == 0 && e.s1 == lexInterpMark()
+}
+
+func interpParts(e: ptr<Node>, out: ptr<Vec>) {
+    if e.kind == N_BIN && strEq(e.s1, "+") && interpLeft(e.a) {
+        interpParts(e.a, out)
+        out.pushPtr(e.b)
+    } else {
+        out.pushPtr(e)
+    }
+}
+
 func printE(e: ptr<Node>, newline: bool) {
+    // print("x = ${x}") - друк частинами (кожна - своїм типом), без склеювання рядка в пам'яті
+    if __diag_friendly && e.kind == N_BIN && strEq(e.s1, "+") && interpLeft(e) {
+        var ps = vecNew()
+        interpParts(e, ps)
+        for i in 0..ps.len {
+            var p: ptr<Node> = asptr(ps.get(i))
+            if !(p.kind == N_STR && p.len == 0 && p.s1 == lexInterpMark()) {
+                printE(p, false)
+            }
+        }
+        if newline {
+            callLabel(funcGet("__nx_print_nl").label)
+        }
+        return
+    }
     var t = gen(e, asptr(0))
     var fn: ptr<uint8> = asptr(0)
     if t.kind == K_INT {
@@ -952,21 +1625,33 @@ func isFloatLit(e: ptr<Node>) -> bool {
 
 // тип виразу без коду (стан відкочується, як TypeOf у C#)
 func typeOf(e: ptr<Node>) -> ptr<Ty> {
+    if e.tyEp == cg_tyEp && e.tyMemo != null {
+        return asptr(e.tyMemo)
+    }
+    var ep = cg_tyEp
     var saved = cg_b
     var sd = cg_depth
     var sl = cg_label
     var sf = cg_frame
     var sro = cg_rodata.len
     var sstr = cg_strCount
-    cg_b = strBufNew()
+    var tmp = strBufNew()
+    cg_b = tmp
     var t = gen(e, asptr(0))
     cg_b = saved
+    // код піддерева лише для типу - звільнити (інакше пам'ять росте як розмір виразу × глибина)
+    tmp.release()
     cg_depth = sd
     cg_label = sl
     cg_frame = sf
     cg_rodata.len = sro
     cg_rodata.data[sro] = 0
     cg_strCount = sstr
+    if ep == cg_tyEp {
+        // за час gen не було нового оператора (інакше області могли змінитись) - можна запам'ятати
+        e.tyEp = ep
+        e.tyMemo = asptr(t)
+    }
     return t
 }
 

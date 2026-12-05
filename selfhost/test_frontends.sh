@@ -29,7 +29,7 @@ if [ -z "$VM" ]; then
 fi
 [ "$VM" = - ] && VM=""
 
-if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' > "$W/files"; fi
+if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | while IFS= read -r nf; do grep -q '^// friendly-only: C# не знає' "$nf" || printf '%s\n' "$nf"; done > "$W/files"; fi
 n=0; same=0; bad=(); vn=0; vsame=0; vbad=()
 while IFS= read -r f; do
     n=$((n + 1))

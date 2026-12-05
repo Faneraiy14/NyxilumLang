@@ -6,6 +6,9 @@
 #   gen_float.py - друк float64/float32 проти Python (найкоротший запис);
 #   gen_java.py - ділення, d2i/f2l, %, float32, зсуви - побітово проти справжньої Java;
 #   errors/*.nx - компіляція має впасти з "// expect-error: текст".
+#   learn/*.nx - нові фішки (LEARN_ROADMAP B), лише nxc: вивід = learn/*.expected.
+#   check/*.nx - nxc --check (B6): текст помилки пам'яті в stderr і код виходу.
+#   opt_* - [0-9]*.nx і learn/*.nx ще раз з nxc -O (Q2): вивід той самий.
 # Запуск: bash tests/systems/run_systems.sh   (NXC=... - інший nxc; NX=... - C#-nx для порівнянь «= C#»,
 #   без нього вони пропускаються; H8: компілює лише nxc, .NET не потрібен)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
@@ -33,6 +36,19 @@ for f in [0-9]*.nx; do
     if ! cmp -s "$n.expected" "$W/$n.out"; then bad "$n" "$(diff "$n.expected" "$W/$n.out")"
     elif [ "$code" != "$want" ]; then bad "$n" "код виходу $code, очікувався $want"
     else ok "$n"; fi
+done
+
+# Q2: ті самі програми з -O (оптимізації кодогенерації) - вивід і код виходу не мають змінитися
+for f in [0-9]*.nx learn/*.nx; do
+    n="${f%.nx}"; [ -f "c/$(basename "$n").c" ] && continue
+    on="opt_$(basename "$n")"
+    if ! out=$(nxc_elf "$f" "$W/$on" -O 2>&1); then bad "$on" "$out"; continue; fi
+    mkdir -p "$W/run_$on"
+    (cd "$W/run_$on" && NX_TEST_VAR=значення "$W/$on" "перший аргумент" two) > "$W/$on.out" 2>&1; code=$?
+    want=$(grep -oP '^// expect-exit: \K[0-9]+' "$f"); want=${want:-0}
+    if ! cmp -s "$n.expected" "$W/$on.out"; then bad "$on" "$(diff "$n.expected" "$W/$on.out")"
+    elif [ "$code" != "$want" ]; then bad "$on" "код виходу $code, очікувався $want"
+    else ok "$on"; fi
 done
 
 # HTTP: нативний сервер віддає файли, curl їх забирає (S7)
@@ -82,7 +98,7 @@ if nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
             [ "$lg" = "$key $lne $(sha256sum < "$W/ln.out" | cut -c1-32)" ] || lbad="$lbad $f"
             [ "$pg" = "$key $pne $(sha256sum < "$W/pn.out" | cut -c1-32)" ] || pbad="$pbad $f"
         fi
-    done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | sed 's|^|../../|')
+    done < <(cd ../.. && git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | while IFS= read -r nf; do grep -q '^// friendly-only: C# не знає' "$nf" || printf '%s\n' "$nf"; done | sed 's|^|../../|')
     [ -n "${NX_GOLDEN_WRITE:-}" ] && { sort -u "$W/tokens.idx" > "$GD/tokens.idx"; sort -u "$W/ast.idx" > "$GD/ast.idx"; }
     src=$([ -n "$live" ] && echo "C#" || echo "золото C#, без золота (змінені після заморозки): $ln")
     if [ -z "$lbad" ]; then ok "лексер на Nx = C# ($lt файлів; $src)"; else bad "лексер на Nx" "$lbad"; fi
@@ -110,7 +126,8 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
     for f in errors/*.nx; do
-        c=$("$NX" compile-native "$f" -o "$W/ce" --target linux-x64 2>&1); n=$("$W/nxc" "$f" -o "$W/ne.s" --prelude "$PRE" 2>&1)
+        grep -q '^// friendly-only' "$f" && continue
+        c=$("$NX" compile-native "$f" -o "$W/ce" --target linux-x64 2>&1); n=$(NX_DIAG_PLAIN=1 "$W/nxc" "$f" -o "$W/ne.s" --prelude "$PRE" 2>&1)
         cn=$((cn + 1)); [ "$c" = "$n" ] || cbad="$cbad $f"
     done
     # H7: інструменти на Nyx (tools/: форматер, лінтер, менеджер пакетів, REPL) - .s від nxc = C#
@@ -182,6 +199,25 @@ for f in errors/*.nx; do
     want=$(grep -oP '^// expect-error: \K.+' "$f")
     out=$(nxc_elf "$f" "$W/e" 2>&1)
     if [ $? -ne 0 ] && printf '%s' "$out" | grep -qF "$want"; then ok "помилка: $(basename "$f" .nx)"; else bad "помилка: $(basename "$f" .nx)" "чекав «$want», отримав: $out"; fi
+done
+# LEARN (LEARN_ROADMAP, B): нові фішки мови, яких C# не знає (const...) - лише nxc, вивід як .expected
+for f in learn/*.nx; do
+    n="learn_$(basename "${f%.nx}")"
+    if ! out=$(nxc_elf "$f" "$W/$n" 2>&1); then bad "$n" "$out"; continue; fi
+    "$W/$n" > "$W/$n.out" 2>&1
+    if cmp -s "${f%.nx}.expected" "$W/$n.out"; then ok "$n"; else bad "$n" "$(diff "${f%.nx}.expected" "$W/$n.out")"; fi
+done
+# LEARN B6: nxc --check - помилки пам'яті під час виконання. «// expect-check: текст» - у stderr (порожньо -
+# stderr має бути порожнім), «// expect-exit: код»
+for f in check/*.nx; do
+    n="check_$(basename "${f%.nx}")"
+    if ! out=$("$NXC" "$f" -o "$W/$n" --elf --check --prelude "$PRE" --lib "$LIB" 2>&1); then bad "$n" "$out"; continue; fi
+    "$W/$n" > /dev/null 2> "$W/$n.err"; code=$?
+    want=$(grep -oP '^// expect-check: \K.*' "$f"); wexit=$(grep -oP '^// expect-exit: \K[0-9]+' "$f")
+    if [ "$code" != "${wexit:-0}" ]; then bad "$n" "код $code, чекав ${wexit:-0}: $(head -c 300 "$W/$n.err")"
+    elif [ -z "$want" ] && [ -s "$W/$n.err" ]; then bad "$n" "stderr не порожній: $(head -c 300 "$W/$n.err")"
+    elif [ -n "$want" ] && ! grep -qF "$want" "$W/$n.err"; then bad "$n" "чекав «$want», отримав: $(head -c 300 "$W/$n.err")"
+    else ok "$n"; fi
 done
 echo "======================================"
 echo "Успішно: $pass | Провалено: $fail"

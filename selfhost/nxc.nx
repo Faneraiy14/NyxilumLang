@@ -1,5 +1,5 @@
 // nxc - компілятор NyxilumLang (системний режим x86-64), написаний на самій NyxilumLang (S8 крок 5).
-//   nxc файл.nx -o вихід.s [--obj] [--prelude X64Prelude.nx]
+//   nxc файл.nx -o вихід.s [--obj] [--check] [-O] [--prelude X64Prelude.nx]
 //   nxc файл.nx -o програма --elf [--listing файл]   - одразу статичний ELF власним асемблером (asm.nx)
 //   import "sys/proc" (без .nx) - бібліотека <lib>/sys/proc.nx; <lib> - --lib, або $NX_LIB, або
 //       lib/ поруч із nxc, або lib/ у поточній теці (перед нею - nx_modules/ і NX_PATH, як у C#)
@@ -42,6 +42,9 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
     cg_laidOut = mapNew()
     cg_layingOut = mapNew()
     cg_funcs = mapNew()
+    cg_generics = mapNew()
+    cg_genStructs = mapNew()
+    cg_pendLay = vecNew()
     cg_funcOrder = vecNew()
     cg_globals = mapNew()
     cg_text = strBufNew()
@@ -65,10 +68,76 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         i = i + 1
     }
 
+    // LEARN B2: переліки - до всього іншого; потім E.V -> сталі й match -> if/else по всьому дереву
+    cg_enums = mapNew()
+    i = 0
+    while i < all.len {
+        var se = nodeAt(all, i)
+        if se.kind == N_ENUM {
+            cg_line = se.line
+            cg_file = se.file
+            if cg_enums.has(se.s1) {
+                cgErr(cat3("перелік «", se.s1, "» оголошено двічі"))
+            }
+            for q3 in 0..all.len {
+                var o = nodeAt(all, q3)
+                if (o.kind == N_STRUCT || o.kind == N_VAR || o.kind == N_FUNC) && strEq(o.s1, se.s1) {
+                    var ofn = diagFileName(o.file)
+                    if ofn != null && strEq(ofn, "прелюдія") {
+                        cgErr(cat3("перелік «", se.s1, "»: ця назва вбудована в мову (прелюдія) - візьми іншу"))
+                    }
+                    cgErr(cat3("перелік «", se.s1, "»: ця назва вже зайнята (структура, змінна чи функція) - візьми іншу"))
+                }
+            }
+            for q in 0..se.list.len {
+                for q2 in 0..q {
+                    if strEq(nodeAt(se.list, q).s1, nodeAt(se.list, q2).s1) {
+                        cgErr(cat5("у переліку ", se.s1, " варіант «", nodeAt(se.list, q).s1, "» двічі"))
+                    }
+                }
+            }
+            cg_enums.put(se.s1, int64(se))
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < all.len {
+        var sl = nodeAt(all, i)
+        if sl.kind != N_ENUM {
+            enumLower(sl)
+        }
+        i = i + 1
+    }
+
+    // LEARN B5: шаблони структур - окремо; копії з'являться, коли трапиться тип «List<int64>»
+    var plain = vecNew()
+    i = 0
+    while i < all.len {
+        var gs = nodeAt(all, i)
+        if gs.kind == N_STRUCT && contains(gs.s1, 60) {
+            cg_line = gs.line
+            cg_file = gs.file
+            var gsb = genericBase(gs.s1)
+            if cg_genStructs.has(gsb) {
+                cgErr(cat3("структуру «", gsb, "» оголошено двічі"))
+            }
+            genericCheck(gs)
+            cg_genStructs.put(gsb, int64(gs))
+        } else {
+            plain.push(int64(gs))
+        }
+        i = i + 1
+    }
+    all = plain
     i = 0
     while i < all.len {
         var s = nodeAt(all, i)
         if s.kind == N_STRUCT {
+            if cg_genStructs.has(s.s1) {
+                cg_line = s.line
+                cg_file = s.file
+                cgErr(cat3("структуру «", s.s1, "» оголошено двічі"))
+            }
             var si = new(StructInfo)
             si.name = s.s1
             si.fields = vecNew()
@@ -99,12 +168,21 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
     while i < all.len {
         var st = nodeAt(all, i)
         cg_line = st.line
+        cg_file = st.file
         if st.kind == N_STRUCT {
             var m: int64 = 0
             while m < st.list2.len {
                 declare(nodeAt(st.list2, m), st.s1)
                 m = m + 1
             }
+        } else if st.kind == N_FUNC && contains(st.s1, 60) {
+            // LEARN B5: шаблон - код буде для кожного набору типів, з яким його викликали
+            var gb = genericBase(st.s1)
+            if cg_generics.has(gb) || cg_funcs.has(gb) {
+                cgErr(cat3("функцію «", gb, "» оголошено двічі"))
+            }
+            genericCheck(st)
+            cg_generics.put(gb, int64(st))
         } else if st.kind == N_FUNC {
             if contains(st.s1, 46) {
                 declare(st, strNDup(st.s1, lastIndexOf(st.s1, 46)))
@@ -113,6 +191,8 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
             }
         } else if st.kind == N_VAR {
             declareGlobal(st)
+        } else if st.kind == N_ENUM {
+            // уже в cg_enums
         } else if st.kind == N_IMPORT {
             cgErr("import у системному режимі ще не підтримується")
         } else {
@@ -139,6 +219,13 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
             T("    and $-16, %rsp")
             T(cat("    call ", funcGet("__nx_tls_init").label))
             T(cat("    call ", main.label))
+            if cg_check {
+                T("    push %rax")
+                T("    sub $40, %rsp")
+                T(cat("    call ", funcGet("__nx_dbg_report").label))
+                T("    add $40, %rsp")
+                T("    pop %rax")
+            }
             if inReg(main.ret) {
                 T("    mov %rax, %rcx")
             } else {
@@ -152,6 +239,13 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
             T("    and $-16, %rsp")
             T(cat("    call ", funcGet("__nx_tls_init").label))
             T(cat("    call ", main.label))
+            if cg_check {
+                T("    push %rax")
+                T("    sub $8, %rsp")
+                T(cat("    call ", funcGet("__nx_dbg_report").label))
+                T("    add $8, %rsp")
+                T("    pop %rax")
+            }
             if inReg(main.ret) {
                 T("    mov %rax, %rdi")
             } else {
@@ -336,6 +430,7 @@ func main() -> int32 {
             i = i + 1
             if strEq(arg(i), "arm64") || strEq(arg(i), "aarch64") {
                 arm64 = true
+                cg_arm = true
             } else if !strEq(arg(i), "x64") && !strEq(arg(i), "x86_64") {
                 fdWriteStr(2, "nxc: невідома архітектура (є x64, arm64)\n")
                 return 2
@@ -344,6 +439,7 @@ func main() -> int32 {
             // macOS ARM64: Mach-O (macho.nx), виклики ОС - рантайм XNU у x86_a64.nx
             macho = true
             arm64 = true
+            cg_arm = true
         } else if strEq(a, "--elf") {
             elf = true
         } else if strEq(a, "--pe") {
@@ -366,6 +462,11 @@ func main() -> int32 {
             lib = arg(i)
         } else if strEq(a, "--obj") {
             objOnly = true
+        } else if strEq(a, "--check") {
+            cg_check = true
+        } else if strEq(a, "-O") {
+            // Q2: оптимізації кодогенерації (.s уже не той, що в C#-еталона - тому окремим прапорцем)
+            cg_opt = true
         } else if strEq(a, "--prelude") && i + 1 < argCount() {
             i = i + 1
             prel = arg(i)
@@ -375,7 +476,7 @@ func main() -> int32 {
         i = i + 1
     }
     if input == null || output == null {
-        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--target linux-x64|windows-x64] [--obj] [--prelude X64Prelude.nx] [--lib тека] | -o програма --elf [--arch arm64] | -o програма.exe --pe --target windows-x64 [--listing файл] | -o програма --macho (macOS ARM64) | --asm файл.s -o програма (--elf|--pe|--macho) [--arch arm64] | --bytecode файл.nx -o файл.nxb [--lib тека]\n")
+        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--target linux-x64|windows-x64] [--obj] [--check] [-O] [--prelude X64Prelude.nx] [--lib тека] | -o програма --elf [--arch arm64] | -o програма.exe --pe --target windows-x64 [--listing файл] | -o програма --macho (macOS ARM64) | --asm файл.s -o програма (--elf|--pe|--macho) [--arch arm64] | --bytecode файл.nx -o файл.nxb [--lib тека]\n")
         return 2
     }
     if bytecode {
@@ -429,6 +530,9 @@ func main() -> int32 {
     }
     __diag_head = "Native compile error: "
     __diag_fd = 1
+    // LEARN A1: зрозумілі помилки (файл, рядок коду, «^»); NX_DIAG_PLAIN=1 - як у C# (звірка в run_systems)
+    var plain = envGet("NX_DIAG_PLAIN")
+    __diag_friendly = plain == null || plain[0] == 0
 
     var pn: int64 = 0
     var psrc = fileReadAll(prel, addr(pn))
@@ -437,10 +541,27 @@ func main() -> int32 {
     }
     var n: int64 = 0
     var src = readSource(input, addr(n))
+    __parse_file = diagAddFile(baseName(input), src, n)
     var program = parseBytes(src, n)
     setStdLib(lib)
     program = resolveImports(program, input)
+    __parse_file = diagAddFile("прелюдія", psrc, pn)
     var prelude = parseBytes(psrc, pn)
+    if cg_check {
+        // LEARN B6: рантайм перевірок пам'яті - поруч із прелюдією
+        var cpath = bmCombine(dirName(prel), "X64Check.nx")
+        var cn: int64 = 0
+        var csrc = fileReadAll(cpath, addr(cn))
+        if csrc == null {
+            cgFail(cat("--check: не знайдено X64Check.nx: ", cpath))
+        }
+        __parse_file = diagAddFile("прелюдія-перевірки", csrc, cn)
+        var cprog = parseBytes(csrc, cn)
+        for ci in 0..cprog.len {
+            prelude.push(cprog.get(ci))
+        }
+    }
+    __parse_file = 0
     var out = compileProgram(prelude, program, objOnly)
     if arm64 {
         // ARM64 крок 2: x86-текст кодогенератора -> AArch64 (x86_a64.nx) -> власний асемблер

@@ -172,6 +172,9 @@ func inReg(t: ptr<Ty>) -> bool {
 
 func tyStr(t: ptr<Ty>) -> ptr<uint8> {
     var k = t.kind
+    if k == K_INT && t.sname != null {
+        return t.sname
+    }
     if k == K_INT {
         if t.signed {
             return cat("int", its(t.size * 8))
@@ -247,17 +250,534 @@ struct Func {
 struct Global {
     type: ptr<Ty>
     label: ptr<uint8>
+    cst: bool          // const - присвоювати й брати addr не можна
 }
 
 struct Local {
     type: ptr<Ty>
     off: int64
+    cst: bool
+}
+
+// ---------- LEARN B2: enum і match ----------
+// Перелік - ціле int64 зі своїм іменем типу (tySame розрізняє за sname: Color не змішати з int64 чи Shape без
+// int64(...)). Варіант E.V - стала N_NUM з s2 = E. match розгортається в if/else ще до кодогенерації
+// (matchLower), тож розподіл регістрів, аналіз return і решта бачать звичайні вузли.
+var cg_enums: ptr<Map> = null      // назва -> ptr<Node> (N_ENUM)
+var cg_enumTys: ptr<Map> = null
+var cg_matchN: int64 = 0
+
+func enumTy(name: ptr<uint8>) -> ptr<Ty> {
+    if cg_enumTys == null {
+        cg_enumTys = mapNew()
+    }
+    var t: ptr<Ty> = asptr(cg_enumTys.get(name, 0))
+    if t == null {
+        t = tyMake(K_INT, 8, true)
+        t.sname = name
+        cg_enumTys.put(name, int64(t))
+    }
+    return t
+}
+
+// номер варіанта v у переліку e (-1 - нема)
+func enumIndex(e: ptr<Node>, v: ptr<uint8>) -> int64 {
+    for i in 0..e.list.len {
+        if strEq(nodeAt(e.list, i).s1, v) {
+            return i
+        }
+    }
+    return 0 - 1
+}
+
+func enumList(e: ptr<Node>) -> ptr<uint8> {
+    var b = strBufNew()
+    for i in 0..e.list.len {
+        if i > 0 {
+            b.add(", ")
+        }
+        b.add(nodeAt(e.list, i).s1)
+    }
+    return b.cstr()
+}
+
+// вузол n стає сталою варіанта (N_NUM, s2 = назва переліку)
+func enumConst(n: ptr<Node>, ename: ptr<uint8>, idx: int64) {
+    n.kind = N_NUM
+    n.s1 = its(idx)
+    n.s2 = ename
+    n.a = asptr(0)
+    n.b = asptr(0)
+    n.flag = 0
+}
+
+// E.V -> стала; помилка, якщо V нема в E
+func enumRef(n: ptr<Node>) -> bool {
+    if n.kind != N_MEMBER || n.a == null || n.a.kind != N_NAME || cg_enums == null || !cg_enums.has(n.a.s1) {
+        return false
+    }
+    var en: ptr<Node> = asptr(cg_enums.get(n.a.s1, 0))
+    var idx = enumIndex(en, n.s2)
+    if idx < 0 {
+        cgErr(cat5("у переліку ", en.s1, " немає «", n.s2, cat3("»; є: ", enumList(en), "")))
+    }
+    enumConst(n, en.s1, idx)
+    return true
+}
+
+// обхід усього дерева: E.V -> сталі, match -> if/else
+func enumLower(n: ptr<Node>) {
+    if n == null {
+        return
+    }
+    if n.line > 0 && n.kind < N_NUM {
+        cg_line = n.line
+        cg_file = n.file
+    }
+    if n.kind == N_ENUM {
+        cgErr(cat3("enum ", n.s1, " - лише на верхньому рівні файлу (не всередині func)"))
+    }
+    if enumRef(n) {
+        return
+    }
+    if n.kind == N_MATCH {
+        matchLower(n)
+        return
+    }
+    enumLower(n.a)
+    enumLower(n.b)
+    enumLower(n.c)
+    if n.list != null {
+        for i in 0..n.list.len {
+            enumLower(nodeAt(n.list, i))
+        }
+    }
+    if n.list2 != null {
+        for i in 0..n.list2.len {
+            enumLower(nodeAt(n.list2, i))
+        }
+    }
+}
+
+func enumSideCheck(op: ptr<uint8>, t: ptr<Ty>, ename: ptr<uint8>) {
+    if !tySame(t, enumTy(ename)) {
+        cgErr(cat6(op, ": ", tyStr(t), " і ", ename, " - різні типи (варіант переліку порівнюють із значенням того самого переліку)"))
+    }
+}
+
+func parseIntText(s: ptr<uint8>) -> int64 {
+    var v: int64 = 0
+    var i: int64 = 0
+    while s[i] >= 48 && s[i] <= 57 {
+        v = v * 10 + int64(s[i] - 48)
+        i = i + 1
+    }
+    return v
+}
+
+func mkNode(kind: int64, line: int64, file: int64) -> ptr<Node> {
+    var n = nodeNew(kind)
+    n.line = line
+    n.file = file
+    return n
+}
+
+// переліки, яким належить варіант із такою назвою (для «Red ->» без «Color.»)
+func enumsWith(v: ptr<uint8>, out: ptr<Vec>) {
+    var i: int64 = 0
+    while i < cg_enums.cap {
+        var sl = cg_enums.slots + i
+        if sl.key != null {
+            var en: ptr<Node> = asptr(sl.val)
+            if enumIndex(en, v) >= 0 {
+                out.pushPtr(asptr(en))
+            }
+        }
+        i = i + 1
+    }
+}
+
+func matchLower(m: ptr<Node>) {
+    cg_line = m.line
+    cg_file = m.file
+    if m.list.len == 0 {
+        cgErr("порожній match - додай хоч одну гілку (або else -> ...)")
+    }
+    enumLower(m.a)
+    // перелік зразків: Color.Red - явно; Red - якщо такий варіант рівно в одному переліку
+    var en: ptr<Node> = asptr(0)
+    var elseArm: ptr<Node> = asptr(0)
+    for i in 0..m.list.len {
+        var arm = nodeAt(m.list, i)
+        if arm.list == null {
+            if elseArm != null || i != m.list.len - 1 {
+                cg_line = arm.line
+                cgErr("else у match - одна й остання гілка")
+            }
+            elseArm = arm
+            continue
+        }
+        for j in 0..arm.list.len {
+            var p = nodeAt(arm.list, j)
+            var pe: ptr<Node> = asptr(0)
+            if p.kind == N_MEMBER && p.a != null && p.a.kind == N_NAME && cg_enums != null && cg_enums.has(p.a.s1) {
+                pe = asptr(cg_enums.get(p.a.s1, 0))
+            } else if p.kind == N_NAME && cg_enums != null {
+                var cands = vecNew()
+                enumsWith(p.s1, cands)
+                if cands.len > 1 {
+                    cg_line = arm.line
+                    cgErr(cat3("варіант «", p.s1, "» є в кількох переліках - уточни: Назва.варіант"))
+                }
+                if cands.len == 1 {
+                    pe = asptr(cands.get(0))
+                    // Red -> Color.Red
+                    var nm = mkNode(N_NAME, p.line, p.file)
+                    nm.s1 = pe.s1
+                    var vn = p.s1
+                    p.kind = N_MEMBER
+                    p.a = nm
+                    p.s2 = vn
+                    p.s1 = asptr(0)
+                }
+            } else if p.kind == N_STR {
+                cg_line = arm.line
+                cgErr("match по рядках ще немає - порівнюй strEq(a, b) в if")
+            }
+            if pe != null {
+                if en == null {
+                    en = pe
+                } else if en != pe {
+                    cg_line = arm.line
+                    cgErr(cat5("у match змішано переліки ", en.s1, " і ", pe.s1, ""))
+                }
+            }
+        }
+    }
+    // варіанти: усі відомі, без повторів; без else - усі охоплено
+    if en != null {
+        var seen: ptr<uint8> = asptr(alloc(en.list.len + 1))
+        memset(seen, 0, en.list.len + 1)
+        for i in 0..m.list.len {
+            var arm = nodeAt(m.list, i)
+            if arm.list == null {
+                continue
+            }
+            cg_line = arm.line
+            cg_file = arm.file
+            for j in 0..arm.list.len {
+                var p = nodeAt(arm.list, j)
+                if !enumRef(p) {
+                    cgErr(cat3("зразок у match по переліку ", en.s1, " - лише його варіант (Назва чи Перелік.Назва)"))
+                }
+                var idx = parseIntText(p.s1)
+                if seen[idx] != 0 {
+                    cgErr(cat3("варіант ", nodeAt(en.list, idx).s1, " уже є в іншій гілці match"))
+                }
+                seen[idx] = 1
+            }
+        }
+        if elseArm == null {
+            var miss = strBufNew()
+            for i in 0..en.list.len {
+                if seen[i] == 0 {
+                    if miss.len > 0 {
+                        miss.add(", ")
+                    }
+                    miss.add(nodeAt(en.list, i).s1)
+                }
+            }
+            if miss.len > 0 {
+                cg_line = m.line
+                cg_file = m.file
+                cgErr(cat5("match по ", en.s1, " не охоплює: ", miss.cstr(), " - додай гілки або else -> ..."))
+            }
+        }
+        free(seen)
+    } else {
+        // по числах: однакові зразки-літерали - помилка (друга гілка ніколи не спрацювала б)
+        var lits = vecNew()
+        for i in 0..m.list.len {
+            var arm = nodeAt(m.list, i)
+            if arm.list != null {
+                for j in 0..arm.list.len {
+                    var p2 = nodeAt(arm.list, j)
+                    enumLower(p2)
+                    var txt: ptr<uint8> = asptr(0)
+                    if p2.kind == N_NUM {
+                        txt = p2.s1
+                    } else if p2.kind == N_UNARY && strEq(p2.s1, "-") && p2.a.kind == N_NUM {
+                        txt = cat("-", p2.a.s1)
+                    }
+                    if txt != null {
+                        for q in 0..lits.len {
+                            if strEq(asptr(lits.get(q)), txt) {
+                                cg_line = arm.line
+                                cgErr(cat3("зразок ", txt, " уже є в іншій гілці match"))
+                            }
+                        }
+                        lits.pushPtr(asptr(txt))
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..m.list.len {
+        enumLower(nodeAt(m.list, i).b)
+    }
+    // { var __mN = вираз; if __mN == a || __mN == b { ... } else if ... else { ... } }
+    cg_matchN = cg_matchN + 1
+    var tmp = cat("__m", its(cg_matchN))
+    var vd = mkNode(N_VAR, m.line, m.file)
+    vd.s1 = tmp
+    vd.a = m.a
+    var exhaustive = en != null && elseArm == null
+    var first: ptr<Node> = asptr(0)
+    var last: ptr<Node> = asptr(0)
+    for i in 0..m.list.len {
+        var arm = nodeAt(m.list, i)
+        if arm.list == null || (exhaustive && i == m.list.len - 1) {
+            // else або остання гілка повного match по переліку - без умови
+            if last == null {
+                first = arm.b
+            } else {
+                last.c = arm.b
+            }
+            break
+        }
+        var cond: ptr<Node> = asptr(0)
+        for j in 0..arm.list.len {
+            var eq = mkNode(N_BIN, arm.line, arm.file)
+            eq.s1 = "=="
+            eq.a = mkNode(N_NAME, arm.line, arm.file)
+            eq.a.s1 = tmp
+            eq.b = nodeAt(arm.list, j)
+            if cond == null {
+                cond = eq
+            } else {
+                var or = mkNode(N_BIN, arm.line, arm.file)
+                or.s1 = "||"
+                or.a = cond
+                or.b = eq
+                cond = or
+            }
+        }
+        var ifn = mkNode(N_IF, arm.line, arm.file)
+        ifn.a = cond
+        ifn.b = arm.b
+        if last == null {
+            first = ifn
+        } else {
+            var wrap = mkNode(N_BLOCK, arm.line, arm.file)
+            wrap.list = vecNew()
+            wrap.list.pushPtr(ifn)
+            last.c = wrap
+        }
+        last = ifn
+    }
+    m.kind = N_BLOCK
+    m.a = asptr(0)
+    m.list = vecNew()
+    m.list.pushPtr(vd)
+    if first != null {
+        m.list.pushPtr(first)
+    }
+}
+
+// назва вже належить переліку - так назвати змінну не можна (інакше Назва.X незрозуміле: поле чи варіант)
+func enumNameCheck(name: ptr<uint8>, what: ptr<uint8>) {
+    if cg_enums != null && cg_enums.has(name) {
+        cgErr(cat5(what, " «", name, "» - так уже названо перелік (enum); візьми іншу назву", ""))
+    }
+}
+
+// ---------- LEARN B6: перевірки пам'яті (--check) ----------
+var cg_check = false
+// епоха для пам'яті typeOf: росте на кожному операторі (а з ним - на кожній зміні областей видимості).
+// Без пам'яті вираз, де праворуч літерал (a + b*E - 0.5), рахував typeOf лівого, а той - знову typeOf
+// усередині: 2^глибина (05.12: 410-КБ вираз з'їв 12 ГБ; глибина 20 - понад 2 ГБ)
+var cg_tyEp: int64 = 1
+var cg_opt = false     // -O (Q2): дробові операнди без стека та ін.
+// Q2 (-O, лише Linux x64): дробові локальні змінні - у %xmm8..15 у функціях без викликів (SysV: xmm усі
+// caller-saved, тож у функції з call їх зіпсує викликаний). Функція компілюється спершу з ними; у тілі
+// знайшовся call - стан відкочується і вона компілюється знову без них (compileFunc).
+var cg_fregOn = false
+var cg_fregNext: int64 = 0
+var cg_fregCand: ptr<Map> = null
+var cg_arm = false     // --arch arm64/--macho: peephole не кладе дробові в xmm8-15 (d8-d15 - callee-saved у C)
+var cg_dbgEnd: ptr<Node> = null   // вузол з addr(...): його звертання - лише адреса, не читання
+
+func dbgSz(e: ptr<Node>, size: int64) -> int64 {
+    if e == cg_dbgEnd {
+        return 0
+    }
+    return size
+}
+
+// код програми (не прелюдія й не рантайм перевірок)
+func dbgHere() -> bool {
+    if !cg_check {
+        return false
+    }
+    var fn = diagFileName(cg_file)
+    return fn == null || !strStarts(fn, "прелюдія")
+}
+
+func dbgG(name: ptr<uint8>) -> ptr<uint8> {
+    return cat(globalGet(name).label, "(%rip)")
+}
+
+// місце (рядок, файл) у __nx_dbg_line/__nx_dbg_file; псує %r11
+func dbgLoc() {
+    E(cat3("mov $", its(cg_line), ", %r11"))
+    E(cat("mov %r11, ", dbgG("__nx_dbg_line")))
+    var fn = diagFileName(cg_file)
+    if fn == null {
+        fn = "?"
+    }
+    E(cat3("lea ", stringLabel(fn, strLen(fn)), "(%rip), %r11"))
+    E(cat("mov %r11, ", dbgG("__nx_dbg_file")))
+}
+
+func dbgRegs(push: bool) {
+    var regs = "%rax %rcx %rdx %rsi %rdi %r8 %r9 %r10 %r11 "
+    if !push {
+        regs = "%r11 %r10 %r9 %r8 %rdi %rsi %rdx %rcx %rax "
+    }
+    var st: int64 = 0
+    for q in 0..strLen(regs) {
+        if regs[q] == 32 {
+            if push {
+                E(cat("push ", strNDup(regs + st, q - st)))
+            } else {
+                E(cat("pop ", strNDup(regs + st, q - st)))
+            }
+            st = q + 1
+        }
+    }
+}
+
+// перед звертанням: %rax - адреса, __nx_dbg_base уже записано; усі регістри зберігаються.
+// Швидкий шлях без виклику: вказівник не 0 і поза межами блоків купи (стек, глобальні, рядки)
+func dbgChk(size: int64, elem: bool) {
+    cg_label = cg_label + 1
+    var lcall = cat(".Ldbgc", its(cg_label))
+    var lskip = cat(".Ldbgs", its(cg_label))
+    var ldone = cat(".Ldbgd", its(cg_label))
+    E("push %r10")
+    E("push %r11")
+    E(cat3("mov ", dbgG("__nx_dbg_base"), ", %r11"))
+    E("test %r11, %r11")
+    E(cat("jz ", lcall))
+    E(cat3("mov ", dbgG("__nx_dbg_lo"), ", %r10"))
+    E("cmp %r10, %r11")
+    E(cat("jb ", lskip))
+    E(cat3("mov ", dbgG("__nx_dbg_hi"), ", %r10"))
+    E("cmp %r10, %r11")
+    E(cat("ja ", lskip))
+    L(lcall)
+    E("pop %r11")
+    E("pop %r10")
+    dbgChkCall(size, elem)
+    E(cat("jmp ", ldone))
+    L(lskip)
+    E("pop %r11")
+    E("pop %r10")
+    L(ldone)
+}
+
+func dbgChkCall(size: int64, elem: bool) {
+    dbgRegs(true)
+    E("sub $128, %rsp")
+    for x in 0..8 {
+        E(cat3("movsd %xmm", its(x), cat3(", ", its(x * 16), "(%rsp)")))
+    }
+    cg_depth = cg_depth + 72 + 128
+    E(cat("mov %rax, ", dbgG("__nx_dbg_addr")))
+    if size < 0 {
+        size = 0
+    }
+    E(cat3("mov $", its(size), ", %r11"))
+    E(cat("mov %r11, ", dbgG("__nx_dbg_size")))
+    if elem {
+        E("mov $1, %r11")
+    } else {
+        E("mov $0, %r11")
+    }
+    E(cat("mov %r11, ", dbgG("__nx_dbg_elem")))
+    dbgLoc()
+    callLabel(funcGet("__nx_dbg_chk").label)
+    for x2 in 0..8 {
+        E(cat3("movsd ", its(x2 * 16), cat3("(%rsp), %xmm", its(x2), "")))
+    }
+    E("add $128, %rsp")
+    dbgRegs(false)
+    cg_depth = cg_depth - 72 - 128
+}
+
+// виклик рантайму перевірок fn(аргументи..., рядок, файл) - звичайним викликом (ABI цілі, без глобальних:
+// alloc/free бувають і в потоках)
+func dbgCall(fn: ptr<uint8>, args: ptr<Vec>, ret: ptr<Ty>) -> ptr<Ty> {
+    var all = vecNew()
+    for i in 0..args.len {
+        all.pushPtr(asptr(args.get(i)))
+    }
+    var ln = mkNode(N_NUM, cg_line, cg_file)
+    ln.s1 = its(cg_line)
+    all.pushPtr(ln)
+    var fname = diagFileName(cg_file)
+    if fname == null {
+        fname = "?"
+    }
+    var fs = mkNode(N_STR, cg_line, cg_file)
+    fs.s1 = fname
+    fs.len = strLen(fname)
+    all.pushPtr(fs)
+    var f = funcGet(fn)
+    return emitCall(all, paramTypes(f), f.label, ret, false)
+}
+
+func dbgSizeNode(size: int64) -> ptr<Node> {
+    var n = mkNode(N_NUM, cg_line, cg_file)
+    n.s1 = its(size)
+    return n
+}
+
+// LEARN B1: змінити сталу не можна
+func constAddrErr(name: ptr<uint8>) {
+    cgErr(cat3("«", name, "» - стала (const): брати її адресу addr() не можна, бо через вказівник її можна було б змінити"))
+}
+
+func constErr(name: ptr<uint8>) {
+    cgErr(cat5("«", name, "» - стала (const), змінити її не можна; якщо значення має мінятись - оголоси var ", name, ""))
 }
 
 struct LoopL {
     cont: ptr<uint8>
     brk: ptr<uint8>
+    defers: int64     // скільки defer було до циклу: break/continue виконують новіші
 }
+
+// LEARN B3: відкладене тіло і скільки областей видимості було в місці defer (щоб назви в тілі
+// означали ті самі змінні, навіть коли його вставлено з глибшого блоку - на break/return)
+struct DeferE {
+    body: ptr<Node>
+    scopes: int64
+    top: ptr<Map>     // знімок верхньої області в місці defer: пізніші var у ній тіло не бачить
+}
+
+func mapCopy(m: ptr<Map>) -> ptr<Map> {
+    var r = mapNew()
+    for i in 0..m.cap {
+        var k = m.keyAt(i)
+        if k != null {
+            r.put(k, m.valAt(i))
+        }
+    }
+    return r
+}
+
+var cg_defers: ptr<Vec> = null
 
 var cg_structs: ptr<Map> = null
 var cg_structDecls: ptr<Map> = null
@@ -334,13 +854,19 @@ var cg_depth: int64 = 0
 var cg_cur: ptr<Func> = null
 var cg_loops: ptr<Vec> = null
 var cg_line: int64 = 0
+var cg_file: int64 = 0      // номер файлу поточного рядка (Node.file) - для зрозумілих помилок
 var cg_regPlan: ptr<Map> = null   // ім'я -> номер регістра + 1
 var cg_usedRegs: ptr<int64> = null
 var cg_condJump: ptr<uint8> = null
 var cg_condFused: bool = false
 
 func structInfo(name: ptr<uint8>) -> ptr<StructInfo> {
-    return asptr(cg_structs.get(name, 0))
+    var si: ptr<StructInfo> = asptr(cg_structs.get(name, 0))
+    if si == null && cg_genStructs != null && contains(name, 60) && cg_genStructs.has(genericBase(name)) {
+        instantiateStruct(name)
+        si = asptr(cg_structs.get(name, 0))
+    }
+    return si
 }
 
 func funcGet(name: ptr<uint8>) -> ptr<Func> {
@@ -358,13 +884,139 @@ func cgErr(msg: ptr<uint8>) {
     e.addInt(cg_line)
     e.add(": ")
     e.add(msg)
+    if __diag_friendly && cg_cur != null && contains(cg_cur.name, 60) {
+        // помилка в копії шаблону: рядок - у самому шаблоні, а типи - з виклику
+        e.add(" (у шаблоні з типами: ")
+        if strLen(cg_cur.name) > 80 {
+            e.addN(cg_cur.name, 77)
+            e.add("...")
+        } else {
+            e.add(cg_cur.name)
+        }
+        e.add(")")
+    }
+    if __diag_friendly {
+        diagFailAt(cg_file, cg_line, 0, e)
+    }
     diagFail("", e)
+}
+
+// ---------- LEARN A4: «може, ти мав на увазі ...?» ----------
+// відстань Дамерау-Левенштейна (з перестановкою сусідніх) за байтами (кирилиця - 2 байти на літеру, тож поріг рахується від довжини)
+func editDist(a: ptr<uint8>, b: ptr<uint8>) -> int64 {
+    var n = strLen(a)
+    var m = strLen(b)
+    if n > 64 || m > 64 {
+        return 99
+    }
+    var pp: ptr<int64> = asptr(stackbuf(528))
+    var prev: ptr<int64> = asptr(stackbuf(528))
+    var cur: ptr<int64> = asptr(stackbuf(528))
+    for j in 0..(m + 1) {
+        prev[j] = j
+        pp[j] = j
+    }
+    for i in 1..(n + 1) {
+        cur[0] = i
+        for j in 1..(m + 1) {
+            var c: int64 = 1
+            if a[i - 1] == b[j - 1] {
+                c = 0
+            }
+            var v = prev[j - 1] + c
+            if prev[j] + 1 < v {
+                v = prev[j] + 1
+            }
+            if cur[j - 1] + 1 < v {
+                v = cur[j - 1] + 1
+            }
+            // переставлені сусідні літери (cuont -> count) - одна правка (Дамерау)
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && pp[j - 2] + 1 < v {
+                v = pp[j - 2] + 1
+            }
+            cur[j] = v
+        }
+        for j in 0..(m + 1) {
+            pp[j] = prev[j]
+            prev[j] = cur[j]
+        }
+    }
+    return prev[m]
+}
+
+var __sg_best: ptr<uint8> = null
+var __sg_dist: int64 = 0
+
+func suggestTry(name: ptr<uint8>, cand: ptr<uint8>) {
+    if cand == null || cand[0] == 0 || cand[0] == 95 || strEq(cand, name) || lastIndexOf(cand, 46) >= 0 {
+        return
+    }
+    var d = editDist(name, cand)
+    if d < __sg_dist {
+        __sg_dist = d
+        __sg_best = cand
+    }
+}
+
+func suggestMap(name: ptr<uint8>, m: ptr<Map>) {
+    if m == null {
+        return
+    }
+    var i: int64 = 0
+    while i < m.cap {
+        var s = m.slots + i
+        if s.key != null {
+            suggestTry(name, s.key)
+        }
+        i = i + 1
+    }
+}
+
+// « - може, «count»?» для схожого імені (змінні в області видимості, глобальні, функції) або ""
+func suggestName(name: ptr<uint8>, funcs: bool) -> ptr<uint8> {
+    // однолітерні й дволітерні імена схожі на все підряд («y» - «x»?) - без підказки
+    if !__diag_friendly || strLen(name) < 3 {
+        return ""
+    }
+    __sg_best = asptr(0)
+    // поріг: 1 правка на короткі імена, 2 - на довші (у байтах: кирилиця важить удвічі)
+    __sg_dist = 2
+    if strLen(name) >= 6 {
+        __sg_dist = 3
+    }
+    if funcs {
+        suggestMap(name, cg_funcs)
+        // вбудовані (їх нема в cg_funcs) - найчастіші
+        var bi = "print alloc free realloc new sizeof asptr addr stackbuf memset memcpy memmove sqrt funcaddr syscall "
+        var st: int64 = 0
+        var bl = strLen(bi)
+        for q in 0..bl {
+            if bi[q] == 32 {
+                suggestTry(name, strNDup(bi + st, q - st))
+                st = q + 1
+            }
+        }
+    } else {
+        if cg_scopes != null {
+            for i in 0..cg_scopes.len {
+                suggestMap(name, asptr(cg_scopes.get(i)))
+            }
+        }
+        suggestMap(name, cg_globals)
+    }
+    if __sg_best == null {
+        return ""
+    }
+    return cat3(" - може, «", __sg_best, "»?")
 }
 
 // помилка без номера рядка
 func cgFail(msg: ptr<uint8>) {
     var e = strBufNew()
     e.add(msg)
+    if __diag_friendly {
+        diagFailAt(0, 0, 0, e)
+    }
     diagFail("", e)
 }
 
@@ -475,6 +1127,9 @@ func parseTypeP(s: ptr<uint8>, param: bool) -> ptr<Ty> {
             st.sname = s
             return st
         }
+        if cg_enums != null && cg_enums.has(s) {
+            return enumTy(s)
+        }
     }
     var shown = s
     if s == null {
@@ -496,9 +1151,17 @@ func layoutByName(name: ptr<uint8>) {
         cgErr(cat5("структура ", name, " містить сама себе за значенням - тримай ptr<", name, ">"))
     }
     cg_layingOut.put(name, 1)
+    cg_layDepth = cg_layDepth + 1
     layout(asptr(cg_structDecls.get(name, 0)))
+    cg_layDepth = cg_layDepth - 1
     cg_layingOut.put(name, 0)
     cg_laidOut.put(name, 1)
+    // копії шаблонів, що з'явились посеред розкладки (через ptr<B<T>>), - тепер, коли цикл розкладок закрито
+    while cg_layDepth == 0 && cg_pendLay.len > 0 {
+        var pn: ptr<uint8> = asptr(cg_pendLay.last())
+        cg_pendLay.pop()
+        layoutByName(pn)
+    }
 }
 
 func alignOf(t: ptr<Ty>) -> int64 {
@@ -516,7 +1179,9 @@ func alignOf(t: ptr<Ty>) -> int64 {
 
 func layout(s: ptr<Node>) {
     var saved = cg_line
+    var savedF = cg_file
     cg_line = s.line
+    cg_file = s.file
     if s.s2 != null {
         cgErr("extends у системному режимі ще немає")
     }
@@ -554,6 +1219,7 @@ func layout(s: ptr<Node>) {
     }
     si.size = sz
     cg_line = saved
+    cg_file = savedF
 }
 
 func fieldOf(si: ptr<StructInfo>, name: ptr<uint8>) -> ptr<Field> {
@@ -624,6 +1290,7 @@ func mangle(name: ptr<uint8>) -> ptr<uint8> {
 
 func declare(fd: ptr<Node>, owner: ptr<uint8>) {
     cg_line = fd.line
+    cg_file = fd.file
     var bare = fd.s1
     if owner != null && contains(fd.s1, 46) {
         bare = fd.s1 + lastIndexOf(fd.s1, 46) + 1
@@ -632,7 +1299,7 @@ func declare(fd: ptr<Node>, owner: ptr<uint8>) {
     if owner != null {
         key = cat3(owner, ".", bare)
     }
-    if cg_funcs.has(key) {
+    if cg_funcs.has(key) || (owner == null && cg_generics != null && cg_generics.has(key)) {
         cgErr(cat3("функцію «", key, "» оголошено двічі"))
     }
     if fd.flag != 0 {
@@ -673,6 +1340,310 @@ func declare(fd: ptr<Node>, owner: ptr<uint8>) {
     cg_funcOrder.pushPtr(f)
 }
 
+// ---------- LEARN B5: шаблони функцій (мономорфізація) ----------
+var cg_generics: ptr<Map> = null   // "max" -> N_FUNC з ім'ям «max<T, U>»
+var cg_genStructs: ptr<Map> = null // "List" -> N_STRUCT з ім'ям «List<T>»
+var cg_layDepth: int64 = 0         // скільки розкладок структур зараз триває (вкладено)
+var cg_pendLay: ptr<Vec> = null    // копії шаблонів, розкладку яких відкладено до кінця поточної
+var cg_instCount: int64 = 0
+
+func genericBase(s: ptr<uint8>) -> ptr<uint8> {
+    var i: int64 = 0
+    while s[i] != 0 && s[i] != 60 {
+        i = i + 1
+    }
+    return strNDup(s, i)
+}
+
+// «max<T, U>» -> ["T", "U"]
+func genericParams(s: ptr<uint8>) -> ptr<Vec> {
+    var r = vecNew()
+    var i: int64 = 0
+    while s[i] != 60 {
+        i = i + 1
+    }
+    i = i + 1
+    while s[i] != 0 && s[i] != 62 {
+        while s[i] == 32 || s[i] == 44 {
+            i = i + 1
+        }
+        var st = i
+        while s[i] != 0 && s[i] != 44 && s[i] != 62 && s[i] != 32 {
+            i = i + 1
+        }
+        r.pushPtr(strNDup(s + st, i - st))
+    }
+    return r
+}
+
+func idByte(c: int64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c >= 128
+}
+
+func genIdx(names: ptr<Vec>, s: ptr<uint8>, n: int64) -> int64 {
+    for i in 0..names.len {
+        var nm: ptr<uint8> = asptr(names.get(i))
+        if strLen(nm) == n && memEq(nm, s, n) {
+            return i
+        }
+    }
+    return 0 - 1
+}
+
+// у записі типу замінити цілі слова-параметри: «ptr<T>» -> «ptr<int64>»
+func substType(t: ptr<uint8>, names: ptr<Vec>, vals: ptr<Vec>) -> ptr<uint8> {
+    if t == null {
+        return t
+    }
+    var sb = strBufNew()
+    var i: int64 = 0
+    while t[i] != 0 {
+        if idByte(int64(t[i])) {
+            var st = i
+            while t[i] != 0 && idByte(int64(t[i])) {
+                i = i + 1
+            }
+            var k = genIdx(names, t + st, i - st)
+            if k >= 0 {
+                sb.add(asptr(vals.get(k)))
+            } else {
+                sb.addN(t + st, i - st)
+            }
+        } else {
+            sb.byte(int64(t[i]))
+            i = i + 1
+        }
+    }
+    return sb.cstr()
+}
+
+func cloneVec(v: ptr<Vec>, names: ptr<Vec>, vals: ptr<Vec>) -> ptr<Vec> {
+    if v == null {
+        return v
+    }
+    var r = vecNew()
+    for i in 0..v.len {
+        r.pushPtr(cloneSubst(nodeAt(v, i), names, vals))
+    }
+    return r
+}
+
+func cloneSubst(n: ptr<Node>, names: ptr<Vec>, vals: ptr<Vec>) -> ptr<Node> {
+    if n == null {
+        return n
+    }
+    var c = new(Node)
+    memcpy(c, n, sizeof(Node))
+    c.tyEp = 0
+    var k = n.kind
+    if k == N_VAR || k == N_PARAM || k == N_FUNC {
+        c.s2 = substType(n.s2, names, vals)
+    }
+    if k == N_NAME || k == N_CALL || k == N_NEW {
+        // sizeof(T), new(T), T(x), alloc(sizeof(T) * n)
+        c.s1 = substType(n.s1, names, vals)
+    }
+    c.a = cloneSubst(n.a, names, vals)
+    c.b = cloneSubst(n.b, names, vals)
+    c.c = cloneSubst(n.c, names, vals)
+    c.list = cloneVec(n.list, names, vals)
+    c.list2 = cloneVec(n.list2, names, vals)
+    return c
+}
+
+// зразок типу параметра (з T) проти справжнього типу аргументу; прив'язки - у vals
+func unifyType(pat: ptr<uint8>, conc: ptr<uint8>, names: ptr<Vec>, vals: ptr<Vec>) {
+    var k = genIdx(names, pat, strLen(pat))
+    if k >= 0 {
+        if vals.get(k) == 0 {
+            vals.set(k, int64(conc))
+        }
+        return
+    }
+    var lp = lastIndexOf(pat, 60)
+    var lc = lastIndexOf(conc, 60)
+    var ip: int64 = 0
+    while pat[ip] != 0 && pat[ip] != 60 {
+        ip = ip + 1
+    }
+    var ic: int64 = 0
+    while conc[ic] != 0 && conc[ic] != 60 {
+        ic = ic + 1
+    }
+    if lp > 0 && lc > 0 && ip == ic && memEq(pat, conc, ip) && endsWith(pat, ">") && endsWith(conc, ">") {
+        var pl = strLen(pat)
+        var cl = strLen(conc)
+        unifyType(strNDup(pat + ip + 1, pl - ip - 2), strNDup(conc + ic + 1, cl - ic - 2), names, vals)
+    }
+}
+
+// «int64, ptr<Map<K, V>>» -> ["int64", "ptr<Map<K, V>>"] (коми лише верхнього рівня)
+func splitTypeArgs(s: ptr<uint8>) -> ptr<Vec> {
+    var r = vecNew()
+    var depth: int64 = 0
+    var st: int64 = 0
+    var i: int64 = 0
+    while s[i] != 0 {
+        var c = int64(s[i])
+        if c == 60 {
+            depth = depth + 1
+        } else if c == 62 {
+            depth = depth - 1
+        } else if c == 44 && depth == 0 {
+            r.pushPtr(strNDup(s + st, i - st))
+            st = i + 1
+            while s[st] == 32 {
+                st = st + 1
+            }
+            i = st - 1
+        }
+        i = i + 1
+    }
+    r.pushPtr(strNDup(s + st, i - st))
+    return r
+}
+
+// тип «List<int64>»: копія шаблону структури (поля й методи з T = int64) - оголосити, розкласти, методи - в чергу
+func instantiateStruct(key: ptr<uint8>) {
+    var base = genericBase(key)
+    var g: ptr<Node> = asptr(cg_genStructs.get(base, 0))
+    var names = genericParams(g.s1)
+    var n = strLen(key)
+    var bl = strLen(base)
+    var vals = splitTypeArgs(strNDup(key + bl + 1, n - bl - 2))
+    if vals.len != names.len {
+        cgErr(cat6("шаблон ", g.s1, " чекає типів: ", its(names.len), ", а дано: ", its(vals.len)))
+    }
+    cg_instCount = cg_instCount + 1
+    if cg_instCount > 20000 || n > 200 {
+        cgErr(cat3("шаблон ", base, ": завеликий тип (або понад 20000 копій) - мабуть, тип містить сам себе з щоразу більшим T"))
+    }
+    var inst = cloneSubst(g, names, vals)
+    inst.s1 = key
+    var si = new(StructInfo)
+    si.name = key
+    si.fields = vecNew()
+    si.size = 0
+    si.align = 1
+    cg_structs.put(key, int64(si))
+    cg_structDecls.put(key, int64(inst))
+    var sl = cg_line
+    var sf = cg_file
+    // посеред іншої розкладки (поле ptr<B<T>>) - не розкладати зараз: B може містити за значенням ту, що
+    // розкладається, і це був би хибний «цикл»; як для звичайних структур - спершу всі назви, потім розкладка
+    if cg_layDepth > 0 {
+        cg_pendLay.pushPtr(key)
+    } else {
+        layoutByName(key)
+    }
+    for i in 0..inst.list2.len {
+        var m = nodeAt(inst.list2, i)
+        var bare = m.s1
+        if contains(m.s1, 46) {
+            bare = m.s1 + lastIndexOf(m.s1, 46) + 1
+        }
+        m.s1 = cat3(key, ".", bare)
+        if m.list.len > 0 && strEq(nodeAt(m.list, 0).s1, "self") {
+            nodeAt(m.list, 0).s2 = key
+        }
+        declare(m, key)
+    }
+    cg_line = sl
+    cg_file = sf
+}
+
+// перевірка шаблону при оголошенні: параметри типу різні й не збігаються з назвами змінних у ньому
+func genericCheck(g: ptr<Node>) {
+    var names = genericParams(g.s1)
+    for i in 0..names.len {
+        for j in 0..i {
+            if strEq(asptr(names.get(i)), asptr(names.get(j))) {
+                cgErr(cat3("параметр типу ", asptr(names.get(i)), " повторюється"))
+            }
+        }
+    }
+    genericNames(g, names)
+}
+
+func genericNames(n: ptr<Node>, names: ptr<Vec>) {
+    if n == null {
+        return
+    }
+    if (n.kind == N_VAR || n.kind == N_PARAM || n.kind == N_FOR) && n.s1 != null && genIdx(names, n.s1, strLen(n.s1)) >= 0 {
+        cg_line = n.line
+        cgErr(cat3("«", n.s1, "» - параметр типу цього шаблону, змінну так назвати не можна - візьми іншу назву"))
+    }
+    genericNames(n.a, names)
+    genericNames(n.b, names)
+    genericNames(n.c, names)
+    if n.list != null {
+        for i in 0..n.list.len {
+            genericNames(nodeAt(n.list, i), names)
+        }
+    }
+    if n.list2 != null {
+        for i in 0..n.list2.len {
+            genericNames(nodeAt(n.list2, i), names)
+        }
+    }
+}
+
+// виклик шаблону: вивести типи з аргументів, за потреби створити й оголосити копію «max<int64>»
+func instantiate(name: ptr<uint8>, c: ptr<Node>) -> ptr<Func> {
+    var g: ptr<Node> = asptr(cg_generics.get(name, 0))
+    var names = genericParams(g.s1)
+    var vals = vecNew()
+    for i in 0..names.len {
+        vals.push(0)
+    }
+    if c.list.len != g.list.len {
+        cgErr(cat6(name, " чекає ", its(g.list.len), " аргумент(и), а передано ", its(c.list.len), ""))
+    }
+    // спершу аргументи-змінні (їхній тип точний), потім літерали (3 - int64, 1.5 - float64)
+    for pass in 0..2 {
+        for i in 0..c.list.len {
+            var arg = nodeAt(c.list, i)
+            if isAnyLiteral(arg) == (pass == 1) {
+                var p = nodeAt(g.list, i)
+                if p.s2 != null {
+                    unifyType(p.s2, tyStr(typeOf(arg)), names, vals)
+                }
+            }
+        }
+    }
+    var key = strBufNew()
+    key.add(name)
+    key.byte(60)
+    for i in 0..names.len {
+        if vals.get(i) == 0 {
+            cgErr(cat5("шаблон ", name, ": не вдалося вивести тип ", asptr(names.get(i)), " з аргументів (він має бути в типі хоча б одного параметра)"))
+        }
+        if i > 0 {
+            key.add(", ")
+        }
+        key.add(asptr(vals.get(i)))
+    }
+    key.byte(62)
+    var f = funcGet(key.cstr())
+    if f != null {
+        return f
+    }
+    // тип, що росте з кожною копією (f<T> викликає f<ptr<T>>), - нескінченна рекурсія: зупинитись рано,
+    // поки записи типів короткі (довгі - квадратичні в tyStr/parseType/mangle)
+    cg_instCount = cg_instCount + 1
+    if cg_instCount > 20000 || key.len > 200 {
+        cgErr(cat3("шаблон ", name, ": завеликий тип (або понад 20000 копій) - мабуть, шаблон викликає сам себе зі щоразу більшим типом (f<T> -> f<ptr<T>>)"))
+    }
+    var inst = cloneSubst(g, names, vals)
+    inst.s1 = key.cstr()
+    var sl = cg_line
+    var sf = cg_file
+    declare(inst, asptr(0))
+    cg_line = sl
+    cg_file = sf
+    return funcGet(key.cstr())
+}
+
 func isNumLit(e: ptr<Node>) -> bool {
     return e.kind == N_NUM
 }
@@ -686,6 +1657,9 @@ func isIntText(e: ptr<Node>) -> bool {
 }
 
 func literalType(e: ptr<Node>) -> ptr<Ty> {
+    if e.kind == N_NUM && e.s2 != null {
+        return enumTy(e.s2)
+    }
     if e.kind == N_NUM && isIntText(e) {
         return T_I64
     }
@@ -803,6 +1777,7 @@ func f32BitsOf(dbits: int64) -> int64 {
 
 func declareGlobal(vd: ptr<Node>) {
     cg_line = vd.line
+    cg_file = vd.file
     var t: ptr<Ty> = asptr(0)
     if vd.s2 != null {
         t = parseType(vd.s2)
@@ -818,6 +1793,7 @@ func declareGlobal(vd: ptr<Node>) {
     var g = new(Global)
     g.type = t
     g.label = label
+    g.cst = vd.flag == 3
     cg_globals.put(vd.s1, int64(g))
     var dir: ptr<uint8> = ".quad"
     if t.size == 1 {
@@ -870,12 +1846,32 @@ func declareGlobal(vd: ptr<Node>) {
     cg_data.byte(10)
 }
 
+// номер сталої -> її рядок (cg_strText) і довжина (cg_strLen): typeOf і повторна компіляція функції
+// відкочують cg_strCount, а запис у мапі cg_strings лишається - під тим самим номером згодом може стати
+// ІНШИЙ рядок (pick("alpha","beta",1) друкував alpha). Тож номер з мапи береться, лише якщо під ним досі цей рядок.
+var cg_strText: ptr<Vec> = null
+var cg_strLen: ptr<Vec> = null
+
 func stringLabel(s: ptr<uint8>, n: int64) -> ptr<uint8> {
+    if cg_strText == null {
+        cg_strText = vecNew()
+        cg_strLen = vecNew()
+    }
     var idx = cg_strings.getN(s, n, 0)
-    if idx != 0 && idx - 1 < cg_strCount {
-        return cat(".Lstr", its(idx - 1))
+    if idx != 0 && idx - 1 < cg_strCount && idx - 1 < cg_strText.len {
+        var k = idx - 1
+        if cg_strLen.get(k) == n && memEq(asptr(cg_strText.get(k)), s, n) {
+            return cat(".Lstr", its(k))
+        }
     }
     var l = cat(".Lstr", its(cg_strCount))
+    if cg_strCount < cg_strText.len {
+        cg_strText.set(cg_strCount, int64(s))
+        cg_strLen.set(cg_strCount, n)
+    } else {
+        cg_strText.push(int64(s))
+        cg_strLen.push(n)
+    }
     cg_strings.putN(s, n, cg_strCount + 1)
     cg_strCount = cg_strCount + 1
     cg_rodata.add(l)

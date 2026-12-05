@@ -39,6 +39,40 @@ struct Parser {
         return self.is(TK_PUNCT, s)
     }
 
+    // new(X<...>) / sizeof(X<...>): після «(» - назва, «<», лише токени типу, парні «>» і одразу «)»;
+    // інакше (sizeof(k < 4)) - звичайний вираз
+    func Parser.typeArgsAhead() -> bool {
+        if self.peek().kind != TK_IDENT || self.pos + 2 >= self.toks.len || !self.peekAtOp(1, "<") {
+            return false
+        }
+        var depth: int64 = 0
+        var k = self.pos + 1
+        while k < self.toks.len {
+            var t: ptr<Token> = asptr(self.toks.get(k))
+            if t.kind == TK_OP && strEq(t.val, "<") {
+                depth = depth + 1
+            } else if t.kind == TK_OP && strEq(t.val, ">") {
+                depth = depth - 1
+            } else if t.kind == TK_OP && strEq(t.val, ">>") {
+                depth = depth - 2
+            } else if t.kind == TK_PUNCT && strEq(t.val, ")") {
+                return depth == 0
+            } else if !(t.kind == TK_IDENT || t.kind == TK_KEYWORD || t.kind == TK_NUMBER || (t.kind == TK_PUNCT && (strEq(t.val, ",") || strEq(t.val, "[") || strEq(t.val, "]") || strEq(t.val, ";")))) {
+                return false
+            }
+            if depth < 0 {
+                return false
+            }
+            k = k + 1
+        }
+        return false
+    }
+
+    func Parser.peekAtOp(k: int64, s: ptr<uint8>) -> bool {
+        var t: ptr<Token> = asptr(self.toks.get(self.pos + k))
+        return t.kind == TK_OP && strEq(t.val, s)
+    }
+
     func Parser.isOp(s: ptr<uint8>) -> bool {
         return self.is(TK_OP, s)
     }
@@ -50,11 +84,158 @@ struct Parser {
     // "<msg> на рядку L, стовпець C" (як у C#) і вихід
     func Parser.fail(msg: ptr<uint8>) {
         var t = self.peek()
+        // про дужки - лише коли тут кінець файлу або закривальна дужка (у «print(1 2)» бракує коми, не «)»)
+        var closer = t.kind == TK_PUNCT && t.len == 1 && (t.val[0] == 125 || t.val[0] == 41 || t.val[0] == 93)
+        var brMsg = strStarts(msg, "Очікується '}'") || strStarts(msg, "Очікується ')'") || strStarts(msg, "Очікується ']'")
+        // ...або наступний токен уже на новому рядку («print(x» і Enter)
+        var newLine = false
+        if self.pos > 0 && self.pos <= self.toks.len {
+            var pv: ptr<Token> = asptr(self.toks.get(self.pos - 1))
+            newLine = t.line > pv.line
+        }
+        if __diag_friendly && (closer || (brMsg && (t.kind == TK_EOF || newLine))) {
+            self.unclosed(msg, t)
+        }
         parseFailAt(msg, t.line, t.col, "")
     }
 
+    // LEARN A2: бракує закривальної дужки - показати, ДЕ її відкрито, а не кінець файлу. Дужки до місця
+    // помилки йдуть стеком; «}», що стоїть першою в рядку, закриває ту «{», чий рядок має такий самий
+    // відступ, - усі «{» над нею в стеку лишились незакритими (перша з них і є помилка: напр. if без «}»).
+    func Parser.unclosed(msg: ptr<uint8>, at: ptr<Token>) {
+        var st = vecNew()
+        var bad: ptr<Token> = asptr(0)
+        var i: int64 = 0
+        while i < self.pos && i < self.toks.len {
+            var t: ptr<Token> = asptr(self.toks.get(i))
+            if t.kind == TK_PUNCT && t.len == 1 {
+                var c = int64(t.val[0])
+                if c == 123 || c == 40 || c == 91 {
+                    st.pushPtr(asptr(t))
+                } else if (c == 125 || c == 41 || c == 93) && st.len > 0 {
+                    var k = st.len - 1
+                    var first = i == 0
+                    if !first {
+                        var pt: ptr<Token> = asptr(self.toks.get(i - 1))
+                        first = pt.line < t.line
+                    }
+                    if c == 125 && first {
+                        var ind = diagIndent(__parse_file, t.line)
+                        var j = st.len - 1
+                        while j >= 0 {
+                            var o: ptr<Token> = asptr(st.get(j))
+                            if int64(o.val[0]) == 123 && diagIndent(__parse_file, o.line) == ind {
+                                break
+                            }
+                            j = j - 1
+                        }
+                        if j >= 0 && j < st.len - 1 {
+                            if bad == null {
+                                var q = j + 1
+                                while q < st.len {
+                                    var oq: ptr<Token> = asptr(st.get(q))
+                                    if int64(oq.val[0]) == 123 {
+                                        bad = oq
+                                        break
+                                    }
+                                    q = q + 1
+                                }
+                            }
+                            k = j
+                        }
+                    }
+                    st.len = k
+                }
+            }
+            i = i + 1
+        }
+        var want: int64 = 123
+        if strStarts(msg, "Очікується ')'") {
+            want = 40
+        } else if strStarts(msg, "Очікується ']'") {
+            want = 91
+        } else if !strStarts(msg, "Очікується '}'") {
+            // інша помилка на закривальній дужці: винна найближча відкрита, якщо вона іншого виду
+            // («[1, 2» і далі «}»); якщо збігається - дужки ні до чого, звичайне повідомлення
+            var ac = int64(at.val[0])
+            var tc: int64 = 0
+            if st.len > 0 {
+                var top: ptr<Token> = asptr(st.get(st.len - 1))
+                tc = int64(top.val[0])
+            }
+            if (tc == 123 && ac == 125) || (tc == 40 && ac == 41) || (tc == 91 && ac == 93) {
+                return
+            }
+            // такої відкритої взагалі нема - дужка зайва («print(1))»)
+            var oa: int64 = 123
+            if ac == 41 {
+                oa = 40
+            } else if ac == 93 {
+                oa = 91
+            }
+            var has = false
+            for z in 0..st.len {
+                var oz: ptr<Token> = asptr(st.get(z))
+                if int64(oz.val[0]) == oa {
+                    has = true
+                }
+            }
+            if !has {
+                var ex = strBufNew()
+                ex.add("зайва «")
+                ex.byte(ac)
+                ex.add("» - її ніщо не відкривало, прибери її")
+                diagFailAt(__parse_file, at.line, at.col, ex)
+            }
+            want = tc
+        }
+        if bad == null {
+            var j2 = st.len - 1
+            while j2 >= 0 {
+                var o2: ptr<Token> = asptr(st.get(j2))
+                if int64(o2.val[0]) == want {
+                    bad = o2
+                    break
+                }
+                j2 = j2 - 1
+            }
+        }
+        if bad == null {
+            return
+        }
+        var e = strBufNew()
+        var oc = int64(bad.val[0])
+        e.add("не закрито «")
+        e.byte(int64(oc))
+        e.add("» з рядка ")
+        e.addInt(bad.line)
+        e.add(" - додай «")
+        if oc == 123 {
+            e.add("}")
+        } else if oc == 40 {
+            e.add(")")
+        } else {
+            e.add("]")
+        }
+        e.add("» (помітив на рядку ")
+        e.addInt(at.line)
+        e.add(", стовпець ")
+        e.addInt(at.col)
+        e.add(")")
+        diagFailAt(__parse_file, bad.line, bad.col, e)
+    }
+
     func Parser.consume(kind: int64, msg: ptr<uint8>) -> ptr<Token> {
-        if self.peek().kind == kind {
+        var t = self.peek()
+        if t.kind == kind {
+            // C# дивиться лише на вид токена: «(1 + 2]» проходить. У зрозумілих помилках (nxc) знак
+            // з «Очікується 'X'» має збігтися (повідомлення - завжди «Очікується 'X'...», X - один байт)
+            if __diag_friendly && kind == TK_PUNCT && strStarts(msg, "Очікується '") {
+                var q = strLen("Очікується '")
+                if msg[q + 1] == 39 && (t.len != 1 || t.val[0] != msg[q]) {
+                    self.fail(msg)
+                }
+            }
             return self.advance()
         }
         self.fail(msg)
@@ -126,6 +307,14 @@ struct Parser {
             s = self.externDecl()
         } else if self.isKw("var") {
             s = self.varDecl()
+        } else if self.isConstDecl() {
+            s = self.constDecl()
+        } else if self.isWordDecl("enum") {
+            s = self.enumDecl()
+        } else if self.isMatch() {
+            s = self.matchStmt()
+        } else if self.isDefer() {
+            s = self.deferStmt()
         } else if self.isKw("if") {
             s = self.ifStmt()
         } else if self.isKw("while") {
@@ -208,6 +397,9 @@ struct Parser {
         self.advance()
         var s = nodeNew(N_STRUCT)
         s.s1 = self.consume(TK_IDENT, "Очікується назва структури").val
+        if self.isOp("<") {
+            s.s1 = self.typeParams(s.s1)
+        }
         if self.isKw("extends") {
             self.advance()
             s.s2 = self.consume(TK_IDENT, "Очікується назва батьківської структури після 'extends'").val
@@ -236,6 +428,35 @@ struct Parser {
         }
         self.consume(TK_PUNCT, "Очікується '}'")
         return s
+    }
+
+    // LEARN B5: «<T, U>» після назви шаблону -> «назва<T, U>»
+    func Parser.typeParams(name: ptr<uint8>) -> ptr<uint8> {
+        self.advance()
+        var gn = strBufNew()
+        gn.add(name)
+        gn.byte(60)
+        var cntT: int64 = 0
+        while true {
+            var tp = self.consume(TK_IDENT, "Очікується назва параметра типу (func max<T>(...), struct List<T>)")
+            if cntT > 0 {
+                gn.add(", ")
+            }
+            gn.add(tp.val)
+            cntT = cntT + 1
+            if self.isP(",") {
+                self.advance()
+            } else {
+                break
+            }
+        }
+        if !self.isOp(">") {
+            var gt = self.peek()
+            parseFailAt("Очікується '>' після параметрів типу", gt.line, gt.col, ".")
+        }
+        self.advance()
+        gn.byte(62)
+        return gn.cstr()
     }
 
     func Parser.param(name: ptr<uint8>, type: ptr<uint8>) -> ptr<Node> {
@@ -314,6 +535,14 @@ struct Parser {
                 oe.add("' не можна перевантажити (можна: + - * / % == !=)")
                 parseFailAt(oe.cstr(), opTok.line, opTok.col, "")
             }
+        }
+        // LEARN B5: шаблон func max<T, U>(...) - параметри типу йдуть в ім'я вузла («max<T, U>»), їх розбирає nxc
+        if structName != null && self.isOp("<") {
+            var mt = self.peek()
+            parseFailAt("шаблонів-методів (func S.m<T>) поки немає - зроби шаблон-функцію func m<T>(s: ptr<S>, ...)", mt.line, mt.col, ".")
+        }
+        if structName == null && op == null && self.isOp("<") {
+            name = self.typeParams(name)
         }
         self.consume(TK_PUNCT, "Очікується '('")
         var f = nodeNew(N_FUNC)
@@ -436,6 +665,41 @@ struct Parser {
                 pb.byte(62)
                 return pb.cstr()
             }
+            if t.kind == TK_IDENT && self.isOp("<") {
+                // LEARN B5: тип із шаблону - List<int64>, Map<K, V>
+                self.advance()
+                var gb = strBufNew()
+                gb.add(t.val)
+                gb.byte(60)
+                var first = true
+                while true {
+                    if !first {
+                        gb.add(", ")
+                    }
+                    first = false
+                    gb.add(self.type())
+                    if self.pendingGt {
+                        break
+                    }
+                    if self.isP(",") {
+                        self.advance()
+                    } else {
+                        break
+                    }
+                }
+                if self.pendingGt {
+                    self.pendingGt = false
+                } else if self.isOp(">") {
+                    self.advance()
+                } else if self.isOp(">>") {
+                    self.advance()
+                    self.pendingGt = true
+                } else {
+                    self.fail("Очікується '>' після типів шаблону")
+                }
+                gb.byte(62)
+                return gb.cstr()
+            }
             return t.val
         }
         self.fail("Очікується тип")
@@ -465,6 +729,222 @@ struct Parser {
             self.advance()
             s.a = self.expression()
         }
+        return s
+    }
+
+    // LEARN B1: «const N [: T] = вираз» - стала. const - не ключове слово (лексер як у C#), а слово
+    // на початку оператора, за яким іде назва: «const = 1» чи «const(x)» - звичайна змінна/функція
+    // LEARN B3: defer інструкція | defer { ... } - слово defer і на тому ж рядку назва, ключове слово чи «{»
+    func Parser.isDefer() -> bool {
+        if !self.is(TK_IDENT, "defer") || self.pos + 1 >= self.toks.len {
+            return false
+        }
+        var ct = self.peek()
+        var nt: ptr<Token> = asptr(self.toks.get(self.pos + 1))
+        if nt.line != ct.line {
+            return false
+        }
+        return nt.kind == TK_IDENT || nt.kind == TK_KEYWORD || (nt.kind == TK_PUNCT && strEq(nt.val, "{"))
+    }
+
+    func Parser.deferStmt() -> ptr<Node> {
+        self.advance()
+        var s = nodeNew(N_DEFER)
+        if self.isP("{") {
+            s.b = self.block()
+        } else {
+            if self.isKw("var") || self.isConstDecl() {
+                var vt = self.peek()
+                parseFailAt("defer var/const не має сенсу - змінна зникла б одразу; оголоси її до defer, а в defer - лише дія (defer free(p))", vt.line, vt.col, ".")
+            }
+            s.b = nodeNew(N_BLOCK)
+            s.b.list = vecNew()
+            var one = self.statement()
+            if one != null {
+                s.b.list.pushPtr(one)
+            }
+        }
+        return s
+    }
+
+    func Parser.isConstDecl() -> bool {
+        if !self.is(TK_IDENT, "const") || self.pos + 1 >= self.toks.len {
+            return false
+        }
+        var ct = self.peek()
+        var nt: ptr<Token> = asptr(self.toks.get(self.pos + 1))
+        return nt.kind == TK_IDENT && nt.line == ct.line
+    }
+
+    func Parser.constDecl() -> ptr<Node> {
+        self.advance()
+        var s = nodeNew(N_VAR)
+        s.flag = 3
+        if (self.is(TK_IDENT, "volatile") || self.is(TK_IDENT, "state")) && self.pos + 1 < self.toks.len {
+            var vt: ptr<Token> = asptr(self.toks.get(self.pos + 1))
+            if vt.kind == TK_IDENT {
+                self.fail("const не поєднується з volatile чи state - стала не змінюється, тож вони їй не потрібні")
+            }
+        }
+        s.s1 = self.consumeVarName("Очікується назва сталої").val
+        if self.isP(":") {
+            self.advance()
+            s.s2 = self.type()
+        }
+        if !self.isOp("=") {
+            var m = strBufNew()
+            m.add("стала «")
+            m.add(s.s1)
+            m.add("» мусить мати значення: const ")
+            m.add(s.s1)
+            m.add(" = ...")
+            self.fail(m.cstr())
+        }
+        self.advance()
+        s.a = self.expression()
+        return s
+    }
+
+    // LEARN B2: «enum Назва { A, B }» і «match вираз { A -> ..., B, C -> { ... }, else -> ... }».
+    // enum і match - не ключові слова (лексер як у C#): так можна назвати змінну чи функцію
+    func Parser.isWordDecl(w: ptr<uint8>) -> bool {
+        if !self.is(TK_IDENT, w) || self.pos + 1 >= self.toks.len {
+            return false
+        }
+        var ct = self.peek()
+        var nt: ptr<Token> = asptr(self.toks.get(self.pos + 1))
+        return nt.kind == TK_IDENT && nt.line == ct.line
+    }
+
+    // «match» - оператор, якщо далі на тому ж рядку - початок виразу, а не =, (, ., [, оператор
+    func Parser.isMatch() -> bool {
+        if !self.is(TK_IDENT, "match") || self.pos + 1 >= self.toks.len {
+            return false
+        }
+        var ct = self.peek()
+        var nt: ptr<Token> = asptr(self.toks.get(self.pos + 1))
+        if nt.line != ct.line {
+            return false
+        }
+        if nt.kind == TK_IDENT || nt.kind == TK_NUMBER || nt.kind == TK_BOOL {
+            return true
+        }
+        // «match -x {» / «match !ok {»
+        if nt.kind == TK_OP && nt.len == 1 && (nt.val[0] == 45 || nt.val[0] == 33) {
+            return true
+        }
+        // «match (a & 3) {»: після парної «)» на тому ж рядку - «{» (виклик match(x) так не закінчується)
+        if nt.kind == TK_PUNCT && nt.len == 1 && nt.val[0] == 40 {
+            var depth: int64 = 0
+            var k = self.pos + 1
+            while k < self.toks.len {
+                var tk: ptr<Token> = asptr(self.toks.get(k))
+                if tk.kind == TK_PUNCT && tk.len == 1 && tk.val[0] == 40 {
+                    depth = depth + 1
+                } else if tk.kind == TK_PUNCT && tk.len == 1 && tk.val[0] == 41 {
+                    depth = depth - 1
+                    if depth == 0 {
+                        if k + 1 < self.toks.len {
+                            var after: ptr<Token> = asptr(self.toks.get(k + 1))
+                            return after.kind == TK_PUNCT && after.len == 1 && after.val[0] == 123 && after.line == tk.line
+                        }
+                        return false
+                    }
+                }
+                k = k + 1
+            }
+        }
+        return false
+    }
+
+    func Parser.enumDecl() -> ptr<Node> {
+        var et = self.peek()
+        self.advance()
+        var s = nodeNew(N_ENUM)
+        s.s1 = self.consume(TK_IDENT, "Очікується назва переліку (enum)").val
+        s.list = vecNew()
+        self.consume(TK_PUNCT, "Очікується '{'")
+        while self.peek().kind != TK_EOF && !self.isP("}") {
+            if self.isP(",") {
+                self.advance()
+                continue
+            }
+            var v = nodeNew(N_PARAM)
+            v.s1 = self.consume(TK_IDENT, "Очікується назва варіанта переліку").val
+            s.list.pushPtr(v)
+        }
+        self.consume(TK_PUNCT, "Очікується '}'")
+        if s.list.len == 0 {
+            parseFailAt("Перелік без жодного варіанта - додай хоч один: enum Назва { A, B }", et.line, et.col, "")
+        }
+        return s
+    }
+
+    func Parser.matchStmt() -> ptr<Node> {
+        self.advance()
+        var s = nodeNew(N_MATCH)
+        s.a = self.condition()
+        s.list = vecNew()
+        self.consume(TK_PUNCT, "Очікується '{'")
+        while self.peek().kind != TK_EOF && !self.isP("}") {
+            var arm = nodeNew(N_ARM)
+            arm.line = self.peek().line
+            if self.isKw("else") {
+                self.advance()
+                arm.list = asptr(0)
+            } else {
+                arm.list = vecNew()
+                arm.list.pushPtr(self.condition())
+                while self.isP(",") {
+                    self.advance()
+                    arm.list.pushPtr(self.condition())
+                }
+            }
+            if !self.isOp("->") {
+                self.fail("Очікується '->' після зразка гілки match (напр. Red -> print(1))")
+            }
+            self.advance()
+            if self.isP("{") {
+                arm.b = self.block()
+            } else {
+                arm.b = nodeNew(N_BLOCK)
+                arm.b.list = vecNew()
+                // гілка в один рядок: «-1 ->» з наступного рядка - новий зразок, а не «... - 1»
+                // (тимчасово ставимо «;» на місце того «-», щоб вираз на ньому зупинився)
+                var arrow: ptr<Token> = asptr(self.toks.get(self.pos - 1))
+                var k2 = self.pos
+                while k2 < self.toks.len {
+                    var tk2: ptr<Token> = asptr(self.toks.get(k2))
+                    if tk2.line != arrow.line {
+                        break
+                    }
+                    k2 = k2 + 1
+                }
+                var swapped: ptr<Token> = asptr(0)
+                if k2 < self.toks.len {
+                    var nx: ptr<Token> = asptr(self.toks.get(k2))
+                    if nx.kind == TK_OP && nx.len == 1 && nx.val[0] == 45 {
+                        swapped = nx
+                        var semi = new(Token)
+                        semi.kind = TK_PUNCT
+                        semi.val = ";"
+                        semi.len = 1
+                        semi.line = nx.line
+                        semi.col = nx.col
+                        self.toks.set(k2, int64(semi))
+                    }
+                }
+                var one = self.statement()
+                if swapped != null {
+                    self.toks.set(k2, int64(swapped))
+                }
+                if one != null {
+                    arm.b.list.pushPtr(one)
+                }
+            }
+            s.list.pushPtr(arm)
+        }
+        self.consume(TK_PUNCT, "Очікується '}'")
         return s
     }
 
@@ -835,7 +1315,7 @@ struct Parser {
             self.consume(TK_PUNCT, "Очікується ')'")
             return self.postfix(pe)
         }
-        parseFailAt("Невідомий вираз", t.line, t.col, "")
+        self.fail("Невідомий вираз")
         return asptr(0)
     }
 
@@ -852,7 +1332,17 @@ struct Parser {
                 e = m
             } else if self.isP("(") {
                 self.advance()
-                var args = self.args()
+                var args: ptr<Vec> = asptr(0)
+                if e.kind == N_NAME && (strEq(e.s1, "new") || strEq(e.s1, "sizeof")) && self.typeArgsAhead() {
+                    // new(List<int64>), sizeof(List<int64>): аргумент - тип, а не порівняння
+                    var tn = nodeNew(N_NAME)
+                    tn.s1 = self.type()
+                    self.consume(TK_PUNCT, "Очікується ')'")
+                    args = vecNew()
+                    args.pushPtr(tn)
+                } else {
+                    args = self.args()
+                }
                 if e.kind == N_MEMBER {
                     var mc = nodeNew(N_MCALL)
                     mc.a = e.a
@@ -943,6 +1433,9 @@ func parseFailAt(msg: ptr<uint8>, line: int64, col: int64, tail: ptr<uint8>) {
     e.add(", стовпець ")
     e.addInt(col)
     e.add(tail)
+    if __diag_friendly {
+        diagFailAt(__parse_file, line, col, e)
+    }
     diagFail("Parse Error: ", e)
 }
 
