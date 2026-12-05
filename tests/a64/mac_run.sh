@@ -52,7 +52,10 @@ chmod +x "$A/nx/nx"
 o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); rc=$?; echo "$o"; echo "mac_surface: код виходу $rc"
 case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1
     # де саме падає: backtrace і регістри (lldb з Xcode є на раннерах macOS)
-    NX_HEADLESS=0 NX_TOOLS="$A/tools" DYLD_PRINT_APIS=1 tmo 120 lldb --batch -o run -o "register read x0 x1 x2 x16 x17 lr sp fp" -o 'image lookup -a $lr' -o 'disassemble -s $lr-48 -c 16' -o 'memory read -fA -c 6 $fp' -- "$A/nx/nx" tests/a64/mac_surface.nx 2>&1 | tail -80 ;;
+    NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 120 lldb --batch -o run -o "bt 40" -o "register read" -o 'image lookup -a $x0' -o 'memory read -fx -s8 -c4 $x0' -o 'image lookup -a $lr' \
+        -o "frame select 1" -o "frame info" -o "frame select 2" -o "frame info" -o "frame select 3" -o "frame info" -o "frame select 4" -o "frame info" \
+        -o "image list -b nx" -- "$A/nx/nx" tests/a64/mac_surface.nx > "$A/lldb.txt" 2>&1
+    grep -v '^dyld\[' "$A/lldb.txt" | head -150 ;;
 esac
 T="$(mktemp -d)"
 printf '#!/bin/sh\nexec "%s" "$@" --macho\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
