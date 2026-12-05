@@ -82,6 +82,10 @@ sys.stdout.write(''.join([
 PY
 }
 REGEX_NX="$ROOT/lib/sys/regex.nx"
+# Етап 4: без nxhost/regex.c (NX_NO_C=1 або файлу нема) джерело таблиць - сам regex.nx; вичерпні випадки
+# таблиць - із золота tests/golden/cref/regex_sys/tables_cases.in.gz
+RC=1; { [ -n "${NX_NO_C:-}" ] || [ ! -f "$ROOT/nxhost/regex.c" ]; } && RC=0
+if [ $RC = 1 ]; then
 gen_tables > "$W/tables.nx" || { echo "❌ генератор таблиць упав"; exit 1; }
 if [ "${1:-}" = "--gen" ]; then
     python3 - "$REGEX_NX" "$W/tables.nx" <<'PY'
@@ -97,6 +101,7 @@ fi
 sed -n '/^\/\/ GENERATED-BEGIN$/,/^\/\/ GENERATED-END$/p' "$REGEX_NX" | sed '1d;$d' > "$W/tables_in.nx"
 if cmp -s "$W/tables.nx" "$W/tables_in.nx"; then ok "таблиці Юнікоду = nxhost/regex.c"
 else bad "таблиці Юнікоду в regex.nx застарі" "bash tests/systems/regex_cross.sh --gen"; fi
+else echo "  (без nxhost/regex.c: перевірку таблиць пропущено - їхнє джерело тепер regex.nx)"; fi
 
 nxc_elf regex_cross.nx "$W/drv" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ regex_cross.nx не скомпілювався"; exit 1; }
 
@@ -106,6 +111,8 @@ for s in $SEEDS; do
     python3 "$ROOT/tests/nxhost/regex_fuzz_gen.py" "$mode" "$seed" "$n" > "$W/fz_$mode$seed.txt" || exit 1
 done
 # вичерпні випадки таблиць (UTF-16 hex, формат regex_fuzz_gen.py)
+TCG="$ROOT/tests/golden/cref/regex_sys/tables_cases.in.gz"
+if [ $RC = 1 ]; then
 python3 - "$ROOT/nxhost/regex.c" > "$W/tables_cases.txt" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding='utf-8').read()
@@ -142,6 +149,9 @@ for a, b in [(0x41, 0x5A), (0x400, 0x4FF), (0x1E00, 0x1FFF), (0x10A0, 0x10FF), (
 for p, i, r in out:
     print(p + '\t' + i + '\t' + r)
 PY
+[ -n "${NX_GOLDEN_WRITE:-}" ] && { mkdir -p "$(dirname "$TCG")"; gzip -9n < "$W/tables_cases.txt" > "$TCG"; }
+else gzip -dc "$TCG" > "$W/tables_cases.txt" || { echo "❌ нема золота $TCG"; exit 1; }
+fi
 
 # ---- 2. проти C#-nx ----
 # журнал аргументів усіх викликів regex* з tests/nxhost/regex_test.nx (args() - про типи аргументів
