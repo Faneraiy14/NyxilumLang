@@ -11,15 +11,18 @@ CB="${NX_NEXT_C:-$ROOT/nxhost/build/nx-next}"; NB="${NX_NEXT_NX:?NX_NEXT_NX}"
 C="$CB"; CREF_TEST=zip; . "$ROOT/tests/nxhost/cref.sh"
 export TZ=UTC   # дати входів (touch -d, ZipInfo) - у UTC, як у золоті
 export NX_NO_CACHE=1
-W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
+W="$(mktemp -d)"
+# вхідні дерева - на tmpfs: порядок readdir там визначений (новіші першими), а на ext4 - за хешем із
+# зерном конкретної ФС, тож порядок записів у архіві (і золото) залежав би від машини
+SH="$(mktemp -d /dev/shm/nx_zip_test.XXXXXX)"; trap 'rm -rf "$W" "$SH"' EXIT
 pass=0; fail=0
 ok() { pass=$((pass+1)); echo "  OK    $1"; }
 bad() { fail=$((fail+1)); echo "  ПРОВАЛ $1"; }
 check() { if cmp -s "$2" "$3"; then ok "$1"; else bad "$1"; diff "$2" "$3" | head -5; fi; }
-run() { local b="$1" s="$2"; shift 2; [ "$b" = "$CB" ] && ! have_c && return 0; (cd "$W" && "$b" "$HERE/$s" "$@" 2>&1) | sed "s#$W#W#g"; }
+run() { local b="$1" s="$2"; shift 2; [ "$b" = "$CB" ] && ! have_c && return 0; (cd "$W" && "$b" "$HERE/$s" "$@" 2>&1) | sed "s#$SH#W#g; s#$W#W#g"; }
 tree() { (cd "$1" 2>/dev/null && find . -mindepth 1 | LC_ALL=C sort | while IFS= read -r f; do
     if [ -d "$f" ]; then echo "D $f"; else echo "F $f $(stat -c '%a %s %Y' "$f" | awk '$2 == 0 {$3 = "-"} {print}') $(sha1sum < "$f" | cut -c1-16)"; fi; done); }  # час порожніх (недописаних) файлів - "зараз", не порівнюємо
-S="$W/src"; mkdir -p "$S/a/b" "$S/порожня" "$S/тека 2"
+S="$SH/src"; mkdir -p "$S/a/b" "$S/порожня" "$S/тека 2"
 : > "$S/empty.txt"
 printf 'привіт' > "$S/тека 2/файл ї.txt"
 # входи сталі (золото): текст і «випадкові» байти з насінням, час файлів - фіксований
@@ -45,8 +48,8 @@ done
 cref make "$W/make_c"; have_c || cp "$W/nx.zip" "$W/c.zip"
 check "zipCreate: вивід" "$W/make_c" "$W/make_nx"
 # байти: записи-теки несуть "зараз" (як у .NET) і залежать від секунди, тож порівнюємо дерево без порожніх тек
-cp -a "$S" "$W/src2"; rmdir "$W/src2/порожня"
-run "$CB" zip_make.nx "$W/c2.zip" "$W/src2" >/dev/null; run "$NB" zip_make.nx "$W/nx2.zip" "$W/src2" >/dev/null
+cp -a "$S" "$SH/src2"; rmdir "$SH/src2/порожня"
+run "$CB" zip_make.nx "$W/c2.zip" "$SH/src2" >/dev/null; run "$NB" zip_make.nx "$W/nx2.zip" "$SH/src2" >/dev/null
 if have_c; then sha256sum < "$W/c2.zip" > "$W/h_c2"; fi; cref c2.zip.sha256 "$W/h_c2"; sha256sum < "$W/nx2.zip" > "$W/h_nx2"
 check "zipCreate: архіви побайтово однакові (sha256)" "$W/h_c2" "$W/h_nx2"
 unzip -tq "$W/nx.zip" >/dev/null 2>&1 && ok "unzip -t архіву Nyx" || bad "unzip -t архіву Nyx"
