@@ -118,6 +118,23 @@ if gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-s
         ok "api з ASan/UBSan (і stress)" || bad "api з ASan" "$r1$r2"
 else bad "api з ASan не зібрався" "$(cat "$W/err")"; fi
 
+# ASan/UBSan господаря й для пісочниці (стек 1 МБ) і гарячого перезавантаження (зі stress); TSan - кілька VM
+# у потоках (Етап 4: раніше - лише з C nyxvm, тепер на libnyxvm-nx; санітайзери бачать C-бік)
+asan() {   # asan <тест> <аргументи...>
+    local t="$1"; shift
+    gcc -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined $INC \
+        -o "$W/${t}_asan" "$T/$t/${t}_test.c" "$ALIB" -lm -pthread 2>"$W/err" || { bad "$t з ASan не зібрався" "$(cat "$W/err")"; return; }
+    if r=$(cd "$W" && eval "${PRE:-}" && ASAN_OPTIONS=detect_leaks=1 timeout 300 "./${t}_asan" "$@" 2>&1); then ok "$t з ASan/UBSan ($*)"
+    else bad "$t з ASan" "$r"; fi
+}
+PRE="ulimit -s 1024" asan sandbox mods.nxb
+asan reload v1.nxb v2.nxb v3_bad_extern.nxb
+asan reload v1.nxb v2.nxb v3_bad_extern.nxb stress
+if command -v clang >/dev/null && clang -std=c11 -g -O1 -Wall -Wextra -Werror -fsanitize=thread $INC -o "$W/threads_tsan" \
+       "$T/threads/threads_test.c" "$ALIB" -lm -pthread 2>"$W/err"; then
+    if r=$(setarch -R timeout 300 "$W/threads_tsan" "$T/threads" 8 2 2>&1); then ok "threads з TSan (8x2)"; else bad "threads з TSan" "$r"; fi
+else echo "  (TSan пропущено: нема clang або не зібрався)"; fi
+
 # dlopen: господар без лінкування з бібліотекою (так її вантажать інші мови)
 if gcc -std=c11 -O1 -Wall -Wextra -Werror $INC -o "$W/dl" "$ROOT/nyxvm-nx/api_dlopen.c" -ldl -pthread 2>"$W/err"; then
     if r=$(timeout 120 "$W/dl" "$SLIB" 2>&1); then ok "${r#✅ }"; else bad "dlopen" "$r"; fi
