@@ -35,6 +35,7 @@ struct TlsConfig {
 
 struct Tls {
     fd: int64
+    kgroup: int64            // група key_share: 29 x25519 (типово), 23 secp256r1 (після HelloRetryRequest)
     timeoutMs: int64
     err: ptr<uint8>          // сталий рядок або з alloc - лише читати
     suite: int64             // 0x1301 / 0x1302 / 0x1303
@@ -910,7 +911,7 @@ func _tlsIsIp(host: ptr<uint8>) -> bool {
 }
 
 // ClientHello (повідомлення рукостискання цілком) у sb
-func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid: ptr<uint8>, pub: ptr<uint8>, cookie: ptr<StrBuf>) {
+func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid: ptr<uint8>, pub: ptr<uint8>, cookie: ptr<StrBuf>, grp: int64) {
     var b = strBufNew()
     _tlsPut16(b, 771)
     b.addN(random, 32)
@@ -936,10 +937,13 @@ func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid:
     _tlsPut16(e, 3)
     e.byte(2)
     _tlsPut16(e, 772)
-    _tlsPut16(e, 10)     // supported_groups: x25519
+    // supported_groups: x25519, secp256r1 (ключ - лише x25519; сервер без x25519 - напр. MySQL 8.4 -
+    // попросить secp256r1 через HelloRetryRequest)
+    _tlsPut16(e, 10)
+    _tlsPut16(e, 6)
     _tlsPut16(e, 4)
-    _tlsPut16(e, 2)
     _tlsPut16(e, 29)
+    _tlsPut16(e, 23)
     // signature_algorithms: ECDSA P-256/P-384, RSA-PSS, Ed25519, PKCS#1 (лише для підписів сертифікатів)
     _tlsPut16(e, 13)
     _tlsPut16(e, 2 + 18)
@@ -953,12 +957,16 @@ func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid:
     _tlsPut16(e, 1025)   // rsa_pkcs1_sha256 (лише в сертифікатах)
     _tlsPut16(e, 1281)   // rsa_pkcs1_sha384
     _tlsPut16(e, 1537)   // rsa_pkcs1_sha512
-    _tlsPut16(e, 51)     // key_share: x25519
-    _tlsPut16(e, 38)
-    _tlsPut16(e, 36)
-    _tlsPut16(e, 29)
-    _tlsPut16(e, 32)
-    e.addN(pub, 32)
+    var pl: int64 = 32
+    if grp == 23 {
+        pl = 65
+    }
+    _tlsPut16(e, 51)     // key_share: одна група (x25519, або secp256r1 після HelloRetryRequest)
+    _tlsPut16(e, pl + 6)
+    _tlsPut16(e, pl + 4)
+    _tlsPut16(e, grp)
+    _tlsPut16(e, pl)
+    e.addN(pub, pl)
     if cookie != null && cookie.len > 0 {
         _tlsPut16(e, 44)
         _tlsPut16(e, cookie.len + 2)
@@ -1045,16 +1053,23 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
                     return t.fail("зіпсований HelloRetryRequest")
                 }
                 var g = int64(p[q]) * 256 + int64(p[q + 1])
-                if g == 29 {
+                if g == t.kgroup {
                     return t.fail("HelloRetryRequest просить групу, ключ якої вже надіслано")
                 }
-                return t.fail("сервер хоче іншу групу ключів (є лише X25519)")
+                if g != 23 {
+                    return t.fail("сервер хоче групу ключів, якої нема в supported_groups")
+                }
+                t.kgroup = g
                 haveKey = true
             } else {
-                if ln != 36 || p[q] != 0 || p[q + 1] != 29 || p[q + 2] != 0 || p[q + 3] != 32 {
-                    return t.fail("сервер обрав іншу групу ключів (є лише X25519)")
+                var pl: int64 = 32
+                if t.kgroup == 23 {
+                    pl = 65
                 }
-                memcpy(pub, p + q + 4, 32)
+                if ln != 4 + pl || int64(p[q]) * 256 + int64(p[q + 1]) != t.kgroup || int64(p[q + 2]) * 256 + int64(p[q + 3]) != pl {
+                    return t.fail("сервер обрав іншу групу ключів, ніж у key_share")
+                }
+                memcpy(pub, p + q + 4, pl)
                 haveKey = true
             }
         } else if et == 44 && out[1] == 1 {
@@ -1079,7 +1094,7 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
     if !haveKey && out[1] == 0 {
         return t.fail("ServerHello без key_share")
     }
-    if out[1] == 1 && out[3] == 0 {
+    if out[1] == 1 && out[3] == 0 && !haveKey {
         return t.fail("HelloRetryRequest нічого не змінює")
     }
     return true
@@ -1158,8 +1173,9 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
         return t
     }
     x25519Base(pub, priv)
+    t.kgroup = 29
     var ch = strBufNew()
-    _tlsClientHello(ch, host, random, sid, pub, null)
+    _tlsClientHello(ch, host, random, sid, pub, null, 29)
     if !t.writeRecord(22, ch.data, ch.len) {
         return t
     }
@@ -1167,7 +1183,9 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     var mm: ptr<int64> = asptr(m)
     var sh = stackbuf(32)
     var shi: ptr<int64> = asptr(sh)
-    var spub = stackbuf(32)
+    var spub = stackbuf(65)
+    var ppriv = stackbuf(32)     // ключ secp256r1 (після HelloRetryRequest)
+    var ppub = stackbuf(65)
     if !t.nextHs(mm) {
         return t
     }
@@ -1209,7 +1227,26 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
             return t
         }
         ch.clear()
-        _tlsClientHello(ch, host, random, sid, pub, ck)
+        if t.kgroup == 23 {
+            // HRR попросив secp256r1: новий ключ (до 8 спроб, якщо випадкове число >= n)
+            var got = false
+            var tries = 0
+            while !got && tries < 8 {
+                if !_tlsRandom(ppriv, 32) {
+                    t.fail("немає випадкових чисел (getrandom)")
+                    return t
+                }
+                got = ecdhPublic(ECDSA_P256(), ppriv, ppub)
+                tries = tries + 1
+            }
+            if !got {
+                t.fail("не вдалося створити ключ secp256r1")
+                return t
+            }
+            _tlsClientHello(ch, host, random, sid, ppub, ck, 23)
+        } else {
+            _tlsClientHello(ch, host, random, sid, pub, ck, 29)
+        }
         ck.release()
         var ccs = stackbuf(1)
         ccs[0] = 1
@@ -1242,11 +1279,17 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     // секрети рукостискання
     var hl = shaLen(t.alg)
     var shared = stackbuf(32)
-    if !x25519(shared, priv, spub) {
+    if t.kgroup == 23 {
+        if !ecdhShared(ECDSA_P256(), ppriv, spub, 65, shared) {
+            t.fail("ключ сервера secp256r1 не на кривій")
+            return t
+        }
+    } else if !x25519(shared, priv, spub) {
         t.fail("ключ сервера X25519 малого порядку")
         return t
     }
     memset(priv, 0, 32)
+    memset(ppriv, 0, 32)
     var early = stackbuf(64)
     var hsec = stackbuf(64)
     var chs = stackbuf(64)
@@ -1279,9 +1322,30 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     if !t.nextHs(mm) {
         return t
     }
+    // CertificateRequest (RFC 8446 §4.3.2): сертифіката клієнта в нас нема - у відповідь піде порожній
+    // Certificate з тим самим контекстом (так робить і OpenSSL); сервер, якому сертифікат обов'язковий,
+    // сам розірве з'єднання (напр. MySQL зі ssl_ca питає його необов'язково)
+    var crCtx = strBufNew()
+    var wantCert = false
     if mm[0] == 13 {
-        t.fail("сервер вимагає сертифікат клієнта (не підтримується)")
-        return t
+        var rp = t.hs.data + mm[1]
+        var rn = mm[2]
+        if rn < 3 || 1 + int64(rp[0]) + 2 > rn {
+            t.fail("зіпсований CertificateRequest")
+            return t
+        }
+        var cl = int64(rp[0])
+        var el = int64(rp[1 + cl]) * 256 + int64(rp[2 + cl])
+        if 1 + cl + 2 + el != rn || el < 2 {
+            t.fail("зіпсований CertificateRequest")
+            return t
+        }
+        crCtx.addN(rp + 1, cl)
+        wantCert = true
+        tr.update(rp - 4, rn + 4)
+        if !t.nextHs(mm) {
+            return t
+        }
     }
     if mm[0] != 11 {
         t.fail("очікувався Certificate")
@@ -1389,14 +1453,36 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     tr.copy().final(th)
     tlsDeriveSecret(t.alg, ms, "c ap traffic", th, cap)
     tlsDeriveSecret(t.alg, ms, "s ap traffic", th, sap)
-    // Finished клієнта (ключами рукостискання клієнта), перед ним - ChangeCipherSpec (сумісність)
-    tlsFinished(t.alg, chs, th, fin)
+    // Finished клієнта (ключами рукостискання клієнта), перед ним - ChangeCipherSpec (сумісність) і,
+    // якщо просили, порожній Certificate (Finished рахується вже зі стенограмою, що його містить)
     var ccs = stackbuf(1)
     ccs[0] = 1
     if shi[1] == 0 && !t.writeRecord(20, ccs, 1) {
         return t
     }
     t.setKeys(chs, false)
+    if wantCert {
+        var cm = strBufNew()
+        cm.byte(11)
+        var bl = 1 + crCtx.len + 3
+        cm.byte(0)
+        cm.byte(bl >> 8)
+        cm.byte(bl & 255)
+        cm.byte(crCtx.len)
+        cm.addN(crCtx.data, crCtx.len)
+        cm.byte(0)
+        cm.byte(0)
+        cm.byte(0)
+        tr.update(cm.data, cm.len)
+        if !t.writeRecord(22, cm.data, cm.len) {
+            cm.release()
+            return t
+        }
+        cm.release()
+        tr.copy().final(th)
+    }
+    crCtx.release()
+    tlsFinished(t.alg, chs, th, fin)
     var fm = stackbuf(68)
     fm[0] = 20
     fm[1] = 0

@@ -45,7 +45,7 @@ func main() {
     makeDir("a/b/c/sub")
     writeFile("a/b/c/sub/z.txt", "z")
     writeFile("a/b/c/.hidden", "h")
-    t("list c", func() { return listDir("a/b/c") })
+    t("list c", func() { var l = listDir("a/b/c"); if typeOf(l) == "array" { return sort(l) }; return l })
     t("list empty arg", func() { return listDir("") })
     t("list none", func() { return listDir("nope") })
     t("list file", func() { return listDir("file.txt") })
@@ -83,7 +83,7 @@ func main() {
     t("mv from none", func() { return movePath("nope", "zz") })
     t("mv to missing dir", func() { return movePath("file.txt", "nodir/zz") })
     t("mv dir", func() { return movePath("a/b/c/sub", "a/b/subm") })
-    t("mv dir list", func() { return listDir("a/b/subm") })
+    t("mv dir list", func() { var l = listDir("a/b/subm"); if typeOf(l) == "array" { return sort(l) }; return l })
     t("mv noargs", func() { return movePath("file.txt") })
     t("mv empty", func() { return movePath("", "x") })
     // --- deleteDir ---

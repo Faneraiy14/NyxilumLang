@@ -412,6 +412,102 @@ func ecdsaVerify(key: ptr<EcKey>, hash: ptr<uint8>, hashLen: int64, sig: ptr<uin
     return emEq(zi, r, k)
 }
 
+// ---------- ECDH (TLS 1.3 key_share secp256r1 / secp384r1) ----------
+// Ключ сеансу одноразовий (новий на кожне з'єднання), тож множення не стале в часі (_ecMul2) - як і в
+// ecdsaVerify; для довгоживучих секретних ключів так робити не можна.
+
+// pub = priv * G у вигляді 04||X||Y (1 + 2 nb байтів); priv - nb байтів BE. false - priv не в [1, n-1]
+// (тоді візьми інші випадкові байти)
+func ecdhPublic(curve: int64, priv: ptr<uint8>, pub: ptr<uint8>) -> bool {
+    var c = _ecCurve(curve)
+    if c == null {
+        return false
+    }
+    var d: [uint64; 14]
+    emFromBE(d, c.k, priv, c.nb)
+    if emIsZero(d, c.k) || !emLt(d, c.n.m, c.k) {
+        return false
+    }
+    var zero: [uint64; 14]
+    for j in 0..c.k {
+        zero[j] = 0
+    }
+    var inf = _ecPt()
+    var x = _ecPt()
+    _ecMul2(c, x, d, inf, zero)
+    var ok = _ecAffineOut(c, x, pub)
+    free(inf)
+    free(x)
+    return ok
+}
+
+// out = X(priv * Q) - nb байтів BE (спільний секрет ECDHE, RFC 8446 §7.4.2); Q - 04||X||Y сервера.
+// false - Q не на кривій (або не 04||X||Y, X/Y >= p) чи результат - нескінченність
+func ecdhShared(curve: int64, priv: ptr<uint8>, pub: ptr<uint8>, pubLen: int64, out: ptr<uint8>) -> bool {
+    var c = _ecCurve(curve)
+    if c == null {
+        return false
+    }
+    var key = ecKey(curve, pub, pubLen)
+    var q = _ecPt()
+    var loaded = _ecLoadKey(c, key, q)
+    free(key)
+    if !loaded {
+        free(q)
+        return false
+    }
+    var d: [uint64; 14]
+    emFromBE(d, c.k, priv, c.nb)
+    var zero: [uint64; 14]
+    for j in 0..c.k {
+        zero[j] = 0
+    }
+    var x = _ecPt()
+    _ecMul2(c, x, zero, q, d)
+    var pt = stackbuf(97)
+    var ok = _ecAffineOut(c, x, pt)
+    if ok {
+        memcpy(out, pt + 1, c.nb)
+    }
+    memset(pt, 0, 97)
+    for j in 0..c.k {
+        d[j] = 0
+    }
+    free(q)
+    free(x)
+    return ok
+}
+
+// якобіанова точка -> 04||X||Y (афінні, BE); false - нескінченність
+func _ecAffineOut(c: ptr<EcCurve>, x: ptr<uint64>, out: ptr<uint8>) -> bool {
+    if _ecIsInf(c, x) {
+        return false
+    }
+    var zi: [uint64; 14]
+    var z2: [uint64; 14]
+    var ax: [uint64; 14]
+    var ay: [uint64; 14]
+    c.p.inv(zi, x + 24)
+    c.p.mul(z2, zi, zi)
+    c.p.mul(ax, x, z2)
+    c.p.mul(z2, z2, zi)
+    c.p.mul(ay, x + 12, z2)
+    c.p.fromM(ax, ax)
+    c.p.fromM(ay, ay)
+    out[0] = 4
+    _ecToBE(out + 1, ax, c.nb)
+    _ecToBE(out + 1 + c.nb, ay, c.nb)
+    return true
+}
+
+func _ecToBE(out: ptr<uint8>, a: ptr<uint64>, n: int64) {
+    var le = stackbuf(48)
+    emToLE(le, a, n)
+    for i in 0..n {
+        out[i] = le[n - 1 - i]
+    }
+}
+
 // самоперевірка констант кривої: G на кривій, n * G = нескінченність, (n - 1) * G = -G
 func ecdsaSelfTest(curve: int64) -> bool {
     var c = _ecCurve(curve)

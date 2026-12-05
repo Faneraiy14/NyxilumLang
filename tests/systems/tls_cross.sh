@@ -47,6 +47,11 @@ run "без проміжного" "TLS ERR ланцюжок не веде" noint
 run "чужий підпис" "TLS ERR ланцюжок не веде" badsig p256 root
 run "лист як видавець" "TLS ERR ланцюжок не веде" leafissuer p256 root
 run "чужий корінь" "TLS ERR ланцюжок не веде" p256 p256 other
-run "лише P-256 (без X25519)" "TLS ERR" p256 p256 root -groups P-256
+# сервер без X25519 (як MySQL 8.4): HelloRetryRequest -> ключ secp256r1 (05.12.2026; до того - відмова)
+run "лише P-256 (без X25519): HRR -> secp256r1" "suite 4865 HTTP/1.0 200" p256 p256 root -groups P-256
+# сервер просить сертифікат клієнта необов'язково - порожній Certificate, з'єднання далі
+run "CertificateRequest (необов'язковий сертифікат клієнта)" "suite 4865 HTTP/1.0 200" p256 p256 root -verify 1
+# сертифікат клієнта обов'язковий - сервер розриває (сертифіката в нас нема)
+run "сертифікат клієнта обов'язковий" "TLS ERR" p256 p256 root -Verify 1
 if [ $fail -ne 0 ]; then echo "❌ TLS проти OpenSSL: $fail з $n"; exit 1; fi
-echo "✅ TLS 1.3 проти OpenSSL: $n сценаріїв (3 набори шифрів, RSA/P-256/P-384/Ed25519 через проміжний CA, HRR; 7 відмов на поганих ланцюжках і групах)"
+echo "✅ TLS 1.3 проти OpenSSL: $n сценаріїв (3 набори шифрів, RSA/P-256/P-384/Ed25519 через проміжний CA, HRR, secp256r1, CertificateRequest; відмови на поганих ланцюжках і обов'язковому сертифікаті клієнта)"
