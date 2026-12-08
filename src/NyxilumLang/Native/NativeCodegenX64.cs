@@ -311,6 +311,7 @@ public sealed class NativeCodegenX64
     {
         _line = vd.Line;
         T t = vd.TypeAnnotation != null ? ParseType(vd.TypeAnnotation) : vd.Initializer != null ? LiteralType(vd.Initializer) : throw Err($"глобальна {vd.Name}: вкажи тип");
+        if (t.Kind == K.Array) throw Err($"глобальна {vd.Name}: масив {t} глобальним бути не може - тримай ptr і виділи alloc");
         if (t.Kind is K.Struct or K.Void) throw Err($"глобальна {vd.Name}: тип {t} не підходить");
         string label = "__g_" + Mangle(vd.Name);
         _globals[vd.Name] = (t, label);
