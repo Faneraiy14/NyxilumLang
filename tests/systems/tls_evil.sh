@@ -28,6 +28,14 @@ run "close_notify після EE"       "TLS ERR сервер закрив" enc_c
 run "CCS після рукостискання"     "TLS ERR неочікуваний ChangeCipherSpec" ccs_after "" root.pem localhost
 run "HRR з тією ж групою"         "TLS ERR HelloRetryRequest просить" hrr_same "" root.pem localhost
 run "HRR без змін"                "TLS ERR HelloRetryRequest нічого" hrr_empty "" root.pem localhost
+run "HRR просить гібрид 4588"     "TLS ERR HelloRetryRequest просить" hrr_4588 "" root.pem localhost
+run "HRR на 23, SH з 4588"        "TLS ERR сервер обрав іншу групу" hrr23_sh4588 "" root.pem localhost
+run "HRR на 23, SH з 29"          "TLS ERR сервер обрав іншу групу" hrr23_sh29 "" root.pem localhost
+run "4588 довжиною 32"            "TLS ERR сервер обрав іншу групу" sh4588_short "" root.pem localhost
+run "4588 довжиною 1119"          "TLS ERR сервер обрав іншу групу" sh4588_len1119 "" root.pem localhost
+run "4588 довжиною 1121"          "TLS ERR сервер обрав іншу групу" sh4588_len1121 "" root.pem localhost
+run "4588 з нульовим x25519"      "TLS ERR ключ сервера X25519 малого порядку" sh4588_zero "" root.pem localhost
+run "4588 з чужим шифротекстом"   "TLS ERR запис не розшифровано" sh4588_rand "" root.pem localhost
 run "завелика підкладка"          "TLS ERR очікувався зашифрований" bigpad "" root.pem localhost
 run "KeyUpdate request=7"         "TLS ERR зіпсований KeyUpdate" ku_bad "" root.pem localhost
 run "затоплення KeyUpdate"        "TLS ERR зіпсований KeyUpdate" keyupdate_flood "" root.pem localhost

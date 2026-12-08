@@ -62,7 +62,13 @@ def parse_ch(body):
     pub = None; sni = None
     while p < end:
         et, ln = struct.unpack('>HH', body[p:p+4]); d = body[p+4:p+4+ln]
-        if et == 51: pub = d[6:38]
+        if et == 51:
+            # шукаємо частку x25519 (29) серед кількох (клієнт шле ще X25519MLKEM768)
+            k = 2
+            while k + 4 <= len(d):
+                g, kl = struct.unpack('>HH', d[k:k+4])
+                if g == 29: pub = d[k+4:k+4+kl]
+                k += 4 + kl
         if et == 0: sni = d[5:]
         p += 4 + ln
     return sid, pub, sni
@@ -103,6 +109,10 @@ if scen.startswith('hrr'):
     HRR_RANDOM = bytes.fromhex('cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c')
     ex = struct.pack('>HHH', 43, 2, 0x0304)
     if scen == 'hrr_same': ex += struct.pack('>HHH', 51, 2, 29)
+    # гібрид X25519MLKEM768 (08.12.2026, сценарії аудиту): HRR просить надіслану групу 4588;
+    # HRR на secp256r1, а ServerHello потім обирає 4588 / 29
+    if scen == 'hrr_4588': ex += struct.pack('>HHH', 51, 2, 4588)
+    if scen in ('hrr23_sh4588', 'hrr23_sh29'): ex += struct.pack('>HHH', 51, 2, 23)
     hb = b'\x03\x03' + HRR_RANDOM + bytes([32]) + sid + b'\x13\x01\x00' + struct.pack('>H', len(ex)) + ex
     hrr = hsmsg(2, hb)
     tr.update(b'\xfe\x00\x00\x20' + H(chmsg).digest()); tr.update(hrr)
@@ -116,8 +126,18 @@ if scen.startswith('hrr'):
 tr.update(chmsg)
 srv = X25519PrivateKey.generate()
 spub = srv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-shared = srv.exchange(X25519PublicKey.from_public_bytes(cpub))
+shared = srv.exchange(X25519PublicKey.from_public_bytes(cpub or spub))
 exts = struct.pack('>HHH', 43, 2, 0x0304) + struct.pack('>HHHH', 51, 36, 29, 32) + spub
+# погані частки X25519MLKEM768 (ct ML-KEM 1088 || x25519 32): коротка (32), 1119/1121, нульова
+# x25519-частина, довільний шифротекст (клієнт не падає, ключі просто не збігаються -> bad_record_mac;
+# цей сервер ML-KEM не вміє, тож успішний гібрид перевіряє tls_cross.sh проти OpenSSL)
+if scen in ('sh4588_short', 'hrr23_sh29'):
+    exts = struct.pack('>HHH', 43, 2, 0x0304) + struct.pack('>HHHH', 51, 36, 4588 if scen == 'sh4588_short' else 29, 32) + spub
+if scen in ('sh4588_zero', 'sh4588_rand', 'hrr23_sh4588', 'sh4588_len1119', 'sh4588_len1121'):
+    body = os.urandom(1088) + (bytes(32) if scen == 'sh4588_zero' else spub)
+    if scen == 'sh4588_len1119': body = body[:-1]
+    if scen == 'sh4588_len1121': body = body + b'\x00'
+    exts = struct.pack('>HHH', 43, 2, 0x0304) + struct.pack('>HHHH', 51, 4 + len(body), 4588, len(body)) + body
 shbody = b'\x03\x03' + os.urandom(32) + bytes([32]) + sid + b'\x13\x01\x00' + struct.pack('>H', len(exts)) + exts
 shm = hsmsg(2, shbody)
 tr.update(shm)

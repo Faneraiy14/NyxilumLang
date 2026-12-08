@@ -22,7 +22,7 @@ run() {  # назва очікуване сертифікат ключ корі�
         openssl s_server -quiet -accept 127.0.0.1:$PORT -cert "$W/$c.leaf" -key "$W/$k.key" "${extra[@]}" -tls1_3 -www "$@" </dev/null >"$W/srv.log" 2>&1 &
         SP=$!
         for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; sleep 0.1; done
-        out=$(timeout 20 "$W/tg" localhost $PORT "$W/$ca.pem" 2>&1 | grep -aE "^suite|TLS ERR|^HTTP/1.0 200" | tr '\n' ' ')
+        out=$(timeout 20 "$W/tg" localhost $PORT "$W/$ca.pem" 2>&1 | grep -aE "^suite|TLS ERR|^HTTP/1.0 200|^group" | tr '\n' ' ')
         kill $SP 2>/dev/null; wait $SP 2>/dev/null; SP=""
         PORT=$((PORT + 1))
         [ -n "$out" ] && break
@@ -49,6 +49,16 @@ run "лист як видавець" "TLS ERR ланцюжок не веде" le
 run "чужий корінь" "TLS ERR ланцюжок не веде" p256 p256 other
 # сервер без X25519 (як MySQL 8.4): HelloRetryRequest -> ключ secp256r1 (05.12.2026; до того - відмова)
 run "лише P-256 (без X25519): HRR -> secp256r1" "suite 4865 HTTP/1.0 200" p256 p256 root -groups P-256
+# постквантовий гібрид X25519MLKEM768 (08.12.2026): OpenSSL >= 3.5 його вміє - сервер обирає гібрид;
+# старший OpenSSL - лише x25519 (тоді гібрид не перевіряємо, але x25519 із двома частками - так)
+run "лише X25519 (гібрид не обрано)" "group 29" p256 p256 root -groups X25519
+if openssl list -kem-algorithms 2>/dev/null | grep -qi 'ML-KEM-768'; then
+    run "X25519MLKEM768" "group 4588" p256 p256 root -groups X25519MLKEM768
+    run "X25519MLKEM768 + AES-256-GCM" "group 4588" p256 p256 root -groups X25519MLKEM768:X25519 -ciphersuites TLS_AES_256_GCM_SHA384
+    run "сервер хоче лише ML-KEM-768 без кривої - відмова" "TLS ERR" p256 p256 root -groups MLKEM768
+else
+    echo "  ⚠️  OpenSSL без ML-KEM - сценарії X25519MLKEM768 пропущено"
+fi
 # сервер просить сертифікат клієнта необов'язково - порожній Certificate, з'єднання далі
 run "CertificateRequest (необов'язковий сертифікат клієнта)" "suite 4865 HTTP/1.0 200" p256 p256 root -verify 1
 # сертифікат клієнта обов'язковий - сервер розриває (сертифіката в нас нема)

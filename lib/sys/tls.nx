@@ -10,7 +10,8 @@
 // Налаштування (tlsConnectCfg): свій файл кореневих CA (PEM) і «зараз» для тестів.
 //
 // Що вміє: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256;
-// обмін ключами X25519 (HelloRetryRequest з cookie - так, інші групи - ні); сертифікати RSA
+// обмін ключами: гібрид X25519MLKEM768 (типово; постквантовий, draft-ietf-tls-ecdhe-mlkem) і X25519
+// у тому ж ClientHello, secp256r1 через HelloRetryRequest (з cookie); сертифікати RSA
 // (PKCS#1 і PSS), ECDSA P-256/P-384, Ed25519;
 // перевірка ланцюжка до кореневих CA системи, строків, basicConstraints/pathLen, keyUsage,
 // EKU serverAuth, імені хоста (SAN); KeyUpdate; NewSessionTicket ігнорується (без відновлення
@@ -18,6 +19,7 @@
 // (session_id і ChangeCipherSpec) - так.
 import "tls13.nx"
 import "x25519.nx"
+import "mlkem.nx"
 import "aesgcm.nx"
 import "chacha.nx"
 import "x509.nx"
@@ -35,7 +37,8 @@ struct TlsConfig {
 
 struct Tls {
     fd: int64
-    kgroup: int64            // група key_share: 29 x25519 (типово), 23 secp256r1 (після HelloRetryRequest)
+    kgroup: int64            // група key_share: до ServerHello 4588 (надіслано X25519MLKEM768 + x25519),
+                             // після - обрана сервером: 4588, 29 x25519 або 23 secp256r1 (після HRR)
     timeoutMs: int64
     err: ptr<uint8>          // сталий рядок або з alloc - лише читати
     suite: int64             // 0x1301 / 0x1302 / 0x1303
@@ -919,7 +922,8 @@ func _tlsIsIp(host: ptr<uint8>) -> bool {
 }
 
 // ClientHello (повідомлення рукостискання цілком) у sb
-func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid: ptr<uint8>, pub: ptr<uint8>, cookie: ptr<StrBuf>, grp: int64) {
+// pq - частка X25519MLKEM768 (ek ML-KEM-768 1184 || x25519 32) або null; іде першою, перед x25519
+func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid: ptr<uint8>, pub: ptr<uint8>, cookie: ptr<StrBuf>, grp: int64, pq: ptr<uint8>) {
     var b = strBufNew()
     _tlsPut16(b, 771)
     b.addN(random, 32)
@@ -945,11 +949,12 @@ func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid:
     _tlsPut16(e, 3)
     e.byte(2)
     _tlsPut16(e, 772)
-    // supported_groups: x25519, secp256r1 (ключ - лише x25519; сервер без x25519 - напр. MySQL 8.4 -
-    // попросить secp256r1 через HelloRetryRequest)
+    // supported_groups: X25519MLKEM768, x25519, secp256r1 (ключі - гібрид і x25519; сервер без них -
+    // напр. MySQL 8.4 - попросить secp256r1 через HelloRetryRequest). У CH2 список той самий (§4.1.2)
     _tlsPut16(e, 10)
+    _tlsPut16(e, 8)
     _tlsPut16(e, 6)
-    _tlsPut16(e, 4)
+    _tlsPut16(e, 4588)
     _tlsPut16(e, 29)
     _tlsPut16(e, 23)
     // signature_algorithms: ECDSA P-256/P-384, RSA-PSS, Ed25519, PKCS#1 (лише для підписів сертифікатів)
@@ -969,9 +974,18 @@ func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid:
     if grp == 23 {
         pl = 65
     }
-    _tlsPut16(e, 51)     // key_share: одна група (x25519, або secp256r1 після HelloRetryRequest)
-    _tlsPut16(e, pl + 6)
-    _tlsPut16(e, pl + 4)
+    var pql: int64 = 0
+    if pq != null && grp == 29 {
+        pql = 4 + 1216
+    }
+    _tlsPut16(e, 51)     // key_share: гібрид + x25519, або лише secp256r1 після HelloRetryRequest
+    _tlsPut16(e, pql + pl + 6)
+    _tlsPut16(e, pql + pl + 4)
+    if pql > 0 {
+        _tlsPut16(e, 4588)
+        _tlsPut16(e, 1216)
+        e.addN(pq, 1216)
+    }
     _tlsPut16(e, grp)
     _tlsPut16(e, pl)
     e.addN(pub, pl)
@@ -993,7 +1007,7 @@ func _tlsClientHello(sb: ptr<StrBuf>, host: ptr<uint8>, random: ptr<uint8>, sid:
 
 var _tlsHrrRandom: ptr<uint8> = null
 
-// розібрати ServerHello/HRR. out[0] - набір, out[1] - 1, якщо HRR; pub (32) - ключ сервера або
+// розібрати ServerHello/HRR. out[0] - набір, out[1] - 1, якщо HRR; pub (до 1120) - частка сервера або
 // null; cookie - у t.hs (позиція/довжина в out[2], out[3]). false - t.err.
 func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr<uint8>, out: ptr<int64>) -> bool {
     if _tlsHrrRandom == null {
@@ -1061,7 +1075,7 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
                     return t.fail("зіпсований HelloRetryRequest")
                 }
                 var g = int64(p[q]) * 256 + int64(p[q + 1])
-                if g == t.kgroup {
+                if g == t.kgroup || g == 29 || g == 4588 {
                     return t.fail("HelloRetryRequest просить групу, ключ якої вже надіслано")
                 }
                 if g != 23 {
@@ -1070,13 +1084,24 @@ func _tlsParseSH(t: ptr<Tls>, p: ptr<uint8>, n: int64, sid: ptr<uint8>, pub: ptr
                 t.kgroup = g
                 haveKey = true
             } else {
-                var pl: int64 = 32
-                if t.kgroup == 23 {
-                    pl = 65
+                if ln < 4 {
+                    return t.fail("зіпсований key_share")
                 }
-                if ln != 4 + pl || int64(p[q]) * 256 + int64(p[q + 1]) != t.kgroup || int64(p[q + 2]) * 256 + int64(p[q + 3]) != pl {
+                var g = int64(p[q]) * 256 + int64(p[q + 1])
+                var pl: int64 = 0
+                if t.kgroup == 23 {
+                    if g == 23 {
+                        pl = 65
+                    }
+                } else if g == 4588 {
+                    pl = 1120    // шифротекст ML-KEM-768 1088 || x25519 32
+                } else if g == 29 {
+                    pl = 32
+                }
+                if pl == 0 || ln != 4 + pl || int64(p[q + 2]) * 256 + int64(p[q + 3]) != pl {
                     return t.fail("сервер обрав іншу групу ключів, ніж у key_share")
                 }
+                t.kgroup = g
                 memcpy(pub, p + q + 4, pl)
                 haveKey = true
             }
@@ -1165,6 +1190,19 @@ func tlsConnect(fd: int64, host: ptr<uint8>, timeoutMs: int64) -> ptr<Tls> {
 
 // рукостискання клієнта; результат завжди не null - перевіряй t.err
 func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsConfig>) -> ptr<Tls> {
+    // секретні ключі рукостискання - в одному блоці, який стирається тут на БУДЬ-ЯКОМУ виході
+    // (ранні відмови всередині не мусять пам'ятати про стирання). Розклад 3072 байтів:
+    // priv x25519 32 | hpriv (x25519 гібрида) 32 | ppriv secp256r1 32 | kd (насіння ML-KEM) 64 | dk ML-KEM-768 2400 |
+    // по 64: early, hsec, chs, shs, fin, ms, cap, sap (секрети розкладу ключів)
+    var sec: ptr<uint8> = asptr(alloc(3072))
+    memset(sec, 0, 3072)
+    var t = _tlsHandshake(fd, host, timeoutMs, cfg, sec)
+    memset(sec, 0, 3072)
+    free(sec)
+    return t
+}
+
+func _tlsHandshake(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsConfig>, sec: ptr<uint8>) -> ptr<Tls> {
     var t = new(Tls)
     t.fd = fd
     t.timeoutMs = timeoutMs
@@ -1174,16 +1212,29 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     t.wsecret = asptr(alloc(64))
     var random = stackbuf(32)
     var sid = stackbuf(32)
-    var priv = stackbuf(32)
+    var priv = sec
     var pub = stackbuf(32)
     if !_tlsRandom(random, 32) || !_tlsRandom(sid, 32) || !_tlsRandom(priv, 32) {
         t.fail("немає випадкових чисел (getrandom)")
         return t
     }
     x25519Base(pub, priv)
-    t.kgroup = 29
+    // гібрид X25519MLKEM768: свій ek ML-KEM-768 || свій x25519 (окремий від чистого x25519 ключ)
+    var hpriv = sec + 32
+    var kd = sec + 96
+    var dk = sec + 160
+    var pq = stackbuf(1216)
+    if !_tlsRandom(kd, 64) || !_tlsRandom(hpriv, 32) || !mlkemKeygenSeed(3, kd, kd + 32, pq, dk) {
+        memset(kd, 0, 64)
+        memset(priv, 0, 32)
+        t.fail("немає випадкових чисел (getrandom)")
+        return t
+    }
+    memset(kd, 0, 64)
+    x25519Base(pq + 1184, hpriv)
+    t.kgroup = 4588
     var ch = strBufNew()
-    _tlsClientHello(ch, host, random, sid, pub, null, 29)
+    _tlsClientHello(ch, host, random, sid, pub, null, 29, pq)
     if !t.writeRecord(22, ch.data, ch.len) {
         return t
     }
@@ -1191,8 +1242,8 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     var mm: ptr<int64> = asptr(m)
     var sh = stackbuf(32)
     var shi: ptr<int64> = asptr(sh)
-    var spub = stackbuf(65)
-    var ppriv = stackbuf(32)     // ключ secp256r1 (після HelloRetryRequest)
+    var spub = stackbuf(1120)
+    var ppriv = sec + 64         // ключ secp256r1 (після HelloRetryRequest)
     var ppub = stackbuf(65)
     if !t.nextHs(mm) {
         return t
@@ -1252,9 +1303,9 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
                 t.fail("не вдалося створити ключ secp256r1")
                 return t
             }
-            _tlsClientHello(ch, host, random, sid, ppub, ck, 23)
+            _tlsClientHello(ch, host, random, sid, ppub, ck, 23, null)
         } else {
-            _tlsClientHello(ch, host, random, sid, pub, ck, 29)
+            _tlsClientHello(ch, host, random, sid, pub, ck, 29, pq)
         }
         ck.release()
         var ccs = stackbuf(1)
@@ -1287,28 +1338,44 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     }
     // секрети рукостискання
     var hl = shaLen(t.alg)
-    var shared = stackbuf(32)
+    var shared = stackbuf(64)
+    var sharedLen: int64 = 32
+    var kok = true
     if t.kgroup == 23 {
         if !ecdhShared(ECDSA_P256(), ppriv, spub, 65, shared) {
-            memset(ppriv, 0, 32)
             t.fail("ключ сервера secp256r1 не на кривій")
-            return t
+            kok = false
+        }
+    } else if t.kgroup == 4588 {
+        // спільний секрет = ss ML-KEM (32) || x25519 (32)
+        sharedLen = 64
+        if !mlkemDecaps(3, dk, spub, shared) {
+            t.fail("не вдалося розпакувати ML-KEM")
+            kok = false
+        } else if !x25519(shared + 32, hpriv, spub + 1088) {
+            t.fail("ключ сервера X25519 малого порядку")
+            kok = false
         }
     } else if !x25519(shared, priv, spub) {
-        memset(priv, 0, 32)
         t.fail("ключ сервера X25519 малого порядку")
-        return t
+        kok = false
     }
     memset(priv, 0, 32)
     memset(ppriv, 0, 32)
-    var early = stackbuf(64)
-    var hsec = stackbuf(64)
-    var chs = stackbuf(64)
-    var shs = stackbuf(64)
+    memset(hpriv, 0, 32)
+    memset(dk, 0, 2400)
+    if !kok {
+        memset(shared, 0, 64)
+        return t
+    }
+    var early = sec + 2560
+    var hsec = sec + 2624
+    var chs = sec + 2688
+    var shs = sec + 2752
     var th = stackbuf(64)
     tlsEarlySecret(t.alg, null, 0, early)
-    tlsNextSecret(t.alg, early, shared, 32, hsec)
-    memset(shared, 0, 32)
+    tlsNextSecret(t.alg, early, shared, sharedLen, hsec)
+    memset(shared, 0, 64)
     tr.copy().final(th)
     tlsDeriveSecret(t.alg, hsec, "c hs traffic", th, chs)
     tlsDeriveSecret(t.alg, hsec, "s hs traffic", th, shs)
@@ -1445,7 +1512,7 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
         return t
     }
     tr.copy().final(th)
-    var fin = stackbuf(64)
+    var fin = sec + 2816
     tlsFinished(t.alg, shs, th, fin)
     if !ctEqual(fin, t.hs.data + mm[1], hl) {
         t.fail("Finished сервера не збігся")
@@ -1457,9 +1524,9 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
         return t
     }
     // ключі даних
-    var ms = stackbuf(64)
-    var cap = stackbuf(64)
-    var sap = stackbuf(64)
+    var ms = sec + 2880
+    var cap = sec + 2944
+    var sap = sec + 3008
     tlsNextSecret(t.alg, hsec, null, 0, ms)
     tr.copy().final(th)
     tlsDeriveSecret(t.alg, ms, "c ap traffic", th, cap)
