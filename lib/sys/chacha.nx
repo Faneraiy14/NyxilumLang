@@ -5,9 +5,17 @@
 //
 //   var c: ChachaPoly
 //   chachaPolyInit(c, key32)
-//   c.seal(nonce12, aad, aadLen, buf, n)          // на місці: buf - шифротекст і 16 байтів тега
+//   if !c.seal(nonce12, aad, aadLen, buf, n) { ... }   // на місці: buf - шифротекст і 16 байтів тега
 //   if !c.open(nonce12, aad, aadLen, buf, n + 16) { ... підробка, buf не змінено ... }
 //   c.wipe()
+//
+// ПРАВИЛА ДЛЯ ТОГО, ХТО ВИКЛИКАЄ: (1) nonce з тим самим ключем НІКОЛИ не повторювати - будувати його з лічильника
+// записів (як TLS 1.3: iv XOR номер запису), а не випадково й не з годинника; повтор розкриває XOR відкритих текстів,
+// а ще одноразовий ключ Poly1305 цього nonce (підробка повідомлень із ним); nonce унікальний на ключ І НАПРЯМОК
+// (окремі ключі на кожен напрямок); ключ міняти задовго до 2^32 повідомлень; (2) один контекст - один потік:
+// робоче поле tag лежить у структурі; (3) seal/open повертають false на погані довжини і на контекст без ключа
+// (до chachaPolyInit чи після wipe) - перевіряти; (4) aad і nonce не перетинаються з buf (шифрування на місці).
+// chacha20Xor - низький рівень без меж: лічильник 32-бітний, понад (2^32 - counter) * 64 байтів потік повторюється.
 //
 // Нижчий рівень: chacha20Block (64 байти потоку ключа), chacha20Xor (шифрування з лічильника),
 // poly1305 (одноразовий MAC з 32-байтовим ключем r|s).
@@ -75,6 +83,9 @@ func chacha20Block(key: ptr<uint8>, counter: uint32, nonce: ptr<uint8>, out: ptr
     for i in 0..16 {
         _chStore32(out + i * 4, x[i] + s[i])
     }
+    // стан містить ключ і потік ключа - стерти
+    memset(s, 0, 64)
+    memset(x, 0, 64)
 }
 
 // шифрування/розшифрування ChaCha20 (§2.4): out = in XOR потік ключа з лічильника counter;
@@ -262,11 +273,17 @@ func poly1305Final(st: ptr<Poly1305>, out: ptr<uint8>) {
     h2 = (h2 & nm) | (g2 & mask)
     h3 = (h3 & nm) | (g3 & mask)
     h4 = (h4 & nm) | (g4 & m & mask)
-    // h mod 2^128 як чотири 32-бітні слова, + s з перенесенням
-    var w0 = (h0 | (h1 << 26)) & 0xFFFFFFFF
-    var w1 = ((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF
-    var w2 = ((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF
-    var w3 = ((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF
+    // h mod 2^128 як чотири 32-бітні слова - ДОДАВАННЯМ з перенесенням, а не OR: після перенесення
+    // h1 може бути рівно 2^26 (h1 = 0x3FFFFFF і перенос з h0), тоді OR склеїв би біти й дав хибний тег
+    // (стан ~2^-50 на повідомлення - вектором не відтворити; формулу звірено з точною сумою в Python, 08.12)
+    var acc = h0 + (h1 << 26)
+    var w0 = acc & 0xFFFFFFFF
+    acc = (acc >> 32) + (h2 << 20)
+    var w1 = acc & 0xFFFFFFFF
+    acc = (acc >> 32) + (h3 << 14)
+    var w2 = acc & 0xFFFFFFFF
+    acc = (acc >> 32) + (h4 << 8)
+    var w3 = acc & 0xFFFFFFFF
     var f = w0 + uint64(st.pad[0])
     _chStore32(out, uint32(f & 0xFFFFFFFF))
     f = w1 + uint64(st.pad[1]) + (f >> 32)
@@ -291,21 +308,27 @@ func poly1305(key: ptr<uint8>, data: ptr<uint8>, n: int64, out: ptr<uint8>) {
 struct ChachaPoly {
     key: [uint8; 32]
     tag: [uint8; 16]     // обчислений тег (робоче місце)
+    ready: int64         // 1 - ключ задано chachaPolyInit; wipe обнуляє (без ключа seal/open відмовляють)
 
     // шифрування на місці: buf - n байтів відкритого тексту, після виклику - n байтів
-    // шифротексту і 16 байтів тега (buf має вміщати n + 16)
-    func ChachaPoly.seal(nonce: ptr<uint8>, aad: ptr<uint8>, aadLen: int64, buf: ptr<uint8>, n: int64) {
+    // шифротексту і 16 байтів тега (buf має вміщати n + 16). false - погані довжини (n, aadLen < 0 або
+    // n > (2^32 - 1) * 64 - лічильник блоків переповнився б): buf не змінено.
+    func ChachaPoly.seal(nonce: ptr<uint8>, aad: ptr<uint8>, aadLen: int64, buf: ptr<uint8>, n: int64) -> bool {
+        if self.ready != 1 || n < 0 || aadLen < 0 || n > 274877906880 {
+            return false
+        }
         chacha20Xor(self.key, 1, nonce, buf, n, buf)
         _chachaPolyTag(self, nonce, aad, aadLen, buf, n)
         memcpy(buf + n, self.tag, 16)
         memset(self.tag, 0, 16)
+        return true
     }
 
     // розшифрування на місці: buf - n байтів разом із 16 байтами тега в кінці; true - тег
-    // збігся, і перші n - 16 байтів buf стали відкритим текстом. false - підробка (або n < 16):
-    // buf не змінюється.
+    // збігся, і перші n - 16 байтів buf стали відкритим текстом. false - підробка (або n < 16,
+    // погані довжини): buf не змінюється.
     func ChachaPoly.open(nonce: ptr<uint8>, aad: ptr<uint8>, aadLen: int64, buf: ptr<uint8>, n: int64) -> bool {
-        if n < 16 {
+        if self.ready != 1 || n < 16 || aadLen < 0 || n - 16 > 274877906880 {
             return false
         }
         var m = n - 16
@@ -328,6 +351,7 @@ struct ChachaPoly {
 // ключ - 32 байти
 func chachaPolyInit(c: ptr<ChachaPoly>, key: ptr<uint8>) {
     memcpy(c.key, key, 32)
+    c.ready = 1
     memset(c.tag, 0, 16)
 }
 
