@@ -1,0 +1,572 @@
+// sys/mlkem - ML-KEM-512/768/1024 (FIPS 203): постквантовий обмін ключами на ґратках.
+// Для протоколу Заслін (гібрид X25519 + ML-KEM) і TLS-групи X25519MLKEM768.
+//
+// k - розмір: 2 (ML-KEM-512), 3 (ML-KEM-768), 4 (ML-KEM-1024). Довжини: mlkemEkLen(k),
+// mlkemDkLen(k), mlkemCtLen(k); спільний секрет - 32 байти.
+//   mlkemKeygen(k, ek, dk) -> bool                 // false - немає випадкових чисел
+//   mlkemEncaps(k, ek, ct, ss) -> bool             // false - ek зіпсований або немає випадкових чисел
+//   mlkemDecaps(k, dk, ct, ss) -> bool             // false - dk зіпсований (перевірка H(ek));
+//                                                  // зіпсований ct дає «неявну відмову» (інший ss), як у стандарті
+// Детерміновані (для тестів і векторів): mlkemKeygenSeed(k, d, z, ek, dk), mlkemEncapsSeed(k, ek, m, ct, ss).
+// Довжини буферів перевіряє той, хто викликає (ct із мережі - рівно mlkemCtLen(k) байтів): функції читають і
+// пишуть рівно стільки, скільки задає k. На false вихідні ss/ct обнулено - випадково вжити сміття як ключ не вийде.
+//
+// Алгоритми 1-18 FIPS 203; чужого коду немає. Постійний час: жодного ділення чи % над секретними
+// числами (атака KyberSlash 2024 саме на ділення в Compress) - редукція Барретта множенням і зсувом,
+// вибір без розгалужень (маски). Розгалуження - лише за публічним: відбір у SampleNTT (дані з ρ),
+// довжини. Секретні буфери (купа і stackbuf) стираються; локальні змінні в регістрах/кадрі мова стерти не дає.
+
+import "sha3.nx"
+
+func mlkemEkLen(k: int64) -> int64 {
+    return 384 * k + 32
+}
+func mlkemDkLen(k: int64) -> int64 {
+    return 768 * k + 96
+}
+func _mkDu(k: int64) -> int64 {
+    if k == 4 {
+        return 11
+    }
+    return 10
+}
+func _mkDv(k: int64) -> int64 {
+    if k == 4 {
+        return 5
+    }
+    return 4
+}
+func _mkEta1(k: int64) -> int64 {
+    if k == 2 {
+        return 3
+    }
+    return 2
+}
+func mlkemCtLen(k: int64) -> int64 {
+    return 32 * (_mkDu(k) * k + _mkDv(k))
+}
+
+// --- арифметика за модулем q = 3329; коефіцієнти завжди в [0, q) ---
+
+// a mod q для 0 <= a < 2^32 без ділення: t = floor(a * floor(2^32/q) / 2^32) відстає від a/q
+// менше ніж на 2, тож a - t*q у [0, 2q); одне віднімання маскою
+func _mkRed(a: int64) -> int64 {
+    var t = (a * 1290167) >> 32
+    var r = a - t * 3329 - 3329
+    return r + ((r >> 63) & 3329)
+}
+func _mkAdd(a: int64, b: int64) -> int64 {
+    var r = a + b - 3329
+    return r + ((r >> 63) & 3329)
+}
+func _mkSub(a: int64, b: int64) -> int64 {
+    var r = a - b
+    return r + ((r >> 63) & 3329)
+}
+func _mkMul(a: int64, b: int64) -> int64 {
+    return _mkRed(a * b)
+}
+
+// zetas[i] = 17^BitRev7(i), gammas[i] = 17^(2*BitRev7(i)+1) mod q - публічні сталі, раз під замком
+var _mkZeta: ptr<int64> = null
+var _mkGamma: ptr<int64> = null
+var _mkLock: int32 = 0
+
+func _mkBitRev7(x: int64) -> int64 {
+    var r: int64 = 0
+    for i in 0..7 {
+        r = r | (((x >> i) & 1) << (6 - i))
+    }
+    return r
+}
+func _mkPow17(e: int64) -> int64 {
+    var r: int64 = 1
+    for i in 0..e {
+        r = (r * 17) % 3329
+    }
+    return r
+}
+func _mkTables() {
+    if _mkZeta != null {
+        return
+    }
+    __nx_lock(addr(_mkLock))
+    if _mkZeta == null {
+        var g: ptr<int64> = asptr(alloc(128 * 8))
+        var z: ptr<int64> = asptr(alloc(128 * 8))
+        for i in 0..128 {
+            z[i] = _mkPow17(_mkBitRev7(i))
+            g[i] = _mkPow17(2 * _mkBitRev7(i) + 1)
+        }
+        _mkGamma = g
+        _mkZeta = z
+    }
+    __nx_unlock(addr(_mkLock))
+}
+
+// --- многочлени: 256 коефіцієнтів int64 ---
+
+// NTT (алгоритм 9)
+func _mkNtt(f: ptr<int64>) {
+    var i: int64 = 1
+    var len: int64 = 128
+    while len >= 2 {
+        var start: int64 = 0
+        while start < 256 {
+            var zeta = _mkZeta[i]
+            i = i + 1
+            for j in start..start + len {
+                var t = _mkMul(zeta, f[j + len])
+                f[j + len] = _mkSub(f[j], t)
+                f[j] = _mkAdd(f[j], t)
+            }
+            start = start + 2 * len
+        }
+        len = len / 2
+    }
+}
+
+// зворотне NTT (алгоритм 10), 3303 = 128^-1 mod q
+func _mkInvNtt(f: ptr<int64>) {
+    var i: int64 = 127
+    var len: int64 = 2
+    while len <= 128 {
+        var start: int64 = 0
+        while start < 256 {
+            var zeta = _mkZeta[i]
+            i = i - 1
+            for j in start..start + len {
+                var t = f[j]
+                f[j] = _mkAdd(t, f[j + len])
+                f[j + len] = _mkMul(zeta, _mkSub(f[j + len], t))
+            }
+            start = start + 2 * len
+        }
+        len = len * 2
+    }
+    for j in 0..256 {
+        f[j] = _mkMul(f[j], 3303)
+    }
+}
+
+// h += f * g у зображенні NTT (алгоритми 11, 12)
+func _mkMulAcc(h: ptr<int64>, f: ptr<int64>, g: ptr<int64>) {
+    for i in 0..128 {
+        var a0 = f[2 * i]
+        var a1 = f[2 * i + 1]
+        var b0 = g[2 * i]
+        var b1 = g[2 * i + 1]
+        var c0 = _mkAdd(_mkMul(a0, b0), _mkMul(_mkMul(a1, b1), _mkGamma[i]))
+        var c1 = _mkAdd(_mkMul(a0, b1), _mkMul(a1, b0))
+        h[2 * i] = _mkAdd(h[2 * i], c0)
+        h[2 * i + 1] = _mkAdd(h[2 * i + 1], c1)
+    }
+}
+
+// --- кодування (алгоритми 5, 6): d бітів на коефіцієнт, молодші біти першими ---
+
+func _mkEncode(f: ptr<int64>, d: int64, out: ptr<uint8>) {
+    var acc: uint64 = 0
+    var bits: int64 = 0
+    var o: int64 = 0
+    for i in 0..256 {
+        acc = acc | (uint64(f[i]) << uint64(bits))
+        bits = bits + d
+        while bits >= 8 {
+            out[o] = uint8(acc & 255)
+            o = o + 1
+            acc = acc >> 8
+            bits = bits - 8
+        }
+    }
+}
+
+// для d = 12 - без редукції: перевірку «< q» робить той, хто викликає
+func _mkDecode(p: ptr<uint8>, d: int64, f: ptr<int64>) {
+    var acc: uint64 = 0
+    var bits: int64 = 0
+    var o: int64 = 0
+    var mask = (int64(1) << d) - 1
+    for i in 0..256 {
+        while bits < d {
+            acc = acc | (uint64(p[o]) << uint64(bits))
+            o = o + 1
+            bits = bits + 8
+        }
+        f[i] = int64(acc) & mask
+        acc = acc >> uint64(d)
+        bits = bits - d
+    }
+}
+
+// Compress_d(x) = round(2^d * x / q) mod 2^d. Ділення на q замінено множенням:
+// floor(N / q) = (N * 20642679) >> 36 точно для N < 2^24 (20642679 = ceil(2^36 / q))
+func _mkCompress(f: ptr<int64>, d: int64) {
+    var mask = (int64(1) << d) - 1
+    for i in 0..256 {
+        var n = (f[i] << d) + 1664
+        f[i] = ((n * 20642679) >> 36) & mask
+    }
+}
+// Decompress_d(y) = round(q * y / 2^d)
+func _mkDecompress(f: ptr<int64>, d: int64) {
+    for i in 0..256 {
+        f[i] = (f[i] * 3329 + (int64(1) << (d - 1))) >> d
+    }
+}
+
+// --- відбір (алгоритми 7, 8) ---
+
+// SampleNTT: SHAKE128(ρ || j || i), відбір значень < q (дані публічні - розгалуження дозволене)
+func _mkSampleNtt(rho: ptr<uint8>, j: int64, i: int64, a: ptr<int64>) {
+    var seed = stackbuf(34)
+    memcpy(seed, rho, 32)
+    seed[32] = uint8(j)
+    seed[33] = uint8(i)
+    var x = shake128New()
+    x.absorb(seed, 34)
+    var c = stackbuf(168)
+    var n: int64 = 0
+    while n < 256 {
+        x.squeeze(c, 168)
+        var p: int64 = 0
+        while p < 168 && n < 256 {
+            var d1 = int64(c[p]) + 256 * (int64(c[p + 1]) & 15)
+            var d2 = (int64(c[p + 1]) >> 4) + 16 * int64(c[p + 2])
+            if d1 < 3329 {
+                a[n] = d1
+                n = n + 1
+            }
+            if d2 < 3329 && n < 256 {
+                a[n] = d2
+                n = n + 1
+            }
+            p = p + 3
+        }
+    }
+    x.free()
+}
+
+// SamplePolyCBD_eta з PRF_eta(s, b) = SHAKE256(s || b, 64*eta); коефіцієнт = x - y mod q без розгалужень
+func _mkCbd(s: ptr<uint8>, b: int64, eta: int64, f: ptr<int64>) {
+    var seed = stackbuf(33)
+    memcpy(seed, s, 32)
+    seed[32] = uint8(b)
+    var buf = stackbuf(192)
+    shake256(seed, 33, buf, 64 * eta)
+    for i in 0..256 {
+        var x: int64 = 0
+        var y: int64 = 0
+        for j in 0..eta {
+            var bx = 2 * i * eta + j
+            var by = bx + eta
+            x = x + ((int64(buf[bx / 8]) >> (bx % 8)) & 1)
+            y = y + ((int64(buf[by / 8]) >> (by % 8)) & 1)
+        }
+        f[i] = _mkSub(x, y)
+    }
+    memset(buf, 0, 192)
+    memset(seed, 0, 33)
+}
+
+// --- K-PKE (алгоритми 13-15). Вектори - k многочленів підряд, матриця - k*k ---
+
+func _mkMatrix(k: int64, rho: ptr<uint8>) -> ptr<int64> {
+    var a: ptr<int64> = asptr(alloc(k * k * 256 * 8))
+    for i in 0..k {
+        for j in 0..k {
+            _mkSampleNtt(rho, j, i, a + (i * k + j) * 256)
+        }
+    }
+    return a
+}
+
+// ek = Encode12(t^) || ρ, dkPke = Encode12(s^)
+func _mkPkeKeygen(k: int64, d: ptr<uint8>, ek: ptr<uint8>, dkPke: ptr<uint8>) {
+    var gin = stackbuf(33)
+    memcpy(gin, d, 32)
+    gin[32] = uint8(k)
+    var rs = stackbuf(64)        // ρ || σ
+    sha3_512(gin, 33, rs)
+    var a = _mkMatrix(k, rs)
+    var s: ptr<int64> = asptr(alloc(k * 256 * 8))
+    var e: ptr<int64> = asptr(alloc(k * 256 * 8))
+    var t: ptr<int64> = asptr(alloc(k * 256 * 8))
+    var eta = _mkEta1(k)
+    for i in 0..k {
+        _mkCbd(rs + 32, i, eta, s + i * 256)
+        _mkCbd(rs + 32, k + i, eta, e + i * 256)
+    }
+    for i in 0..k {
+        _mkNtt(s + i * 256)
+        _mkNtt(e + i * 256)
+    }
+    for i in 0..k {
+        var ti = t + i * 256
+        memcpy(ti, e + i * 256, 256 * 8)
+        for j in 0..k {
+            _mkMulAcc(ti, a + (i * k + j) * 256, s + j * 256)
+        }
+        _mkEncode(ti, 12, ek + 384 * i)
+        _mkEncode(s + i * 256, 12, dkPke + 384 * i)
+    }
+    memcpy(ek + 384 * k, rs, 32)
+    memset(s, 0, k * 256 * 8)
+    memset(e, 0, k * 256 * 8)
+    memset(rs, 0, 64)
+    memset(gin, 0, 33)
+    free(s)
+    free(e)
+    free(t)
+    free(a)
+}
+
+// перевірка модуля (FIPS 203 §7.2): кожен 12-бітовий коефіцієнт ek - менший за q. ek публічний.
+func _mkEkValid(k: int64, ek: ptr<uint8>) -> bool {
+    var f: ptr<int64> = asptr(alloc(256 * 8))
+    var ok = true
+    for i in 0..k {
+        _mkDecode(ek + 384 * i, 12, f)
+        for j in 0..256 {
+            if f[j] >= 3329 {
+                ok = false
+            }
+        }
+    }
+    free(f)
+    return ok
+}
+
+func _mkPkeEncrypt(k: int64, ek: ptr<uint8>, m: ptr<uint8>, r: ptr<uint8>, ct: ptr<uint8>) {
+    var du = _mkDu(k)
+    var dv = _mkDv(k)
+    var eta1 = _mkEta1(k)
+    var t: ptr<int64> = asptr(alloc(k * 256 * 8))
+    for i in 0..k {
+        _mkDecode(ek + 384 * i, 12, t + i * 256)
+    }
+    var a = _mkMatrix(k, ek + 384 * k)
+    var y: ptr<int64> = asptr(alloc(k * 256 * 8))
+    var e1: ptr<int64> = asptr(alloc(k * 256 * 8))
+    var e2: ptr<int64> = asptr(alloc(256 * 8))
+    var u: ptr<int64> = asptr(alloc(256 * 8))
+    var v: ptr<int64> = asptr(alloc(256 * 8))
+    var mu: ptr<int64> = asptr(alloc(256 * 8))
+    for i in 0..k {
+        _mkCbd(r, i, eta1, y + i * 256)
+        _mkCbd(r, k + i, 2, e1 + i * 256)
+    }
+    _mkCbd(r, 2 * k, 2, e2)
+    for i in 0..k {
+        _mkNtt(y + i * 256)
+    }
+    // u_i = NTT^-1(sum_j A^[j][i] * y^[j]) + e1_i   (A^ транспонована)
+    for i in 0..k {
+        memset(u, 0, 256 * 8)
+        for j in 0..k {
+            _mkMulAcc(u, a + (j * k + i) * 256, y + j * 256)
+        }
+        _mkInvNtt(u)
+        for x in 0..256 {
+            u[x] = _mkAdd(u[x], e1[i * 256 + x])
+        }
+        _mkCompress(u, du)
+        _mkEncode(u, du, ct + 32 * du * i)
+    }
+    // v = NTT^-1(t^ . y^) + e2 + Decompress_1(m)
+    memset(v, 0, 256 * 8)
+    for j in 0..k {
+        _mkMulAcc(v, t + j * 256, y + j * 256)
+    }
+    _mkInvNtt(v)
+    _mkDecode(m, 1, mu)
+    _mkDecompress(mu, 1)
+    for x in 0..256 {
+        v[x] = _mkAdd(_mkAdd(v[x], e2[x]), mu[x])
+    }
+    _mkCompress(v, dv)
+    _mkEncode(v, dv, ct + 32 * du * k)
+    memset(y, 0, k * 256 * 8)
+    memset(e1, 0, k * 256 * 8)
+    memset(e2, 0, 256 * 8)
+    memset(u, 0, 256 * 8)
+    memset(v, 0, 256 * 8)
+    memset(mu, 0, 256 * 8)
+    free(y)
+    free(e1)
+    free(e2)
+    free(u)
+    free(v)
+    free(mu)
+    free(t)
+    free(a)
+}
+
+func _mkPkeDecrypt(k: int64, dkPke: ptr<uint8>, ct: ptr<uint8>, m: ptr<uint8>) {
+    var du = _mkDu(k)
+    var dv = _mkDv(k)
+    var s: ptr<int64> = asptr(alloc(256 * 8))
+    var u: ptr<int64> = asptr(alloc(256 * 8))
+    var w: ptr<int64> = asptr(alloc(256 * 8))
+    for i in 0..k {
+        _mkDecode(ct + 32 * du * i, du, u)
+        _mkDecompress(u, du)
+        _mkNtt(u)
+        _mkDecode(dkPke + 384 * i, 12, s)
+        // s^ з dk може бути >= q лише в зіпсованому ключі; редукція без розгалужень
+        for x in 0..256 {
+            s[x] = _mkRed(s[x])
+        }
+        _mkMulAcc(w, s, u)
+    }
+    _mkInvNtt(w)
+    _mkDecode(ct + 32 * du * k, dv, u)
+    _mkDecompress(u, dv)
+    for x in 0..256 {
+        w[x] = _mkSub(u[x], w[x])
+    }
+    _mkCompress(w, 1)
+    _mkEncode(w, 1, m)
+    memset(s, 0, 256 * 8)
+    memset(u, 0, 256 * 8)
+    memset(w, 0, 256 * 8)
+    free(s)
+    free(u)
+    free(w)
+}
+
+// --- ML-KEM (алгоритми 16-18) ---
+
+func _mkValidK(k: int64) -> bool {
+    return k >= 2 && k <= 4
+}
+
+// dk = dkPke || ek || H(ek) || z
+func mlkemKeygenSeed(k: int64, d: ptr<uint8>, z: ptr<uint8>, ek: ptr<uint8>, dk: ptr<uint8>) -> bool {
+    if !_mkValidK(k) {
+        return false
+    }
+    _mkTables()
+    _mkPkeKeygen(k, d, ek, dk)
+    var el = mlkemEkLen(k)
+    memcpy(dk + 384 * k, ek, el)
+    sha3_256(ek, el, dk + 384 * k + el)
+    memcpy(dk + 384 * k + el + 32, z, 32)
+    return true
+}
+
+func mlkemEncapsSeed(k: int64, ek: ptr<uint8>, m: ptr<uint8>, ct: ptr<uint8>, ss: ptr<uint8>) -> bool {
+    if !_mkValidK(k) {
+        memset(ss, 0, 32)
+        return false
+    }
+    _mkTables()
+    if !_mkEkValid(k, ek) {
+        memset(ct, 0, mlkemCtLen(k))
+        memset(ss, 0, 32)
+        return false
+    }
+    var g = stackbuf(64)         // m || H(ek), потім K || r
+    var kr = stackbuf(64)
+    memcpy(g, m, 32)
+    sha3_256(ek, mlkemEkLen(k), g + 32)
+    sha3_512(g, 64, kr)
+    _mkPkeEncrypt(k, ek, m, kr + 32, ct)
+    memcpy(ss, kr, 32)
+    memset(g, 0, 64)
+    memset(kr, 0, 64)
+    return true
+}
+
+func mlkemDecaps(k: int64, dk: ptr<uint8>, ct: ptr<uint8>, ss: ptr<uint8>) -> bool {
+    if !_mkValidK(k) {
+        memset(ss, 0, 32)
+        return false
+    }
+    _mkTables()
+    var el = mlkemEkLen(k)
+    var cl = mlkemCtLen(k)
+    var ek = dk + 384 * k
+    var h = ek + el
+    var z = h + 32
+    // перевірка ключа (FIPS 203 §7.3): H(ek) збігається з тим, що лежить у dk (дані ключа, не ct)
+    var hh = stackbuf(32)
+    sha3_256(ek, el, hh)
+    if !ctEqual(hh, h, 32) {
+        memset(ss, 0, 32)
+        return false
+    }
+    var m2 = stackbuf(32)
+    _mkPkeDecrypt(k, dk, ct, m2)
+    var g = stackbuf(64)
+    var kr = stackbuf(64)
+    memcpy(g, m2, 32)
+    memcpy(g + 32, h, 32)
+    sha3_512(g, 64, kr)
+    // K~ = J(z || c) = SHAKE256(z || c, 32) - «неявна відмова»
+    var kbar = stackbuf(32)
+    var j = shake256New()
+    j.absorb(z, 32)
+    j.absorb(ct, cl)
+    j.squeeze(kbar, 32)
+    j.free()
+    var ct2: ptr<uint8> = asptr(alloc(cl))
+    _mkPkeEncrypt(k, ek, m2, kr + 32, ct2)
+    // ss = c == c' ? K' : K~ - і порівняння, і вибір без розгалужень: d == 0 -> маска 255, інакше 0
+    var d: uint32 = 0
+    for i in 0..cl {
+        d = d | uint32(ct[i] ^ ct2[i])
+    }
+    var mask = uint8(((d - 1) >> 8) & 255)
+    for i in 0..32 {
+        ss[i] = (kr[i] & mask) | (kbar[i] & (~mask))
+    }
+    memset(m2, 0, 32)
+    memset(g, 0, 64)
+    memset(kr, 0, 64)
+    memset(kbar, 0, 32)
+    memset(ct2, 0, cl)
+    free(ct2)
+    return true
+}
+
+func _mkRandom(p: ptr<uint8>, n: int64) -> bool {
+    if isWindows() {
+        return __nx_random(p, n)
+    }
+    var got: int64 = 0
+    while got < n {
+        var r = syscall(318, p + got, n - got, 0)
+        if r == -4 {
+            continue
+        }
+        if r <= 0 {
+            return false
+        }
+        got = got + r
+    }
+    return true
+}
+
+func mlkemKeygen(k: int64, ek: ptr<uint8>, dk: ptr<uint8>) -> bool {
+    var dz = stackbuf(64)
+    if !_mkRandom(dz, 64) {
+        memset(dz, 0, 64)
+        return false
+    }
+    var ok = mlkemKeygenSeed(k, dz, dz + 32, ek, dk)
+    memset(dz, 0, 64)
+    return ok
+}
+
+func mlkemEncaps(k: int64, ek: ptr<uint8>, ct: ptr<uint8>, ss: ptr<uint8>) -> bool {
+    var m = stackbuf(32)
+    if !_mkRandom(m, 32) {
+        memset(m, 0, 32)
+        memset(ss, 0, 32)
+        return false
+    }
+    var ok = mlkemEncapsSeed(k, ek, m, ct, ss)
+    memset(m, 0, 32)
+    return ok
+}

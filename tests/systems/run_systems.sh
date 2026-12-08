@@ -118,7 +118,7 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
     cbad=""; cn=0
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*; + nyxvm на Nyx (H6)
     # і multi_test (кілька VM nyxvm-nx у потоках, H6 крок 3a), і api.nx - C API бібліотекою (--obj, крок 3b)
-    for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx sha3_cross.nx x509_dump.nx rsa_cross.nx tls_get.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx ../../nyxvm-nx/nyxvm.nx ../../nyxvm-nx/multi_test.nx ../../nyxvm-nx/api.nx; do
+    for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx sha3_cross.nx mlkem_cross.nx x509_dump.nx rsa_cross.nx tls_get.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx ../../nyxvm-nx/nyxvm.nx ../../nyxvm-nx/multi_test.nx ../../nyxvm-nx/api.nx; do
         n="${f%.nx}"; n="${n//\//_}"; o=""; [ -f "c/$n.c" ] && o="--obj"
         case "$f" in */nyxvm-nx/api.nx) o="--obj" ;; esac
         "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 $o >/dev/null 2>&1
