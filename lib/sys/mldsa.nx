@@ -1,0 +1,889 @@
+// sys/mldsa - ML-DSA-44/65/87 (FIPS 204): постквантові підписи на ґратках.
+// Для протоколу Заслін (сервер доводить, що він справжній: гібрид Ed25519 + ML-DSA).
+//
+// mode - 44, 65 або 87. Довжини: mldsaPkLen(mode), mldsaSkLen(mode), mldsaSigLen(mode).
+// ctx - контекст до 255 байтів (можна 0); підписується M' = 0 || len(ctx) || ctx || M («чистий» ML-DSA).
+//   mldsaKeygen(mode, pk, sk) -> bool                       // false - немає випадкових чисел
+//   mldsaSign(mode, sk, msg, n, ctx, cn, sig) -> bool       // «hedged»: rnd з ОС
+//   mldsaSignDet(mode, sk, msg, n, ctx, cn, sig) -> bool    // детермінований (rnd = нулі)
+//   mldsaVerify(mode, pk, msg, n, ctx, cn, sig) -> bool
+// Для тестів і векторів: mldsaKeygenSeed(mode, xi32, pk, sk), mldsaSignRnd(mode, sk, msg, n, ctx, cn, rnd32, sig).
+// Довжини буферів перевіряє той, хто викликає (підпис із мережі - рівно mldsaSigLen байтів).
+//
+// Алгоритми FIPS 204 (KeyGen/Sign/Verify_internal, ExpandA/S/Mask, SampleInBall, Power2Round, Decompose,
+// MakeHint/UseHint, кодування); чужого коду немає. Постійний час щодо секретів: редукція за модулем без ділення
+// (q = 2^23 - 2^13 + 1, згортка 2^23 = 2^13 - 1), Decompose множенням і масками, норми й підказки без розгалужень.
+// Свідомо як у стандарті й еталонних реалізаціях: відбір у RejBoundedPoly (з секретного ρ') і повтори підпису
+// (відмова за нормами) розгалужуються - видно лише КІЛЬКІСТЬ спроб і яка з перевірок норм спрацювала,
+// не значення.
+// Секретні буфери стираються; локальні змінні в регістрах/кадрі мова стерти не дає.
+
+import "sha3.nx"
+
+// --- параметри (FIPS 204, таблиця 1) ---
+func _mdOk(m: int64) -> bool {
+    return m == 44 || m == 65 || m == 87
+}
+func _mdK(m: int64) -> int64 {
+    if m == 44 {
+        return 4
+    }
+    if m == 65 {
+        return 6
+    }
+    return 8
+}
+func _mdL(m: int64) -> int64 {
+    if m == 44 {
+        return 4
+    }
+    if m == 65 {
+        return 5
+    }
+    return 7
+}
+func _mdEta(m: int64) -> int64 {
+    if m == 65 {
+        return 4
+    }
+    return 2
+}
+func _mdEtaBits(m: int64) -> int64 {
+    if m == 65 {
+        return 4
+    }
+    return 3
+}
+func _mdTau(m: int64) -> int64 {
+    if m == 44 {
+        return 39
+    }
+    if m == 65 {
+        return 49
+    }
+    return 60
+}
+func _mdBeta(m: int64) -> int64 {
+    if m == 44 {
+        return 78
+    }
+    if m == 65 {
+        return 196
+    }
+    return 120
+}
+func _mdG1Bits(m: int64) -> int64 {
+    if m == 44 {
+        return 17
+    }
+    return 19
+}
+func _mdG2(m: int64) -> int64 {
+    if m == 44 {
+        return 95232      // (q-1)/88
+    }
+    return 261888         // (q-1)/32
+}
+func _mdW1Bits(m: int64) -> int64 {
+    if m == 44 {
+        return 6
+    }
+    return 4
+}
+func _mdOmega(m: int64) -> int64 {
+    if m == 44 {
+        return 80
+    }
+    if m == 65 {
+        return 55
+    }
+    return 75
+}
+func _mdCt(m: int64) -> int64 {
+    if m == 44 {
+        return 32
+    }
+    if m == 65 {
+        return 48
+    }
+    return 64
+}
+
+func mldsaPkLen(m: int64) -> int64 {
+    return 32 + 320 * _mdK(m)
+}
+func mldsaSkLen(m: int64) -> int64 {
+    return 128 + 32 * ((_mdK(m) + _mdL(m)) * _mdEtaBits(m) + 13 * _mdK(m))
+}
+func mldsaSigLen(m: int64) -> int64 {
+    return _mdCt(m) + _mdL(m) * 32 * (_mdG1Bits(m) + 1) + _mdOmega(m) + _mdK(m)
+}
+
+// --- арифметика за модулем q = 8380417; коефіцієнти в [0, q) ---
+
+// a mod q для 0 <= a < 2^47: тричі 2^23 -> 2^13 - 1, потім < 2^23 + 2^18 < 2q, одне віднімання маскою
+func _mdRed(a: int64) -> int64 {
+    var x = (a & 0x7FFFFF) + (a >> 23) * 8191
+    x = (x & 0x7FFFFF) + (x >> 23) * 8191
+    x = (x & 0x7FFFFF) + (x >> 23) * 8191
+    var r = x - 8380417
+    return r + ((r >> 63) & 8380417)
+}
+func _mdAdd(a: int64, b: int64) -> int64 {
+    var r = a + b - 8380417
+    return r + ((r >> 63) & 8380417)
+}
+func _mdSub(a: int64, b: int64) -> int64 {
+    var r = a - b
+    return r + ((r >> 63) & 8380417)
+}
+func _mdMul(a: int64, b: int64) -> int64 {
+    return _mdRed(a * b)
+}
+// ціле з (-q, q) -> [0, q)
+func _mdFromS(x: int64) -> int64 {
+    return x + ((x >> 63) & 8380417)
+}
+// [0, q) -> (-(q-1)/2, (q-1)/2]
+func _mdCenter(x: int64) -> int64 {
+    return x - (((4190208 - x) >> 63) & 8380417)
+}
+func _mdAbs(c: int64) -> int64 {
+    var s = c >> 63
+    return (c ^ s) - s
+}
+
+// Decompose (алгоритм 36) без ділення: r1 = HighBits, *r0 = LowBits (центрований). Формули перевірено
+// перебором усіх a < q для обох gamma2 (tests/systems/mldsa_cross.sh, крок «formulas»).
+func _mdDecompose(a: int64, g2: int64, r0: ptr<int64>) -> int64 {
+    var a1 = (a + 127) >> 7
+    if g2 == 261888 {
+        a1 = ((a1 * 1025 + (int64(1) << 21)) >> 22) & 15
+    } else {
+        a1 = (a1 * 11275 + (int64(1) << 23)) >> 24
+        a1 = a1 ^ (((43 - a1) >> 63) & a1)
+    }
+    var a0 = a - a1 * 2 * g2
+    a0 = a0 - (((4190208 - a0) >> 63) & 8380417)
+    r0[0] = a0
+    return a1
+}
+
+// ζ^BitRev8(m) mod q, ζ = 1753 - публічні сталі, раз під замком
+var _mdZeta: ptr<int64> = null
+var _mdLock: int32 = 0
+
+func _mdTables() {
+    if _mdZeta != null {
+        return
+    }
+    __nx_lock(addr(_mdLock))
+    if _mdZeta == null {
+        var z: ptr<int64> = asptr(alloc(256 * 8))
+        for i in 0..256 {
+            var br: int64 = 0
+            for b in 0..8 {
+                br = br | (((i >> b) & 1) << (7 - b))
+            }
+            var r: int64 = 1
+            for e in 0..br {
+                r = (r * 1753) % 8380417
+            }
+            z[i] = r
+        }
+        _mdZeta = z
+    }
+    __nx_unlock(addr(_mdLock))
+}
+
+// --- NTT (алгоритми 41, 42), многочлен - 256 x int64 ---
+func _mdNtt(w: ptr<int64>) {
+    var m: int64 = 0
+    var len: int64 = 128
+    while len >= 1 {
+        var start: int64 = 0
+        while start < 256 {
+            m = m + 1
+            var z = _mdZeta[m]
+            for j in start..start + len {
+                var t = _mdMul(z, w[j + len])
+                w[j + len] = _mdSub(w[j], t)
+                w[j] = _mdAdd(w[j], t)
+            }
+            start = start + 2 * len
+        }
+        len = len / 2
+    }
+}
+
+// 8347681 = 256^-1 mod q
+func _mdInvNtt(w: ptr<int64>) {
+    var m: int64 = 256
+    var len: int64 = 1
+    while len < 256 {
+        var start: int64 = 0
+        while start < 256 {
+            m = m - 1
+            var z = 8380417 - _mdZeta[m]
+            for j in start..start + len {
+                var t = w[j]
+                w[j] = _mdAdd(t, w[j + len])
+                w[j + len] = _mdMul(z, _mdSub(t, w[j + len]))
+            }
+            start = start + 2 * len
+        }
+        len = len * 2
+    }
+    for j in 0..256 {
+        w[j] = _mdMul(w[j], 8347681)
+    }
+}
+
+// h += f * g поточково (у зображенні NTT)
+func _mdMulAcc(h: ptr<int64>, f: ptr<int64>, g: ptr<int64>) {
+    for i in 0..256 {
+        h[i] = _mdAdd(h[i], _mdMul(f[i], g[i]))
+    }
+}
+
+func _mdVec(n: int64) -> ptr<int64> {
+    return asptr(alloc(n * 256 * 8))
+}
+func _mdWipeFree(p: ptr<int64>, n: int64) {
+    memset(p, 0, n * 256 * 8)
+    free(p)
+}
+
+// --- пакування: 256 значень по bits бітів, молодші першими ---
+func _mdPack(v: ptr<int64>, bits: int64, out: ptr<uint8>) {
+    var acc: uint64 = 0
+    var nb: int64 = 0
+    var o: int64 = 0
+    for i in 0..256 {
+        acc = acc | (uint64(v[i]) << uint64(nb))
+        nb = nb + bits
+        while nb >= 8 {
+            out[o] = uint8(acc & 255)
+            o = o + 1
+            acc = acc >> 8
+            nb = nb - 8
+        }
+    }
+}
+func _mdUnpack(p: ptr<uint8>, bits: int64, v: ptr<int64>) {
+    var acc: uint64 = 0
+    var nb: int64 = 0
+    var o: int64 = 0
+    var mask = (int64(1) << bits) - 1
+    for i in 0..256 {
+        while nb < bits {
+            acc = acc | (uint64(p[o]) << uint64(nb))
+            o = o + 1
+            nb = nb + 8
+        }
+        v[i] = int64(acc) & mask
+        acc = acc >> uint64(bits)
+        nb = nb - bits
+    }
+}
+// значення в [-a, b] пакуються як b - x (BitPack); f у [0, q)
+func _mdPackS(f: ptr<int64>, b: int64, bits: int64, out: ptr<uint8>) {
+    var t: ptr<int64> = asptr(alloc(256 * 8))
+    for i in 0..256 {
+        t[i] = b - _mdCenter(f[i])
+    }
+    _mdPack(t, bits, out)
+    memset(t, 0, 256 * 8)
+    free(t)
+}
+func _mdUnpackS(p: ptr<uint8>, b: int64, bits: int64, f: ptr<int64>) {
+    _mdUnpack(p, bits, f)
+    for i in 0..256 {
+        f[i] = _mdFromS(b - f[i])
+    }
+}
+
+// --- відбір (алгоритми 30-34) ---
+
+// RejNTTPoly(ρ || s || r): SHAKE128, по 3 байти, 23 біти, відбір < q (ρ публічне)
+func _mdRejNtt(rho: ptr<uint8>, s: int64, r: int64, a: ptr<int64>) {
+    var seed = stackbuf(34)
+    memcpy(seed, rho, 32)
+    seed[32] = uint8(s)
+    seed[33] = uint8(r)
+    var x = shake128New()
+    x.absorb(seed, 34)
+    var c = stackbuf(168)
+    var n: int64 = 0
+    while n < 256 {
+        x.squeeze(c, 168)
+        var p: int64 = 0
+        while p < 168 && n < 256 {
+            var z = int64(c[p]) | (int64(c[p + 1]) << 8) | ((int64(c[p + 2]) & 127) << 16)
+            if z < 8380417 {
+                a[n] = z
+                n = n + 1
+            }
+            p = p + 3
+        }
+    }
+    x.free()
+}
+
+// A^[r][s] = RejNTTPoly(ρ || s || r), k x l
+func _mdExpandA(m: int64, rho: ptr<uint8>) -> ptr<int64> {
+    var k = _mdK(m)
+    var l = _mdL(m)
+    var a = _mdVec(k * l)
+    for r in 0..k {
+        for s in 0..l {
+            _mdRejNtt(rho, s, r, a + (r * l + s) * 256)
+        }
+    }
+    return a
+}
+
+// одна напівбайтова спроба для eta: повертає коефіцієнт у [-eta, eta] або 99 (відмова).
+// b mod 5 - множенням (b < 15: b - 5 * ((b * 205) >> 10)), без ділення
+func _mdHalf(b: int64, eta: int64) -> int64 {
+    if eta == 2 {
+        if b < 15 {
+            return 2 - (b - 5 * ((b * 205) >> 10))
+        }
+        return 99
+    }
+    if b < 9 {
+        return 4 - b
+    }
+    return 99
+}
+
+// RejBoundedPoly(ρ' || IntegerToBytes(r, 2)): SHAKE256, два напівбайти з кожного байта
+func _mdRejBounded(rhop: ptr<uint8>, r: int64, eta: int64, f: ptr<int64>) {
+    var seed = stackbuf(66)
+    memcpy(seed, rhop, 64)
+    seed[64] = uint8(r & 255)
+    seed[65] = uint8(r >> 8)
+    var x = shake256New()
+    x.absorb(seed, 66)
+    var c = stackbuf(136)
+    var n: int64 = 0
+    while n < 256 {
+        x.squeeze(c, 136)
+        var p: int64 = 0
+        while p < 136 && n < 256 {
+            var z0 = _mdHalf(int64(c[p]) & 15, eta)
+            var z1 = _mdHalf(int64(c[p]) >> 4, eta)
+            if z0 != 99 {
+                f[n] = _mdFromS(z0)
+                n = n + 1
+            }
+            if z1 != 99 && n < 256 {
+                f[n] = _mdFromS(z1)
+                n = n + 1
+            }
+            p = p + 1
+        }
+    }
+    x.free()
+    memset(c, 0, 136)
+    memset(seed, 0, 66)
+}
+
+// ExpandMask(ρ'', κ): y[r] = BitUnpack(SHAKE256(ρ'' || IntegerToBytes(κ + r, 2)), γ1 - 1, γ1)
+func _mdExpandMask(m: int64, rhopp: ptr<uint8>, kappa: int64, y: ptr<int64>) {
+    var l = _mdL(m)
+    var bits = _mdG1Bits(m) + 1
+    var g1 = int64(1) << _mdG1Bits(m)
+    var seed = stackbuf(66)
+    var v = stackbuf(640)
+    memcpy(seed, rhopp, 64)
+    for r in 0..l {
+        var idx = kappa + r
+        seed[64] = uint8(idx & 255)
+        seed[65] = uint8((idx >> 8) & 255)
+        shake256(seed, 66, v, 32 * bits)
+        _mdUnpackS(v, g1, bits, y + r * 256)
+    }
+    memset(v, 0, 640)
+    memset(seed, 0, 66)
+}
+
+// SampleInBall(c~) - c публічний (з підпису): tau коефіцієнтів ±1
+func _mdSampleInBall(m: int64, ct: ptr<uint8>, c: ptr<int64>) {
+    var tau = _mdTau(m)
+    for i in 0..256 {
+        c[i] = 0
+    }
+    var x = shake256New()
+    x.absorb(ct, _mdCt(m))
+    var s = stackbuf(8)
+    x.squeeze(s, 8)
+    var signs: uint64 = 0
+    for i in 0..8 {
+        signs = signs | (uint64(s[i]) << uint64(8 * i))
+    }
+    var jb = stackbuf(1)
+    for i in 256 - tau..256 {
+        x.squeeze(jb, 1)
+        while int64(jb[0]) > i {
+            x.squeeze(jb, 1)
+        }
+        var j = int64(jb[0])
+        c[i] = c[j]
+        if ((signs >> uint64(i + tau - 256)) & 1) == 1 {
+            c[j] = 8380416
+        } else {
+            c[j] = 1
+        }
+    }
+    x.free()
+}
+
+// найбільший |центрований коефіцієнт| вектора з n многочленів - без розгалужень
+func _mdMaxAbs(v: ptr<int64>, n: int64) -> int64 {
+    var mx: int64 = 0
+    for i in 0..n * 256 {
+        var a = _mdAbs(_mdCenter(v[i]))
+        var d = mx - a
+        mx = mx - (d & (d >> 63))
+    }
+    return mx
+}
+
+// w1Encode: k многочленів HighBits по w1Bits бітів
+func _mdW1Encode(m: int64, w1: ptr<int64>, out: ptr<uint8>) {
+    var bits = _mdW1Bits(m)
+    for i in 0.._mdK(m) {
+        _mdPack(w1 + i * 256, bits, out + i * 32 * bits)
+    }
+}
+
+// --- KeyGen (алгоритм 6) ---
+func mldsaKeygenSeed(m: int64, xi: ptr<uint8>, pk: ptr<uint8>, sk: ptr<uint8>) -> bool {
+    if !_mdOk(m) {
+        return false
+    }
+    _mdTables()
+    var k = _mdK(m)
+    var l = _mdL(m)
+    var eta = _mdEta(m)
+    var eb = _mdEtaBits(m)
+    var hin = stackbuf(34)
+    memcpy(hin, xi, 32)
+    hin[32] = uint8(k)
+    hin[33] = uint8(l)
+    var seeds = stackbuf(128)      // ρ (32) || ρ' (64) || K (32)
+    shake256(hin, 34, seeds, 128)
+    var a = _mdExpandA(m, seeds)
+    var s1 = _mdVec(l)
+    var s2 = _mdVec(k)
+    var s1h = _mdVec(l)
+    var t = _mdVec(k)
+    for r in 0..l {
+        _mdRejBounded(seeds + 32, r, eta, s1 + r * 256)
+    }
+    for r in 0..k {
+        _mdRejBounded(seeds + 32, r + l, eta, s2 + r * 256)
+    }
+    memcpy(s1h, s1, l * 2048)
+    for r in 0..l {
+        _mdNtt(s1h + r * 256)
+    }
+    // t = NTT^-1(A^ s1^) + s2;  (t1, t0) = Power2Round(t)
+    var t1 = stackbuf(2048)
+    var tp: ptr<int64> = asptr(t1)
+    memcpy(pk, seeds, 32)
+    var skT0 = sk + 128 + 32 * (k + l) * eb
+    for i in 0..k {
+        var ti = t + i * 256
+        for j in 0..l {
+            _mdMulAcc(ti, a + (i * l + j) * 256, s1h + j * 256)
+        }
+        _mdInvNtt(ti)
+        for x in 0..256 {
+            var v = _mdAdd(ti[x], s2[i * 256 + x])
+            var r0 = v & 8191
+            r0 = r0 - (((4096 - r0) >> 63) & 8192)
+            tp[x] = (v - r0) >> 13
+            ti[x] = _mdFromS(r0)        // t0 mod q
+        }
+        _mdPack(tp, 10, pk + 32 + 320 * i)
+        _mdPackS(ti, 4096, 13, skT0 + 416 * i)
+    }
+    // sk = ρ || K || tr || s1 || s2 || t0;  tr = H(pk, 64)
+    memcpy(sk, seeds, 32)
+    memcpy(sk + 32, seeds + 96, 32)
+    shake256(pk, mldsaPkLen(m), sk + 64, 64)
+    for r in 0..l {
+        _mdPackS(s1 + r * 256, eta, eb, sk + 128 + 32 * eb * r)
+    }
+    for r in 0..k {
+        _mdPackS(s2 + r * 256, eta, eb, sk + 128 + 32 * eb * (l + r))
+    }
+    memset(t1, 0, 2048)
+    memset(seeds, 0, 128)
+    memset(hin, 0, 34)
+    _mdWipeFree(s1, l)
+    _mdWipeFree(s2, k)
+    _mdWipeFree(s1h, l)
+    _mdWipeFree(t, k)
+    free(a)
+    return true
+}
+
+// μ = H(tr || 0 || len(ctx) || ctx || msg, 64)
+func _mdMu(tr: ptr<uint8>, msg: ptr<uint8>, n: int64, ctx: ptr<uint8>, cn: int64, mu: ptr<uint8>) {
+    var h = shake256New()
+    h.absorb(tr, 64)
+    var hd = stackbuf(2)
+    hd[0] = 0
+    hd[1] = uint8(cn)
+    h.absorb(hd, 2)
+    h.absorb(ctx, cn)
+    h.absorb(msg, n)
+    h.squeeze(mu, 64)
+    h.free()
+}
+
+// --- Sign (алгоритм 7) ---
+func mldsaSignRnd(m: int64, sk: ptr<uint8>, msg: ptr<uint8>, n: int64, ctx: ptr<uint8>, cn: int64, rnd: ptr<uint8>, sig: ptr<uint8>) -> bool {
+    if !_mdOk(m) {
+        return false
+    }
+    if cn < 0 || cn > 255 || n < 0 {
+        memset(sig, 0, mldsaSigLen(m))
+        return false
+    }
+    _mdTables()
+    var k = _mdK(m)
+    var l = _mdL(m)
+    var eta = _mdEta(m)
+    var eb = _mdEtaBits(m)
+    var g1 = int64(1) << _mdG1Bits(m)
+    var g2 = _mdG2(m)
+    var beta = _mdBeta(m)
+    var omega = _mdOmega(m)
+    var ctl = _mdCt(m)
+    var zb = _mdG1Bits(m) + 1
+    // розбір sk
+    var s1 = _mdVec(l)
+    var s2 = _mdVec(k)
+    var t0 = _mdVec(k)
+    for r in 0..l {
+        _mdUnpackS(sk + 128 + 32 * eb * r, eta, eb, s1 + r * 256)
+        _mdNtt(s1 + r * 256)
+    }
+    for r in 0..k {
+        _mdUnpackS(sk + 128 + 32 * eb * (l + r), eta, eb, s2 + r * 256)
+        _mdNtt(s2 + r * 256)
+        _mdUnpackS(sk + 128 + 32 * (k + l) * eb + 416 * r, 4096, 13, t0 + r * 256)
+        _mdNtt(t0 + r * 256)
+    }
+    var a = _mdExpandA(m, sk)
+    var mu = stackbuf(64)
+    _mdMu(sk + 64, msg, n, ctx, cn, mu)
+    // ρ'' = H(K || rnd || μ, 64)
+    var rin = stackbuf(128)
+    var rhopp = stackbuf(64)
+    memcpy(rin, sk + 32, 32)
+    memcpy(rin + 32, rnd, 32)
+    memcpy(rin + 64, mu, 64)
+    shake256(rin, 128, rhopp, 64)
+    var y = _mdVec(l)
+    var yh = _mdVec(l)
+    var w = _mdVec(k)
+    var w1 = _mdVec(k)
+    var c = _mdVec(1)
+    var z = _mdVec(l)
+    var cs2 = _mdVec(k)
+    var ct0 = _mdVec(k)
+    var hint = _mdVec(k)
+    var w1e: ptr<uint8> = asptr(alloc(k * 32 * 6))
+    var hin: ptr<uint8> = asptr(alloc(64 + k * 32 * 6))
+    var lo = stackbuf(8)
+    var lp: ptr<int64> = asptr(lo)
+    var done = false
+    var kappa: int64 = 0
+    var tries: int64 = 0
+    while !done && tries < 1000 {
+        tries = tries + 1
+        _mdExpandMask(m, rhopp, kappa, y)
+        kappa = kappa + l
+        memcpy(yh, y, l * 2048)
+        for r in 0..l {
+            _mdNtt(yh + r * 256)
+        }
+        memset(w, 0, k * 2048)
+        for i in 0..k {
+            for j in 0..l {
+                _mdMulAcc(w + i * 256, a + (i * l + j) * 256, yh + j * 256)
+            }
+            _mdInvNtt(w + i * 256)
+            for x in 0..256 {
+                w1[i * 256 + x] = _mdDecompose(w[i * 256 + x], g2, lp)
+            }
+        }
+        _mdW1Encode(m, w1, w1e)
+        memcpy(hin, mu, 64)
+        memcpy(hin + 64, w1e, k * 32 * _mdW1Bits(m))
+        shake256(hin, 64 + k * 32 * _mdW1Bits(m), sig, ctl)       // c~ - одразу в підпис
+        _mdSampleInBall(m, sig, c)
+        _mdNtt(c)
+        // z = y + NTT^-1(c^ s1^)
+        for r in 0..l {
+            var zr = z + r * 256
+            memset(zr, 0, 2048)
+            _mdMulAcc(zr, c, s1 + r * 256)
+            _mdInvNtt(zr)
+            for x in 0..256 {
+                zr[x] = _mdAdd(zr[x], y[r * 256 + x])
+            }
+        }
+        // r = w - c s2;  r0 = LowBits(r)
+        var r0max: int64 = 0
+        for i in 0..k {
+            var ci = cs2 + i * 256
+            memset(ci, 0, 2048)
+            _mdMulAcc(ci, c, s2 + i * 256)
+            _mdInvNtt(ci)
+            for x in 0..256 {
+                ci[x] = _mdSub(w[i * 256 + x], ci[x])     // тепер ci = w - c s2
+                _mdDecompose(ci[x], g2, lp)
+                var a0 = _mdAbs(lp[0])
+                var d = r0max - a0
+                r0max = r0max - (d & (d >> 63))
+            }
+        }
+        if _mdMaxAbs(z, l) >= g1 - beta || r0max >= g2 - beta {
+            continue
+        }
+        // ct0 = NTT^-1(c^ t0^);  h = HighBits(w - cs2 + ct0) != HighBits(w - cs2)
+        var ones: int64 = 0
+        for i in 0..k {
+            var ti = ct0 + i * 256
+            memset(ti, 0, 2048)
+            _mdMulAcc(ti, c, t0 + i * 256)
+            _mdInvNtt(ti)
+            for x in 0..256 {
+                var rv = cs2[i * 256 + x]
+                var h1 = _mdDecompose(_mdAdd(rv, ti[x]), g2, lp)
+                var h2 = _mdDecompose(rv, g2, lp)
+                var df = h1 ^ h2
+                var hb = ((df | (0 - df)) >> 63) & 1
+                hint[i * 256 + x] = hb
+                ones = ones + hb
+            }
+        }
+        if _mdMaxAbs(ct0, k) >= g2 || ones > omega {
+            continue
+        }
+        // σ = c~ || BitPack(z, γ1 - 1, γ1) || HintBitPack(h)
+        for r in 0..l {
+            _mdPackS(z + r * 256, g1, zb, sig + ctl + 32 * zb * r)
+        }
+        var hp = sig + ctl + 32 * zb * l
+        for i in 0..omega + k {
+            hp[i] = 0
+        }
+        var idx: int64 = 0
+        for i in 0..k {
+            for x in 0..256 {
+                if hint[i * 256 + x] != 0 {
+                    hp[idx] = uint8(x)
+                    idx = idx + 1
+                }
+            }
+            hp[omega + i] = uint8(idx)
+        }
+        done = true
+    }
+    memset(mu, 0, 64)
+    memset(rin, 0, 128)
+    memset(rhopp, 0, 64)
+    memset(lo, 0, 8)
+    memset(w1e, 0, k * 32 * 6)
+    memset(hin, 0, 64 + k * 32 * 6)
+    free(w1e)
+    free(hin)
+    _mdWipeFree(s1, l)
+    _mdWipeFree(s2, k)
+    _mdWipeFree(t0, k)
+    _mdWipeFree(y, l)
+    _mdWipeFree(yh, l)
+    _mdWipeFree(w, k)
+    _mdWipeFree(w1, k)
+    _mdWipeFree(c, 1)
+    _mdWipeFree(z, l)
+    _mdWipeFree(cs2, k)
+    _mdWipeFree(ct0, k)
+    _mdWipeFree(hint, k)
+    free(a)
+    if !done {
+        memset(sig, 0, mldsaSigLen(m))
+    }
+    return done
+}
+
+func mldsaSignDet(m: int64, sk: ptr<uint8>, msg: ptr<uint8>, n: int64, ctx: ptr<uint8>, cn: int64, sig: ptr<uint8>) -> bool {
+    var rnd = stackbuf(32)
+    memset(rnd, 0, 32)
+    return mldsaSignRnd(m, sk, msg, n, ctx, cn, rnd, sig)
+}
+
+// --- Verify (алгоритм 8); усе публічне ---
+
+// HintBitUnpack з усіма перевірками стандарту; false - підпис неправильно закодовано
+func _mdHintUnpack(m: int64, y: ptr<uint8>, h: ptr<int64>) -> bool {
+    var k = _mdK(m)
+    var omega = _mdOmega(m)
+    for i in 0..k * 256 {
+        h[i] = 0
+    }
+    var idx: int64 = 0
+    for i in 0..k {
+        var end = int64(y[omega + i])
+        if end < idx || end > omega {
+            return false
+        }
+        var first = idx
+        while idx < end {
+            if idx > first && y[idx - 1] >= y[idx] {
+                return false
+            }
+            h[i * 256 + int64(y[idx])] = 1
+            idx = idx + 1
+        }
+    }
+    for i in idx..omega {
+        if y[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func mldsaVerify(m: int64, pk: ptr<uint8>, msg: ptr<uint8>, n: int64, ctx: ptr<uint8>, cn: int64, sig: ptr<uint8>) -> bool {
+    if !_mdOk(m) || cn < 0 || cn > 255 || n < 0 {
+        return false
+    }
+    _mdTables()
+    var k = _mdK(m)
+    var l = _mdL(m)
+    var g1 = int64(1) << _mdG1Bits(m)
+    var g2 = _mdG2(m)
+    var beta = _mdBeta(m)
+    var ctl = _mdCt(m)
+    var zb = _mdG1Bits(m) + 1
+    var h = _mdVec(k)
+    if !_mdHintUnpack(m, sig + ctl + 32 * zb * l, h) {
+        free(h)
+        return false
+    }
+    var z = _mdVec(l)
+    for r in 0..l {
+        _mdUnpackS(sig + ctl + 32 * zb * r, g1, zb, z + r * 256)
+    }
+    var ok = _mdMaxAbs(z, l) < g1 - beta
+    var a = _mdExpandA(m, pk)
+    var tr = stackbuf(64)
+    shake256(pk, mldsaPkLen(m), tr, 64)
+    var mu = stackbuf(64)
+    _mdMu(tr, msg, n, ctx, cn, mu)
+    var c = _mdVec(1)
+    _mdSampleInBall(m, sig, c)
+    _mdNtt(c)
+    for r in 0..l {
+        _mdNtt(z + r * 256)
+    }
+    // w' = NTT^-1(A^ z^ - c^ NTT(t1 * 2^d));  w1' = UseHint(h, w')
+    var w = _mdVec(k)
+    var t1 = _mdVec(1)
+    var lo = stackbuf(8)
+    var lp: ptr<int64> = asptr(lo)
+    var mod1 = (8380417 - 1) / (2 * g2)
+    for i in 0..k {
+        var wi = w + i * 256
+        for j in 0..l {
+            _mdMulAcc(wi, a + (i * l + j) * 256, z + j * 256)
+        }
+        _mdUnpack(pk + 32 + 320 * i, 10, t1)
+        for x in 0..256 {
+            t1[x] = t1[x] << 13
+        }
+        _mdNtt(t1)
+        for x in 0..256 {
+            wi[x] = _mdSub(wi[x], _mdMul(c[x], t1[x]))
+        }
+        _mdInvNtt(wi)
+        for x in 0..256 {
+            var r1 = _mdDecompose(wi[x], g2, lp)
+            if h[i * 256 + x] == 1 {
+                if lp[0] > 0 {
+                    r1 = (r1 + 1) % mod1
+                } else {
+                    r1 = (r1 - 1 + mod1) % mod1
+                }
+            }
+            wi[x] = r1
+        }
+    }
+    var hin: ptr<uint8> = asptr(alloc(64 + k * 32 * 6))
+    memcpy(hin, mu, 64)
+    _mdW1Encode(m, w, hin + 64)
+    var ct2 = stackbuf(64)
+    shake256(hin, 64 + k * 32 * _mdW1Bits(m), ct2, ctl)
+    var same = true
+    for i in 0..ctl {
+        if ct2[i] != sig[i] {
+            same = false
+        }
+    }
+    free(hin)
+    free(h)
+    free(z)
+    free(a)
+    free(c)
+    free(w)
+    free(t1)
+    return ok && same
+}
+
+// --- з випадковими числами ОС ---
+// isWindows() - умовна компіляція: syscall лише в гілці else (на Windows його нема), як у sys/tls
+func _mdRandom(p: ptr<uint8>, n: int64) -> bool {
+    if isWindows() {
+        return __nx_random(p, n)
+    } else {
+        var got: int64 = 0
+        while got < n {
+            var r = syscall(318, p + got, n - got, 0)
+            if r == -4 {
+                continue
+            }
+            if r <= 0 {
+                return false
+            }
+            got = got + r
+        }
+    }
+    return true
+}
+
+func mldsaKeygen(m: int64, pk: ptr<uint8>, sk: ptr<uint8>) -> bool {
+    var xi = stackbuf(32)
+    var ok = _mdRandom(xi, 32) && mldsaKeygenSeed(m, xi, pk, sk)
+    memset(xi, 0, 32)
+    return ok
+}
+
+func mldsaSign(m: int64, sk: ptr<uint8>, msg: ptr<uint8>, n: int64, ctx: ptr<uint8>, cn: int64, sig: ptr<uint8>) -> bool {
+    var rnd = stackbuf(32)
+    if !_mdRandom(rnd, 32) {
+        memset(rnd, 0, 32)
+        return false
+    }
+    var ok = mldsaSignRnd(m, sk, msg, n, ctx, cn, rnd, sig)
+    memset(rnd, 0, 32)
+    return ok
+}
