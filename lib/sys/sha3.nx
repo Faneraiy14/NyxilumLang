@@ -1,0 +1,240 @@
+// sys/sha3 - SHA3-256, SHA3-512, SHAKE128, SHAKE256 (FIPS 202) у системному режимі x86-64.
+// Основа для постквантових ML-KEM (FIPS 203) і ML-DSA (FIPS 204) протоколу Заслін.
+//
+// Одним викликом:
+//   sha3_256(data, n, out32)    sha3_512(data, n, out64)
+//   shake128(data, n, out, outLen)    shake256(data, n, out, outLen)   // outLen - будь-яка довжина
+// Частинами (SHAKE ще й видає результат частинами, як потік):
+//   var k = keccakNew(SHAKE128_RATE(), SHAKE_SUFFIX())   k.absorb(p, n) ...   k.squeeze(out, m) ...   k.free()
+//   (готові: sha3_256New(), sha3_512New(), shake128New(), shake256New())
+//
+// Константи з FIPS 202 (§3.2.2 rho, §3.2.3 pi, §3.2.5 iota); чужого коду немає.
+// Постійний час: у Keccak немає таблиць і розгалужень, що залежать від даних; індекси масивів
+// і межі циклів - лише сталі або довжини. Час залежить від ДОВЖИНИ входу, не від вмісту.
+
+import "sha2.nx"   // fromHex/toHex
+
+// rate (байти) і біти домену
+func SHA3_256_RATE() -> int64 {
+    return 136
+}
+func SHA3_512_RATE() -> int64 {
+    return 72
+}
+func SHAKE128_RATE() -> int64 {
+    return 168
+}
+func SHAKE256_RATE() -> int64 {
+    return 136
+}
+func SHA3_SUFFIX() -> uint8 {
+    return 0x06
+}
+func SHAKE_SUFFIX() -> uint8 {
+    return 0x1F
+}
+
+var _k3rc: ptr<uint64> = null
+var _k3rho: ptr<int64> = null
+var _k3pi: ptr<int64> = null
+var _k3Lock: int32 = 0
+
+// десяткові числа через пробіл -> масив
+func _k3Ints(out: ptr<int64>, s: ptr<uint8>) {
+    var i: int64 = 0
+    var k: int64 = 0
+    var v: int64 = 0
+    var inNum = false
+    while s[i] != 0 {
+        if s[i] >= 48 && s[i] <= 57 {
+            v = v * 10 + (int64(s[i]) - 48)
+            inNum = true
+        } else if inNum {
+            out[k] = v
+            k = k + 1
+            v = 0
+            inNum = false
+        }
+        i = i + 1
+    }
+    if inNum {
+        out[k] = v
+    }
+}
+
+// таблиці - один раз під замком; _k3rc ставиться останнім
+func _k3Tables() {
+    if _k3rc != null {
+        return
+    }
+    __nx_lock(addr(_k3Lock))
+    if _k3rc == null {
+        _k3TablesBuild()
+    }
+    __nx_unlock(addr(_k3Lock))
+}
+
+func _k3TablesBuild() {
+    // rho + pi разом: ланцюжок по 24 словах (крім s[0]), починаючи з s[1];
+    // на кроці i слово переїжджає на місце PI[i] і повертається на RHO[i] бітів
+    var rho: ptr<int64> = asptr(alloc(24 * 8))
+    var pi: ptr<int64> = asptr(alloc(24 * 8))
+    _k3Ints(rho, "1 3 6 10 15 21 28 36 45 55 2 14 27 41 56 8 25 43 62 18 39 61 20 44")
+    _k3Ints(pi, "10 7 11 17 18 3 5 16 8 21 24 4 15 23 19 13 12 2 20 14 22 9 6 1")
+    // iota: 24 сталі раундів (big-endian шістнадцятково, по 16 цифр)
+    var rc: ptr<uint64> = asptr(alloc(24 * 8))
+    var b: ptr<uint8> = asptr(alloc(24 * 8))
+    fromHex("00000000000000010000000000008082800000000000808a8000000080008000000000000000808b000000008000000180000000800080818000000000008009000000000000008a00000000000000880000000080008009000000008000000a000000008000808b800000000000008b8000000000008089800000000000800380000000000080028000000000000080000000000000800a800000008000000a8000000080008081800000000000808000000000800000018000000080008008", b)
+    for i in 0..24 {
+        var v: uint64 = 0
+        for j in 0..8 {
+            v = (v << 8) | uint64(b[i * 8 + j])
+        }
+        rc[i] = v
+    }
+    free(b)
+    _k3rho = rho
+    _k3pi = pi
+    _k3rc = rc
+}
+
+func _rol64(x: uint64, n: uint64) -> uint64 {
+    return (x << n) | (x >> (64 - n))
+}
+
+// перестановка Keccak-f[1600], 24 раунди; s - 25 слів (s[x + 5*y])
+func keccakF1600(s: ptr<uint64>) {
+    _k3Tables()
+    var c: [uint64; 5]
+    for r in 0..24 {
+        // theta: кожен стовпчик змішується з двома сусідніми
+        for x in 0..5 {
+            c[x] = s[x] ^ s[x + 5] ^ s[x + 10] ^ s[x + 15] ^ s[x + 20]
+        }
+        for x in 0..5 {
+            var d = c[(x + 4) % 5] ^ _rol64(c[(x + 1) % 5], 1)
+            for y in 0..5 {
+                s[y * 5 + x] = s[y * 5 + x] ^ d
+            }
+        }
+        // rho + pi
+        var t = s[1]
+        for i in 0..24 {
+            var j = _k3pi[i]
+            var tmp = s[j]
+            s[j] = _rol64(t, uint64(_k3rho[i]))
+            t = tmp
+        }
+        // chi: єдиний нелінійний крок
+        for y in 0..5 {
+            for x in 0..5 {
+                c[x] = s[y * 5 + x]
+            }
+            for x in 0..5 {
+                s[y * 5 + x] = c[x] ^ ((~c[(x + 1) % 5]) & c[(x + 2) % 5])
+            }
+        }
+        // iota
+        s[0] = s[0] ^ _k3rc[r]
+    }
+    memset(c, 0, 40)
+}
+
+// Губка Keccak. Байт номер p стану - біти 8*(p%8).. слова p/8 (little-endian, як у FIPS 202).
+struct Keccak {
+    s: [uint64; 25]
+    rate: int64         // байтів за раз: 168, 136 або 72
+    pos: int64          // поточний байт у межах rate
+    suffix: uint8       // біти домену: 0x06 (SHA3) або 0x1F (SHAKE)
+    squeezing: bool     // false - ще вбираємо, true - вже видаємо
+
+    // вбирати дані; після першого squeeze - нічого не робить (помилка того, хто викликає)
+    func Keccak.absorb(p: ptr<uint8>, n: int64) {
+        if self.squeezing {
+            return
+        }
+        for i in 0..n {
+            var q = self.pos
+            self.s[q / 8] = self.s[q / 8] ^ (uint64(p[i]) << uint64((q % 8) * 8))
+            self.pos = q + 1
+            if self.pos == self.rate {
+                keccakF1600(self.s)
+                self.pos = 0
+            }
+        }
+    }
+
+    // видати n байтів результату; можна кликати багато разів (SHAKE - потік)
+    func Keccak.squeeze(out: ptr<uint8>, n: int64) {
+        if !self.squeezing {
+            // доповнення pad10*1 разом із бітами домену: suffix на поточну позицію,
+            // 0x80 в останній байт rate; якщо це той самий байт - обидва через XOR
+            var q = self.pos
+            self.s[q / 8] = self.s[q / 8] ^ (uint64(self.suffix) << uint64((q % 8) * 8))
+            var last = self.rate - 1
+            self.s[last / 8] = self.s[last / 8] ^ (uint64(0x80) << uint64((last % 8) * 8))
+            keccakF1600(self.s)
+            self.pos = 0
+            self.squeezing = true
+        }
+        for i in 0..n {
+            if self.pos == self.rate {
+                keccakF1600(self.s)
+                self.pos = 0
+            }
+            var q = self.pos
+            out[i] = uint8((self.s[q / 8] >> uint64((q % 8) * 8)) & 255)
+            self.pos = q + 1
+        }
+    }
+
+    // стерти стан і звільнити
+    func Keccak.free() {
+        memset(self, 0, sizeof(Keccak))
+        free(self)
+    }
+}
+
+// rate - 1..199 байтів (стан 200 байтів, частина лишається «ємністю»); інакше null
+func keccakNew(rate: int64, suffix: uint8) -> ptr<Keccak> {
+    if rate < 1 || rate > 199 {
+        return null
+    }
+    var k = new(Keccak)
+    k.rate = rate
+    k.suffix = suffix
+    k.pos = 0
+    k.squeezing = false
+    return k
+}
+
+func sha3_256New() -> ptr<Keccak> {
+    return keccakNew(136, 0x06)
+}
+func sha3_512New() -> ptr<Keccak> {
+    return keccakNew(72, 0x06)
+}
+func shake128New() -> ptr<Keccak> {
+    return keccakNew(168, 0x1F)
+}
+func shake256New() -> ptr<Keccak> {
+    return keccakNew(136, 0x1F)
+}
+
+func _k3Once(k: ptr<Keccak>, data: ptr<uint8>, n: int64, out: ptr<uint8>, outLen: int64) {
+    k.absorb(data, n)
+    k.squeeze(out, outLen)
+    k.free()
+}
+func sha3_256(data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    _k3Once(sha3_256New(), data, n, out, 32)
+}
+func sha3_512(data: ptr<uint8>, n: int64, out: ptr<uint8>) {
+    _k3Once(sha3_512New(), data, n, out, 64)
+}
+func shake128(data: ptr<uint8>, n: int64, out: ptr<uint8>, outLen: int64) {
+    _k3Once(shake128New(), data, n, out, outLen)
+}
+func shake256(data: ptr<uint8>, n: int64, out: ptr<uint8>, outLen: int64) {
+    _k3Once(shake256New(), data, n, out, outLen)
+}
