@@ -1,7 +1,8 @@
-// sys/ed25519 - перевірка підписів Ed25519 (RFC 8032 §5.1.7, лише відкритим ключем) у системному
-// режимі x86-64. Частина свого TLS 1.3 (H4.3): CertificateVerify зі схемою ed25519 і сертифікати.
+// sys/ed25519 - підписи Ed25519 (RFC 8032 §5.1) у системному режимі x86-64: перевірка (свій TLS 1.3, H4.3:
+// CertificateVerify і сертифікати) і, з 08.12.2026, створення ключа й підпис (сервер протоколу Заслін).
 //
 //   if ed25519Verify(pub32, msg, msgLen, sig64) { ... }
+//   ed25519PublicKey(seed32, pub32); ed25519Sign(seed32, msg, msgLen, sig64)   // див. розділ «Підпис» унизу
 //
 // Крива -x^2 + y^2 = 1 + d x^2 y^2 над GF(p), p = 2^255 - 19, d = -121665/121666; базова точка B
 // і порядок L = 2^252 + 27742317777372353535851937790883648493 - з RFC 8032 §5.1. d і sqrt(-1) =
@@ -19,7 +20,7 @@
 // Арифметика - sys/ecmod (Монтгомері, 32-бітні кінцівки) за модулями p і L. Точки - розширені
 // координати (X : Y : Z : T), x = X/Z, y = Y/Z, xy = T/Z; формули додавання й подвоєння - з
 // RFC 8032 §5.1.4 (повні: без особливих випадків). [S]B - [k]A - одним проходом (прийом Шаміра).
-// Сталий час не потрібен (усе публічне).
+// Для перевірки сталий час не потрібен (усе публічне); підпис - сталого часу, див. розділ унизу.
 
 import "sha2.nx"
 import "ecmod.nx"
@@ -350,4 +351,137 @@ func ed25519SelfTest() -> bool {
     free(id)
     free(p)
     return ok
+}
+
+// --- Підпис (RFC 8032 §5.1.5, §5.1.6) - СТАЛИЙ ЧАС щодо секретів (скаляр a, nonce r, prefix) ---
+// Сервер протоколу Заслін підписує своїм ключем; атакувальник може робити мільйони підписів і міряти
+// час, тож [s]B - не прийом Шаміра (_edMul2 вище розгалужується за бітами - лише для публічного verify),
+// а повні сходи: на кожному біті ЗАВЖДИ подвоєння і додавання, результат вибирається маскою.
+// Формули додавання повні (без особливих випадків), арифметика ecmod (Монтгомері) - без розгалужень
+// за даними; idiv/% над секретами немає. Секрети після використання стираються.
+//
+//   ed25519PublicKey(seed32, pub32)                  // відкритий ключ із 32-байтового секрету
+//   ed25519Sign(seed32, msg, msgLen, sig64)          // sig64 = R || S, детермінований (як у стандарті);
+//                                                    // false (sig64 = нулі) - msgLen < 0 або збій обчислення
+// Не стираються лише проміжні масиви всередині EmMod.mul/_edAdd/_edDbl (стек нижче кадру) - захист від
+// дампу пам'яті процесу тут не повний.
+
+// o = [s]B, s - 256-бітне число (8 кінцівок по 32 біти), сталий час
+func _edMulBaseCT(o: ptr<uint64>, s: ptr<uint64>) {
+    var r = _edPt()
+    var t = _edPt()
+    _edZero(r)
+    var i: int64 = 255
+    while i >= 0 {
+        _edDbl(r, r)
+        _edAdd(t, r, _edB)
+        // r = біт ? t : r - маскою, без розгалуження
+        var mask = uint64(0) - uint64(emBit(s, i))
+        var nm = ~mask
+        for j in 0..32 {
+            r[j] = (r[j] & nm) | (t[j] & mask)
+        }
+        i = i - 1
+    }
+    _edCopy(o, r)
+    memset(r, 0, 256)
+    memset(t, 0, 256)
+    free(r)
+    free(t)
+}
+
+// SHA-512 від 64 байтів mod L: h = lo + hi * 2^256, 2^256 = R Монтгомері для L (як у verify)
+func _edHashModL(o: ptr<uint64>, h: ptr<uint8>) {
+    var lo: [uint64; 8]
+    var hi: [uint64; 8]
+    emFromLE(lo, 8, h, 32)
+    emFromLE(hi, 8, h + 32, 32)
+    _edL.reduce(lo, lo)
+    _edL.toM(hi, hi)
+    _edL.add(o, lo, hi)
+    memset(lo, 0, 64)
+    memset(hi, 0, 64)
+}
+
+// розгорнути секрет: h = SHA-512(seed); a = clamp(h[0..32]) (звичайне число, 8 кінцівок); prefix = h[32..64]
+func _edExpand(seed32: ptr<uint8>, a: ptr<uint64>, prefix: ptr<uint8>) {
+    var h = stackbuf(64)
+    sha512(seed32, 32, h)
+    h[0] = h[0] & 248
+    h[31] = (h[31] & 127) | 64
+    emFromLE(a, 8, h, 32)
+    memcpy(prefix, h + 32, 32)
+    memset(h, 0, 64)
+}
+
+func ed25519PublicKey(seed32: ptr<uint8>, pub32: ptr<uint8>) {
+    _edInit()
+    var a: [uint64; 8]
+    var prefix = stackbuf(32)
+    _edExpand(seed32, a, prefix)
+    var p = _edPt()
+    _edMulBaseCT(p, a)
+    _edEncode(pub32, p)
+    memset(a, 0, 64)
+    memset(prefix, 0, 32)
+    memset(p, 0, 256)
+    free(p)
+}
+
+func ed25519Sign(seed32: ptr<uint8>, msg: ptr<uint8>, msgLen: int64, sig64: ptr<uint8>) -> bool {
+    if msgLen < 0 {
+        memset(sig64, 0, 64)
+        return false
+    }
+    _edInit()
+    var a: [uint64; 8]
+    var prefix = stackbuf(32)
+    _edExpand(seed32, a, prefix)
+    // A = [a]B - відкритий ключ рахуємо самі (не беремо ззовні: чужий A з тим самим секретом зливає ключ)
+    var p = _edPt()
+    var pub = stackbuf(32)
+    _edMulBaseCT(p, a)
+    _edEncode(pub, p)
+    // r = SHA-512(prefix || M) mod L;  R = [r]B
+    var h = stackbuf(64)
+    var c = shaNew(3)
+    c.update(prefix, 32)
+    c.update(msg, msgLen)
+    c.final(h)
+    var r: [uint64; 8]
+    _edHashModL(r, h)
+    _edMulBaseCT(p, r)
+    var rEnc = stackbuf(32)          // R - спершу локально: sig64 може перекриватися з msg, який ще читаємо
+    _edEncode(rEnc, p)
+    // k = SHA-512(R || A || M) mod L - публічне
+    c = shaNew(3)
+    c.update(rEnc, 32)
+    c.update(pub, 32)
+    c.update(msg, msgLen)
+    c.final(h)
+    var k: [uint64; 8]
+    _edHashModL(k, h)
+    // S = (r + k * a) mod L: a зводимо mod L, k у форму Монтгомері, mul дає k * a звичайним числом
+    var s: [uint64; 8]
+    _edL.reduce(a, a)
+    _edL.toM(k, k)
+    _edL.mul(s, k, a)
+    _edL.add(s, s, r)
+    memcpy(sig64, rEnc, 32)
+    emToLE(sig64 + 32, s, 32)
+    memset(a, 0, 64)
+    memset(r, 0, 64)
+    memset(s, 0, 64)
+    memset(k, 0, 64)
+    memset(prefix, 0, 32)
+    memset(h, 0, 64)
+    memset(p, 0, 256)
+    free(p)
+    // захист від збою (fault): хибний підпис детермінованого Ed25519 поряд із правильним на те саме
+    // повідомлення відкриває ключ - тож перевіряємо свій підпис перед тим, як віддати (verify - публічні дані)
+    if !ed25519Verify(pub, msg, msgLen, sig64) {
+        memset(sig64, 0, 64)
+        return false
+    }
+    return true
 }
