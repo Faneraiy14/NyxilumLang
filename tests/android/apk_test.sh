@@ -13,6 +13,7 @@ SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
 BT="$(ls -d "$SDK"/build-tools/* | tail -1)"
 JAR="$SDK/platforms/android-35/android.jar"
 KS="${NX_KEYSTORE:-$HOME/.android/debug.keystore}"
+[ -f "$KS" ] || { echo "нема ключа $KS (створи: keytool -genkeypair -keystore $KS -alias androiddebugkey -storepass android -keypass android -keyalg RSA -validity 10000 -dname CN=Android)"; exit 1; }
 A="$ROOT/tests/android/app"
 NX_JNI=com/nyxilum/nxtest/Nx NXC="$NXC" bash "$ROOT/nxhost-nx/build.sh" "$W/so" --so-arm64 > /dev/null
 readelf --dyn-syms -W "$W/so/libnx.so" | grep -q "Java_com_nyxilum_nxtest_Nx_run" || { echo "ПРОВАЛ: нема Java_..._run"; exit 1; }
@@ -22,8 +23,11 @@ javac --release 11 -cp "$JAR" -d "$W/classes" $(find "$A/src" -name "*.java")
 "$BT/aapt2" link -o "$W/base.apk" -I "$JAR" --manifest "$A/AndroidManifest.xml" --min-sdk-version 24 --target-sdk-version 35
 cp "$W/dex/classes.dex" "$W/apk/"
 cp "$W/so/libnx.so" "$W/apk/lib/arm64-v8a/"
-(cd "$W/apk" && zip -q -r "$W/base.apk" classes.dex lib)
+# .so - без стиснення й з вирівнюванням 16 КБ: тоді бібліотека вантажиться прямо з APK і без extractNativeLibs
+(cd "$W/apk" && zip -q "$W/base.apk" classes.dex && zip -q -0 -r "$W/base.apk" lib)
 "$BT/zipalign" -f -P 16 4 "$W/base.apk" "$W/aligned.apk"
+"$BT/zipalign" -c -P 16 4 "$W/aligned.apk" > /dev/null || { echo "ПРОВАЛ: zipalign -c -P 16"; exit 1; }
+unzip -v "$W/aligned.apk" lib/arm64-v8a/libnx.so | grep -q " Stored " || { echo "ПРОВАЛ: libnx.so стиснутий в APK"; exit 1; }
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$W/nxtest.apk" "$W/aligned.apk"
 echo "APK: $W/nxtest.apk"
 if ! command -v adb > /dev/null || [ "$(adb get-state 2>/dev/null)" != device ]; then echo "(adb-пристрою нема - лише збірка)"; exit 0; fi
