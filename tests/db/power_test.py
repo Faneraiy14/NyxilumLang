@@ -15,6 +15,8 @@ ENV = dict(os.environ, NX_NO_CACHE="1")
 # не tmpfs (там fsync нічого не робить): тека поруч із тестом у дереві проєкту, або NX_DB_TMP
 T = tempfile.mkdtemp(dir=os.environ.get("NX_DB_TMP") or os.path.dirname(os.path.dirname(HERE)), prefix=".dbpower-")
 passes = fails = 0
+import atexit
+atexit.register(shutil.rmtree, T, True)   # і при падінні тесту - без сміття в дереві проєкту
 
 def ok(name, cond, info=""):
     global passes, fails
@@ -53,7 +55,7 @@ for trial in range(12):
                 acked = int(line[3:])
     n, holes, out = dump(d)
     # усе підтверджене є; понад підтверджене - щонайбільше один (записаний, але вбитий до "ok")
-    if not (n >= acked + 1 and n <= acked + 2 and holes == 0):
+    if not (acked >= 50 and n >= acked + 1 and n <= acked + 2 and holes == 0):   # >= 50: спроба не вхолосту
         bad.append("спроба %d: підтверджено %d, у базі %s" % (trial, acked + 1, out))
 ok("kill -9 x12 посеред записів: підтверджене на місці, без дірок і сміття", not bad, bad)
 
@@ -140,7 +142,47 @@ ok("бекап у ту саму теку вдруге (поверх) - нови�
 ok("бекап - звичайна база: порожній журнал, знімок", os.path.getsize(os.path.join(b1, "nyxilumdb.wal")) == 8 and os.path.exists(os.path.join(b1, "nyxilumdb.snap")) and not os.path.exists(os.path.join(b1, "nyxilumdb.snap.tmp")))
 out = run(d, "backup", 1, d, d)
 ok("бекап у теку самої бази - помилка", "тека самої бази" in out, out)
+bad = []
+link = os.path.join(T, "lnk")
+for name in ["./", "abs", "lnk", "rel"]:
+    a = os.path.join(T, "al-" + name.strip("./") or "dot")
+    shutil.rmtree(a, ignore_errors=True)
+    os.makedirs(a)
+    target = {"./": os.path.join(a, "."), "abs": os.path.abspath(a), "lnk": link, "rel": os.path.relpath(a)}[name]
+    if name == "lnk":
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(a, link)
+    out = run(a, "alias", target)
+    n, holes, o2 = dump(a)
+    if "alias: відмова" not in out or "alias: записано" not in out or n != 2:
+        bad.append("%s: %s | %s" % (name, out.strip(), o2))
+ok("бекап у теку самої бази іншим записом (./, абсолютний, симлінк, відносний) - відмова, жива база ціла", not bad, bad)
+out = run(os.path.join(T, "cl"), "closed", os.path.join(T, "cl-bk"))
+ok("бекап після dbClose - помилка, а не падіння", "closed: відмова" in out, out)
+live2 = os.path.join(T, "notbk")
+run(live2, "seq", 5)   # без dbClose: журнал з даними
+out = run(os.path.join(T, "src2"), "backup", 3, os.path.join(T, "bk3"), live2)
+n, holes, o2 = dump(live2)
+ok("бекап поверх теки з непорожнім журналом (жива база) - відмова, її дані цілі", "журнал з даними" in out and n == 5, out + o2)
 
-shutil.rmtree(T, ignore_errors=True)
+# --- 6. нулі замість заголовка журналу (обрив між обнуленням і fsync) і тека без права читання
+d = os.path.join(T, "zero")
+shutil.copytree(base, d)
+run(d, "checkpoint")   # 40 записів у знімку, журнал обнулено
+open(os.path.join(d, "nyxilumdb.wal"), "wb").write(b"\0" * 8)
+n, holes, out = dump(d)
+run(d, "append", "after")
+n2, _, out2 = dump(d)
+ok("журнал з 8 нулів (обрив між обнуленням і fsync) - база відкривається, знімок цілий, запис далі працює", n == 40 and n2 == 40 and "after=так" in out2, out + " | " + out2)
+d = os.path.join(T, "wx")
+os.makedirs(d)
+os.chmod(d, 0o300)
+out = run(d, "seq", 3)
+os.chmod(d, 0o700)
+n, holes, o2 = dump(d)
+ok("тека з правами 0300 (без читання) - база працює, як і раніше", n == 3, out + o2)
+
 print("NyxilumDb під обривами: %d OK, %d провалів" % (passes, fails))
+shutil.rmtree(T, ignore_errors=True)
 sys.exit(1 if fails else 0)

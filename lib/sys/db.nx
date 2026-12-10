@@ -38,7 +38,9 @@
 // Кожна операція - під замком бази (запис у журнал і в пам'ять - одним кроком): хендл можна давати
 // різним потокам; dbRetain - ще одне посилання (для передачі між VM), dbRelease - зняти посилання.
 // Файловий ввід-вивід і тексти помилок ОС - з sys/zip (_zipOpen-подібні помилки, _zipMkdirs, ...).
-// Windows: TODO крок 2.6 (файли бази - CreateFileW зі спільним доступом; зараз dbOpen повертає помилку).
+// Windows: файли бази - CreateFileW зі спільним доступом (_dbOpenWin).
+// Обмеження (як у C#-бібліотеці, тест db_test «two»): ту саму теку можна відкрити двічі (у процесі й - на Linux -
+// з різних процесів); обидва хендли пишуть у той самий журнал, і записи одного губляться. Одна база - один хендл.
 import "zip.nx"
 
 struct DbError {
@@ -501,14 +503,16 @@ func _dbFsyncDir(dir: ptr<uint8>) -> int64 {
     } else {
         var fd = syscall(2, dir, 0, 0)   // O_RDONLY (без O_DIRECTORY: його число різне на x86 / ARM64 / XNU)
         if fd < 0 {
-            return fd
+            return 0   // теку не відкрити на читання (права 0300 тощо) - fsync неможливий, раніше це працювало
         }
         var rc = syscall(74, fd)
         syscall(3, fd)
-        if rc == -22 {
-            return 0   // ФС без fsync тек (деякі мережеві) - нема чого робити
+        // провал - лише справжня відмова диска (EIO, ENOSPC, EDQUOT); EINVAL/EOPNOTSUPP/ENOSYS/EPERM - ФС без fsync
+        // тек (мережеві, FUSE) - нема чого робити (аудит 5.3)
+        if rc == -5 || rc == -28 || rc == -122 {
+            return rc
         }
-        return rc
+        return 0
     }
     return 0
 }
@@ -804,7 +808,16 @@ func _dbWalReplay(d: ptr<Db>, good: ptr<int64>, discarded: ptr<int64>, err: ptr<
         return 0
     }
     var hdr: ptr<uint8> = stackbuf(8)
-    if f.read(hdr, 8) != 8 || hdr[0] != 65 || hdr[1] != 87 || hdr[2] != 65 || hdr[3] != 76 {
+    var rd8 = f.read(hdr, 8)
+    if rd8 == 8 && hdr[0] == 0 && hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 0 && hdr[4] == 0 && hdr[5] == 0 && hdr[6] == 0 && hdr[7] == 0 {
+        // нулі замість заголовка: обрив між truncate+write заголовка і fsync (розмір уже на диску, дані - ні,
+        // буває на XFS/btrfs) - журнал «порожній», заголовок перепишеться; інакше база не відкривалась би ніколи
+        f.close()
+        good[0] = 0
+        discarded[0] = len
+        return 0
+    }
+    if rd8 != 8 || hdr[0] != 65 || hdr[1] != 87 || hdr[2] != 65 || hdr[3] != 76 {
         f.close()
         var sb = strBufNew()
         sb.add("WAL-файл має неправильну сигнатуру: ")
@@ -872,6 +885,7 @@ func _dbWalReset(d: ptr<Db>) -> ptr<uint8> {
     if _dbTruncate(d.wal, 0) != 0 || !d.wal.seek(0) {
         return _zipIoErr(d.walPath, 5, false)
     }
+    d.walLen = 0   // заголовок ще не записано: _dbWalAppend допише його перед кадром
     var e = _dbWriteHeader(d.wal, "AWAL")
     if e != null {
         return e
@@ -956,8 +970,9 @@ func _dbCheckpoint(d: ptr<Db>) -> ptr<uint8> {
     if mv != null {
         return mv
     }
-    if _dbFsyncDir(d.dir) != 0 {
-        return _zipIoErr(d.dir, 5, false)   // журнал не чіпаємо: дані цілі (у старому знімку + журналі)
+    var fdr = _dbFsyncDir(d.dir)
+    if fdr != 0 {
+        return _zipIoErr(d.dir, 0 - fdr, false)   // журнал не чіпаємо: дані цілі (у старому знімку + журналі)
     }
     return _dbWalReset(d)
 }
@@ -1015,8 +1030,13 @@ func dbOpen(dir: ptr<uint8>, e: ptr<DbError>) -> ptr<Db> {
             _dbSetErr(e, m)
             return asptr(0)
         }
-        _dbFsync(t)
+        var tf = _dbFsync(t)
         t.close()
+        if tf != 0 {
+            _dbFree(d)
+            _dbSetErr(e, _zipIoErr(d.walPath, 5, false))
+            return asptr(0)
+        }
     }
     // WalWriter.OpenForAppend
     var isNew = _zipPathKind(d.walPath) != 1
@@ -1039,7 +1059,8 @@ func dbOpen(dir: ptr<uint8>, e: ptr<DbError>) -> ptr<Db> {
             _dbSetErr(e, he)
             return asptr(0)
         }
-        if _dbFsync(d.wal) != 0 || _dbFsyncDir(d.dir) != 0 {
+        var fdr = _dbFsyncDir(d.dir)
+        if _dbFsync(d.wal) != 0 || fdr != 0 {
             var fe = _zipIoErr(d.walPath, 5, false)
             _dbFree(d)
             _dbSetErr(e, fe)
@@ -1079,6 +1100,12 @@ func _dbCheckKey(kn: int64) -> ptr<uint8> {
 
 // журнал: кадр [довжина][crc][op][0][keyLen][ключ][valLen][значення] і fsync
 func _dbWalAppend(d: ptr<Db>, op: int64, k: ptr<uint8>, kn: int64, v: ptr<uint8>, vn: int64) -> ptr<uint8> {
+    if d.walLen < _DB_WAL_HEADER {
+        var he = _dbWalReset(d)   // попереднє обнулення журналу не дописало заголовок
+        if he != null {
+            return he
+        }
+    }
     var plen = 2 + 4 + kn + 4 + vn
     var fr: ptr<uint8> = asptr(alloc(8 + plen))
     var pl = fr + 8
@@ -1287,6 +1314,72 @@ func dbCheckpoint(d: ptr<Db>, e: ptr<DbError>) -> bool {
     return err == null
 }
 
+func _dbRemove(path: ptr<uint8>) {
+    removeFile(path)   // прелюдія: unlink / DeleteFileW
+}
+
+// розмір файла (stat), -1 - помилка
+func _dbFileSize(path: ptr<uint8>) -> int64 {
+    var err: ptr<uint8> = asptr(0)
+    var f = _dbOpenFile(path, 1, 0, 2, addr(err))
+    if f == null {
+        free(err)
+        return 0 - 1
+    }
+    var n = f.size()
+    f.close()
+    return n
+}
+
+// та сама тека на диску: Linux/macOS - пристрій + inode (stat), Windows - повний шлях без урахування регістру
+func _dbSameDir(a: ptr<uint8>, b: ptr<uint8>) -> bool {
+    if isWindows() {
+        var fa = _zipFullPath(a)
+        var fb = _zipFullPath(b)
+        var n = strLen(fa)
+        while n > 1 && (fa[n - 1] == 92 || fa[n - 1] == 47) {
+            n = n - 1
+        }
+        var m = strLen(fb)
+        while m > 1 && (fb[m - 1] == 92 || fb[m - 1] == 47) {
+            m = m - 1
+        }
+        var same = n == m
+        var i: int64 = 0
+        while same && i < n {
+            var ca = int64(fa[i])
+            var cb = int64(fb[i])
+            if ca >= 65 && ca <= 90 {
+                ca = ca + 32
+            }
+            if cb >= 65 && cb <= 90 {
+                cb = cb + 32
+            }
+            if ca == 47 {
+                ca = 92
+            }
+            if cb == 47 {
+                cb = 92
+            }
+            same = ca == cb
+            i = i + 1
+        }
+        free(fa)
+        free(fb)
+        return same
+    } else {
+        var sa: ptr<uint8> = stackbuf(144)
+        var sbb: ptr<uint8> = stackbuf(144)
+        if syscall(4, a, sa) != 0 || syscall(4, b, sbb) != 0 {
+            return false
+        }
+        var da: ptr<int64> = asptr(sa)
+        var db: ptr<int64> = asptr(sbb)
+        return da[0] == db[0] && da[1] == db[1]   // st_dev, st_ino
+    }
+    return false
+}
+
 // Бекап на ходу: під замком лише копія стану в пам'ять (знімок), запис на диск - уже без замка, тож база
 // працює далі. У теці бекапу - звичайна база (знімок + порожній журнал): dbOpen(тека) відкриває її як є.
 // Тека - порожня або попередній бекап (її журнал обнуляється). Обрив посеред бекапу лишає попередній бекап цілим:
@@ -1302,19 +1395,21 @@ func dbBackup(d: ptr<Db>, dir: ptr<uint8>, e: ptr<DbError>) -> bool {
     var tmp = _zipCombine(dir, "nyxilumdb.snap.tmp")
     var wal = _zipCombine(dir, "nyxilumdb.wal")
     var err: ptr<uint8> = asptr(0)
-    if strEq(snap, d.snapPath) {
-        err = _zipDup("dbBackup: тека бекапу - це тека самої бази")
-    }
     var sb = strBufNew()
-    if err == null {
-        d.lk.lock()
-        if d.disposed {
-            err = _zipDup(_DB_DISPOSED)
-        } else {
-            err = _dbSnapWrite(d, asptr(0), sb)
-        }
-        d.lk.unlock()
+    d.lk.lock()
+    if d.disposed {
+        err = _zipDup(_DB_DISPOSED)   // до порівняння шляхів: dbClose звільняє d.dir (аудит 5.3: segfault)
+    } else if _dbSameDir(dir, d.dir) {
+        // та сама тека іншим записом ("./", відносний, симлінк): бекап обнулив би живий журнал (аудит 5.3)
+        err = _zipDup("dbBackup: тека бекапу - це тека самої бази")
+    } else if _zipPathKind(wal) == 1 && _dbFileSize(wal) > _DB_WAL_HEADER {
+        // у бекапі журнал завжди порожній; непорожній - це жива база або хтось писав у бекап: старі записи лягли б
+        // поверх нового знімка (а обрив посеред бекапу лишив би старий знімок без його журналу)
+        err = _zipDup("dbBackup: у теці бекапу журнал з даними - це не бекап (жива база?)")
+    } else {
+        err = _dbSnapWrite(d, asptr(0), sb)
     }
+    d.lk.unlock()
     if err == null {
         var f = _dbOpenFile(tmp, 2, 2, 0, addr(err))
         if f != null {
@@ -1345,8 +1440,14 @@ func dbBackup(d: ptr<Db>, dir: ptr<uint8>, e: ptr<DbError>) -> bool {
     if err == null {
         err = _dbMoveReplace(tmp, snap)
     }
-    if err == null && _dbFsyncDir(dir) != 0 {
-        err = _zipIoErr(dir, 5, false)
+    if err == null {
+        var fdr = _dbFsyncDir(dir)
+        if fdr != 0 {
+            err = _zipIoErr(dir, 0 - fdr, false)
+        }
+    }
+    if err != null && _zipPathKind(tmp) == 1 {
+        _dbRemove(tmp)   // недороблений знімок (розміром з базу) не лишати
     }
     free(snap)
     free(tmp)
