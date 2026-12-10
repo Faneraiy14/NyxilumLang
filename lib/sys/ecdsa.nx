@@ -31,8 +31,9 @@
 //
 //   ecdsaSign(ECDSA_P256(), priv, hash, 32, sig)     // priv - 32 байти BE; sig - r || s (64 байти, як WebCrypto)
 //   ecdsaVerifyRaw(key, hash, 32, sig, 64)           // перевірка підпису r || s (IEEE P1363, як WebCrypto)
-// k - детермінований за RFC 6979 (HMAC-DRBG; SHA-256 для P-256, SHA-384 для P-384): без випадковості, тож
-// слабкий генератор не видасть ключ, а результат перевіряється векторами RFC 6979 A.2.5 / A.2.6.
+// k - детермінований за RFC 6979 (HMAC-DRBG тим самим хешем, що й повідомлення - за довжиною дайджесту: 32 -
+// SHA-256, 48 - SHA-384, 64 - SHA-512; інша довжина - рідний хеш кривої): без випадковості, тож слабкий генератор
+// не видасть ключ, а результат перевіряється векторами RFC 6979 A.2.5 / A.2.6 і детермінованим OpenSSL.
 
 import "sha2.nx"
 import "asn1.nx"
@@ -652,11 +653,14 @@ func ecdsaSign(curve: int64, priv: ptr<uint8>, hash: ptr<uint8>, hashLen: int64,
     if !_ecInRange(c, d) {
         return false
     }
+    // HMAC-DRBG - хешем повідомлення (RFC 6979 §3.2; аудит 5.1: раніше завжди рідний хеш кривої)
     var alg = SHA256()
-    if curve == 2 {
+    if hashLen == 48 || (curve == 2 && hashLen != 32 && hashLen != 64) {
         alg = SHA384()
+    } else if hashLen == 64 {
+        alg = SHA512()
     }
-    var hl = shaLen(alg)   // = nb для обох кривих
+    var hl = shaLen(alg)
     // e = bits2int(hash) mod n; h1 = int2octets(e) (= bits2octets(hash), RFC 6979 §2.3.4)
     var hn = hashLen
     if hn > nb {
@@ -682,11 +686,17 @@ func ecdsaSign(curve: int64, priv: ptr<uint8>, hash: ptr<uint8>, hashLen: int64,
     var pt = _ecPt()
     var ok = false
     var tries = 0
+    var T = stackbuf(128)
     while !ok && tries < 64 {
         tries = tries + 1
-        // T = V (hl = nb: одного блоку досить); k = bits2int(T)
-        _ec6979Mac(alg, K, V, hl, -1, priv, h1, nb, V)
-        emFromBE(kk, k, V, nb)
+        // T = V1 || V2 ... до nb байтів (qlen = 8 nb); k = bits2int(T) - перші nb байтів
+        var tl: int64 = 0
+        while tl < nb {
+            _ec6979Mac(alg, K, V, hl, -1, priv, h1, nb, V)
+            memcpy(T + tl, V, hl)
+            tl = tl + hl
+        }
+        emFromBE(kk, k, T, nb)
         if _ecInRange(c, kk) {
             _ecMulCT(c, pt, kk, c.g)
             // r = x(kG) mod n
@@ -695,6 +705,9 @@ func ecdsaSign(curve: int64, priv: ptr<uint8>, hash: ptr<uint8>, hashLen: int64,
             c.p.mul(r, pt, zi)
             c.p.fromM(r, r)
             c.n.reduce(r, r)
+            for j in 0..k {
+                zi[j] = 0
+            }
             if !emIsZero(r, k) {
                 // s = k^-1 (e + r d) mod n (у формі Монтгомері; показник оберненого n - 2 публічний)
                 var km: [uint64; 14]
@@ -723,6 +736,7 @@ func ecdsaSign(curve: int64, priv: ptr<uint8>, hash: ptr<uint8>, hashLen: int64,
             memcpy(vb, V, hl)
             vb[hl] = 0
             hmacSha(alg, K, hl, vb, hl + 1, K)
+            memset(vb, 0, 64)
             _ec6979Mac(alg, K, V, hl, -1, priv, h1, nb, V)
         }
     }
@@ -736,6 +750,7 @@ func ecdsaSign(curve: int64, priv: ptr<uint8>, hash: ptr<uint8>, hashLen: int64,
     }
     memset(V, 0, 64)
     memset(K, 0, 64)
+    memset(T, 0, 128)
     memset(asptr(pt), 0, 36 * 8)
     free(pt)
     return ok

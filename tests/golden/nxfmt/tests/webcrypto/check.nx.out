@@ -11,6 +11,46 @@ func need(i, ok, what) {
     }
 }
 
+// зіпсовані ключі - null, а не виняток і не ключ (аудит 5.1); суворі байти - виняток
+func negatives(p8, spki, jwk) {
+    // обрізання на кожній довжині
+    for n in 0..len(p8) {
+        need(-1, ecPkcs8Decode(slice(p8, 0, n)) == null, "обрізаний pkcs8 (" + toString(n) + ") прийнято")
+    }
+    for n in 0..len(spki) {
+        need(-1, ecSpkiDecode(slice(spki, 0, n)) == null, "обрізаний spki (" + toString(n) + ") прийнято")
+    }
+    // порожній BIT STRING: spki = SEQUENCE { AlgId, 03 00 }
+    var alg = slice(spki, 2, 2 + 2 + spki[3])
+    var e1 = bytesConcat(bytesConcat([48, len(alg) + 2], alg), [3, 0])
+    need(-1, ecSpkiDecode(e1) == null, "spki з порожнім BIT STRING")
+    // сміття після ключа всередині pkcs8: довжина зовнішнього SEQUENCE +5
+    var g = bytesConcat(slice(p8, 3, len(p8)), [1, 2, 3, 4, 5])
+    need(-1, ecPkcs8Decode(bytesConcat([48, 129, len(g)], g)) == null, "pkcs8 зі сміттям після ключа")
+    // інший відкритий ключ у pkcs8
+    var bad = slice(p8, 0, len(p8))
+    bad[len(bad) - 1] = (bad[len(bad) - 1] + 1) % 256
+    need(-1, ecPkcs8Decode(bad) == null, "pkcs8 з чужим відкритим ключем")
+    // JWK: чужий d, коротший x, не EC
+    var j2 = fromJson(toJson(jwk))
+    mapSet(j2, "d", base64UrlEncode(randomBytes(32)))
+    need(-1, ecJwkDecode(j2) == null, "jwk з чужим d")
+    var j3 = fromJson(toJson(jwk))
+    mapSet(j3, "x", "AAAA")
+    need(-1, ecJwkDecode(j3) == null, "jwk з коротким x")
+    need(-1, ecJwkDecode(newMap()) == null, "порожній jwk")
+    // байти поза 0..255 і дробові - виняток (257 не стає ключем d = 1)
+    var one = []
+    for z in 0..31 { append(one, 0) }
+    append(one, 257)
+    var threw = false
+    try { ecPublic("P-256", one) } catch (e) { threw = true }
+    need(-1, threw, "байт 257 прийнято")
+    threw = false
+    try { sha256([1.5]) } catch (e) { threw = true }
+    need(-1, threw, "байт 1.5 прийнято")
+}
+
 func main() {
     var a = scriptArgs()
     var cases = fromJson(readFile(a[0]))
@@ -31,7 +71,9 @@ func main() {
         var j = ecJwk(curve, mapGet(k, "priv"), mapGet(k, "pub"))
         var wj = mapGet(c, "aJwk")
         need(i, mapGet(j, "d") == mapGet(wj, "d") && mapGet(j, "x") == mapGet(wj, "x") && mapGet(j, "y") == mapGet(wj, "y"), "jwk != WebCrypto")
-        var der = ecPkcs8Encode(curve, mapGet(k, "priv"), mapGet(k, "pub"))
+        var jd = ecJwkDecode(wj)
+    need(i, jd != null && bytesEqual(mapGet(jd, "priv"), mapGet(k, "priv")) && bytesEqual(mapGet(jd, "pub"), mapGet(k, "pub")), "jwk WebCrypto не імпортовано")
+    var der = ecPkcs8Encode(curve, mapGet(k, "priv"), mapGet(k, "pub"))
         need(i, bytesToHex(der) == mapGet(c, "aPkcs8"), "pkcs8 від nx != pkcs8 WebCrypto побайтово")
         // ECDH
         var sh = ecdh(curve, mapGet(k, "priv"), hexToBytes(mapGet(c, "bRaw")))
@@ -45,6 +87,7 @@ func main() {
         sig[3] = (sig[3] + 1) % 256
         need(i, !ecdsaVerify(curve, hash, spub, msg, sig), "зіпсований підпис прийнято")
         var mine = ecdsaSign(curve, hash, mapGet(sk, "priv"), msg)
+    need(i, ecdsaVerify(curve, hash, spub, msg, mine), "свій підпис не проходить свою ж перевірку")
         // AES-GCM: шифротекст WebCrypto - побайтово наш; розшифровуємо; свій (новий iv) - на перевірку WebCrypto
         var key = hexToBytes(mapGet(c, "key"))
         var iv = hexToBytes(mapGet(c, "iv"))
@@ -64,6 +107,7 @@ func main() {
         mapSet(r, "myPkcs8", bytesToHex(der))
         append(res, r)
     }
+        negatives(hexToBytes(mapGet(cases[0], "aPkcs8")), hexToBytes(mapGet(cases[0], "aSpki")), mapGet(cases[0], "aJwk"))
     writeFile(a[1], toJson(res))
     if BAD == 0 {
         print("ok " + toString(len(cases)))

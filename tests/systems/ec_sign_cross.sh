@@ -44,6 +44,13 @@ for cv, (curve, H, nb, n) in CURVES.items():
         cases.append(f"vfy {cv} {pubhex(k)} {m.hex() or '-'} {rs.hex()}"); want.append("1")
         bad = bytearray(rs); bad[r.randrange(len(bad))] ^= 1 << r.randrange(8)
         cases.append(f"vfy {cv} {pubhex(k)} {m.hex() or '-'} {bytes(bad).hex()}"); want.append("0")
+    # змішані пари крива/хеш: k за RFC 6979 тим самим хешем (= детермінований OpenSSL)
+    for hid, HH in ((1, hashes.SHA256()), (2, hashes.SHA384()), (3, hashes.SHA512())):
+        for _ in range(max(3, N // 20)):
+            d = int.from_bytes(rb(nb), "big") % (n - 1) + 1
+            k = ec.derive_private_key(d, curve); m = rb(r.randrange(0, 200))
+            cases.append(f"signh {cv} {hid} {d.to_bytes(nb, 'big').hex()} {m.hex() or '-'}")
+            want.append(raw(k.sign(m, ec.ECDSA(HH, deterministic_signing=True)), nb).hex())
     # поза [1, n-1] - відмова
     for d in (0, n):
         dh = d.to_bytes(nb, "big").hex()

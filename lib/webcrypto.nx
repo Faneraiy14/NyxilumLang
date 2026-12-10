@@ -17,6 +17,7 @@
 //   var key = ecPkcs8Decode(der)                             // мапа curve, priv, pub (або null)
 //   ecSpkiEncode / ecSpkiDecode                              // = exportKey("spki") / importKey("spki")
 //   ecJwk("P-256", priv, pub)                                // мапа kty, crv, x, y, d (= exportKey("jwk"))
+//   ecJwkDecode(jwk)                                         // мапа curve, priv (або null), pub (= importKey("jwk"))
 //   var kd = argon2id(pass, salt, 3, 65536, 1, 64)           // RFC 9106 (Обрій: hash-wasm, ті самі параметри)
 //   var r = randomBytes(16)                                  // генератор ОС
 // ECDSA-підпис детермінований (RFC 6979): WebCrypto підписує з випадковим k, але перевіряє будь-який
@@ -161,8 +162,8 @@ func ecPkcs8Decode(b) {
     var curve = _wcAlgId(b, alg)
     if (curve == null) { return null }
     var oct = _wcRead(b, mapGet(alg, "end"), n)
-    if (oct == null || mapGet(oct, "tag") != 4) { return null }
-    // необов'язкові атрибути [0] після ключа - дозволені (пропускаємо)
+    // атрибутів PKCS#8 [0] WebCrypto/OpenSSL для EC не пишуть: після ключа - нічого (аудит 5.1)
+    if (oct == null || mapGet(oct, "tag") != 4 || mapGet(oct, "end") != n) { return null }
     var seq = _wcRead(b, mapGet(oct, "start"), mapGet(oct, "end"))
     if (seq == null || mapGet(seq, "tag") != 48 || mapGet(seq, "end") != mapGet(oct, "end")) { return null }
     var se = mapGet(seq, "end")
@@ -174,15 +175,18 @@ func ecPkcs8Decode(b) {
     var priv = slice(b, mapGet(pk, "start"), mapGet(pk, "end"))
     var pub = null
     var p = mapGet(pk, "end")
+    var last = 0
     while (p < se) {
         var f = _wcRead(b, p, se)
-        if (f == null) { return null }
+        // [0], потім [1], кожне не більше разу (RFC 5915)
+        if (f == null || mapGet(f, "tag") <= last) { return null }
+        last = mapGet(f, "tag")
         if (mapGet(f, "tag") == 160) {
             // [0] параметри кривої - мають збігатися з AlgorithmIdentifier
             if (!_wcEq(b, mapGet(f, "start"), mapGet(f, "end"), _wcOidCurve(curve))) { return null }
         } else if (mapGet(f, "tag") == 161) {
             var bs = _wcRead(b, mapGet(f, "start"), mapGet(f, "end"))
-            if (bs == null || mapGet(bs, "tag") != 3 || mapGet(bs, "end") != mapGet(f, "end") || b[mapGet(bs, "start")] != 0) { return null }
+            if (bs == null || mapGet(bs, "tag") != 3 || mapGet(bs, "end") != mapGet(f, "end") || mapGet(bs, "end") - mapGet(bs, "start") < 2 || b[mapGet(bs, "start")] != 0) { return null }
             pub = slice(b, mapGet(bs, "start") + 1, mapGet(bs, "end"))
         } else {
             return null
@@ -216,7 +220,7 @@ func ecSpkiDecode(b) {
     var curve = _wcAlgId(b, alg)
     if (curve == null) { return null }
     var bs = _wcRead(b, mapGet(alg, "end"), n)
-    if (bs == null || mapGet(bs, "tag") != 3 || mapGet(bs, "end") != n || b[mapGet(bs, "start")] != 0) { return null }
+    if (bs == null || mapGet(bs, "tag") != 3 || mapGet(bs, "end") != n || mapGet(bs, "end") - mapGet(bs, "start") < 2 || b[mapGet(bs, "start")] != 0) { return null }
     var pub = slice(b, mapGet(bs, "start") + 1, n)
     if (len(pub) != 1 + 2 * _wcNb(curve) || !ecPointValid(curve, pub)) { return null }
     var r = newMap()
@@ -245,6 +249,36 @@ func base64UrlDecode(s) {
     var t = replace(replace(s, "-", "+"), "_", "/")
     while (len(t) % 4 != 0) { t = t + "=" }
     return base64Decode(t)
+}
+
+// JWK -> мапа curve, priv (або null - відкритий ключ), pub; null - не EC P-256/384, погані довжини, точка не на
+// кривій чи d не відповідає x, y (= importKey("jwk", ...))
+func ecJwkDecode(j) {
+    if (j == null || typeOf(j) != "map" || mapGet(j, "kty") != "EC") { return null }
+    var curve = mapGet(j, "crv")
+    if (curve != "P-256" && curve != "P-384") { return null }
+    var nb = _wcNb(curve)
+    var x = mapGet(j, "x")
+    var y = mapGet(j, "y")
+    if (!isString(x) || !isString(y)) { return null }
+    var xb = base64UrlDecode(x)
+    var yb = base64UrlDecode(y)
+    if (len(xb) != nb || len(yb) != nb) { return null }
+    var pub = bytesConcat(bytesConcat([4], xb), yb)
+    if (!ecPointValid(curve, pub)) { return null }
+    var priv = null
+    if (mapHas(j, "d")) {
+        if (!isString(mapGet(j, "d"))) { return null }
+        priv = base64UrlDecode(mapGet(j, "d"))
+        if (len(priv) != nb) { return null }
+        var calc = ecPublic(curve, priv)
+        if (calc == null || !bytesEqual(calc, pub)) { return null }
+    }
+    var r = newMap()
+    mapSet(r, "curve", curve)
+    mapSet(r, "priv", priv)
+    mapSet(r, "pub", pub)
+    return r
 }
 
 // приватний JWK (priv = null - відкритий): kty, crv, x, y[, d]
