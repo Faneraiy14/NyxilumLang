@@ -523,6 +523,12 @@ pty, сигнали; швидкість перекладу; релізи linux-a
   - **5.7 Ціль Android** (для застосунку «Карта друзів», ~/Projects/karta-druziv; С 10.12: «перед Обрієм»): nxc
     видає ARM64 `.so` для Android (bionic: без статичного TLS через fs/tpidr, системні виклики Linux ARM64 ті самі),
     міст JNI (виклик nx з Kotlin і назад), збірка APK без Gradle-магії; перевірка — емулятор AVD без вікна + телефон С.
+    Зроблено 11.12 (гілка krok-5.7): `nxc --so` — ELF ET_DYN AArch64 (bionic: заголовки секцій, DT_HASH, лише
+    R_AARCH64_RELATIVE, без TEXTREL, сегменти по 16 КБ), вхід `nx_main(argc, argv, envp)` на потоці викликача (TLS
+    у x27, свій стек x28, exit головного потоку nx — повернення коду, дитина fork не повертається в код господаря);
+    `libnx.so` — уся мова; `--jni пакет/Клас` — `static native int run(String[])`; APK без Gradle (javac, d8, aapt2,
+    zipalign -P 16, apksigner). Емулятор Android 35 (переклад ARM64): tests/android/so_test.sh 70 OK, apk_test OK.
+    Аудит — 2 аудитори. Лишилось: телефон С (справжній ARM64), виклик Java з nx («і назад»), сервіс у фоні.
 - **Після швидкості (С, 04.12): прохід по вузьких місцях, гонках умов і вразливостях** — рантайм і потоки, nxhost-nx, lib/sys, nyxvm; кожна знахідка — виправлення + тест.
 
 ### Q3 — Пошук багів

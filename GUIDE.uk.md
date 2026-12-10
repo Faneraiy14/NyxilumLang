@@ -688,6 +688,24 @@ func main() {
 - `httpServer` слухає лише `localhost`; `NX_HTTP_HOST=0.0.0.0` у середовищі - усі інтерфейси (потрібно в Docker/на хостингах на кшталт Render)
 - ⚠️ `substring(s, start, length)` - третій аргумент ДОВЖИНА (як у C#), а `slice(arr, start, end)` - третій аргумент КІНЕЦЬ
 
+### Android: nx як .so у застосунку (5.7)
+`nxc програма.nx -o libX.so --so` — спільна бібліотека ARM64 для Android (і Linux ARM64) з C-входом
+`int nx_main(int argc, char** argv, char** envp)` (envp може бути `NULL`). Уся динамічна мова — це `libnx.so`:
+`NX_JNI=com/приклад/Nx bash nxhost-nx/build.sh тека --so-arm64`. З `--jni пакет/Клас` додається міст для Java/Kotlin:
+
+```java
+public final class Nx {
+    static { System.loadLibrary("nx"); }
+    public static native int run(String[] args);   // args як у командного рядка: "nx", скрипт, аргументи
+}
+```
+
+Скрипт виконується на потоці, що кличе `run` (у фоні — не на головному потоці UI), бачить аргументи через
+`scriptArgs()`, а відповідь лишає у файлі (stdout у застосунку нікуди не йде). `exit(n)` повертає `n` з `run`.
+Обмеження: один виклик на процес (повторний — `-16`); потоки `spawn` мають закінчитись до виходу; ділення
+цілих на нуль у нативно скомпільованій програмі завершує весь застосунок; рядки Java приходять як modified
+UTF-8 (символи поза BMP — інакше, ніж у UTF-8). APK без Gradle і перевірка на емуляторі — `tests/android/apk_test.sh`.
+
 ## Як запустити
 Після встановлення (див. INSTALL.md) команда `nx` доступна на будь-якій
 платформі (Windows/Linux/Mac) — передайте шлях до файлу:
