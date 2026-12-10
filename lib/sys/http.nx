@@ -28,6 +28,7 @@
 import "std.nx"
 import "dns.nx"
 import "tls.nx"
+import "tlss.nx"
 
 // ---------- дрібниці з рядками ----------
 
@@ -320,6 +321,8 @@ struct HttpConn {
     outq: ptr<StrBuf>     // не null - черга відправки (httpServe): сокет неблокувальний, write не чекає -
     outPos: int64         //   що не влізло, лишається тут (з outPos), цикл подій досилає flushOut на POLLOUT
     outMax: int64         //   дописати понад це до непорожньої черги - розрив (err 105): клієнт не читає
+    stls: ptr<TlsS>       // не null - серверний TLS (httpServe з tlsCert): лише в режимі черги; write шифрує,
+                          //   читання - httpTlsRecv (без вводу-виводу всередині TlsS)
 
     // є непрочитані байти в буфері (або вдалося дочитати); false - тайм-аут, кінець чи зупинка
     func HttpConn.fill() -> bool {
@@ -547,8 +550,32 @@ struct HttpConn {
         return -1
     }
 
-    // запис у режимі черги: спершу те, що вже чекає (порядок), потім сокет, залишок - у чергу
+    // запис у режимі черги; із серверним TLS - спершу зашифрувати
     func HttpConn.queueWrite(p: ptr<uint8>, n: int64) -> bool {
+        if self.stls == null {
+            return self.queueRaw(p, n)
+        }
+        if self.eof || !self.stls.writePlain(p, n) {
+            self.eof = true
+            self.stls.out.clear()
+            return false
+        }
+        return self.tlsOut()
+    }
+
+    // серверний TLS: накопичене TlsS (рукостискання, сповіщення, записи) - у чергу сокета
+    func HttpConn.tlsOut() -> bool {
+        var o = self.stls.out
+        if o.len == 0 {
+            return !self.eof
+        }
+        var ok = self.queueRaw(o.data, o.len)
+        o.clear()
+        return ok
+    }
+
+    // сирі байти: спершу те, що вже чекає (порядок), потім сокет, залишок - у чергу
+    func HttpConn.queueRaw(p: ptr<uint8>, n: int64) -> bool {
         if self.eof {
             return false
         }
@@ -625,6 +652,10 @@ struct HttpConn {
             self.tls.close()
             self.tls = null
         }
+        if self.stls != null {
+            self.stls.release()
+            self.stls = null
+        }
         if self.fd >= 0 {
             fdClose(self.fd)
             self.fd = -1
@@ -635,6 +666,48 @@ struct HttpConn {
         free(self.buf)
         free(self)
     }
+}
+
+// серверний TLS (неблокувальний сокет): відкритий текст у buf (до n). Спершу - уже розшифроване, інакше одне
+// читання сокета. > 0 - байти; -11 - поки нема (рукостискання триває чи неповний запис); 0 - клієнт закрив
+// (close_notify або FIN); < 0 - помилка (сповіщення вже в черзі). Розшифроване понад n лишається в TlsS -
+// викликач дочитує, поки httpTlsHasPlain (poll про нього не знає)
+func httpTlsRecv(c: ptr<HttpConn>, buf: ptr<uint8>, n: int64) -> int64 {
+    var s = c.stls
+    var k = s.readPlain(buf, n)
+    if k > 0 {
+        return k
+    }
+    if s.peerClosed || s.state == 9 {
+        return 0
+    }
+    var raw: ptr<uint8> = asptr(alloc(16384))
+    var rd = fdRead(c.fd, raw, 16384)
+    if rd <= 0 {
+        free(raw)
+        if rd == -4 {
+            return -11
+        }
+        return rd
+    }
+    var ok = s.feed(raw, rd)
+    free(raw)
+    c.tlsOut()   // рукостискання, відповідь на KeyUpdate або сповіщення про помилку
+    if !ok {
+        return -71   // EPROTO
+    }
+    k = s.readPlain(buf, n)
+    if k > 0 {
+        return k
+    }
+    if s.peerClosed {
+        return 0
+    }
+    return -11
+}
+
+func httpTlsHasPlain(c: ptr<HttpConn>) -> bool {
+    return c.stls != null && c.stls.plain.len > c.stls.plainPos
 }
 
 // сокет готовий до запису за ms

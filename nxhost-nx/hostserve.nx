@@ -63,6 +63,11 @@ struct HsServer {
     idleMs: int64
     conns: ptr<Vec>        // HsConn
     stop: bool
+    certs: ptr<ptr<TlsCert>> // не null - HTTPS (свій TLS 1.3, lib/sys/tlss.nx): tlsCert/tlsKey
+    certPath: ptr<uint8>
+    keyPath: ptr<uint8>
+    certSig: int64         // розмір і час зміни файлів сертифіката - поновлення без перезапуску (ACME)
+    certCheck: int64       // мс наступної перевірки файлів
 }
 
 var HS_CUR: ptr<HsServer>   // для serveStop (сервер - у потоці головної VM); нуль спочатку
@@ -525,7 +530,7 @@ func hsWsRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
         c.cap = c.cap * 2 + 16384
         c.buf = asptr(realloc(c.buf, c.cap))
     }
-    var rd = fdRead(hc.fd, c.buf + c.len, c.cap - c.len)
+    var rd = hsRecv(c, hc.fd, c.buf + c.len, c.cap - c.len)
     if rd == -11 || rd == -4 {
         return
     }
@@ -536,6 +541,9 @@ func hsWsRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
     hc.lastIn = hsNow()
     c.len = c.len + rd
     hsWsFrames(s, hc)
+    if !hc.dead && !h.disposed && h.state != 4 && httpTlsHasPlain(c) && c.pending() < 1048576 {
+        hsWsRead(s, hc)   // TLS: решта розшифрованого (див. hsHttpRead)
+    }
 }
 
 func hsWsFrames(s: ptr<HsServer>, hc: ptr<HsConn>) {
@@ -653,6 +661,63 @@ func hsUpgrade(s: ptr<HsServer>, hc: ptr<HsConn>, r: ptr<HnSReq>) -> bool {
     return false
 }
 
+// читання з'єднання: відкритий текст (через TLS, якщо HTTPS) або сирі байти; коди - як fdRead
+func hsRecv(c: ptr<HttpConn>, fd: int64, buf: ptr<uint8>, n: int64) -> int64 {
+    if c.stls != null {
+        return httpTlsRecv(c, buf, n)
+    }
+    return fdRead(fd, buf, n)
+}
+
+// FNV-1a вмісту файла (кілька КБ раз на 10 с - дешевше, ніж розбирати stat окремо для Linux/macOS/Windows); 0 - нема
+func hsFileSig(path: ptr<uint8>) -> int64 {
+    var n: int64 = 0
+    var d = fileReadAll(path, addr(n))
+    if d == null {
+        return 0
+    }
+    var h: uint64 = 14695981039346656037
+    for i in 0..n {
+        h = (h ^ uint64(d[i])) * 1099511628211
+    }
+    memset(d, 0, n)
+    free(d)
+    return int64(h | 1)
+}
+
+// підпис файлів сертифіката й ключа; 0 - не прочитано
+func hsCertSig(s: ptr<HsServer>) -> int64 {
+    var a = hsFileSig(s.certPath)
+    var k = hsFileSig(s.keyPath)
+    if a == 0 || k == 0 {
+        return 0
+    }
+    return a * 31 + k
+}
+
+// файли сертифіката змінились (поновлення ACME) - перечитати; нові з'єднання - з новим. Старий не звільняється:
+// ним ще можуть користуватися з'єднання посеред рукостискання (кілька КБ раз на ~60 днів)
+func hsCertReload(s: ptr<HsServer>, now: int64) {
+    if s.certs == null || now < s.certCheck {
+        return
+    }
+    s.certCheck = now + 10000
+    var sig = hsCertSig(s)
+    if sig == 0 || sig == s.certSig {
+        return
+    }
+    var err: ptr<uint8> = asptr(0)
+    var c = tlsCertLoad(s.certPath, s.keyPath, addr(err))
+    if c == null {
+        // напівзаписаний файл (сертифікат новий, ключ ще старий) - спробувати ще раз за 10 с
+        hnPrintln(s.vm, hCat3("[Nx] httpServe: новий сертифікат не завантажено: ", err, " (працює старий)"))
+        return
+    }
+    s.certs[0] = c
+    s.certSig = sig
+    hnPrintln(s.vm, "[Nx] httpServe: сертифікат оновлено")
+}
+
 // прочитати й обробити HTTP-з'єднання
 func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
     if hc.isWs || hc.sc == null || hc.halfClosed {
@@ -660,9 +725,14 @@ func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
     }
     var sc = hc.sc
     var tmp: ptr<uint8> = asptr(alloc(16384))
-    var rd = fdRead(hc.fd, tmp, 16384)
+    var rd = hsRecv(sc.c, hc.fd, tmp, 16384)
     if rd == -11 || rd == -4 {
         free(tmp)
+        return
+    }
+    if rd == -71 {
+        free(tmp)
+        hc.closing = true   // помилка TLS: сповіщення в черзі - дослати й закрити
         return
     }
     if rd == 0 {
@@ -689,6 +759,11 @@ func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
     sc.acc.addN(tmp, rd)
     free(tmp)
     hsHttpParse(s, hc)
+    // TLS: розшифроване понад 16 КБ лишилося в TlsS, а poll про нього не знає - дочитати (обмежено: не більше
+    // за один прочитаний із сокета шмат) з тим самим зворотним тиском
+    if !hc.isWs && !hc.dead && !hc.closing && hc.sc != null && sc.c.pending() == 0 && httpTlsHasPlain(sc.c) {
+        hsHttpRead(s, hc)
+    }
 }
 
 // розібрати й обробити запити з буфера. Зворотний тиск: поки відповідь не відправлено (черга не порожня),
@@ -723,6 +798,9 @@ func hsHttpParse(s: ptr<HsServer>, hc: ptr<HsConn>) {
         }
         var cl2 = hsHandle(s, hc, rq)
         hnSReqFree(rq)
+        // застій черги рахувати від моменту, коли відповідь стала в чергу, а не від початку обробника: довгий
+        // обробник чи шифрування великої відповіді (TLS на повільній машині) інакше виглядали б як «клієнт не читає»
+        hc.lastOut = hsNow()
         if cl2 {
             hc.closing = true   // закрити, коли черга відправки спорожніє
             hc.linger = 1       // і м'яко: непрочитаний конвеєр у ядрі інакше дав би RST і обрізав відповідь
@@ -788,6 +866,9 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
         sc.maxBody = s.maxBody
         sc.strict = true
         sc.last = hsNow()
+        if s.certs != null {
+            sc.c.stls = tlsServerNew(s.certs, 1)
+        }
         hc.sc = sc
         s.conns.pushPtr(hc)
     }
@@ -864,6 +945,11 @@ func hsHousekeep(s: ptr<HsServer>, now: int64) {
         } else if hc.closing {
             if hc.sc.c.pending() == 0 {
                 if hc.linger == 1 {
+                    if hc.sc.c.stls != null && hc.sc.c.stls.ready {
+                        hc.sc.c.stls.close()   // close_notify: клієнт знає, що відповідь не обрізана
+                        hc.sc.c.tlsOut()
+                        hc.sc.c.flushOut()
+                    }
                     hsShutWr(hc.fd)
                     hc.linger = now + 2000
                 } else {
@@ -995,6 +1081,28 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
         s.ipHeader = hnToStr(vm, ihv)
     }
     s.maxOut = hsNum(vm, hm, "maxOutQueue", 16777216)
+    var tcv: int64 = nyx_null()
+    var tkv: int64 = nyx_null()
+    nyx_field_get(vm, hm, "tlsCert", addr(tcv))
+    nyx_field_get(vm, hm, "tlsKey", addr(tkv))
+    if nyx_type(tcv) == T_STRING || nyx_type(tkv) == T_STRING {
+        if nyx_type(tcv) != T_STRING || nyx_type(tkv) != T_STRING {
+            free(s)
+            return nyx_raise(vm, "httpServe: для HTTPS потрібні обидва - tlsCert і tlsKey (шляхи до PEM)")
+        }
+        s.certPath = hnToStr(vm, tcv)
+        s.keyPath = hnToStr(vm, tkv)
+        var cerr: ptr<uint8> = asptr(0)
+        var cert = tlsCertLoad(s.certPath, s.keyPath, addr(cerr))
+        if cert == null {
+            free(s)
+            return nyx_raise(vm, hCat3("httpServe: ", cerr, ""))
+        }
+        s.certs = asptr(alloc(16))
+        s.certs[0] = cert
+        s.certSig = hsCertSig(s)
+        s.certCheck = hsNow() + 10000
+    }
     s.reqMs = hsNum(vm, hm, "requestTimeoutMs", 30000)
     s.idleMs = hsNum(vm, hm, "idleTimeoutMs", 120000)
     var hostv: int64 = nyx_null()
@@ -1021,6 +1129,9 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     HS_CUR = s
     var bn = strBufNew()
     bn.add("[Nx] Сервер запущено на порту ")
+    if s.certs != null {
+        bn.add("(HTTPS) ")
+    }
     bn.addInt(port)
     if !strEq(b.host, "localhost") {
         bn.add(" (")
@@ -1043,6 +1154,7 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
             now = hsNow()
         }
         hsHousekeep(s, now)
+        hsCertReload(s, now)
         var k: int64 = 0
         while k < s.conns.len {
             var hk: ptr<HsConn> = s.conns.getPtr(k)

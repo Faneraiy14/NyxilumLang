@@ -1,0 +1,140 @@
+// Драйвер для tlss_test.py: сервер TLS 1.3 (sys/tlss) з блокувальним сокетом, по одному з'єднанню.
+// Аргументи: порт cert.pem key.pem [cert2.pem key2.pem]. Луна: що прийшло - те й назад; рядок "STOP" -
+// завершити, рядок "BYE" - після луни закрити з'єднання (close_notify). Для кожного з'єднання друкує "ok <набір> <група>" або "ERR <причина>".
+import "sys/tlss"
+
+func listenOn(port: int64) -> int64 {
+    var fd = syscall(41, 2, 1, 0)
+    var one = stackbuf(4)
+    one[0] = 1
+    one[1] = 0
+    one[2] = 0
+    one[3] = 0
+    syscall(54, fd, 1, 2, one, 4)
+    var sa = stackbuf(16)
+    memset(sa, 0, 16)
+    sa[0] = 2
+    sa[2] = uint8(port >> 8)
+    sa[3] = uint8(port & 255)
+    sa[4] = 127
+    sa[7] = 1
+    if syscall(49, fd, sa, 16) != 0 || syscall(50, fd, 16) != 0 {
+        return -1
+    }
+    return fd
+}
+
+func flush(fd: int64, s: ptr<TlsS>) -> bool {
+    var off: int64 = 0
+    while off < s.out.len {
+        var w = syscall(1, fd, s.out.data + off, s.out.len - off)
+        if w <= 0 {
+            s.out.clear()
+            return false
+        }
+        off = off + w
+    }
+    s.out.clear()
+    return true
+}
+
+func main() -> int32 {
+    var port = parseInt(arg(1))
+    var err: ptr<uint8> = asptr(0)
+    var certs: ptr<ptr<TlsCert>> = asptr(alloc(16))
+    certs[0] = tlsCertLoad(arg(2), arg(3), addr(err))
+    if certs[0] == null {
+        put("CERT ERR ")
+        print(err)
+        return 1
+    }
+    var nc: int64 = 1
+    if arg(4) != null && strLen(arg(4)) > 0 {
+        certs[1] = tlsCertLoad(arg(4), arg(5), addr(err))
+        if certs[1] == null {
+            put("CERT ERR ")
+            print(err)
+            return 1
+        }
+        nc = 2
+    }
+    var lfd = listenOn(port)
+    if lfd < 0 {
+        print("LISTEN ERR")
+        return 1
+    }
+    print("READY")
+    var buf: ptr<uint8> = asptr(alloc(65536))
+    var stop = false
+    while !stop {
+        var fd = syscall(43, lfd, 0, 0)
+        if fd < 0 {
+            continue
+        }
+        var s = tlsServerNew(certs, nc)
+        var reported = false
+        while true {
+            var r = syscall(0, fd, buf, 65536)
+            if r <= 0 {
+                break
+            }
+            var ok = s.feed(buf, r)
+            flush(fd, s)
+            if !ok {
+                put("ERR ")
+                print(s.err)
+                reported = true
+                break
+            }
+            if s.ready && !reported {
+                var sb = strBufNew()
+                sb.add("ok ")
+                sb.addInt(s.suite)
+                sb.add(" ")
+                sb.addInt(s.group)
+                print(sb.data)
+                sb.release()
+                reported = true
+            }
+            var bye = false
+            var k = s.readPlain(buf, 65536)
+            while k > 0 {
+                if k >= 4 && buf[0] == 83 && buf[1] == 84 && buf[2] == 79 && buf[3] == 80 {
+                    stop = true
+                    bye = true
+                }
+                for j in 0..k - 2 {
+                    if buf[j] == 66 && buf[j + 1] == 89 && buf[j + 2] == 69 {
+                        bye = true
+                    }
+                }
+                s.writePlain(buf, k)
+                k = s.readPlain(buf, 65536)
+            }
+            if bye {
+                s.close()
+                flush(fd, s)
+                break
+            }
+            if !flush(fd, s) {
+                break
+            }
+            if s.peerClosed {
+                s.close()
+                flush(fd, s)
+                break
+            }
+        }
+        if !reported {
+            put("ERR ")
+            if s.err != null {
+                print(s.err)
+            } else {
+                print("з'єднання закрито до кінця рукостискання")
+            }
+        }
+        s.release()
+        syscall(3, fd)
+    }
+    return 0
+}

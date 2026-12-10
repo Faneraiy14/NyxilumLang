@@ -1,0 +1,1438 @@
+// sys/tlss - свій сервер TLS 1.3 (RFC 8446), крок 5.4. Без вводу-виводу всередині (sans-IO): на вхід -
+// байти з сокета, на вихід - байти в сокет і відкритий текст. Так він стає в цикл подій (httpServe, poll)
+// без потоків, а з блокувальним сокетом - у простий цикл read/feed/write. ЕКСПЕРИМЕНТАЛЬНИЙ до аудиту.
+//
+//   var err: ptr<uint8> = null
+//   var c = tlsCertLoad("cert.pem", "key.pem", addr(err))      // ланцюжок (лист першим) і ключ; null - err
+//   var s = tlsServerNew(addr(c), 1)                            // кілька сертифікатів - вибір за SNI
+//   s.feed(байти, n)                // false - фатально (сповіщення вже в черзі виходу, s.err - причина)
+//   s.out.data / s.out.len - у сокет; s.consumed(k) - скільки пішло
+//   s.ready                         // рукостискання завершено
+//   var k = s.readPlain(buf, cap)   // відкритий текст від клієнта (0 - поки нема)
+//   s.writePlain(p, n)              // зашифрувати в чергу виходу
+//   s.peerClosed                    // клієнт надіслав close_notify
+//   s.close(); s.release()
+//
+// Набори: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256 (порядок клієнта).
+// Обмін ключами: X25519MLKEM768 (гібрид, постквантовий; перший вибір), X25519, secp256r1; HelloRetryRequest,
+// якщо клієнт підтримує нашу групу, але не надіслав її частку. Ключ сервера - ECDSA P-256 або Ed25519 (RSA-
+// підпису в мові нема). ALPN: http/1.1. Свідомо НЕМАЄ: відновлення сесій (PSK, NewSessionTicket), 0-RTT,
+// сертифікатів клієнта - менше коду, менше ризику.
+import "tls.nx"
+import "asn1.nx"
+
+struct TlsCert {
+    ders: ptr<ptr<uint8>>    // ланцюжок DER, лист першим
+    lens: ptr<int64>
+    n: int64
+    leaf: ptr<X509>          // розібраний лист (імена для SNI)
+    keyType: int64           // 2 - ECDSA P-256, 4 - Ed25519 (як X509.keyType)
+    priv: ptr<uint8>         // 32 байти: скаляр P-256 або зерно Ed25519
+}
+
+// PEM-блоки з міткою label (напр. "CERTIFICATE") -> DER по черзі; повертає кількість
+func _tlssPem(data: ptr<uint8>, n: int64, label: ptr<uint8>, ders: ptr<ptr<uint8>>, lens: ptr<int64>, maxN: int64) -> int64 {
+    var b = strBufNew()
+    b.add("-----BEGIN ")
+    b.add(label)
+    b.add("-----")
+    var e = strBufNew()
+    e.add("-----END ")
+    e.add(label)
+    e.add("-----")
+    var cnt: int64 = 0
+    var i: int64 = 0
+    while i < n && cnt < maxN {
+        if i + b.len > n || !strStarts(data + i, b.data) {
+            i = i + 1
+            continue
+        }
+        var s = i + b.len
+        var t = s
+        while t < n && (t + e.len > n || !strStarts(data + t, e.data)) {
+            t = t + 1
+        }
+        if t >= n {
+            break
+        }
+        var b64: ptr<uint8> = asptr(alloc(t - s + 1))
+        var bn: int64 = 0
+        for k in s..t {
+            var c = data[k]
+            if c != 10 && c != 13 && c != 32 && c != 9 {
+                b64[bn] = c
+                bn = bn + 1
+            }
+        }
+        var dl: int64 = 0
+        var der = base64Decode(b64, bn, addr(dl))
+        memset(b64, 0, bn)
+        free(b64)
+        if der != null {
+            ders[cnt] = der
+            lens[cnt] = dl
+            cnt = cnt + 1
+        }
+        i = t + e.len
+    }
+    b.release()
+    e.release()
+    return cnt
+}
+
+// приватний ключ: PKCS#8 ("PRIVATE KEY": EC P-256 або Ed25519) чи SEC1 ("EC PRIVATE KEY"); out - 32 байти.
+// Повертає тип (2 / 4) або 0 і текст у err
+func _tlssKey(der: ptr<uint8>, n: int64, out: ptr<uint8>, sec1: bool, err: ptr<ptr<uint8>>) -> int64 {
+    var t = new(Der)
+    var u = new(Der)
+    var rc: int64 = 0
+    var p = derExpect(der, n, 0, DER_SEQ(), t)
+    if p < 0 || t.next != n {
+        err[0] = "ключ: не DER SEQUENCE"
+        free(t)
+        free(u)
+        return 0
+    }
+    var end = t.next
+    var q = t.off
+    var ecBody: ptr<uint8> = asptr(0)
+    var ecLen: int64 = 0
+    if sec1 {
+        ecBody = der
+        ecLen = n
+    } else {
+        // PrivateKeyInfo: version, AlgorithmIdentifier, OCTET STRING privateKey
+        q = derExpect(der, end, q, DER_INT(), u)
+        if q < 0 || u.len != 1 || u.body[0] > 1 {
+            err[0] = "ключ PKCS#8: версія"
+            free(t)
+            free(u)
+            return 0
+        }
+        q = derExpect(der, end, q, DER_SEQ(), u)
+        if q < 0 {
+            err[0] = "ключ PKCS#8: алгоритм"
+            free(t)
+            free(u)
+            return 0
+        }
+        var aEnd = u.next
+        var oid = new(Der)
+        var r = derExpect(der, aEnd, u.off, DER_OID(), oid)
+        var isEd = r >= 0 && derOidIs(oid, "2b6570")                 // 1.3.101.112 Ed25519
+        var isEc = r >= 0 && derOidIs(oid, "2a8648ce3d0201")         // 1.2.840.10045.2.1 ecPublicKey
+        if isEc {
+            var r2 = derExpect(der, aEnd, oid.next, DER_OID(), oid)
+            if r2 < 0 || !derOidIs(oid, "2a8648ce3d030107") {        // prime256v1
+                free(oid)
+                err[0] = "ключ: лише крива P-256 (secp256r1)"
+                free(t)
+                free(u)
+                return 0
+            }
+        }
+        free(oid)
+        q = derExpect(der, end, u.next, DER_OCTETS(), u)
+        if q < 0 {
+            err[0] = "ключ PKCS#8: нема privateKey"
+            free(t)
+            free(u)
+            return 0
+        }
+        if isEd {
+            // CurvePrivateKey ::= OCTET STRING (32)
+            var v = new(Der)
+            var r3 = derExpect(u.body, u.len, 0, DER_OCTETS(), v)
+            if r3 != u.len || v.len != 32 {
+                free(v)
+                err[0] = "ключ Ed25519: зіпсований"
+                free(t)
+                free(u)
+                return 0
+            }
+            memcpy(out, v.body, 32)
+            free(v)
+            free(t)
+            free(u)
+            return 4
+        }
+        if !isEc {
+            err[0] = "ключ: лише ECDSA P-256 або Ed25519 (RSA-підпису в nx нема)"
+            free(t)
+            free(u)
+            return 0
+        }
+        ecBody = u.body
+        ecLen = u.len
+    }
+    // ECPrivateKey ::= SEQUENCE { version 1, privateKey OCTET STRING, [0] params, [1] publicKey }
+    var e = new(Der)
+    var f = new(Der)
+    var r4 = derExpect(ecBody, ecLen, 0, DER_SEQ(), e)
+    var r5 = -1
+    if r4 >= 0 {
+        r5 = derExpect(ecBody, e.next, e.off, DER_INT(), f)
+    }
+    if r5 < 0 || f.len != 1 || f.body[0] != 1 {
+        err[0] = "ключ EC: зіпсований ECPrivateKey"
+    } else {
+        var r6 = derExpect(ecBody, e.next, r5, DER_OCTETS(), f)
+        if r6 < 0 || f.len < 1 || f.len > 32 {
+            err[0] = "ключ EC: зіпсований privateKey"
+        } else {
+            memset(out, 0, 32)
+            memcpy(out + 32 - f.len, f.body, f.len)
+            rc = 2
+            if sec1 {
+                // [0] parameters (якщо є) - мусить бути prime256v1
+                var g = new(Der)
+                var r7 = derRead(ecBody, e.next, r6, g)
+                if r7 >= 0 && g.tag == 160 {
+                    var h = new(Der)
+                    if derExpect(g.body, g.len, 0, DER_OID(), h) < 0 || !derOidIs(h, "2a8648ce3d030107") {
+                        err[0] = "ключ: лише крива P-256 (secp256r1)"
+                        memset(out, 0, 32)
+                        rc = 0
+                    }
+                    free(h)
+                }
+                free(g)
+            }
+        }
+    }
+    free(e)
+    free(f)
+    free(t)
+    free(u)
+    return rc
+}
+
+// сертифікат з пам'яті: certPem - ланцюжок (лист першим), keyPem - ключ. null - err[0] (сталий рядок)
+func tlsCertFromPem(certPem: ptr<uint8>, cn: int64, keyPem: ptr<uint8>, kn: int64, err: ptr<ptr<uint8>>) -> ptr<TlsCert> {
+    err[0] = asptr(0)
+    var c = new(TlsCert)
+    memset(c, 0, sizeof(TlsCert))
+    c.ders = asptr(alloc(16 * 8))
+    c.lens = asptr(alloc(16 * 8))
+    c.n = _tlssPem(certPem, cn, "CERTIFICATE", c.ders, c.lens, 16)
+    if c.n == 0 {
+        err[0] = "сертифікат: нема блоку BEGIN CERTIFICATE"
+        tlsCertFree(c)
+        return asptr(0)
+    }
+    c.leaf = new(X509)
+    if !x509Parse(c.ders[0], c.lens[0], c.leaf) {
+        err[0] = "сертифікат: лист не розібрано"
+        tlsCertFree(c)
+        return asptr(0)
+    }
+    var kd: ptr<ptr<uint8>> = asptr(alloc(8))
+    var kl: ptr<int64> = asptr(alloc(8))
+    var sec1 = false
+    var nk = _tlssPem(keyPem, kn, "PRIVATE KEY", kd, kl, 1)
+    if nk == 0 {
+        nk = _tlssPem(keyPem, kn, "EC PRIVATE KEY", kd, kl, 1)
+        sec1 = true
+    }
+    if nk == 0 {
+        free(kd)
+        free(kl)
+        err[0] = "ключ: нема блоку BEGIN PRIVATE KEY / EC PRIVATE KEY"
+        tlsCertFree(c)
+        return asptr(0)
+    }
+    c.priv = asptr(alloc(32))
+    c.keyType = _tlssKey(kd[0], kl[0], c.priv, sec1, err)
+    memset(kd[0], 0, kl[0])
+    free(kd[0])
+    free(kd)
+    free(kl)
+    if c.keyType == 0 {
+        tlsCertFree(c)
+        return asptr(0)
+    }
+    // ключ мусить відповідати сертифікату: відкритий з приватного == відкритий у листі
+    var pub = stackbuf(65)
+    var match = false
+    if c.keyType == 2 {
+        match = c.leaf.keyType == 2 && c.leaf.pubKeyLen == 65 && ecdhPublic(ECDSA_P256(), c.priv, pub) && _tlsBytesEq(pub, 65, c.leaf.pubKey, 65)
+    } else {
+        ed25519PublicKey(c.priv, pub)
+        match = c.leaf.keyType == 4 && c.leaf.pubKeyLen == 32 && _tlsBytesEq(pub, 32, c.leaf.pubKey, 32)
+    }
+    if !match {
+        err[0] = "ключ не відповідає сертифікату"
+        tlsCertFree(c)
+        return asptr(0)
+    }
+    return c
+}
+
+// сертифікат із файлів PEM. null - err[0]
+func tlsCertLoad(certPath: ptr<uint8>, keyPath: ptr<uint8>, err: ptr<ptr<uint8>>) -> ptr<TlsCert> {
+    var cn: int64 = 0
+    var kn: int64 = 0
+    var cd = fileReadAll(certPath, addr(cn))
+    if cd == null {
+        err[0] = "сертифікат: файл не прочитано"
+        return asptr(0)
+    }
+    var kd = fileReadAll(keyPath, addr(kn))
+    if kd == null {
+        free(cd)
+        err[0] = "ключ: файл не прочитано"
+        return asptr(0)
+    }
+    var c = tlsCertFromPem(cd, cn, kd, kn, err)
+    memset(kd, 0, kn)
+    free(kd)
+    free(cd)
+    return c
+}
+
+func tlsCertFree(c: ptr<TlsCert>) {
+    if c == null {
+        return
+    }
+    for i in 0..c.n {
+        free(c.ders[i])
+    }
+    free(c.ders)
+    free(c.lens)
+    if c.leaf != null {
+        // поля X509 вказують у ders (x509Parse не копіює), окремо - лише буфери імен
+        if c.leaf.subjectCN != null {
+            c.leaf.subjectCN.release()
+        }
+        if c.leaf.sans != null {
+            c.leaf.sans.release()
+        }
+        if c.leaf.sanIps != null {
+            c.leaf.sanIps.release()
+        }
+        free(c.leaf)
+    }
+    if c.priv != null {
+        memset(c.priv, 0, 32)
+        free(c.priv)
+    }
+    free(c)
+}
+
+// ---------- сервер ----------
+
+struct TlsS {
+    certs: ptr<ptr<TlsCert>>
+    ncerts: int64
+    cert: ptr<TlsCert>       // обраний (SNI)
+    state: int64             // 0 - чекаємо ClientHello, 1 - ClientHello після HRR, 2 - Finished клієнта,
+                             // 3 - встановлено, 9 - фатальна помилка
+    err: ptr<uint8>          // причина (сталий рядок)
+    inb: ptr<StrBuf>         // сирі байти від клієнта (ще не розібрані записи)
+    inPos: int64
+    out: ptr<StrBuf>         // байти в сокет (s.consumed - скільки пішло)
+    plain: ptr<StrBuf>       // відкритий текст від клієнта
+    plainPos: int64
+    hs: ptr<StrBuf>          // байти рукостискання (повідомлення діляться між записами)
+    hsPos: int64
+    tr: ptr<Sha>             // стенограма
+    suite: int64
+    alg: int64
+    keyLen: int64
+    group: int64             // обрана група (4588, 29, 23)
+    rg: ptr<AesGcm>
+    wg: ptr<AesGcm>
+    rc: ptr<ChachaPoly>
+    wc: ptr<ChachaPoly>
+    riv: ptr<uint8>
+    wiv: ptr<uint8>
+    rseq: uint64
+    wseq: uint64
+    renc: bool
+    wenc: bool
+    rsecret: ptr<uint8>      // секрети трафіку (KeyUpdate)
+    wsecret: ptr<uint8>
+    chs: ptr<uint8>          // секрет рукостискання клієнта (перевірка його Finished)
+    cap: ptr<uint8>          // секрети даних - вмикаються після Finished клієнта
+    sid: ptr<uint8>          // legacy_session_id клієнта (повертаємо той самий)
+    sidLen: int64
+    ch1Suites: int64         // HRR: набір мусить лишитися тим самим
+    sentCcs: bool
+    alpn: bool               // клієнт попросив http/1.1 - підтвердити в EncryptedExtensions
+    sniOk: bool
+    ready: bool
+    peerClosed: bool
+    closed: bool
+    records: int64           // записів до кінця рукостискання (межа)
+    ccsCount: int64
+    kuCount: int64           // KeyUpdate поспіль без даних
+    emptyCount: int64        // порожніх записів даних поспіль
+
+    func TlsS.fail(alert: int64, why: ptr<uint8>) -> bool {
+        if self.state != 9 {
+            self.err = why
+            self.state = 9
+            self.sendAlert(alert)
+        }
+        return false
+    }
+
+    func TlsS.sendAlert(code: int64) {
+        var a = stackbuf(2)
+        a[0] = 2
+        a[1] = uint8(code)
+        if code == 0 {
+            a[0] = 1
+        }
+        self.writeRecord(21, a, 2)
+    }
+
+    // віддали в сокет k байтів з out
+    func TlsS.consumed(k: int64) {
+        if k <= 0 {
+            return
+        }
+        if k >= self.out.len {
+            self.out.clear()
+            return
+        }
+        memmove(self.out.data, self.out.data + k, self.out.len - k)
+        self.out.len = self.out.len - k
+    }
+
+    // запис у чергу виходу (шифрує, якщо wenc)
+    func TlsS.writeRecord(typ: int64, p: ptr<uint8>, n: int64) -> bool {
+        if !self.wenc {
+            self.out.byte(typ)
+            self.out.byte(3)
+            self.out.byte(3)
+            self.out.byte(n >> 8)
+            self.out.byte(n & 255)
+            self.out.addN(p, n)
+            return true
+        }
+        var m = n + 1
+        var buf: ptr<uint8> = asptr(alloc(m + 5 + 16 + 1))
+        buf[0] = 23
+        buf[1] = 3
+        buf[2] = 3
+        buf[3] = uint8((m + 16) >> 8)
+        buf[4] = uint8((m + 16) & 255)
+        memcpy(buf + 5, p, n)
+        buf[5 + n] = uint8(typ)
+        var nn = stackbuf(12)
+        tlsRecordNonce(self.wiv, self.wseq, nn)
+        var sealed = false
+        if self.wc != null {
+            sealed = self.wc.seal(nn, buf, 5, buf + 5, m)
+        } else {
+            sealed = self.wg.seal(nn, buf, 5, buf + 5, m)
+        }
+        if !sealed {
+            memset(buf, 0, m + 21)
+            free(buf)
+            self.err = "не вдалося зашифрувати запис"
+            self.state = 9
+            return false
+        }
+        self.wseq = self.wseq + 1
+        self.out.addN(buf, m + 21)
+        free(buf)
+        return true
+    }
+
+    func TlsS.setKeys(secret: ptr<uint8>, forRead: bool) {
+        var key = stackbuf(32)
+        var iv: ptr<uint8> = asptr(alloc(12))
+        tlsTrafficKeys(self.alg, secret, self.keyLen, key, iv)
+        if forRead {
+            _tlssWipeCtx(self.riv, self.rg, self.rc)
+            self.rg = null
+            self.rc = null
+            self.riv = iv
+            self.rseq = 0
+            self.renc = true
+            memcpy(self.rsecret, secret, shaLen(self.alg))
+            if self.suite == 4867 {
+                self.rc = new(ChachaPoly)
+                chachaPolyInit(self.rc, key)
+            } else {
+                self.rg = new(AesGcm)
+                aesGcmInit(self.rg, key, self.keyLen)
+            }
+        } else {
+            _tlssWipeCtx(self.wiv, self.wg, self.wc)
+            self.wg = null
+            self.wc = null
+            self.wiv = iv
+            self.wseq = 0
+            self.wenc = true
+            memcpy(self.wsecret, secret, shaLen(self.alg))
+            if self.suite == 4867 {
+                self.wc = new(ChachaPoly)
+                chachaPolyInit(self.wc, key)
+            } else {
+                self.wg = new(AesGcm)
+                aesGcmInit(self.wg, key, self.keyLen)
+            }
+        }
+        memset(key, 0, 32)
+    }
+
+    // байти від клієнта. false - фатальна помилка (сповіщення вже в out, self.err - причина)
+    func TlsS.feed(p: ptr<uint8>, n: int64) -> bool {
+        if self.state == 9 {
+            return false
+        }
+        if self.peerClosed {
+            return true   // після close_notify - нічого не приймати
+        }
+        self.inb.addN(p, n)
+        while self.state != 9 && !self.peerClosed {
+            var avail = self.inb.len - self.inPos
+            if avail < 5 {
+                break
+            }
+            var h = self.inb.data + self.inPos
+            var typ = int64(h[0])
+            var len = int64(h[3]) * 256 + int64(h[4])
+            if h[1] != 3 {
+                return self.fail(10, "не запис TLS")
+            }
+            if len > 16384 + 256 || len == 0 {
+                return self.fail(22, "завеликий або порожній запис")
+            }
+            if avail < 5 + len {
+                break
+            }
+            var ok = self.record(typ, h, len)
+            self.inPos = self.inPos + 5 + len
+            if !ok {
+                return false
+            }
+        }
+        // зсунути розібране
+        if self.inPos > 0 {
+            var rest = self.inb.len - self.inPos
+            if rest > 0 {
+                memmove(self.inb.data, self.inb.data + self.inPos, rest)
+            }
+            self.inb.len = rest
+            self.inPos = 0
+        }
+        return self.state != 9
+    }
+
+    // один запис: h - заголовок (5) і тіло (len); розшифровується на місці
+    func TlsS.record(typ: int64, h: ptr<uint8>, len: int64) -> bool {
+        if !self.ready {
+            self.records = self.records + 1
+            if self.records > 32 {
+                return self.fail(10, "забагато записів до кінця рукостискання")
+            }
+        }
+        if typ == 20 {
+            // ChangeCipherSpec - лише сумісність, до кінця рукостискання, рівно 01
+            self.ccsCount = self.ccsCount + 1
+            if len != 1 || h[5] != 1 || self.ready || self.ccsCount > 2 {
+                return self.fail(10, "неочікуваний ChangeCipherSpec")
+            }
+            return true
+        }
+        var pt = h + 5
+        var ptLen = len
+        var ptType = typ
+        if !self.renc {
+            if typ != 22 && typ != 21 {
+                return self.fail(10, "незашифровані дані до рукостискання")
+            }
+            if len > 16384 {
+                return self.fail(22, "завеликий запис")
+            }
+        } else {
+            if typ != 23 || len < 17 || len - 16 > 16385 {
+                return self.fail(10, "очікувався зашифрований запис")
+            }
+            var nn = stackbuf(12)
+            tlsRecordNonce(self.riv, self.rseq, nn)
+            var ok = false
+            if self.rc != null {
+                ok = self.rc.open(nn, h, 5, h + 5, len)
+            } else {
+                ok = self.rg.open(nn, h, 5, h + 5, len)
+            }
+            if !ok {
+                return self.fail(20, "запис не розшифровано (bad_record_mac)")
+            }
+            self.rseq = self.rseq + 1
+            var m = len - 16
+            while m > 0 && pt[m - 1] == 0 {
+                m = m - 1
+            }
+            if m == 0 {
+                return self.fail(10, "запис без типу")
+            }
+            ptType = int64(pt[m - 1])
+            ptLen = m - 1
+            if ptLen > 16384 {
+                return self.fail(22, "завеликий запис")
+            }
+        }
+        if ptType == 21 {
+            if ptLen != 2 {
+                return self.fail(50, "зіпсоване сповіщення")
+            }
+            if pt[1] == 0 {
+                self.peerClosed = true
+                if !self.ready {
+                    self.err = "клієнт закрив з'єднання під час рукостискання"
+                    self.state = 9
+                    return false
+                }
+                return true
+            }
+            self.err = "клієнт надіслав сповіщення про помилку"
+            self.state = 9
+            return false
+        }
+        if ptType == 23 {
+            if !self.ready {
+                return self.fail(10, "дані до кінця рукостискання")
+            }
+            if ptLen == 0 {
+                self.emptyCount = self.emptyCount + 1
+                if self.emptyCount > 64 {
+                    return self.fail(10, "забагато порожніх записів")
+                }
+                return true
+            }
+            self.emptyCount = 0
+            self.kuCount = 0
+            self.plain.addN(pt, ptLen)
+            return true
+        }
+        if ptType != 22 {
+            return self.fail(10, "невідомий тип запису")
+        }
+        if ptLen == 0 {
+            return self.fail(10, "порожній запис рукостискання")
+        }
+        // ключі міняються лише на межі запису: повідомлення, що змінює ключі, мусить бути останнім у записі
+        if self.hs.len - self.hsPos + ptLen > 65536 {
+            return self.fail(22, "завелике повідомлення рукостискання")
+        }
+        self.hs.addN(pt, ptLen)
+        while self.state != 9 {
+            var av = self.hs.len - self.hsPos
+            if av < 4 {
+                break
+            }
+            var q = self.hs.data + self.hsPos
+            var ml = int64(q[1]) * 65536 + int64(q[2]) * 256 + int64(q[3])
+            if ml > 65536 - 4 {
+                return self.fail(22, "завелике повідомлення рукостискання")
+            }
+            if av < 4 + ml {
+                break
+            }
+            var mt = int64(q[0])
+            self.hsPos = self.hsPos + 4 + ml
+            var last = self.hsPos == self.hs.len
+            if !_tlssHandshake(self, mt, q, ml, last) {
+                return false
+            }
+        }
+        if self.hsPos == self.hs.len {
+            self.hs.clear()
+            self.hsPos = 0
+        }
+        return self.state != 9
+    }
+
+    // відкритий текст від клієнта в buf (до cap); 0 - нема
+    func TlsS.readPlain(buf: ptr<uint8>, cap: int64) -> int64 {
+        var av = self.plain.len - self.plainPos
+        if av <= 0 {
+            return 0
+        }
+        var k = av
+        if k > cap {
+            k = cap
+        }
+        memcpy(buf, self.plain.data + self.plainPos, k)
+        self.plainPos = self.plainPos + k
+        if self.plainPos == self.plain.len {
+            self.plain.clear()
+            self.plainPos = 0
+        }
+        return k
+    }
+
+    // зашифрувати дані в чергу виходу (записи до 16 КБ)
+    func TlsS.writePlain(p: ptr<uint8>, n: int64) -> bool {
+        if !self.ready || self.state == 9 || self.closed {
+            return false
+        }
+        var done: int64 = 0
+        while done < n {
+            var k = n - done
+            if k > 16384 {
+                k = 16384
+            }
+            if !self.writeRecord(23, p + done, k) {
+                return false
+            }
+            done = done + k
+        }
+        return true
+    }
+
+    // close_notify у чергу виходу
+    func TlsS.close() {
+        if !self.closed && self.state != 9 {
+            self.closed = true
+            self.sendAlert(0)
+        }
+    }
+
+    func TlsS.release() {
+        _tlssWipeCtx(self.riv, self.rg, self.rc)
+        _tlssWipeCtx(self.wiv, self.wg, self.wc)
+        _tlssWipe64(self.rsecret)
+        _tlssWipe64(self.wsecret)
+        _tlssWipe64(self.chs)
+        _tlssWipe64(self.cap)
+        if self.tr != null {
+            var th = stackbuf(64)
+            self.tr.final(th)
+        }
+        self.inb.release()
+        self.out.release()
+        self.plain.release()
+        self.hs.release()
+        free(self.sid)
+        free(self.certs)
+        free(self)
+    }
+}
+
+func _tlssWipe64(b: ptr<uint8>) {
+    if b != null {
+        memset(b, 0, 64)
+        free(b)
+    }
+}
+
+func _tlssWipeCtx(iv: ptr<uint8>, g: ptr<AesGcm>, c: ptr<ChachaPoly>) {
+    if iv != null {
+        memset(iv, 0, 12)
+        free(iv)
+    }
+    if g != null {
+        g.wipe()
+        free(g)
+    }
+    if c != null {
+        c.wipe()
+        free(c)
+    }
+}
+
+// новий сервер для одного з'єднання; certs - масив (перший - типовий, решта - за SNI). Сертифікати не копіюються
+func tlsServerNew(certs: ptr<ptr<TlsCert>>, n: int64) -> ptr<TlsS> {
+    var s = new(TlsS)
+    memset(s, 0, sizeof(TlsS))
+    s.certs = asptr(alloc(n * 8 + 8))
+    memcpy(s.certs, certs, n * 8)
+    s.ncerts = n
+    s.cert = certs[0]
+    s.inb = strBufNew()
+    s.out = strBufNew()
+    s.plain = strBufNew()
+    s.hs = strBufNew()
+    s.rsecret = asptr(alloc(64))
+    s.wsecret = asptr(alloc(64))
+    s.chs = asptr(alloc(64))
+    s.cap = asptr(alloc(64))
+    s.sid = asptr(alloc(32))
+    return s
+}
+
+// ---------- рукостискання ----------
+
+func _tlssPut16(b: ptr<StrBuf>, v: int64) {
+    b.byte((v >> 8) & 255)
+    b.byte(v & 255)
+}
+
+func _tlssRd16(p: ptr<uint8>) -> int64 {
+    return int64(p[0]) * 256 + int64(p[1])
+}
+
+// повідомлення рукостискання q (заголовок 4 + тіло ml); last - останнє в записі
+func _tlssHandshake(s: ptr<TlsS>, mt: int64, q: ptr<uint8>, ml: int64, last: bool) -> bool {
+    if (s.state == 0 || s.state == 1) && mt == 1 {
+        if !last {
+            return s.fail(10, "дані після ClientHello в тому ж записі")
+        }
+        return _tlssClientHello(s, q, ml)
+    }
+    if s.state == 2 && mt == 20 {
+        if !last {
+            return s.fail(10, "дані після Finished у тому ж записі")
+        }
+        var hl = shaLen(s.alg)
+        if ml != hl {
+            return s.fail(50, "зіпсований Finished")
+        }
+        var th = stackbuf(64)
+        s.tr.final(th)
+        s.tr = null
+        var fin = stackbuf(64)
+        tlsFinished(s.alg, s.chs, th, fin)
+        var good = ctEqual(fin, q + 4, hl)
+        memset(fin, 0, 64)
+        if !good {
+            return s.fail(51, "Finished клієнта не збігся")
+        }
+        s.setKeys(s.cap, true)
+        memset(s.chs, 0, 64)
+        memset(s.cap, 0, 64)
+        s.ready = true
+        s.state = 3
+        return true
+    }
+    if s.state == 3 && mt == 24 {
+        // KeyUpdate: нові ключі читання; request_update 1 - відповісти своїм і оновити ключі запису
+        if !last {
+            return s.fail(10, "дані після KeyUpdate у тому ж записі")
+        }
+        if ml != 1 || q[4] > 1 {
+            return s.fail(47, "зіпсований KeyUpdate")
+        }
+        s.kuCount = s.kuCount + 1
+        if s.kuCount > 32 {
+            return s.fail(10, "затоплення KeyUpdate")
+        }
+        var hl2 = shaLen(s.alg)
+        var ns = stackbuf(64)
+        tlsExpandLabel(s.alg, s.rsecret, "traffic upd", null, ns, hl2)
+        s.setKeys(ns, true)
+        if q[4] == 1 && !s.closed {
+            var ku = stackbuf(5)
+            ku[0] = 24
+            ku[1] = 0
+            ku[2] = 0
+            ku[3] = 1
+            ku[4] = 0
+            if !s.writeRecord(22, ku, 5) {
+                return false
+            }
+            tlsExpandLabel(s.alg, s.wsecret, "traffic upd", null, ns, hl2)
+            s.setKeys(ns, false)
+        }
+        memset(ns, 0, 64)
+        return true
+    }
+    return s.fail(10, "неочікуване повідомлення рукостискання")
+}
+
+// ClientHello: розбір, вибір, і або HelloRetryRequest, або ServerHello ... Finished сервера
+func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
+    var b = q + 4
+    var n = ml
+    if n < 2 + 32 + 1 {
+        return s.fail(50, "зіпсований ClientHello")
+    }
+    var p: int64 = 34
+    var sl = int64(b[p])
+    p = p + 1
+    if sl > 32 || p + sl + 2 > n {
+        return s.fail(50, "зіпсований ClientHello (session_id)")
+    }
+    if s.state == 1 {
+        if sl != s.sidLen || !_tlsBytesEq(b + p, sl, s.sid, sl) {
+            return s.fail(47, "другий ClientHello: інший session_id")
+        }
+    } else {
+        memcpy(s.sid, b + p, sl)
+        s.sidLen = sl
+    }
+    p = p + sl
+    var cl = _tlssRd16(b + p)
+    p = p + 2
+    if cl < 2 || (cl & 1) != 0 || p + cl + 1 > n {
+        return s.fail(50, "зіпсований ClientHello (набори)")
+    }
+    var suite: int64 = 0
+    var i: int64 = 0
+    while i < cl {
+        var cs = _tlssRd16(b + p + i)
+        if suite == 0 && (cs == 4865 || cs == 4866 || cs == 4867) {
+            suite = cs
+        }
+        if s.state == 1 && cs == s.suite {
+            suite = cs
+        }
+        i = i + 2
+    }
+    p = p + cl
+    if s.state == 1 && suite != s.suite {
+        return s.fail(47, "другий ClientHello без обраного набору")
+    }
+    var cml = int64(b[p])
+    p = p + 1
+    if p + cml > n || cml != 1 || b[p] != 0 {
+        return s.fail(47, "ClientHello: стиснення має бути лише «без стиснення»")
+    }
+    p = p + cml
+    if p == n {
+        return s.fail(70, "клієнт без розширень (не TLS 1.3)")
+    }
+    if p + 2 > n || p + 2 + _tlssRd16(b + p) != n {
+        return s.fail(50, "зіпсований ClientHello (розширення)")
+    }
+    var end = n
+    p = p + 2
+    // розширення
+    var seen: ptr<int64> = asptr(stackbuf(512))
+    var nseen: int64 = 0
+    var v13 = false
+    var groups: ptr<uint8> = asptr(0)
+    var groupsLen: int64 = 0
+    var sigs: ptr<uint8> = asptr(0)
+    var sigsLen: int64 = 0
+    var shares: ptr<uint8> = asptr(0)
+    var sharesLen: int64 = 0
+    var host: ptr<uint8> = asptr(0)
+    var hostLen: int64 = 0
+    var alpnList = false
+    var alpnH11 = false
+    while p < end {
+        if p + 4 > end {
+            return s.fail(50, "зіпсоване розширення")
+        }
+        var et = _tlssRd16(b + p)
+        var el = _tlssRd16(b + p + 2)
+        p = p + 4
+        if p + el > end {
+            return s.fail(50, "зіпсоване розширення")
+        }
+        for j in 0..nseen {
+            if seen[j] == et {
+                return s.fail(47, "повторене розширення")
+            }
+        }
+        if nseen >= 64 {
+            return s.fail(50, "забагато розширень")
+        }
+        seen[nseen] = et
+        nseen = nseen + 1
+        var e = b + p
+        if et == 43 {
+            // supported_versions
+            if el < 3 || int64(e[0]) + 1 != el || (e[0] & 1) != 0 {
+                return s.fail(50, "зіпсований supported_versions")
+            }
+            var k: int64 = 1
+            while k < el {
+                if e[k] == 3 && e[k + 1] == 4 {
+                    v13 = true
+                }
+                k = k + 2
+            }
+        } else if et == 10 {
+            if el < 4 || _tlssRd16(e) + 2 != el || (_tlssRd16(e) & 1) != 0 {
+                return s.fail(50, "зіпсований supported_groups")
+            }
+            groups = e + 2
+            groupsLen = el - 2
+        } else if et == 13 {
+            if el < 4 || _tlssRd16(e) + 2 != el || (_tlssRd16(e) & 1) != 0 {
+                return s.fail(50, "зіпсований signature_algorithms")
+            }
+            sigs = e + 2
+            sigsLen = el - 2
+        } else if et == 51 {
+            if el < 2 || _tlssRd16(e) + 2 != el {
+                return s.fail(50, "зіпсований key_share")
+            }
+            shares = e + 2
+            sharesLen = el - 2
+        } else if et == 0 {
+            // server_name: список з одного host_name
+            if el >= 5 && _tlssRd16(e) + 2 == el && e[2] == 0 {
+                var hn = _tlssRd16(e + 3)
+                if 5 + hn <= el && hn > 0 && hn < 256 {
+                    host = e + 5
+                    hostLen = hn
+                }
+            }
+        } else if et == 16 {
+            // ALPN
+            if el < 2 || _tlssRd16(e) + 2 != el {
+                return s.fail(50, "зіпсований ALPN")
+            }
+            alpnList = true
+            var k2: int64 = 2
+            while k2 < el {
+                var pl = int64(e[k2])
+                if pl == 0 || k2 + 1 + pl > el {
+                    return s.fail(50, "зіпсований ALPN")
+                }
+                if pl == 8 && _tlsBytesEq(e + k2 + 1, 8, "http/1.1", 8) {
+                    alpnH11 = true
+                }
+                k2 = k2 + 1 + pl
+            }
+        } else if et == 41 {
+            // pre_shared_key мусить бути останнім (RFC 8446 §4.2.11); PSK ми не приймаємо - лише перевірка
+            if p + el != end {
+                return s.fail(47, "pre_shared_key не останній")
+            }
+        }
+        p = p + el
+    }
+    if !v13 {
+        return s.fail(70, "клієнт не підтримує TLS 1.3")
+    }
+    if sigs == null || groups == null || shares == null {
+        return s.fail(109, "нема signature_algorithms / supported_groups / key_share")
+    }
+    if alpnList && !alpnH11 {
+        return s.fail(120, "ALPN без http/1.1")
+    }
+    s.alpn = alpnH11
+    // сертифікат за SNI (нема збігу - перший)
+    if host != null && s.state == 0 {
+        var hz: ptr<uint8> = asptr(alloc(hostLen + 1))
+        for k3 in 0..hostLen {
+            var ch = host[k3]
+            if ch >= 65 && ch <= 90 {
+                ch = ch + 32
+            }
+            hz[k3] = ch
+        }
+        hz[hostLen] = 0
+        for k4 in 0..s.ncerts {
+            if !s.sniOk && x509MatchHost(s.certs[k4].leaf, hz) {
+                s.cert = s.certs[k4]
+                s.sniOk = true
+            }
+        }
+        free(hz)
+    }
+    // підпис: схема нашого ключа має бути в списку клієнта
+    var scheme: int64 = 1027
+    if s.cert.keyType == 4 {
+        scheme = 2055
+    }
+    var sigOk = false
+    var k5: int64 = 0
+    while k5 + 1 < sigsLen {
+        if _tlssRd16(sigs + k5) == scheme {
+            sigOk = true
+        }
+        k5 = k5 + 2
+    }
+    if !sigOk {
+        return s.fail(40, "клієнт не приймає схему підпису нашого ключа")
+    }
+    // частки ключів: розбір і перевірка довжин
+    var shareOf: ptr<int64> = asptr(stackbuf(24))    // позиції часток 4588, 29, 23 (-1 - нема)
+    shareOf[0] = -1
+    shareOf[1] = -1
+    shareOf[2] = -1
+    var x: int64 = 0
+    while x < sharesLen {
+        if x + 4 > sharesLen {
+            return s.fail(50, "зіпсований key_share")
+        }
+        var g = _tlssRd16(shares + x)
+        var kl = _tlssRd16(shares + x + 2)
+        if x + 4 + kl > sharesLen || kl == 0 {
+            return s.fail(50, "зіпсований key_share")
+        }
+        var slot: int64 = -1
+        if g == 4588 {
+            slot = 0
+            if kl != 1216 {
+                return s.fail(47, "частка X25519MLKEM768 не тієї довжини")
+            }
+        } else if g == 29 {
+            slot = 1
+            if kl != 32 {
+                return s.fail(47, "частка X25519 не тієї довжини")
+            }
+        } else if g == 23 {
+            slot = 2
+            if kl != 65 || shares[x + 4] != 4 {
+                return s.fail(47, "частка secp256r1 не тієї довжини")
+            }
+        }
+        if slot >= 0 {
+            if shareOf[slot] >= 0 {
+                return s.fail(47, "дві частки однієї групи")
+            }
+            shareOf[slot] = x + 4
+        }
+        x = x + 4 + kl
+    }
+    // група: X25519MLKEM768, x25519, secp256r1 - перша, для якої є частка; інакше HRR
+    var prefs: ptr<int64> = asptr(stackbuf(24))
+    prefs[0] = 4588
+    prefs[1] = 29
+    prefs[2] = 23
+    var grp: int64 = 0
+    var gpos: int64 = -1
+    if s.state == 1 {
+        var si: int64 = 0
+        if s.group == 29 {
+            si = 1
+        } else if s.group == 23 {
+            si = 2
+        }
+        if shareOf[si] < 0 {
+            return s.fail(47, "другий ClientHello без частки обраної групи")
+        }
+        grp = s.group
+        gpos = shareOf[si]
+    } else {
+        for k6 in 0..3 {
+            if grp == 0 && shareOf[k6] >= 0 && _tlssHasGroup(groups, groupsLen, prefs[k6]) {
+                grp = prefs[k6]
+                gpos = shareOf[k6]
+            }
+        }
+    }
+    s.suite = suite
+    s.alg = SHA256()
+    s.keyLen = 16
+    if suite == 4866 {
+        s.alg = SHA384()
+        s.keyLen = 32
+    } else if suite == 4867 {
+        s.keyLen = 32
+    }
+    if grp == 0 {
+        var hg: int64 = 0
+        for k7 in 0..3 {
+            if hg == 0 && _tlssHasGroup(groups, groupsLen, prefs[k7]) {
+                hg = prefs[k7]
+            }
+        }
+        if hg == 0 {
+            return s.fail(40, "нема спільної групи обміну ключами")
+        }
+        return _tlssHrr(s, q, ml, hg)
+    }
+    s.group = grp
+    if s.state == 0 {
+        s.tr = shaNew(s.alg)
+    }
+    s.tr.update(q, ml + 4)
+    return _tlssServerFlight(s, shares + gpos)
+}
+
+func _tlssHasGroup(g: ptr<uint8>, n: int64, want: int64) -> bool {
+    var i: int64 = 0
+    while i + 1 < n {
+        if _tlssRd16(g + i) == want {
+            return true
+        }
+        i = i + 2
+    }
+    return false
+}
+
+// HelloRetryRequest: стенограма = message_hash(Hash(CH1)) || HRR
+func _tlssHrr(s: ptr<TlsS>, q: ptr<uint8>, ml: int64, grp: int64) -> bool {
+    s.group = grp
+    var hl = shaLen(s.alg)
+    s.tr = shaNew(s.alg)
+    var h1 = stackbuf(64)
+    shaOnce(s.alg, q, ml + 4, h1)
+    var mh = stackbuf(4)
+    mh[0] = 254
+    mh[1] = 0
+    mh[2] = 0
+    mh[3] = uint8(hl)
+    s.tr.update(mh, 4)
+    s.tr.update(h1, hl)
+    if _tlsHrrRandom == null {
+        __nx_lock(addr(_tlsHrrLock))
+        if _tlsHrrRandom == null {
+            var hr: ptr<uint8> = asptr(alloc(32))
+            fromHex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c", hr)
+            _tlsHrrRandom = hr
+        }
+        __nx_unlock(addr(_tlsHrrLock))
+    }
+    var m = strBufNew()
+    _tlssHello(m, s, _tlsHrrRandom, grp, asptr(0), 0)
+    s.tr.update(m.data, m.len)
+    var ok = s.writeRecord(22, m.data, m.len)
+    m.release()
+    if ok && s.sidLen > 0 && !s.sentCcs {
+        var ccs = stackbuf(1)
+        ccs[0] = 1
+        ok = s.writeRecord(20, ccs, 1)
+        s.sentCcs = true
+    }
+    s.state = 1
+    s.records = 0
+    return ok
+}
+
+// ServerHello / HRR: key - частка (null у HRR: лише група)
+func _tlssHello(m: ptr<StrBuf>, s: ptr<TlsS>, random: ptr<uint8>, grp: int64, key: ptr<uint8>, kl: int64) {
+    var b = strBufNew()
+    _tlssPut16(b, 771)
+    b.addN(random, 32)
+    b.byte(s.sidLen)
+    b.addN(s.sid, s.sidLen)
+    _tlssPut16(b, s.suite)
+    b.byte(0)
+    var e = strBufNew()
+    _tlssPut16(e, 43)
+    _tlssPut16(e, 2)
+    _tlssPut16(e, 772)
+    _tlssPut16(e, 51)
+    if key == null {
+        _tlssPut16(e, 2)
+        _tlssPut16(e, grp)
+    } else {
+        _tlssPut16(e, kl + 4)
+        _tlssPut16(e, grp)
+        _tlssPut16(e, kl)
+        e.addN(key, kl)
+    }
+    _tlssPut16(b, e.len)
+    b.addBuf(e)
+    m.byte(2)
+    m.byte(b.len >> 16)
+    _tlssPut16(m, b.len & 65535)
+    m.addBuf(b)
+    b.release()
+    e.release()
+}
+
+// ServerHello, далі зашифровані EncryptedExtensions, Certificate, CertificateVerify, Finished
+func _tlssServerFlight(s: ptr<TlsS>, cshare: ptr<uint8>) -> bool {
+    var sec: ptr<uint8> = asptr(alloc(512))   // ключі й секрети - затираються наприкінці
+    memset(sec, 0, 512)
+    var shared = sec
+    var sharedLen: int64 = 32
+    var priv = sec + 64
+    var skey: ptr<uint8> = asptr(alloc(1120))
+    var skl: int64 = 32
+    var ok = true
+    var why: ptr<uint8> = "частка клієнта неприйнятна"
+    if s.group == 29 {
+        ok = _tlsRandom(priv, 32) && x25519Base(skey, priv) && x25519(shared, priv, cshare)
+    } else if s.group == 23 {
+        skl = 65
+        var got = false
+        var tries = 0
+        while !got && tries < 8 && ok {
+            ok = _tlsRandom(priv, 32)
+            got = ok && ecdhPublic(ECDSA_P256(), priv, skey)
+            tries = tries + 1
+        }
+        ok = ok && got && ecdhShared(ECDSA_P256(), priv, cshare, 65, shared)
+    } else {
+        // X25519MLKEM768: частка клієнта ek (1184) || x25519 (32); наша - ct (1088) || x25519 (32);
+        // спільний секрет = ss ML-KEM || x25519
+        skl = 1120
+        sharedLen = 64
+        ok = mlkemEncaps(3, cshare, skey, shared) && _tlsRandom(priv, 32) && x25519Base(skey + 1088, priv) && x25519(shared + 32, priv, cshare + 1184)
+    }
+    memset(priv, 0, 32)
+    if !ok {
+        memset(sec, 0, 512)
+        free(sec)
+        free(skey)
+        return s.fail(47, why)
+    }
+    var random = stackbuf(32)
+    if !_tlsRandom(random, 32) {
+        memset(sec, 0, 512)
+        free(sec)
+        free(skey)
+        return s.fail(80, "немає випадкових чисел")
+    }
+    var sh = strBufNew()
+    _tlssHello(sh, s, random, s.group, skey, skl)
+    free(skey)
+    s.tr.update(sh.data, sh.len)
+    s.writeRecord(22, sh.data, sh.len)
+    sh.release()
+    if s.sidLen > 0 && !s.sentCcs {
+        var ccs = stackbuf(1)
+        ccs[0] = 1
+        s.writeRecord(20, ccs, 1)
+        s.sentCcs = true
+    }
+    // секрети рукостискання
+    var hl = shaLen(s.alg)
+    var early = sec + 128
+    var hsec = sec + 192
+    var shs = sec + 256
+    var ms = sec + 320
+    var sap = sec + 384
+    var th = stackbuf(64)
+    tlsEarlySecret(s.alg, asptr(0), 0, early)
+    tlsNextSecret(s.alg, early, shared, sharedLen, hsec)
+    memset(shared, 0, 64)
+    s.tr.copy().final(th)
+    tlsDeriveSecret(s.alg, hsec, "c hs traffic", th, s.chs)
+    tlsDeriveSecret(s.alg, hsec, "s hs traffic", th, shs)
+    s.setKeys(shs, false)
+    s.setKeys(s.chs, true)
+    // EncryptedExtensions, Certificate, CertificateVerify, Finished - одним потоком записів
+    var f = strBufNew()
+    var ee = strBufNew()
+    if s.alpn {
+        _tlssPut16(ee, 16)
+        _tlssPut16(ee, 11)
+        _tlssPut16(ee, 9)
+        ee.byte(8)
+        ee.add("http/1.1")
+    }
+    if s.sniOk {
+        _tlssPut16(ee, 0)
+        _tlssPut16(ee, 0)
+    }
+    var m0 = f.len
+    f.byte(8)
+    f.byte(0)
+    _tlssPut16(f, ee.len + 2)
+    _tlssPut16(f, ee.len)
+    f.addBuf(ee)
+    ee.release()
+    // Certificate
+    var cl: int64 = 0
+    for i in 0..s.cert.n {
+        cl = cl + 3 + s.cert.lens[i] + 2
+    }
+    f.byte(11)
+    f.byte((cl + 4) >> 16)
+    _tlssPut16(f, (cl + 4) & 65535)
+    f.byte(0)
+    f.byte(cl >> 16)
+    _tlssPut16(f, cl & 65535)
+    for i in 0..s.cert.n {
+        var dl = s.cert.lens[i]
+        f.byte(dl >> 16)
+        _tlssPut16(f, dl & 65535)
+        f.addN(s.cert.ders[i], dl)
+        _tlssPut16(f, 0)
+    }
+    s.tr.update(f.data + m0, f.len - m0)
+    // CertificateVerify
+    s.tr.copy().final(th)
+    var msg: ptr<uint8> = asptr(alloc(64 + 34 + hl))
+    memset(msg, 32, 64)
+    memcpy(msg + 64, "TLS 1.3, server CertificateVerify", 33)
+    msg[97] = 0
+    memcpy(msg + 98, th, hl)
+    var mn = 98 + hl
+    var sig = stackbuf(80)
+    var sigLen: int64 = 0
+    var signed = false
+    if s.cert.keyType == 4 {
+        signed = ed25519Sign(s.cert.priv, msg, mn, sig)
+        sigLen = 64
+    } else {
+        var hh = stackbuf(32)
+        sha256(msg, mn, hh)
+        var raw = stackbuf(64)
+        signed = ecdsaSign(ECDSA_P256(), s.cert.priv, hh, 32, raw)
+        if signed {
+            sigLen = _tlssEcDer(raw, sig)
+        }
+        memset(raw, 0, 64)
+    }
+    free(msg)
+    if !signed {
+        f.release()
+        memset(sec, 0, 512)
+        free(sec)
+        return s.fail(80, "не вдалося підписати CertificateVerify")
+    }
+    var m1 = f.len
+    var scheme: int64 = 1027
+    if s.cert.keyType == 4 {
+        scheme = 2055
+    }
+    f.byte(15)
+    f.byte(0)
+    _tlssPut16(f, sigLen + 4)
+    _tlssPut16(f, scheme)
+    _tlssPut16(f, sigLen)
+    f.addN(sig, sigLen)
+    s.tr.update(f.data + m1, f.len - m1)
+    // Finished сервера
+    s.tr.copy().final(th)
+    var fin = stackbuf(64)
+    tlsFinished(s.alg, shs, th, fin)
+    var m2 = f.len
+    f.byte(20)
+    f.byte(0)
+    _tlssPut16(f, hl)
+    f.addN(fin, hl)
+    s.tr.update(f.data + m2, f.len - m2)
+    memset(fin, 0, 64)
+    var done: int64 = 0
+    var wok = true
+    while done < f.len && wok {
+        var k = f.len - done
+        if k > 16384 {
+            k = 16384
+        }
+        wok = s.writeRecord(22, f.data + done, k)
+        done = done + k
+    }
+    f.release()
+    // секрети даних: від стенограми до Finished сервера; читання ще ключем рукостискання (Finished клієнта)
+    tlsNextSecret(s.alg, hsec, asptr(0), 0, ms)
+    s.tr.copy().final(th)
+    tlsDeriveSecret(s.alg, ms, "c ap traffic", th, s.cap)
+    tlsDeriveSecret(s.alg, ms, "s ap traffic", th, sap)
+    s.setKeys(sap, false)
+    memset(sec, 0, 512)
+    free(sec)
+    s.state = 2
+    s.records = 0
+    return wok
+}
+
+// r || s (по 32) -> DER SEQUENCE { INTEGER r, INTEGER s }; повертає довжину
+func _tlssEcDer(raw: ptr<uint8>, out: ptr<uint8>) -> int64 {
+    var body = stackbuf(80)
+    var bl: int64 = 0
+    for part in 0..2 {
+        var v = raw + part * 32
+        var st: int64 = 0
+        while st < 31 && v[st] == 0 {
+            st = st + 1
+        }
+        var ln = 32 - st
+        var pad = v[st] >= 128
+        body[bl] = 2
+        if pad {
+            body[bl + 1] = uint8(ln + 1)
+            body[bl + 2] = 0
+            memcpy(body + bl + 3, v + st, ln)
+            bl = bl + 3 + ln
+        } else {
+            body[bl + 1] = uint8(ln)
+            memcpy(body + bl + 2, v + st, ln)
+            bl = bl + 2 + ln
+        }
+    }
+    out[0] = 48
+    out[1] = uint8(bl)
+    memcpy(out + 2, body, bl)
+    return bl + 2
+}
