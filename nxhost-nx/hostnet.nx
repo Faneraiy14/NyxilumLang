@@ -1912,6 +1912,8 @@ struct HnWs {
     state: int64
     disposed: bool
     refs: int64
+    loop: bool          // з'єднання циклу подій httpServe: читає цикл (wsMessage), wsClose не чекає відповіді
+    closeAt: int64      // httpServe: мс, до якого чекати відповідь на наш close
 }
 
 func hnWsStateName(s: int64) -> ptr<uint8> {
@@ -2093,6 +2095,9 @@ func n_wsReceive(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     if h.disposed {
         return hnWsDisposedErr(vm, h)
     }
+    if h.loop {
+        return nyx_raise(vm, "wsReceive: у httpServe повідомлення приходять в обробник wsMessage")
+    }
     ret[0] = nyx_null()
     if h.state != 0 && h.state != 2 {
         var why = hCat3("The WebSocket is in an invalid state ('", hnWsStateName(h.state), "') for this operation. Valid states are: 'Open, CloseSent'")
@@ -2182,6 +2187,23 @@ func n_wsClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
     if h == null {
         return 2
     }
+    if h.loop {
+        // httpServe: лише надіслати close; відповідь (і wsClose) - у циклі подій, до 5 с
+        if !h.disposed && h.state == 0 {
+            var code = stackbuf(4)
+            code[0] = 3
+            code[1] = 232
+            if h.w.sendFrame(8, true, code, 2) {
+                h.w.sentClose = true
+                h.state = 2
+                h.closeAt = monoNanos() / 1000000 + 5000
+            } else {
+                h.state = 4
+            }
+        }
+        ret[0] = nyx_null()
+        return 0
+    }
     hnWsCloseHandshake(h, 5000)   // помилки й тайм-аут - не помилка (catch у C#)
     hnWsDispose(h)
     ret[0] = nyx_null()
@@ -2212,6 +2234,70 @@ struct HnSConn {
     fd: int64
     reuses: int64
     sentContinue: bool
+    maxBody: int64         // найбільше тіло запиту (більше - 413, з'єднання закривається)
+    t0: int64              // мс (monoNanos/1e6), коли прийшов перший байт ще не розібраного запиту; 0 - нема
+    last: int64            // мс останньої активності (простій keep-alive)
+}
+
+// типова межа тіла запиту: NX_HTTP_MAX_BODY (байти) або 10 МБ. До 5.2 межі не було взагалі -
+// Content-Length: 50000000000 читався в пам'ять, доки процес не падав.
+func hnMaxBodyDefault() -> int64 {
+    var e = envGet("NX_HTTP_MAX_BODY")
+    if e != null && !hnBlank(e) {
+        var v = hAtoll(e)
+        if v > 0 {
+            return v
+        }
+    }
+    return 10485760
+}
+
+// межі часу з'єднання httpServer/httpServe (5.2): увесь запит від першого байта - HN_REQ_MS (повільне
+// надсилання по байту - slowloris), простій між запитами keep-alive - HN_IDLE_MS
+var HN_REQ_MS: int64 = 30000
+var HN_IDLE_MS: int64 = 120000
+
+// перед додаванням прочитаного: якщо нерозібраного не було - почався новий запит
+func hnConnTouch(sc: ptr<HnSConn>) {
+    var now = monoNanos() / 1000000
+    if sc.acc.len - sc.pos <= 0 || sc.t0 == 0 {
+        sc.t0 = now
+    }
+    sc.last = now
+}
+
+// заголовки - не довше reqMs від першого байта; тіло (до 10 МБ, на повільному мобільному - хвилини) -
+// поки дані йдуть: тиша довше reqMs - кінець. Сотні таких «крапельниць» стримує межа з'єднань на IP.
+func hnConnExpired(sc: ptr<HnSConn>, reqMs: int64, idleMs: int64) -> bool {
+    var now = monoNanos() / 1000000
+    var n = sc.acc.len - sc.pos
+    if n > 0 {
+        if sc.t0 == 0 {
+            return false
+        }
+        var b = sc.acc.data + sc.pos
+        var lim = n
+        if lim > 65540 {
+            lim = 65540
+        }
+        var i: int64 = 0
+        while i + 3 < lim {
+            if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 {
+                return now - sc.last > reqMs
+            }
+            i = i + 1
+        }
+        return now - sc.t0 > reqMs
+    }
+    sc.t0 = 0
+    return now - sc.last > idleMs
+}
+
+func hnTooLarge(sc: ptr<HnSConn>, ecode: ptr<int64>, edetail: ptr<ptr<uint8>>, adv: int64) -> int64 {
+    ecode[0] = 413
+    edetail[0] = "Request Entity Too Large"
+    sc.pos = sc.pos + adv
+    return -1
 }
 
 struct HnServer {
@@ -2226,6 +2312,7 @@ struct HnServer {
     nl: int64
     conns: ptr<Vec>        // HnSConn
     threads: ptr<Vec>      // потоки wsHandler (звільняємо стеки завершених)
+    maxBody: int64
 }
 
 func hnSReqHeader(r: ptr<HnSReq>, name: ptr<uint8>) -> ptr<uint8> {
@@ -2499,6 +2586,9 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
                 if !need {
                     done = true
                 }
+            } else if body.len + sz > sc.maxBody {
+                body.release()
+                return hnTooLarge(sc, ecode, edetail, skip + hl)
             } else if have - ci < sz + 2 {
                 need = true
             } else {
@@ -2517,6 +2607,9 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
         var len = hAtoll(cl)
         if len < 0 {
             len = 0
+        }
+        if len > sc.maxBody {
+            return hnTooLarge(sc, ecode, edetail, skip + hl)
         }
         if have >= len {
             r.body = hSub(bp, 0, len)
@@ -2980,6 +3073,25 @@ func hnSrvRequest(s: ptr<HnServer>, ci: int64, r: ptr<HnSReq>) -> int64 {
     return 0
 }
 
+// адреса, яку слухати: порожньо - "localhost", 0.0.0.0 / * / + - усі інтерфейси ("+"), інакше ім'я чи IP
+func hnHostOf(env: ptr<uint8>) -> ptr<uint8> {
+    if env == null || hnBlank(env) {
+        return hDup("localhost")
+    }
+    if strEq(env, "0.0.0.0") || strEq(env, "*") || strEq(env, "+") {
+        return hDup("+")
+    }
+    var a: int64 = 0
+    while env[a] == 32 || (env[a] >= 9 && env[a] <= 13) {
+        a = a + 1
+    }
+    var n = strLen(env)
+    while n > a && (env[n - 1] == 32 || (env[n - 1] >= 9 && env[n - 1] <= 13)) {
+        n = n - 1
+    }
+    return hSub(env, a, n)
+}
+
 // слухати: 0 - є, інакше -1 (текст у errOut)
 func hnSrvListen(s: ptr<HnServer>, port: int64, errOut: ptr<ptr<uint8>>) -> bool {
     var ip: uint32 = 0
@@ -3132,22 +3244,9 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
     s.lfd = asptr(alloc(8 * 8))
     s.conns = vecNew()
     s.threads = vecNew()
+    s.maxBody = hnMaxBodyDefault()
     var env = envGet("NX_HTTP_HOST")   // (Windows: alloc-рядок, живе до кінця сервера)
-    if env == null || hnBlank(env) {
-        s.host = hDup("localhost")
-    } else if strEq(env, "0.0.0.0") || strEq(env, "*") || strEq(env, "+") {
-        s.host = hDup("+")
-    } else {
-        var a: int64 = 0
-        while env[a] == 32 || (env[a] >= 9 && env[a] <= 13) {
-            a = a + 1
-        }
-        var n = strLen(env)
-        while n > a && (env[n - 1] == 32 || (env[n - 1] >= 9 && env[n - 1] <= 13)) {
-            n = n - 1
-        }
-        s.host = hSub(env, a, n)
-    }
+    s.host = hnHostOf(env)
     var err: ptr<uint8> = "Invalid port in prefix."
     if port < 0 || port > 65535 || !hnSrvListen(s, port, addr(err)) {
         hnSrvCloseAll(s)
@@ -3183,6 +3282,9 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
         var tmo: int64 = -1
         if s.threads.len > 0 {
             tmo = 500
+        }
+        if nc > 0 {
+            tmo = 1000   // тайм-аути з'єднань (hnConnExpired)
         }
         var pr = hnPoll(pf, total, tmo)
         var lready = stackbuf(64)
@@ -3238,6 +3340,7 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
                 want.acc.data[rest] = 0
                 want.pos = 0
             }
+            hnConnTouch(want)
             want.acc.addN(tmp, rd)
             free(tmp)
             while true {
@@ -3288,6 +3391,14 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
         }
         free(snap)
         free(ready)
+        var ei: int64 = 0
+        while ei < s.conns.len {
+            if hnConnExpired(s.conns.getPtr(ei), HN_REQ_MS, HN_IDLE_MS) {
+                hnSrvDropConn(s, ei)   // на місце ei стає останнє - перевірити його теж
+            } else {
+                ei = ei + 1
+            }
+        }
         for i in 0..s.nl {
             if lready[i] == 0 {
                 continue
@@ -3303,7 +3414,10 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
                 var sc = new(HnSConn)
                 sc.fd = fd
                 sc.c = httpConnNew(fd, 30000)
+                sc.c.writeTimeoutMs = 10000
                 sc.acc = strBufNew()
+                sc.maxBody = s.maxBody
+                sc.last = monoNanos() / 1000000
                 s.conns.pushPtr(sc)
             }
         }

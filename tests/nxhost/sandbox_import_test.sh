@@ -20,6 +20,7 @@ printf 'import "../out/m.nx"\nprint(secret())\n' > up.nx
 printf 'import "lnk/m.nx"\nprint(secret())\n' > lnk.nx
 printf 'import "%s/out/m.nx"\nprint(secret())\n' "$W" > abs.nx
 printf 'import "strings"\nprint(capitalize("ok"))\nprint(osEnv("HOME") == "")\nprint(nxPath() == "")\n' > env.nx
+printf 'import "serve"\nfunc r(q) { return "x" }\nvar h = newMap()\nmapSet(h, "request", r)\nhttpServe(0, h)\n' > srv.nx
 pass=0; fail=0
 chk() {   # chk ІМ'Я ОЧІКУВАНЕ команда...
     local n="$1" want="$2"; shift 2
@@ -34,5 +35,6 @@ chk "import абсолютним шляхом" "Runtime Error: Файл моду
 chk "stdlib, osEnv і nxPath - порожні" "$(printf 'Ok\nTrue\nTrue')" $S "$W/bin/nx" env.nx
 chk "без пісочниці import ../ працює" "42" "$W/bin/nx" up.nx
 chk "без пісочниці osEnv і nxPath є" "$(printf 'Ok\nFalse\nFalse')" "$W/bin/nx" env.nx
-echo "пісочниця, import/osEnv/nxPath: OK=$pass ПРОВАЛ=$fail"
+chk "httpServe (крок 5.2) - мережа заборонена" "Runtime Error: рядок 5: Пісочниця: мережевий доступ заборонено (NX_SANDBOX=1)" $S "$W/bin/nx" srv.nx
+echo "пісочниця, import/osEnv/nxPath/httpServe: OK=$pass ПРОВАЛ=$fail"
 [ $fail = 0 ]

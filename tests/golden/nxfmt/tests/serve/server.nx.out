@@ -1,0 +1,161 @@
+// tests/serve/server.nx - сервер для serve_test.py: httpServe з усіма обробниками (крок 5.2)
+// Спільний стан між з'єднаннями - звичайні глобальні: імена -> ws, лічильники.
+import "serve"
+var users = newMap()
+var ticks = 0
+var closes = []
+var limiter = rateNew(3, 60000)
+
+func resp(status, body) {
+    var m = newMap()
+    mapSet(m, "status", status)
+    mapSet(m, "body", body)
+    return m
+}
+
+func onRequest(req) {
+    var path = mapGet(req, "path")
+    var hs = mapGet(req, "headers")
+    if path == "/" {
+        return "привіт " + mapGet(req, "method") + " " + mapGet(req, "ip") + " ua=" + mapGet(hs, "user-agent")
+    }
+    if path == "/echo" {
+        var bytes = mapGet(req, "bytes")
+        if bytes != null {
+            var m = newMap()
+            mapSet(m, "status", 201)
+            mapSet(m, "bytes", bytes)
+            var h = newMap()
+            mapSet(h, "X-Len", toString(len(bytes)))
+            mapSet(m, "headers", h)
+            return m
+        }
+        var t = resp(200, mapGet(req, "body"))
+        mapSet(t, "contentType", "text/plain; charset=utf-8")
+        return t
+    }
+    if path == "/inject" {
+        var r = resp(200, "x")
+        var h2 = newMap()
+        mapSet(h2, "X-Ok", "1")
+        mapSet(h2, "X-Bad", "a\r\nSet-Cookie: evil=1")
+        mapSet(h2, "Bad Name", "2")
+        mapSet(h2, "Content-Length", "999")
+        mapSet(r, "headers", h2)
+        return r
+    }
+    if path == "/boom" {
+        var z = null
+        return z.nothing
+    }
+    if path == "/stats" {
+        return "ticks>0=" + toString(ticks > 0) + " users=" + toString(len(mapKeys(users))) + " closes=" + join(closes, ",")
+    }
+    if path == "/limited" {
+        if !rateHit(limiter, mapGet(req, "ip")) {
+            return resp(429, "забагато спроб")
+        }
+        return "можна"
+    }
+    if path == "/big" {
+        return repeat("q", 4000000)
+    }
+    if path == "/stop" {
+        serveStop()
+        return "bye"
+    }
+    return resp(404, "нема")
+}
+
+func onOpen(ws, req) {
+    // ім'я - з query: /ws?name=alice
+    var q = mapGet(req, "query")
+    var name = substring(q, 5, len(q) - 5)
+    mapSet(users, name, ws)
+    wsSend(ws, "hi " + name)
+}
+
+func onMessage(ws, msg) {
+    if typeOf(msg) == "array" {
+        wsSend(ws, "bytes " + toString(len(msg)))
+        return null
+    }
+    // "to:bob:текст" - переслати з'єднанню іншого юзера
+    if startsWith(msg, "to:") {
+        var rest = substring(msg, 3, len(msg) - 3)
+        var i = indexOf(rest, ":")
+        var who = substring(rest, 0, i)
+        var text = substring(rest, i + 1, len(rest) - i - 1)
+        var target = mapGet(users, who)
+        if target != null && wsIsOpen(target) {
+            wsSend(target, "from: " + text)
+            wsSend(ws, "sent")
+        } else {
+            wsSend(ws, "offline")
+        }
+        return null
+    }
+    if msg == "flood" {
+        // 500 x 60 КБ (30 МБ) клієнтові, що не читає: черга відправки понад 16 МБ - розрив; сервер не чекає
+        var chunk = repeat("z", 60000)
+        var i = 0
+        while i < 500 && wsIsOpen(ws) {
+            try {
+                wsSend(ws, chunk)
+            } catch (e) {
+                append(closes, "queue-full")
+                return null
+            }
+            i = i + 1
+        }
+        return null
+    }
+    if msg == "bye" {
+        wsClose(ws)
+        return null
+    }
+    if msg == "crash" {
+        var z = null
+        return z.x
+    }
+    wsSend(ws, "echo " + msg)
+}
+
+func onClose(ws, code, reason) {
+    var gone = []
+    for k in mapKeys(users) {
+        if mapGet(users, k) == ws {
+            append(gone, k)
+        }
+    }
+    for k in gone {
+        mapRemove(users, k)
+    }
+    append(closes, toString(code))
+}
+
+func onTick() {
+    ticks = ticks + 1
+    rateSweep(limiter)
+}
+
+func main() {
+    var h = newMap()
+    mapSet(h, "request", onRequest)
+    mapSet(h, "wsOpen", onOpen)
+    mapSet(h, "wsMessage", onMessage)
+    mapSet(h, "wsClose", onClose)
+    mapSet(h, "tick", onTick)
+    mapSet(h, "tickMs", 100)
+    mapSet(h, "maxBody", 1048576)
+    mapSet(h, "maxWsMessage", 65536)
+    mapSet(h, "maxConnsPerIp", 8)
+    mapSet(h, "requestTimeoutMs", 1500)
+    mapSet(h, "idleTimeoutMs", 3000)
+    httpServe(toInt(osEnv("SERVE_PORT")), h)
+    print("сервер зупинено")
+}
+
+main()
+
+[код 0]

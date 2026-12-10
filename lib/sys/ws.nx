@@ -43,6 +43,8 @@ struct WebSocket {
     acceptGot: ptr<uint8> // клієнт: хибне значення Sec-WebSocket-Accept від сервера (alloc) або null
     httpStatus: int64     // клієнт: код відповіді на рукостискання, якщо він не 101 (інакше 0)
     sendLock: Mutex
+    oneFrame: bool        // recv розбирає рівно один кадр: після керувального кадру чи нефінального фрагмента - 0
+                          // (цикл подій httpServe кличе recv лише коли кадр уже весь у буфері, див. wsFrameReady)
 
     func WebSocket.sendFrame(opcode: int64, fin: bool, p: ptr<uint8>, n: int64) -> bool {
         if self.conn == null || self.sentClose {
@@ -251,6 +253,9 @@ struct WebSocket {
                 } else {
                     return self.fail(1002, "невідомий керувальний кадр")
                 }
+                if self.oneFrame {
+                    return 0
+                }
                 continue
             }
             // дані: початок повідомлення або продовження
@@ -283,6 +288,9 @@ struct WebSocket {
                     return self.fail(1007, "текстове повідомлення - не UTF-8")
                 }
                 return self.msgType
+            }
+            if self.oneFrame {
+                return 0
             }
         }
         return -2
@@ -422,6 +430,45 @@ func _wsNew(c: ptr<HttpConn>, client: bool) -> ptr<WebSocket> {
     ws.maxMsg = 67108864
     ws.frameTimeoutMs = 30000
     return ws
+}
+
+// у буфері з'єднання вже весь наступний кадр (або досить, щоб recv відкинув його без дочитування:
+// заголовок кадру, довшого за maxMsg, чи хибного керувального) - recv(0) не чекатиме мережі
+func wsFrameReady(c: ptr<HttpConn>, maxMsg: int64) -> bool {
+    var n = c.len - c.pos
+    var p = c.buf + c.pos
+    if n < 2 {
+        return false
+    }
+    var len = int64(p[1] & 127)
+    var hl: int64 = 2
+    if len == 126 {
+        if n < 4 {
+            return false
+        }
+        len = (int64(p[2]) << 8) | int64(p[3])
+        hl = 4
+    } else if len == 127 {
+        if n < 10 {
+            return false
+        }
+        if (p[2] & 128) != 0 {
+            return true   // хибна довжина - recv відкине
+        }
+        len = 0
+        for i in 0..8 {
+            len = (len << 8) | int64(p[2 + i])
+        }
+        hl = 10
+    }
+    if (p[1] & 128) != 0 {
+        hl = hl + 4
+    }
+    var op = int64(p[0] & 15)
+    if len > maxMsg || (op >= 8 && len > 125) {
+        return n >= hl
+    }
+    return n >= hl + len
 }
 
 func _wsFailed(why: ptr<uint8>) -> ptr<WebSocket> {

@@ -315,6 +315,11 @@ struct HttpConn {
     stop: ptr<int64>     // якщо не null і *stop != 0 - перестати чекати (зупинка сервера)
     tls: ptr<Tls>        // не null - з'єднання через TLS (клієнт https/wss)
     err: int64           // errno останньої помилки читання/запису сокета (0 - кінець без помилки чи невідомо)
+    writeTimeoutMs: int64 // > 0: запис, що не просувається стільки мс, - розрив (err 110). Сервер з одним циклом
+                          // подій (httpServer): клієнт, що не читає, інакше зупинив би всіх
+    outq: ptr<StrBuf>     // не null - черга відправки (httpServe): сокет неблокувальний, write не чекає -
+    outPos: int64         //   що не влізло, лишається тут (з outPos), цикл подій досилає flushOut на POLLOUT
+    outMax: int64         //   більше в черзі - розрив (err 105): клієнт не читає, пам'ять не росте без меж
 
     // є непрочитані байти в буфері (або вдалося дочитати); false - тайм-аут, кінець чи зупинка
     func HttpConn.fill() -> bool {
@@ -495,8 +500,16 @@ struct HttpConn {
             }
             return true
         }
+        if self.outq != null {
+            return self.queueWrite(p, n)
+        }
         var done: int64 = 0
         while done < n {
+            if self.writeTimeoutMs > 0 && !_httpWaitOut(self.fd, self.writeTimeoutMs) {
+                self.eof = true
+                self.err = 110
+                return false
+            }
             var r: int64 = 0
             if isWindows() {
                 r = __nx_send(self.fd, p + done, n - done)   // SIGPIPE на Windows нема
@@ -518,6 +531,83 @@ struct HttpConn {
         return true
     }
 
+    // один неблокувальний send; байти або -errno
+    func HttpConn.sendSome(p: ptr<uint8>, n: int64) -> int64 {
+        while true {
+            var r: int64 = 0
+            if isWindows() {
+                r = __nx_send(self.fd, p, n)
+            } else {
+                r = syscall(44, self.fd, p, n, 16384, 0, 0)
+            }
+            if r != -4 {
+                return r
+            }
+        }
+        return -1
+    }
+
+    // запис у режимі черги: спершу те, що вже чекає (порядок), потім сокет, залишок - у чергу
+    func HttpConn.queueWrite(p: ptr<uint8>, n: int64) -> bool {
+        if self.eof {
+            return false
+        }
+        var done: int64 = 0
+        if self.outq.len - self.outPos == 0 {
+            while done < n {
+                var r = self.sendSome(p + done, n - done)
+                if r == -11 {
+                    break
+                }
+                if r <= 0 {
+                    self.eof = true
+                    if r < 0 {
+                        self.err = 0 - r
+                    }
+                    return false
+                }
+                done = done + r
+            }
+        }
+        if done < n {
+            if self.outq.len - self.outPos + n - done > self.outMax {
+                self.eof = true
+                self.err = 105
+                return false
+            }
+            self.outq.addN(p + done, n - done)
+        }
+        return true
+    }
+
+    // досилати чергу, поки сокет бере; false - розрив
+    func HttpConn.flushOut() -> bool {
+        while self.outq.len - self.outPos > 0 {
+            var r = self.sendSome(self.outq.data + self.outPos, self.outq.len - self.outPos)
+            if r == -11 {
+                return true
+            }
+            if r <= 0 {
+                self.eof = true
+                if r < 0 {
+                    self.err = 0 - r
+                }
+                return false
+            }
+            self.outPos = self.outPos + r
+        }
+        self.outq.clear()
+        self.outPos = 0
+        return true
+    }
+
+    func HttpConn.pending() -> int64 {
+        if self.outq == null {
+            return 0
+        }
+        return self.outq.len - self.outPos
+    }
+
     func HttpConn.writeStr(s: ptr<uint8>) -> bool {
         return self.write(s, strLen(s))
     }
@@ -536,9 +626,29 @@ struct HttpConn {
             fdClose(self.fd)
             self.fd = -1
         }
+        if self.outq != null {
+            self.outq.release()
+        }
         free(self.buf)
         free(self)
     }
+}
+
+// сокет готовий до запису за ms
+func _httpWaitOut(fd: int64, ms: int64) -> bool {
+    var ok = false
+    if isWindows() {
+        ok = __nx_select(fd, true, ms) > 0
+    } else {
+        var p = stackbuf(8)
+        var pfd: ptr<int32> = asptr(p)
+        pfd[0] = int32(fd)
+        var ev: ptr<int16> = asptr(p + 4)
+        ev[0] = 4   // POLLOUT
+        ev[1] = 0
+        ok = syscall(7, p, 1, ms) > 0
+    }
+    return ok
 }
 
 func httpConnNew(fd: int64, timeoutMs: int64) -> ptr<HttpConn> {
