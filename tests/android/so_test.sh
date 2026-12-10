@@ -35,6 +35,8 @@ for f in tests/systems/[0-9][0-9]_*.nx; do
     cp tests/systems/$b.expected "$W/sys/"
     check_elf "$W/sys/lib$b.so"
 done
+"$NXC" tests/android/fork.nx -o "$W/libfork.so" --so --prelude $P > /dev/null
+check_elf "$W/libfork.so"
 NXC="$NXC" bash nxhost-nx/build.sh "$W/nx" --so-arm64 > /dev/null
 check_elf "$W/nx/libnx.so"
 NDK="${ANDROID_NDK:-$(ls -d "$HOME"/Android/Sdk/ndk/* 2>/dev/null | tail -1)}"
@@ -46,6 +48,7 @@ if [ -x "$CC" ] && command -v adb > /dev/null && [ "$(adb get-state 2>/dev/null)
     adb push "$W/run" $D/ > /dev/null
     adb push "$W/sys/." $D/sys/ > /dev/null
     adb push "$W/nx/libnx.so" tests/android/dyn.nx $D/nx/ > /dev/null
+    adb push "$W/libfork.so" $D/ > /dev/null
     adb push lib $D/nx/ > /dev/null
     for so in "$W"/sys/*.so; do
         b=$(basename "$so" .so); b=${b#lib}
@@ -57,6 +60,9 @@ if [ -x "$CC" ] && command -v adb > /dev/null && [ "$(adb get-state 2>/dev/null)
     out=$(adb shell "cd $D/nx && NX_LIB=$D/nx/lib timeout 60 ../run ./libnx.so dyn.nx 2>&1; echo \"[код \$?]\"" | tr -d '\r')
     exp=$'nx у Android: 6765\n{"ім\'я":"Карта","заряд":87}\n3\n42\nпривіт файл\ndiv Infinity\nҐАНОК\nпотік: 42\nt>0: True\n[код 0]'
     if [ "$out" = "$exp" ]; then ok=$((ok+1)); else fail "libnx.so dyn.nx: $out"; fi
+    # fork: дитина виходить з кодом 7, господар бачить лише один повернений код (5)
+    out=$(adb shell "cd $D && NXSO_TRACE=1 timeout 30 ./run ./libfork.so 2>&1; echo \"[код \$?]\"" | tr -d '\r')
+    if [ "$out" = $'7\nгосподар: r=5\n[код 5]' ]; then ok=$((ok+1)); else fail "fork у .so: $out"; fi
     adb shell "rm -rf $D" > /dev/null
 else
     echo "  (NDK або adb-пристрою нема - лише будова ELF)"
