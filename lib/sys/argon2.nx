@@ -1,0 +1,326 @@
+// sys/argon2 - Argon2id (RFC 9106, версія 0x13) у системному режимі: ключі з пароля в Обрії
+// (Етап 5.1; там - hash-wasm, параметри m = 65536 КіБ, t = 3, p = 1, 64 байти).
+//
+//   var ok = argon2id(pass, pn, salt, sn, t, mKiB, p, out, outLen)   // false - погані параметри / нема пам'яті
+//   argon2Full(2, pass, pn, salt, sn, secret, kn, ad, an, t, mKiB, p, out, outLen)   // з секретом і AD (2 = id)
+//
+// За RFC 9106: H0 = BLAKE2b-64(p, T, m, t, v, y, |P| P, |S| S, |K| K, |X| X) (§3.2); H' - BLAKE2b
+// змінної довжини (§3.3); перші два блоки кожної смуги - H'(H0 || j || i); блок - 128 слів по 64 біти,
+// стиснення G(X, Y) = P(X ^ Y) ^ X ^ Y, де P - раунд BLAKE2b без повідомлення з множенням BlaMka
+// (2 * lo32(a) * lo32(b)) - спершу по 8 рядках, потім по 8 стовпцях (§3.5-3.6); версія 0x13 - з другого
+// проходу новий блок XOR-иться зі старим (§3.1). Argon2id: прохід 0, зрізи 0 і 1 - адреси незалежні від
+// даних (з блоків-адрес G(0, G(0, Z)), §3.4.1.1), решта - від першого слова попереднього блоку. Вибір
+// опорного блоку - §3.4.1.2 (J1^2 >> 32 зміщує до свіжих блоків). Смуги однієї зрізки рахуються
+// послідовно (одна на одній не залежить у межах зрізки, тож результат той самий, що й паралельно).
+// Вектор RFC 9106 §5.3 і Python cryptography (OpenSSL) - tests/systems/argon2_cross.sh.
+import "blake2b.nx"
+
+func _a2Le32(p: ptr<uint8>, v: int64) {
+    p[0] = uint8(v & 255)
+    p[1] = uint8((v >> 8) & 255)
+    p[2] = uint8((v >> 16) & 255)
+    p[3] = uint8((v >> 24) & 255)
+}
+
+// H'^T(X) (RFC 9106 §3.3): out - T байтів
+func _a2Hprime(x: ptr<uint8>, xn: int64, out: ptr<uint8>, t: int64) {
+    var lt = stackbuf(4)
+    _a2Le32(lt, t)
+    if t <= 64 {
+        var c = b2New(t)
+        c.update(lt, 4)
+        c.update(x, xn)
+        c.final(out)
+        return
+    }
+    var v = stackbuf(64)
+    var c1 = b2New(64)
+    c1.update(lt, 4)
+    c1.update(x, xn)
+    c1.final(v)
+    var r = (t + 31) / 32 - 2
+    memcpy(out, v, 32)
+    var pos: int64 = 32
+    for i in 1..r {
+        blake2b(v, 64, v, 64)
+        memcpy(out + pos, v, 32)
+        pos = pos + 32
+    }
+    var last = stackbuf(64)
+    blake2b(v, 64, last, t - 32 * r)
+    memcpy(out + pos, last, t - 32 * r)
+    memset(v, 0, 64)
+    memset(last, 0, 64)
+}
+
+func _a2Ror(x: uint64, n: uint64) -> uint64 {
+    return (x >> n) | (x << (64 - n))
+}
+
+func _a2Mul(a: uint64, b: uint64) -> uint64 {
+    return 2 * (a & 4294967295) * (b & 4294967295)
+}
+
+func _a2GB(v: ptr<uint64>, a: int64, b: int64, c: int64, d: int64) {
+    v[a] = v[a] + v[b] + _a2Mul(v[a], v[b])
+    v[d] = _a2Ror(v[d] ^ v[a], 32)
+    v[c] = v[c] + v[d] + _a2Mul(v[c], v[d])
+    v[b] = _a2Ror(v[b] ^ v[c], 24)
+    v[a] = v[a] + v[b] + _a2Mul(v[a], v[b])
+    v[d] = _a2Ror(v[d] ^ v[a], 16)
+    v[c] = v[c] + v[d] + _a2Mul(v[c], v[d])
+    v[b] = _a2Ror(v[b] ^ v[c], 63)
+}
+
+// раунд P над 16 словами q[ix[0..15]]
+func _a2P(q: ptr<uint64>, ix: ptr<int64>) {
+    var v: [uint64; 16]
+    for i in 0..16 {
+        v[i] = q[ix[i]]
+    }
+    _a2GB(v, 0, 4, 8, 12)
+    _a2GB(v, 1, 5, 9, 13)
+    _a2GB(v, 2, 6, 10, 14)
+    _a2GB(v, 3, 7, 11, 15)
+    _a2GB(v, 0, 5, 10, 15)
+    _a2GB(v, 1, 6, 11, 12)
+    _a2GB(v, 2, 7, 8, 13)
+    _a2GB(v, 3, 4, 9, 14)
+    for i in 0..16 {
+        q[ix[i]] = v[i]
+    }
+}
+
+// next = G(prev, ref) (xor - ще й ^ старий next, версія 0x13 з другого проходу)
+func _a2Fill(prev: ptr<uint64>, ref: ptr<uint64>, next: ptr<uint64>, xor: bool) {
+    var r: [uint64; 128]
+    var t: [uint64; 128]
+    var ix: [int64; 16]
+    for i in 0..128 {
+        r[i] = prev[i] ^ ref[i]
+        t[i] = r[i]
+    }
+    if xor {
+        for i in 0..128 {
+            t[i] = t[i] ^ next[i]
+        }
+    }
+    // рядки: регістри 8i..8i+7 = слова 16i..16i+15
+    for i in 0..8 {
+        for j in 0..16 {
+            ix[j] = 16 * i + j
+        }
+        _a2P(r, ix)
+    }
+    // стовпці: регістри i, i+8, ..., i+56 = слова 2i, 2i+1, 2i+16, 2i+17, ..., 2i+112, 2i+113
+    for i in 0..8 {
+        for j in 0..8 {
+            ix[2 * j] = 2 * i + 16 * j
+            ix[2 * j + 1] = 2 * i + 16 * j + 1
+        }
+        _a2P(r, ix)
+    }
+    for i in 0..128 {
+        next[i] = t[i] ^ r[i]
+    }
+}
+
+struct Argon2 {
+    mem: ptr<uint64>       // m' блоків по 128 слів
+    lanes: int64
+    laneLen: int64         // q = m' / p
+    segLen: int64          // q / 4
+    passes: int64
+    blocks: int64          // m'
+    typ: int64             // 0 - d, 1 - i, 2 - id
+}
+
+// індекс опорного блоку в смузі (RFC 9106 §3.4.1.2)
+func _a2Index(a: ptr<Argon2>, pass: int64, slice: int64, index: int64, rnd: uint64, sameLane: bool) -> int64 {
+    var area: int64 = 0
+    if pass == 0 {
+        if slice == 0 {
+            area = index - 1
+        } else if sameLane {
+            area = slice * a.segLen + index - 1
+        } else {
+            area = slice * a.segLen
+            if index == 0 {
+                area = area - 1
+            }
+        }
+    } else {
+        if sameLane {
+            area = a.laneLen - a.segLen + index - 1
+        } else {
+            area = a.laneLen - a.segLen
+            if index == 0 {
+                area = area - 1
+            }
+        }
+    }
+    var x = rnd & 4294967295
+    x = (x * x) >> 32
+    var rel = uint64(area) - 1 - ((uint64(area) * x) >> 32)
+    var start: int64 = 0
+    if pass != 0 && slice != 3 {
+        start = (slice + 1) * a.segLen
+    }
+    return int64((uint64(start) + rel) % uint64(a.laneLen))
+}
+
+func _a2Segment(a: ptr<Argon2>, pass: int64, lane: int64, slice: int64) {
+    var indep = a.typ == 1 || (a.typ == 2 && pass == 0 && slice < 2)
+    var zero: [uint64; 128]
+    var input: [uint64; 128]
+    var adr: [uint64; 128]
+    if indep {
+        for i in 0..128 {
+            zero[i] = 0
+            input[i] = 0
+        }
+        input[0] = uint64(pass)
+        input[1] = uint64(lane)
+        input[2] = uint64(slice)
+        input[3] = uint64(a.blocks)
+        input[4] = uint64(a.passes)
+        input[5] = uint64(a.typ)
+    }
+    var startIdx: int64 = 0
+    if pass == 0 && slice == 0 {
+        startIdx = 2
+        if indep {
+            input[6] = input[6] + 1
+            _a2Fill(zero, input, adr, false)
+            _a2Fill(zero, adr, adr, false)
+        }
+    }
+    for i in startIdx..a.segLen {
+        var cur = lane * a.laneLen + slice * a.segLen + i
+        var prev = cur - 1
+        if cur % a.laneLen == 0 {
+            prev = cur + a.laneLen - 1
+        }
+        var rnd: uint64 = 0
+        if indep {
+            if i % 128 == 0 {
+                input[6] = input[6] + 1
+                _a2Fill(zero, input, adr, false)
+                _a2Fill(zero, adr, adr, false)
+            }
+            rnd = adr[i % 128]
+        } else {
+            rnd = a.mem[prev * 128]
+        }
+        var refLane = int64((rnd >> 32) % uint64(a.lanes))
+        if pass == 0 && slice == 0 {
+            refLane = lane
+        }
+        var refIdx = _a2Index(a, pass, slice, i, rnd, refLane == lane)
+        var refp = a.mem + (refLane * a.laneLen + refIdx) * 128
+        _a2Fill(a.mem + prev * 128, refp, a.mem + cur * 128, pass != 0)
+    }
+}
+
+// typ: 0 - Argon2d, 1 - Argon2i, 2 - Argon2id. false - параметри поза межами RFC (p 1..2^24-1, t >= 1,
+// m >= 8p КіБ, outLen >= 4) або не вистачило пам'яті
+func argon2Full(typ: int64, pass: ptr<uint8>, pn: int64, salt: ptr<uint8>, sn: int64, secret: ptr<uint8>, kn: int64, ad: ptr<uint8>, an: int64, t: int64, mKiB: int64, p: int64, out: ptr<uint8>, outLen: int64) -> bool {
+    if typ < 0 || typ > 2 || p < 1 || p > 16777215 || t < 1 || mKiB < 8 * p || outLen < 4 || pn < 0 || sn < 0 || kn < 0 || an < 0 {
+        return false
+    }
+    // H0 (§3.2)
+    var w = stackbuf(4)
+    var c = b2New(64)
+    _a2Le32(w, p)
+    c.update(w, 4)
+    _a2Le32(w, outLen)
+    c.update(w, 4)
+    _a2Le32(w, mKiB)
+    c.update(w, 4)
+    _a2Le32(w, t)
+    c.update(w, 4)
+    _a2Le32(w, 19)
+    c.update(w, 4)
+    _a2Le32(w, typ)
+    c.update(w, 4)
+    _a2Le32(w, pn)
+    c.update(w, 4)
+    c.update(pass, pn)
+    _a2Le32(w, sn)
+    c.update(w, 4)
+    c.update(salt, sn)
+    _a2Le32(w, kn)
+    c.update(w, 4)
+    c.update(secret, kn)
+    _a2Le32(w, an)
+    c.update(w, 4)
+    c.update(ad, an)
+    var h0 = stackbuf(72)
+    c.final(h0)
+    var a = new(Argon2)
+    a.lanes = p
+    a.segLen = mKiB / (4 * p)
+    a.laneLen = a.segLen * 4
+    a.blocks = a.laneLen * p
+    a.passes = t
+    a.typ = typ
+    a.mem = asptr(alloc(a.blocks * 1024))
+    if a.mem == null {
+        free(a)
+        return false
+    }
+    // перші два блоки кожної смуги
+    var blk = stackbuf(1024)
+    for l in 0..p {
+        for j in 0..2 {
+            _a2Le32(h0 + 64, j)
+            _a2Le32(h0 + 68, l)
+            _a2Hprime(h0, 72, blk, 1024)
+            var dst = a.mem + (l * a.laneLen + j) * 128
+            for k in 0..128 {
+                var v: uint64 = 0
+                for b in 0..8 {
+                    v = v | (uint64(blk[k * 8 + b]) << uint64(b * 8))
+                }
+                dst[k] = v
+            }
+        }
+    }
+    for ps in 0..t {
+        for sl in 0..4 {
+            for l in 0..p {
+                _a2Segment(a, ps, l, sl)
+            }
+        }
+    }
+    // C = XOR останніх блоків смуг; тег = H'^T(C)
+    var fin: [uint64; 128]
+    for k in 0..128 {
+        fin[k] = 0
+    }
+    for l in 0..p {
+        var lb = a.mem + (l * a.laneLen + a.laneLen - 1) * 128
+        for k in 0..128 {
+            fin[k] = fin[k] ^ lb[k]
+        }
+    }
+    for k in 0..128 {
+        for b in 0..8 {
+            blk[k * 8 + b] = uint8((fin[k] >> uint64(b * 8)) & 255)
+        }
+    }
+    _a2Hprime(blk, 1024, out, outLen)
+    memset(asptr(a.mem), 0, a.blocks * 1024)
+    memset(blk, 0, 1024)
+    memset(h0, 0, 72)
+    for k in 0..128 {
+        fin[k] = 0
+    }
+    free(a.mem)
+    free(a)
+    return true
+}
+
+func argon2id(pass: ptr<uint8>, pn: int64, salt: ptr<uint8>, sn: int64, t: int64, mKiB: int64, p: int64, out: ptr<uint8>, outLen: int64) -> bool {
+    return argon2Full(2, pass, pn, salt, sn, asptr(0), 0, asptr(0), 0, t, mKiB, p, out, outLen)
+}
