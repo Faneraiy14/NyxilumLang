@@ -1,0 +1,1277 @@
+// sys/image - розбір картинок PNG і JPEG у пікселі ARGB (крок 5.6: аватарки й фото в чаті, браузер Засліну).
+// Свій код за специфікаціями: PNG (RFC 2083 / ISO 15948: усі типи кольору й глибини, tRNS, черезрядковість Adam7),
+// JPEG (ITU T.81: базовий і розширений послідовний Хаффман, 8 біт, 1 чи 3 компоненти, будь-яке проріджування до
+// 4x4, інтервали перезапуску; EXIF-орієнтація - повертаємо, як показує телефон). Прогресивний JPEG і
+// арифметичне кодування - поки ні (помилка IMG_UNSUPPORTED).
+//
+//   var im = imageDecode(data, n)      // ptr<Img>: w, h, px (ARGB, 0xAARRGGBB), err (0 - гаразд)
+//   if im.err != 0 { ... }             // IMG_BAD / IMG_UNSUPPORTED / IMG_TOOBIG / IMG_MEM
+//   imageFree(im)
+//
+// Межі (захист від «бомб»): ширина й висота до 16384, пікселів до 40 млн; розпакований PNG рівно стільки,
+// скільки треба на ці розміри (більше - не розпаковуємо).
+import "deflate.nx"
+
+var IMG_BAD: int64 = 1
+var IMG_UNSUPPORTED: int64 = 2
+var IMG_TOOBIG: int64 = 3
+var IMG_MEM: int64 = 4
+
+struct Img {
+    w: int64
+    h: int64
+    px: ptr<uint32>
+    err: int64
+}
+
+func imageFree(im: ptr<Img>) {
+    if im == null {
+        return
+    }
+    if im.px != null {
+        free(im.px)
+    }
+    free(im)
+}
+
+func _imgFail(e: int64) -> ptr<Img> {
+    var im = new(Img)
+    im.err = e
+    return im
+}
+
+func _imgSizeOk(w: int64, h: int64) -> bool {
+    return w >= 1 && h >= 1 && w <= 16384 && h <= 16384 && w * h <= 40000000
+}
+
+func _imgBe32(p: ptr<uint8>) -> int64 {
+    return (int64(p[0]) << 24) | (int64(p[1]) << 16) | (int64(p[2]) << 8) | int64(p[3])
+}
+
+func _imgBe16(p: ptr<uint8>) -> int64 {
+    return (int64(p[0]) << 8) | int64(p[1])
+}
+
+func imageDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
+    if n >= 8 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71 {
+        return _pngDecode(data, n)
+    }
+    if n >= 4 && data[0] == 255 && data[1] == 216 {
+        return _jpgDecode(data, n)
+    }
+    return _imgFail(IMG_UNSUPPORTED)
+}
+
+// ==================== PNG ====================
+
+// inflate: вхід - IDAT, вихід - буфер фіксованого розміру: більше - «досить» (бомба не роздмухає пам'ять).
+// inflateStream дає один ctx і читачу, і записувачу
+struct _PngZ {
+    p: ptr<uint8>
+    n: int64
+    pos: int64
+    buf: ptr<uint8>
+    cap: int64
+    len: int64
+}
+
+func _pngRd(ctx: ptr<void>, buf: ptr<uint8>, cap: int64) -> int64 {
+    var s: ptr<_PngZ> = asptr(ctx)
+    var k = s.n - s.pos
+    if k > cap {
+        k = cap
+    }
+    memcpy(buf, s.p + s.pos, k)
+    s.pos = s.pos + k
+    return k
+}
+
+func _pngWr(ctx: ptr<void>, p: ptr<uint8>, n: int64) -> int64 {
+    var o: ptr<_PngZ> = asptr(ctx)
+    var k = n
+    if o.len + k > o.cap {
+        k = o.cap - o.len
+    }
+    memcpy(o.buf + o.len, p, k)
+    o.len = o.len + k
+    if o.len >= o.cap {
+        return 1
+    }
+    return 0
+}
+
+func _pngPaeth(a: int64, b: int64, c: int64) -> int64 {
+    var p = a + b - c
+    var pa = p - a
+    if pa < 0 {
+        pa = 0 - pa
+    }
+    var pb = p - b
+    if pb < 0 {
+        pb = 0 - pb
+    }
+    var pc = p - c
+    if pc < 0 {
+        pc = 0 - pc
+    }
+    if pa <= pb && pa <= pc {
+        return a
+    }
+    if pb <= pc {
+        return b
+    }
+    return c
+}
+
+// зняти фільтри з рядків (на місці); raw: h рядків по 1 + stride байтів; false - невідомий фільтр
+func _pngUnfilter(raw: ptr<uint8>, h: int64, stride: int64, bpp: int64) -> bool {
+    var prev: ptr<uint8> = null
+    for y in 0..h {
+        var row = raw + y * (stride + 1)
+        var ft = int64(row[0])
+        var cur = row + 1
+        if ft > 4 {
+            return false
+        }
+        for i in 0..stride {
+            var a: int64 = 0
+            var b: int64 = 0
+            var c: int64 = 0
+            if i >= bpp {
+                a = int64(cur[i - bpp])
+            }
+            if prev != null {
+                b = int64(prev[i])
+                if i >= bpp {
+                    c = int64(prev[i - bpp])
+                }
+            }
+            var x = int64(cur[i])
+            if ft == 1 {
+                x = x + a
+            } else if ft == 2 {
+                x = x + b
+            } else if ft == 3 {
+                x = x + (a + b) / 2
+            } else if ft == 4 {
+                x = x + _pngPaeth(a, b, c)
+            }
+            cur[i] = uint8(x & 255)
+        }
+        prev = cur
+    }
+    return true
+}
+
+struct _PngInfo {
+    w: int64
+    h: int64
+    depth: int64
+    ctype: int64
+    ch: int64
+    pal: ptr<uint32>      // 256 ARGB
+    npal: int64
+    trnsR: int64          // ключ прозорості для сірого/RGB (повна глибина), -1 - нема
+    trnsG: int64
+    trnsB: int64
+}
+
+// зразок k-го каналу пікселя x у рядку (повна глибина)
+func _pngSample(row: ptr<uint8>, x: int64, k: int64, pi: ptr<_PngInfo>) -> int64 {
+    var d = pi.depth
+    if d == 8 {
+        return int64(row[x * pi.ch + k])
+    }
+    if d == 16 {
+        var o = (x * pi.ch + k) * 2
+        return (int64(row[o]) << 8) | int64(row[o + 1])
+    }
+    var bit = x * d       // глибина < 8 - лише один канал
+    var b = int64(row[bit >> 3])
+    var sh = 8 - d - (bit & 7)
+    return (b >> sh) & ((1 << d) - 1)
+}
+
+// до 8 біт
+func _pngTo8(v: int64, d: int64) -> int64 {
+    if d == 8 {
+        return v
+    }
+    if d == 16 {
+        return v >> 8
+    }
+    if d == 1 {
+        return v * 255
+    }
+    if d == 2 {
+        return v * 85
+    }
+    return v * 17
+}
+
+func _pngPixel(row: ptr<uint8>, x: int64, pi: ptr<_PngInfo>) -> uint32 {
+    var d = pi.depth
+    var ct = pi.ctype
+    if ct == 3 {
+        var idx = _pngSample(row, x, 0, pi)
+        if idx >= pi.npal {
+            return uint32(0xff000000)
+        }
+        return pi.pal[idx]
+    }
+    if ct == 0 {
+        var g = _pngSample(row, x, 0, pi)
+        var a: int64 = 255
+        if g == pi.trnsR {
+            a = 0
+        }
+        var g8 = _pngTo8(g, d)
+        return uint32((a << 24) | (g8 << 16) | (g8 << 8) | g8)
+    }
+    if ct == 4 {
+        var g2 = _pngTo8(_pngSample(row, x, 0, pi), d)
+        var a2 = _pngTo8(_pngSample(row, x, 1, pi), d)
+        return uint32((a2 << 24) | (g2 << 16) | (g2 << 8) | g2)
+    }
+    var r = _pngSample(row, x, 0, pi)
+    var gg = _pngSample(row, x, 1, pi)
+    var bb = _pngSample(row, x, 2, pi)
+    var aa: int64 = 255
+    if ct == 6 {
+        aa = _pngTo8(_pngSample(row, x, 3, pi), d)
+    } else if r == pi.trnsR && gg == pi.trnsG && bb == pi.trnsB {
+        aa = 0
+    }
+    return uint32((aa << 24) | (_pngTo8(r, d) << 16) | (_pngTo8(gg, d) << 8) | _pngTo8(bb, d))
+}
+
+func _pngStride(w: int64, pi: ptr<_PngInfo>) -> int64 {
+    return (w * pi.ch * pi.depth + 7) / 8
+}
+
+func _pngDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
+    if n < 8 || data[4] != 13 || data[5] != 10 || data[6] != 26 || data[7] != 10 {
+        return _imgFail(IMG_BAD)
+    }
+    var pi = new(_PngInfo)
+    pi.pal = asptr(alloc(256 * 4))
+    for i in 0..256 {
+        pi.pal[i] = uint32(0xff000000)
+    }
+    pi.trnsR = -1
+    pi.trnsG = -1
+    pi.trnsB = -1
+    var interlace: int64 = 0
+    var haveHdr = false
+    // IDAT зібрати в один буфер
+    var zcap: int64 = 65536
+    var zlen: int64 = 0
+    var z: ptr<uint8> = asptr(alloc(zcap))
+    var p: int64 = 8
+    var err: int64 = 0
+    var ended = false
+    while p + 12 <= n && !ended {
+        var clen = _imgBe32(data + p)
+        var ty = data + p + 4
+        if clen > n - p - 12 {
+            err = IMG_BAD
+            break
+        }
+        var cd = data + p + 8
+        if ty[0] == 73 && ty[1] == 72 && ty[2] == 68 && ty[3] == 82 {          // IHDR
+            if clen != 13 || haveHdr {
+                err = IMG_BAD
+                break
+            }
+            pi.w = _imgBe32(cd)
+            pi.h = _imgBe32(cd + 4)
+            pi.depth = int64(cd[8])
+            pi.ctype = int64(cd[9])
+            interlace = int64(cd[12])
+            if cd[10] != 0 || cd[11] != 0 || interlace > 1 {
+                err = IMG_BAD
+                break
+            }
+            var ct = pi.ctype
+            var d = pi.depth
+            var okd = false
+            if ct == 0 {
+                pi.ch = 1
+                okd = d == 1 || d == 2 || d == 4 || d == 8 || d == 16
+            } else if ct == 2 {
+                pi.ch = 3
+                okd = d == 8 || d == 16
+            } else if ct == 3 {
+                pi.ch = 1
+                okd = d == 1 || d == 2 || d == 4 || d == 8
+            } else if ct == 4 {
+                pi.ch = 2
+                okd = d == 8 || d == 16
+            } else if ct == 6 {
+                pi.ch = 4
+                okd = d == 8 || d == 16
+            }
+            if !okd {
+                err = IMG_BAD
+                break
+            }
+            if !_imgSizeOk(pi.w, pi.h) {
+                err = IMG_TOOBIG
+                break
+            }
+            haveHdr = true
+        } else if ty[0] == 80 && ty[1] == 76 && ty[2] == 84 && ty[3] == 69 {   // PLTE
+            if clen % 3 != 0 || clen > 768 {
+                err = IMG_BAD
+                break
+            }
+            pi.npal = clen / 3
+            for i in 0..pi.npal {
+                pi.pal[i] = uint32(0xff000000 | (int64(cd[i * 3]) << 16) | (int64(cd[i * 3 + 1]) << 8) | int64(cd[i * 3 + 2]))
+            }
+        } else if ty[0] == 116 && ty[1] == 82 && ty[2] == 78 && ty[3] == 83 {  // tRNS
+            if pi.ctype == 3 {
+                var k = clen
+                if k > 256 {
+                    k = 256
+                }
+                for i in 0..k {
+                    pi.pal[i] = uint32((int64(pi.pal[i]) & 0xffffff) | (int64(cd[i]) << 24))
+                }
+            } else if pi.ctype == 0 && clen >= 2 {
+                pi.trnsR = _imgBe16(cd)
+            } else if pi.ctype == 2 && clen >= 6 {
+                pi.trnsR = _imgBe16(cd)
+                pi.trnsG = _imgBe16(cd + 2)
+                pi.trnsB = _imgBe16(cd + 4)
+            }
+        } else if ty[0] == 73 && ty[1] == 68 && ty[2] == 65 && ty[3] == 84 {   // IDAT
+            if zlen + clen > zcap {
+                while zlen + clen > zcap {
+                    zcap = zcap * 2
+                }
+                z = asptr(realloc(z, zcap))
+                if z == null {
+                    err = IMG_MEM
+                    break
+                }
+            }
+            memcpy(z + zlen, cd, clen)
+            zlen = zlen + clen
+        } else if ty[0] == 73 && ty[1] == 69 && ty[2] == 78 && ty[3] == 68 {   // IEND
+            ended = true
+        } else if (int64(ty[0]) & 32) == 0 {
+            err = IMG_UNSUPPORTED     // невідомий критичний фрагмент
+            break
+        }
+        p = p + 12 + clen
+    }
+    if err == 0 && (!haveHdr || zlen < 2 || (pi.ctype == 3 && pi.npal == 0)) {
+        err = IMG_BAD
+    }
+    // zlib: CM=8, без словника, контроль заголовка
+    if err == 0 && ((int64(z[0]) & 15) != 8 || (int64(z[1]) & 32) != 0 || ((int64(z[0]) << 8) | int64(z[1])) % 31 != 0) {
+        err = IMG_BAD
+    }
+    if err != 0 {
+        free(z)
+        free(pi.pal)
+        free(pi)
+        return _imgFail(err)
+    }
+    var w = pi.w
+    var h = pi.h
+    var bpp = (pi.ch * pi.depth + 7) / 8
+    // скільки сирих байтів (з байтом фільтра на рядок)
+    var need: int64 = 0
+    // Adam7: початок і крок по x/y для 7 проходів
+    var xs0 = "0402010"
+    var ys0 = "0040201"
+    var dxs = "8844221"
+    var dys = "8884422"
+    if interlace == 0 {
+        need = h * (_pngStride(w, pi) + 1)
+    } else {
+        for ps in 0..7 {
+            var pw = (w - (int64(xs0[ps]) - 48) + (int64(dxs[ps]) - 48) - 1) / (int64(dxs[ps]) - 48)
+            var ph = (h - (int64(ys0[ps]) - 48) + (int64(dys[ps]) - 48) - 1) / (int64(dys[ps]) - 48)
+            if pw > 0 && ph > 0 {
+                need = need + ph * (_pngStride(pw, pi) + 1)
+            }
+        }
+    }
+    var zs = new(_PngZ)
+    zs.cap = need
+    zs.buf = asptr(alloc(need + 1))
+    zs.p = z + 2
+    zs.n = zlen - 2
+    var st = inflateStream(false, funcaddr(_pngRd), funcaddr(_pngWr), zs)
+    free(z)
+    var raw = zs.buf
+    var got = zs.len
+    free(zs)
+    if (st != INF_OK && st != INF_STOP) || got < need {
+        free(raw)
+        free(pi.pal)
+        free(pi)
+        return _imgFail(IMG_BAD)
+    }
+    var px: ptr<uint32> = asptr(alloc(w * h * 4))
+    if px == null {
+        free(raw)
+        free(pi.pal)
+        free(pi)
+        return _imgFail(IMG_MEM)
+    }
+    var ok = true
+    if interlace == 0 {
+        var stride = _pngStride(w, pi)
+        ok = _pngUnfilter(raw, h, stride, bpp)
+        if ok {
+            for y in 0..h {
+                var row = raw + y * (stride + 1) + 1
+                for x in 0..w {
+                    px[y * w + x] = _pngPixel(row, x, pi)
+                }
+            }
+        }
+    } else {
+        var off: int64 = 0
+        for ps2 in 0..7 {
+            var pw2 = (w - (int64(xs0[ps2]) - 48) + (int64(dxs[ps2]) - 48) - 1) / (int64(dxs[ps2]) - 48)
+            var ph2 = (h - (int64(ys0[ps2]) - 48) + (int64(dys[ps2]) - 48) - 1) / (int64(dys[ps2]) - 48)
+            if pw2 <= 0 || ph2 <= 0 {
+                continue
+            }
+            var st2 = _pngStride(pw2, pi)
+            if !_pngUnfilter(raw + off, ph2, st2, bpp) {
+                ok = false
+                break
+            }
+            for yy in 0..ph2 {
+                var row2 = raw + off + yy * (st2 + 1) + 1
+                for xx in 0..pw2 {
+                    px[((int64(ys0[ps2]) - 48) + yy * (int64(dys[ps2]) - 48)) * w + (int64(xs0[ps2]) - 48) + xx * (int64(dxs[ps2]) - 48)] = _pngPixel(row2, xx, pi)
+                }
+            }
+            off = off + ph2 * (st2 + 1)
+        }
+    }
+    free(raw)
+    free(pi.pal)
+    free(pi)
+    if !ok {
+        free(px)
+        return _imgFail(IMG_BAD)
+    }
+    var im = new(Img)
+    im.w = w
+    im.h = h
+    im.px = px
+    return im
+}
+
+// ==================== JPEG ====================
+
+struct _JHuff {
+    look: ptr<int32>      // 512: (довжина << 8) | значення для кодів до 9 біт; 0 - довше
+    maxcode: ptr<int64>   // 18
+    valptr: ptr<int64>    // 17
+    mincode: ptr<int64>   // 17
+    vals: ptr<uint8>      // 256
+    ok: bool
+}
+
+struct _JComp {
+    id: int64
+    hs: int64
+    vs: int64
+    tq: int64
+    td: int64
+    ta: int64
+    bw: int64             // блоків по ширині (з доповненням до MCU)
+    bh: int64
+    plane: ptr<uint8>     // bw*8 x bh*8
+    dc: int64
+}
+
+struct _Jpg {
+    d: ptr<uint8>
+    n: int64
+    pos: int64
+    bits: int64
+    nbits: int64
+    marker: bool
+    qt: ptr<int32>        // 4 x 64 (у порядку зигзагу)
+    dch: ptr<_JHuff>      // 4
+    ach: ptr<_JHuff>      // 4
+    comps: ptr<_JComp>    // 4
+    nc: int64
+    w: int64
+    h: int64
+    hmax: int64
+    vmax: int64
+    restart: int64
+    orient: int64
+    bad: bool
+}
+
+func _jHuffBuild(hf: ptr<_JHuff>, counts: ptr<uint8>, vals: ptr<uint8>, nv: int64) {
+    if hf.look == null {
+        hf.look = asptr(alloc(512 * 4))
+        hf.maxcode = asptr(alloc(18 * 8))
+        hf.valptr = asptr(alloc(17 * 8))
+        hf.mincode = asptr(alloc(17 * 8))
+        hf.vals = asptr(alloc(256))
+    }
+    memset(hf.look, 0, 512 * 4)
+    memcpy(hf.vals, vals, nv)
+    var code: int64 = 0
+    var k: int64 = 0
+    hf.ok = true
+    for l in 1..17 {
+        var c = int64(counts[l - 1])
+        hf.valptr[l] = k
+        hf.mincode[l] = code
+        if c > 0 {
+            hf.maxcode[l] = code + c - 1
+        } else {
+            hf.maxcode[l] = -1
+        }
+        for i in 0..c {
+            if l <= 9 {
+                var sh = 9 - l
+                var base = code << sh
+                for j in 0..(1 << sh) {
+                    hf.look[base + j] = int32((l << 8) | int64(vals[k]))
+                }
+            }
+            code = code + 1
+            k = k + 1
+        }
+        if code > (1 << l) {
+            hf.ok = false
+        }
+        code = code << 1
+    }
+    hf.maxcode[17] = 0x7fffffff
+}
+
+// бітовий потік ентропійних даних: FF 00 -> FF; маркер - кінець (далі нулі)
+func _jFill(j: ptr<_Jpg>) {
+    while j.nbits <= 48 {
+        var b: int64 = 0
+        if !j.marker && j.pos < j.n {
+            b = int64(j.d[j.pos])
+            if b == 255 {
+                var nx: int64 = 0
+                if j.pos + 1 < j.n {
+                    nx = int64(j.d[j.pos + 1])
+                }
+                if nx == 0 {
+                    j.pos = j.pos + 2
+                } else {
+                    j.marker = true
+                    b = 0
+                }
+            } else {
+                j.pos = j.pos + 1
+            }
+        }
+        j.bits = (j.bits << 8) | b
+        j.nbits = j.nbits + 8
+    }
+}
+
+func _jBits(j: ptr<_Jpg>, n: int64) -> int64 {
+    if n == 0 {
+        return 0
+    }
+    _jFill(j)
+    var v = (j.bits >> (j.nbits - n)) & ((1 << n) - 1)
+    j.nbits = j.nbits - n
+    return v
+}
+
+func _jDecode(j: ptr<_Jpg>, hf: ptr<_JHuff>) -> int64 {
+    _jFill(j)
+    var pk = (j.bits >> (j.nbits - 9)) & 511
+    var e = int64(hf.look[pk])
+    if e != 0 {
+        j.nbits = j.nbits - (e >> 8)
+        return e & 255
+    }
+    var code: int64 = 0
+    for l in 1..17 {
+        code = (code << 1) | ((j.bits >> (j.nbits - 1)) & 1)
+        j.nbits = j.nbits - 1
+        if code <= hf.maxcode[l] && hf.maxcode[l] >= 0 {
+            var idx = hf.valptr[l] + code - hf.mincode[l]
+            if idx < 0 || idx > 255 {
+                j.bad = true
+                return 0
+            }
+            return int64(hf.vals[idx])
+        }
+    }
+    j.bad = true
+    return 0
+}
+
+func _jExtend(v: int64, s: int64) -> int64 {
+    if s == 0 {
+        return 0
+    }
+    if v < (1 << (s - 1)) {
+        return v - (1 << s) + 1
+    }
+    return v
+}
+
+// cos(k*pi/16), k = 0..8
+func _jCosK(k: int64) -> float64 {
+    if k == 0 {
+        return 1.0
+    }
+    if k == 1 {
+        return 0.9807852804032304
+    }
+    if k == 2 {
+        return 0.9238795325112867
+    }
+    if k == 3 {
+        return 0.8314696123025452
+    }
+    if k == 4 {
+        return 0.7071067811865476
+    }
+    if k == 5 {
+        return 0.5555702330196022
+    }
+    if k == 6 {
+        return 0.3826834323650898
+    }
+    if k == 7 {
+        return 0.19509032201612825
+    }
+    return 0.0
+}
+
+var _J_ZZ: ptr<int32> = null
+var _J_COS: ptr<float64> = null
+
+func _jTables() {
+    if _J_ZZ != null {
+        return
+    }
+    // зигзаг: k-й коефіцієнт потоку -> позиція y*8+x
+    var zz: ptr<int32> = asptr(alloc(64 * 4))
+    var zx: int64 = 0
+    var zy: int64 = 0
+    for k0 in 0..64 {
+        zz[k0] = int32(zy * 8 + zx)
+        if (zx + zy) % 2 == 0 {
+            if zx == 7 {
+                zy = zy + 1
+            } else if zy == 0 {
+                zx = zx + 1
+            } else {
+                zx = zx + 1
+                zy = zy - 1
+            }
+        } else {
+            if zy == 7 {
+                zx = zx + 1
+            } else if zx == 0 {
+                zy = zy + 1
+            } else {
+                zx = zx - 1
+                zy = zy + 1
+            }
+        }
+    }
+    // c[x*8+u] = C(u)/2 * cos((2x+1)u*pi/16)
+    var c: ptr<float64> = asptr(alloc(64 * 8))
+    for x in 0..8 {
+        for u in 0..8 {
+            var k = ((2 * x + 1) * u) % 32
+            var sign = 1.0
+            if k > 16 {
+                k = 32 - k
+            }
+            if k > 8 {
+                k = 16 - k
+                sign = -1.0
+            }
+            var v = sign * _jCosK(k)
+            if u == 0 {
+                v = v * 0.7071067811865476
+            }
+            c[x * 8 + u] = v * 0.5
+        }
+    }
+    _J_COS = c
+    _J_ZZ = zz
+}
+
+// один блок 8x8: коефіцієнти Хаффмана -> обернене ДКП -> байти в площину компонента
+func _jBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, out: ptr<uint8>, stride: int64, coef: ptr<float64>, tmp: ptr<float64>) {
+    for i in 0..64 {
+        coef[i] = 0.0
+    }
+    var q = j.qt + cp.tq * 64
+    var hdc: ptr<_JHuff> = j.dch + cp.td
+    var t = _jDecode(j, hdc)
+    if t > 11 {
+        j.bad = true
+        return
+    }
+    var diff = _jExtend(_jBits(j, t), t)
+    cp.dc = cp.dc + diff
+    coef[0] = float64(cp.dc * int64(q[0]))
+    var k: int64 = 1
+    var ac: ptr<_JHuff> = j.ach + cp.ta
+    while k < 64 {
+        var rs = _jDecode(j, ac)
+        var r = rs >> 4
+        var s = rs & 15
+        if s == 0 {
+            if r != 15 {
+                break
+            }
+            k = k + 16
+            continue
+        }
+        k = k + r
+        if k > 63 {
+            j.bad = true
+            return
+        }
+        coef[int64(_J_ZZ[k])] = float64(_jExtend(_jBits(j, s), s) * int64(q[k]))
+        k = k + 1
+    }
+    var c = _J_COS
+    // рядки: tmp[v*8+x] = sum_u c[x][u] F[v][u]
+    for v in 0..8 {
+        for x in 0..8 {
+            var sum = 0.0
+            for u in 0..8 {
+                sum = sum + c[x * 8 + u] * coef[v * 8 + u]
+            }
+            tmp[v * 8 + x] = sum
+        }
+    }
+    for y in 0..8 {
+        for x2 in 0..8 {
+            var sum2 = 0.0
+            for v2 in 0..8 {
+                sum2 = sum2 + c[y * 8 + v2] * tmp[v2 * 8 + x2]
+            }
+            var px = int64(sum2 + 128.5)
+            if sum2 + 128.5 < 0.0 {
+                px = 0
+            }
+            if px > 255 {
+                px = 255
+            }
+            out[y * stride + x2] = uint8(px)
+        }
+    }
+}
+
+// після інтервалу перезапуску: вирівняти, пропустити RSTn, скинути DC
+func _jRestart(j: ptr<_Jpg>) {
+    j.nbits = 0
+    j.bits = 0
+    j.marker = false
+    while j.pos + 1 < j.n {
+        if j.d[j.pos] == 255 && int64(j.d[j.pos + 1]) >= 208 && int64(j.d[j.pos + 1]) <= 215 {
+            j.pos = j.pos + 2
+            break
+        }
+        j.pos = j.pos + 1
+    }
+    for i in 0..j.nc {
+        var cq: ptr<_JComp> = j.comps + i
+        cq.dc = 0
+    }
+}
+
+func _jScan(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
+    var d = j.d + p0
+    var ns = int64(d[0])
+    if ns < 1 || ns > 4 || len < 4 + 2 * ns {
+        return IMG_BAD
+    }
+    var sc: ptr<int64> = asptr(stackbuf(32))
+    for i in 0..ns {
+        var cid = int64(d[1 + i * 2])
+        var tt = int64(d[2 + i * 2])
+        var found: int64 = -1
+        for c in 0..j.nc {
+            var ck: ptr<_JComp> = j.comps + c
+            if ck.id == cid {
+                found = c
+            }
+        }
+        if found < 0 || (tt >> 4) > 3 || (tt & 15) > 3 {
+            return IMG_BAD
+        }
+        var cf: ptr<_JComp> = j.comps + found
+        cf.td = tt >> 4
+        cf.ta = tt & 15
+        var hd: ptr<_JHuff> = j.dch + cf.td
+        var ha: ptr<_JHuff> = j.ach + cf.ta
+        if hd.look == null || ha.look == null || !hd.ok || !ha.ok {
+            return IMG_BAD
+        }
+        sc[i] = found
+    }
+    var ss = int64(d[1 + ns * 2])
+    var se = int64(d[2 + ns * 2])
+    if ss != 0 || se != 63 {
+        return IMG_UNSUPPORTED   // прогресивне сканування
+    }
+    j.pos = p0 + len
+    j.bits = 0
+    j.nbits = 0
+    j.marker = false
+    for i2 in 0..j.nc {
+        var cz: ptr<_JComp> = j.comps + i2
+        cz.dc = 0
+    }
+    var coef: ptr<float64> = asptr(alloc(64 * 8))
+    var tmp: ptr<float64> = asptr(alloc(64 * 8))
+    var mcux = (j.w + 8 * j.hmax - 1) / (8 * j.hmax)
+    var mcuy = (j.h + 8 * j.vmax - 1) / (8 * j.vmax)
+    var done: int64 = 0
+    if ns == 1 {
+        // одна компонента - блоки без MCU-групування (лише ті, що покривають картинку)
+        var cp: ptr<_JComp> = j.comps + sc[0]
+        var bw = (j.w * cp.hs / j.hmax + 7) / 8
+        var bh = (j.h * cp.vs / j.vmax + 7) / 8
+        if (j.w * cp.hs) % j.hmax != 0 {
+            bw = ((j.w * cp.hs + j.hmax - 1) / j.hmax + 7) / 8
+        }
+        if (j.h * cp.vs) % j.vmax != 0 {
+            bh = ((j.h * cp.vs + j.vmax - 1) / j.vmax + 7) / 8
+        }
+        for by in 0..bh {
+            for bx in 0..bw {
+                if j.restart > 0 && done > 0 && done % j.restart == 0 {
+                    _jRestart(j)
+                }
+                _jBlock(j, cp, cp.plane + by * 8 * cp.bw * 8 + bx * 8, cp.bw * 8, coef, tmp)
+                done = done + 1
+                if j.bad {
+                    break
+                }
+            }
+            if j.bad {
+                break
+            }
+        }
+    } else {
+        for my in 0..mcuy {
+            for mx in 0..mcux {
+                if j.restart > 0 && done > 0 && done % j.restart == 0 {
+                    _jRestart(j)
+                }
+                for i3 in 0..ns {
+                    var cp2: ptr<_JComp> = j.comps + sc[i3]
+                    for v in 0..cp2.vs {
+                        for h in 0..cp2.hs {
+                            var bx2 = mx * cp2.hs + h
+                            var by2 = my * cp2.vs + v
+                            _jBlock(j, cp2, cp2.plane + by2 * 8 * cp2.bw * 8 + bx2 * 8, cp2.bw * 8, coef, tmp)
+                        }
+                    }
+                }
+                done = done + 1
+                if j.bad {
+                    break
+                }
+            }
+            if j.bad {
+                break
+            }
+        }
+    }
+    free(coef)
+    free(tmp)
+    // далі - до наступного маркера
+    while j.pos + 1 < j.n && !(j.d[j.pos] == 255 && j.d[j.pos + 1] != 0 && (int64(j.d[j.pos + 1]) < 208 || int64(j.d[j.pos + 1]) > 215)) {
+        j.pos = j.pos + 1
+    }
+    if j.bad {
+        return IMG_BAD
+    }
+    return 0
+}
+
+// EXIF (APP1): тег 0x0112 Orientation у IFD0
+func _jExif(j: ptr<_Jpg>, p: ptr<uint8>, len: int64) {
+    if len < 14 || p[0] != 69 || p[1] != 120 || p[2] != 105 || p[3] != 102 || p[4] != 0 {
+        return
+    }
+    var t = p + 6
+    var tl = len - 6
+    var le = t[0] == 73 && t[1] == 73
+    if !le && !(t[0] == 77 && t[1] == 77) {
+        return
+    }
+    var ifd = _jTiff32(t + 4, le)
+    if ifd < 8 || ifd + 2 > tl {
+        return
+    }
+    var cnt = _jTiff16(t + ifd, le)
+    for i in 0..cnt {
+        var e = ifd + 2 + i * 12
+        if e + 12 > tl {
+            return
+        }
+        if _jTiff16(t + e, le) == 274 {
+            var v = _jTiff16(t + e + 8, le)
+            if v >= 1 && v <= 8 {
+                j.orient = v
+            }
+            return
+        }
+    }
+}
+
+func _jTiff16(p: ptr<uint8>, le: bool) -> int64 {
+    if le {
+        return int64(p[0]) | (int64(p[1]) << 8)
+    }
+    return (int64(p[0]) << 8) | int64(p[1])
+}
+
+func _jTiff32(p: ptr<uint8>, le: bool) -> int64 {
+    if le {
+        return int64(p[0]) | (int64(p[1]) << 8) | (int64(p[2]) << 16) | (int64(p[3]) << 24)
+    }
+    return (int64(p[0]) << 24) | (int64(p[1]) << 16) | (int64(p[2]) << 8) | int64(p[3])
+}
+
+func _jFree(j: ptr<_Jpg>) {
+    for i in 0..4 {
+        var hs: ptr<_JHuff> = j.dch + i
+        var ha: ptr<_JHuff> = j.ach + i
+        if hs.look != null {
+            free(hs.look)
+            free(hs.maxcode)
+            free(hs.valptr)
+            free(hs.mincode)
+            free(hs.vals)
+        }
+        if ha.look != null {
+            free(ha.look)
+            free(ha.maxcode)
+            free(ha.valptr)
+            free(ha.mincode)
+            free(ha.vals)
+        }
+        var cc: ptr<_JComp> = j.comps + i
+        if cc.plane != null {
+            free(cc.plane)
+        }
+    }
+    free(j.dch)
+    free(j.ach)
+    free(j.comps)
+    free(j.qt)
+    free(j)
+}
+
+func _jClamp(v: int64) -> int64 {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v
+}
+
+func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
+    _jTables()
+    var j = new(_Jpg)
+    j.d = data
+    j.n = n
+    j.pos = 2
+    j.qt = asptr(alloc(4 * 64 * 4))
+    memset(j.qt, 0, 4 * 64 * 4)
+    j.dch = asptr(alloc(4 * sizeof(_JHuff)))
+    memset(j.dch, 0, 4 * sizeof(_JHuff))
+    j.ach = asptr(alloc(4 * sizeof(_JHuff)))
+    memset(j.ach, 0, 4 * sizeof(_JHuff))
+    j.comps = asptr(alloc(4 * sizeof(_JComp)))
+    memset(j.comps, 0, 4 * sizeof(_JComp))
+    j.orient = 1
+    var err: int64 = 0
+    var haveFrame = false
+    var scanned = false
+    while err == 0 {
+        // наступний маркер
+        while j.pos < n && j.d[j.pos] != 255 {
+            j.pos = j.pos + 1
+        }
+        while j.pos < n && j.d[j.pos] == 255 {
+            j.pos = j.pos + 1
+        }
+        if j.pos >= n {
+            if !scanned {
+                err = IMG_BAD
+            }
+            break
+        }
+        var m = int64(j.d[j.pos])
+        j.pos = j.pos + 1
+        if m == 217 {          // EOI
+            break
+        }
+        if m == 216 || (m >= 208 && m <= 215) || m == 1 {
+            continue
+        }
+        if j.pos + 2 > n {
+            err = IMG_BAD
+            break
+        }
+        var len = _imgBe16(j.d + j.pos)
+        if len < 2 || j.pos + len > n {
+            err = IMG_BAD
+            break
+        }
+        var p = j.pos + 2
+        var seg = j.d + p
+        var sl = len - 2
+        j.pos = j.pos + len
+        if m == 219 {          // DQT
+            var q: int64 = 0
+            while q < sl {
+                var pq = int64(seg[q]) >> 4
+                var tq = int64(seg[q]) & 15
+                var sz = 64 + 64 * pq
+                if tq > 3 || pq > 1 || q + 1 + sz > sl {
+                    err = IMG_BAD
+                    break
+                }
+                for i in 0..64 {
+                    if pq == 0 {
+                        j.qt[tq * 64 + i] = int32(seg[q + 1 + i])
+                    } else {
+                        j.qt[tq * 64 + i] = int32(_imgBe16(seg + q + 1 + i * 2))
+                    }
+                }
+                q = q + 1 + sz
+            }
+        } else if m == 196 {   // DHT
+            var q2: int64 = 0
+            while q2 < sl {
+                if q2 + 17 > sl {
+                    err = IMG_BAD
+                    break
+                }
+                var tc = int64(seg[q2]) >> 4
+                var th = int64(seg[q2]) & 15
+                var nv: int64 = 0
+                for i2 in 0..16 {
+                    nv = nv + int64(seg[q2 + 1 + i2])
+                }
+                if tc > 1 || th > 3 || nv > 256 || q2 + 17 + nv > sl {
+                    err = IMG_BAD
+                    break
+                }
+                var hf: ptr<_JHuff> = j.dch + th
+                if tc == 1 {
+                    hf = j.ach + th
+                }
+                _jHuffBuild(hf, seg + q2 + 1, seg + q2 + 17, nv)
+                q2 = q2 + 17 + nv
+            }
+        } else if m == 192 || m == 193 {   // SOF0/SOF1
+            if haveFrame || sl < 6 {
+                err = IMG_BAD
+                break
+            }
+            if seg[0] != 8 {
+                err = IMG_UNSUPPORTED
+                break
+            }
+            j.h = _imgBe16(seg + 1)
+            j.w = _imgBe16(seg + 3)
+            j.nc = int64(seg[5])
+            if j.nc != 1 && j.nc != 3 {
+                err = IMG_UNSUPPORTED
+                break
+            }
+            if sl < 6 + 3 * j.nc || j.h == 0 {
+                err = IMG_BAD
+                break
+            }
+            if !_imgSizeOk(j.w, j.h) {
+                err = IMG_TOOBIG
+                break
+            }
+            j.hmax = 1
+            j.vmax = 1
+            for c in 0..j.nc {
+                var cp: ptr<_JComp> = j.comps + c
+                cp.id = int64(seg[6 + c * 3])
+                cp.hs = int64(seg[7 + c * 3]) >> 4
+                cp.vs = int64(seg[7 + c * 3]) & 15
+                cp.tq = int64(seg[8 + c * 3])
+                if cp.hs < 1 || cp.hs > 4 || cp.vs < 1 || cp.vs > 4 || cp.tq > 3 {
+                    err = IMG_BAD
+                }
+                if cp.hs > j.hmax {
+                    j.hmax = cp.hs
+                }
+                if cp.vs > j.vmax {
+                    j.vmax = cp.vs
+                }
+            }
+            if err != 0 {
+                break
+            }
+            var mcux = (j.w + 8 * j.hmax - 1) / (8 * j.hmax)
+            var mcuy = (j.h + 8 * j.vmax - 1) / (8 * j.vmax)
+            for c2 in 0..j.nc {
+                var cp2: ptr<_JComp> = j.comps + c2
+                if j.hmax % cp2.hs != 0 || j.vmax % cp2.vs != 0 {
+                    err = IMG_UNSUPPORTED
+                    break
+                }
+                cp2.bw = mcux * cp2.hs
+                cp2.bh = mcuy * cp2.vs
+                cp2.plane = asptr(alloc(cp2.bw * 8 * cp2.bh * 8))
+                if cp2.plane == null {
+                    err = IMG_MEM
+                    break
+                }
+                memset(cp2.plane, 128, cp2.bw * 8 * cp2.bh * 8)
+            }
+            haveFrame = true
+        } else if m == 194 || m == 195 || (m >= 197 && m <= 207 && m != 200 && m != 204) {
+            err = IMG_UNSUPPORTED   // прогресивний, без втрат, арифметичний
+        } else if m == 221 {   // DRI
+            if sl < 2 {
+                err = IMG_BAD
+                break
+            }
+            j.restart = _imgBe16(seg)
+        } else if m == 218 {   // SOS
+            if !haveFrame {
+                err = IMG_BAD
+                break
+            }
+            j.pos = p - 2
+            err = _jScan(j, p, sl)
+            scanned = true
+        } else if m == 225 {   // APP1 (EXIF)
+            _jExif(j, seg, sl)
+        }
+    }
+    if err == 0 && !scanned {
+        err = IMG_BAD
+    }
+    if err != 0 {
+        _jFree(j)
+        return _imgFail(err)
+    }
+    // площини -> ARGB (проріджені компоненти - найближчий сусід; YCbCr за JFIF)
+    var w = j.w
+    var h = j.h
+    var px: ptr<uint32> = asptr(alloc(w * h * 4))
+    if px == null {
+        _jFree(j)
+        return _imgFail(IMG_MEM)
+    }
+    var c0: ptr<_JComp> = j.comps
+    var s0 = c0.bw * 8
+    if j.nc == 1 {
+        for y in 0..h {
+            for x in 0..w {
+                var g = int64(c0.plane[(y * c0.vs / j.vmax) * s0 + x * c0.hs / j.hmax])
+                px[y * w + x] = uint32(0xff000000 | (g << 16) | (g << 8) | g)
+            }
+        }
+    } else {
+        var c1: ptr<_JComp> = j.comps + 1
+        var c2c: ptr<_JComp> = j.comps + 2
+        var s1 = c1.bw * 8
+        var s2 = c2c.bw * 8
+        for y2 in 0..h {
+            var r0 = (y2 * c0.vs / j.vmax) * s0
+            var r1 = (y2 * c1.vs / j.vmax) * s1
+            var r2 = (y2 * c2c.vs / j.vmax) * s2
+            for x2 in 0..w {
+                var yy = float64(c0.plane[r0 + x2 * c0.hs / j.hmax])
+                var cb = float64(c1.plane[r1 + x2 * c1.hs / j.hmax]) - 128.0
+                var cr = float64(c2c.plane[r2 + x2 * c2c.hs / j.hmax]) - 128.0
+                var r = _jClamp(int64(yy + 1.402 * cr + 0.5))
+                var gg = _jClamp(int64(yy - 0.344136 * cb - 0.714136 * cr + 0.5))
+                var b = _jClamp(int64(yy + 1.772 * cb + 0.5))
+                px[y2 * w + x2] = uint32(0xff000000 | (r << 16) | (gg << 8) | b)
+            }
+        }
+    }
+    var orient = j.orient
+    _jFree(j)
+    var im = new(Img)
+    im.w = w
+    im.h = h
+    im.px = px
+    if orient != 1 {
+        _imgOrient(im, orient)
+    }
+    return im
+}
+
+// EXIF-орієнтація 2..8 -> як показує телефон
+func _imgOrient(im: ptr<Img>, o: int64) {
+    var w = im.w
+    var h = im.h
+    var nw = w
+    var nh = h
+    if o >= 5 {
+        nw = h
+        nh = w
+    }
+    var dst: ptr<uint32> = asptr(alloc(w * h * 4))
+    if dst == null {
+        return
+    }
+    for y in 0..h {
+        for x in 0..w {
+            var dx = x
+            var dy = y
+            if o == 2 {
+                dx = w - 1 - x
+            } else if o == 3 {
+                dx = w - 1 - x
+                dy = h - 1 - y
+            } else if o == 4 {
+                dy = h - 1 - y
+            } else if o == 5 {
+                dx = y
+                dy = x
+            } else if o == 6 {
+                dx = h - 1 - y
+                dy = x
+            } else if o == 7 {
+                dx = h - 1 - y
+                dy = w - 1 - x
+            } else if o == 8 {
+                dx = y
+                dy = w - 1 - x
+            }
+            dst[dy * nw + dx] = im.px[y * w + x]
+        }
+    }
+    free(im.px)
+    im.px = dst
+    im.w = nw
+    im.h = nh
+}

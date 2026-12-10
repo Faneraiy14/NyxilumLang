@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""tests/image/image_test.py NX - imageDecode (lib/sys/image.nx): PNG усіх типів і глибин, Adam7, tRNS; JPEG
+базовий (1/3 компоненти, 4:4:4, 4:2:2, 4:2:0, перезапуски, EXIF-орієнтація) - звірка з PIL; зіпсовані й «бомби» -
+null без падіння; surfaceImage/imageResize. Запуск: python3 tests/image/image_test.py шлях/до/nx"""
+import warnings; warnings.simplefilter("ignore")
+import io, os, struct, subprocess, sys, tempfile, zlib
+from PIL import Image
+NX = sys.argv[1]
+HERE = os.path.dirname(os.path.abspath(__file__))
+T = tempfile.mkdtemp(prefix="nximg-", dir=os.environ.get("TMPDIR"))
+passes = fails = 0
+def ok(name, cond, info=""):
+    global passes, fails
+    if cond: passes += 1; print("  OK    " + name)
+    else: fails += 1; print("  ПРОВАЛ " + name + "  " + str(info)[:300])
+
+def dump(data, nopix=False):
+    p = os.path.join(T, "x.bin"); open(p, "wb").write(data)
+    r = subprocess.run([NX, os.path.join(HERE, "dump.nx")], capture_output=True, text=True, timeout=120,
+                       env=dict(os.environ, NX_NO_CACHE="1", NX_HEADLESS="1", IMG_FILE=p, IMG_NOPIX="1" if nopix else ""))
+    lines = r.stdout.strip().split("\n")
+    if not lines or not lines[0].startswith("SIZE"):
+        return (r.stdout + r.stderr).strip(), None
+    w, h = map(int, lines[0].split()[1:])
+    px = [int(v) for l in lines[1:] for v in l.split()] if not nopix else None
+    return (w, h), px
+
+def argb(im):
+    im = im.convert("RGBA")
+    return [(a << 24) | (r << 16) | (g << 8) | b for (r, g, b, a) in im.get_flattened_data()]
+
+def pngbytes(im, **kw):
+    b = io.BytesIO(); im.save(b, "PNG", **kw); return b.getvalue()
+
+import random
+random.seed(5)
+def noise(mode, w, h):
+    im = Image.new("RGBA", (w, h))
+    im.putdata([(random.randrange(256), random.randrange(256), random.randrange(256), random.randrange(256)) for _ in range(w * h)])
+    return im.convert(mode) if mode != "RGBA" else im
+
+# --- PNG ---
+for mode in ["RGBA", "RGB", "L", "LA", "P", "1", "I;16"]:
+    im = noise("RGBA", 37, 23)
+    if mode == "P":
+        im = im.convert("RGB").quantize(50)
+    elif mode == "I;16":
+        im = im.convert("L").point(lambda v: v).convert("I").point(lambda v: v * 257).convert("I;16")
+    else:
+        im = im.convert(mode)
+    for inter in [0, 1]:
+        data = pngbytes(im, optimize=False) if not inter else None
+        if inter:
+            p = os.path.join(T, "i.png"); im.save(p); subprocess.run(["convert", p, "-interlace", "PNG", p + "2.png"], check=True); data = open(p + "2.png", "rb").read()
+        sz, px = dump(data)
+        exp = argb(Image.open(io.BytesIO(data)))
+        if mode == "I;16":
+            # 16 біт -> старший байт; PIL неправильно читає 16-бітний Adam7 - еталон з неінтерльованого
+            vals = list(im.get_flattened_data())
+            exp = [0xff000000 | ((v >> 8) * 0x10101) for v in vals]
+        ok("PNG %s%s 37x23" % (mode, " Adam7" if inter else ""), sz == (37, 23) and px == exp, (sz, (px or [])[:3], exp[:3]))
+# палітра з tRNS, 1/2/4 біти
+for bits in [1, 2, 4]:
+    im = Image.new("P", (19, 7)); n = 1 << bits
+    im.putpalette([i * 30 % 256 for i in range(n * 3)])
+    im.putdata([random.randrange(n) for _ in range(19 * 7)])
+    data = pngbytes(im, bits=bits, transparency=0)
+    sz, px = dump(data)
+    ok("PNG палітра %d біт + tRNS" % bits, px == argb(Image.open(io.BytesIO(data))), (sz, (px or [])[:4], argb(Image.open(io.BytesIO(data)))[:4]))
+# RGB з ключем прозорості
+im = noise("RGB", 9, 9); im.putpixel((3, 3), (10, 20, 30))
+data = pngbytes(im, transparency=(10, 20, 30)); sz, px = dump(data)
+ok("PNG RGB + tRNS-ключ", px is not None and px[3 * 9 + 3] == 0x000a141e and px == argb(Image.open(io.BytesIO(data))), (px or [])[30:31])
+
+# --- JPEG ---
+def jpg(im, **kw):
+    b = io.BytesIO(); im.save(b, "JPEG", **kw); return b.getvalue()
+def mae(a, b):
+    s = 0
+    for x, y in zip(a, b):
+        for sh in (0, 8, 16):
+            s += abs(((x >> sh) & 255) - ((y >> sh) & 255))
+    return s / (3 * len(a))
+grad = Image.new("RGB", (64, 48))
+grad.putdata([((x * 4) % 256, (y * 5) % 256, ((x + y) * 3) % 256) for y in range(48) for x in range(64)])
+photo = grad.resize((131, 77))
+for sub, name, lim in [(0, "4:4:4", 1.5), (1, "4:2:2", 4.0), (2, "4:2:0", 4.0)]:
+    data = jpg(photo, quality=90, subsampling=sub)
+    sz, px = dump(data)
+    e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
+    ok("JPEG %s 131x77 (середня похибка %.2f до PIL)" % (name, e), sz == (131, 77) and e < lim, sz)
+data = jpg(photo.convert("L"), quality=85); sz, px = dump(data)
+e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
+ok("JPEG сірий (похибка %.2f)" % e, sz == (131, 77) and e < 1.5, sz)
+p = os.path.join(T, "r.jpg"); photo.save(p + ".png"); subprocess.run(["convert", p + ".png", "-define", "jpeg:restart-interval=3", "-quality", "92", p], check=True)
+data = open(p, "rb").read(); sz, px = dump(data)
+e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
+ok("JPEG з інтервалами перезапуску (похибка %.2f)" % e, b"\xff\xdd" in data and sz == (131, 77) and e < 4.0, sz)
+from PIL import ImageOps
+for o in [3, 6, 8, 2, 5, 7]:
+    ex = Image.Exif(); ex[274] = o
+    data = jpg(photo, quality=95, subsampling=0, exif=ex.tobytes())
+    sz, px = dump(data)
+    ref = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    e = mae(px, argb(ref)) if px else 999
+    ok("JPEG EXIF Orientation=%d -> як exif_transpose (похибка %.2f)" % (o, e), sz == ref.size and e < 1.5, sz)
+data = jpg(photo, quality=90, progressive=True); sz, px = dump(data, True)
+ok("прогресивний JPEG -> null «не підтримано»", isinstance(sz, str) and "не підтримано" in sz, sz)
+
+# --- зіпсовані, бомби ---
+good = pngbytes(noise("RGBA", 50, 50))
+bad = []
+for cut in [10, 33, 60, len(good) // 2, len(good) - 13]:
+    bad.append(good[:cut])
+mutated = bytearray(good)
+for i in range(60, len(mutated), 97): mutated[i] ^= 0x5a
+bad.append(bytes(mutated))
+jg = jpg(photo)
+for cut in [4, 30, 300, len(jg) // 2]:
+    bad.append(jg[:cut])
+mj = bytearray(jg)
+for i in range(400, len(mj), 53): mj[i] ^= 0x33
+bad.append(bytes(mj))
+res = [dump(b, True)[0] for b in bad]
+ok("зіпсовані/обрізані PNG і JPEG - без падіння (null або картинка)", all(isinstance(r, str) and r.startswith("ERR") or isinstance(r, tuple) for r in res), res)
+def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+bomb = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 7000, 7000, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\0" * (7000 * 28001), 9)) + chunk(b"IEND", b"")
+sz, _ = dump(bomb, True)
+ok("PNG 7000x7000 (49 млн пікселів, «бомба» %d КБ) -> завелике" % (len(bomb) // 1024), isinstance(sz, str) and "завелика" in sz, sz)
+huge = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 100, 100, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\0" * 50000000, 9)) + chunk(b"IEND", b"")
+sz, px = dump(huge, True)
+ok("PNG 100x100, IDAT розпаковується в 50 МБ -> не роздуває пам'ять (береться лише потрібне)", sz == (100, 100), sz)
+
+# --- surfaceImage / imageResize ---
+src = Image.new("RGBA", (40, 20), (255, 0, 0, 255))
+for x in range(20, 40):
+    for y in range(20): src.putpixel((x, y), (0, 0, 255, 128))
+open(os.path.join(T, "s.png"), "wb").write(pngbytes(src))
+prog = os.path.join(T, "draw.nx")
+open(prog, "w").write('''import "image"
+var img = imageDecode(readFileBytes(osEnv("IMG_FILE")))
+var s = surfaceOpen("t", 200, 100)
+surfaceClear(s, 0x00ff00)
+surfaceImage(s, img, 10, 10, null, null)
+surfaceImage(s, img, 100, 10, 80, 40)
+surfaceClip(s, 0, 0, 120, 100)
+surfaceImage(s, img, 110, 60, 40, 20)
+surfaceUnclip(s)
+var r = imageResize(img, 4, 2)
+print(toString(surfaceGetPixel(s, 15, 15)) + " " + toString(surfaceGetPixel(s, 40, 15)) + " " + toString(surfaceGetPixel(s, 110, 20)) + " " + toString(surfaceGetPixel(s, 170, 40)) + " " + toString(surfaceGetPixel(s, 115, 65)) + " " + toString(surfaceGetPixel(s, 125, 65)) + " " + toString(imageGetPixel(r, 0, 0)) + " " + toString(imageGetPixel(r, 3, 1)) + " " + toString(imageWidth(r)))
+''')
+r = subprocess.run([NX, prog], capture_output=True, text=True, timeout=60, env=dict(os.environ, NX_NO_CACHE="1", NX_HEADLESS="1", IMG_FILE=os.path.join(T, "s.png")))
+v = r.stdout.split()
+exp = [0xff0000, 0x007f80, 0xff0000, 0x007f80, 0xff0000, 0x00ff00, 0xffff0000, 0x800000ff, 4]
+ok("surfaceImage: 1:1, масштаб 2x, альфа 50%, обрізання; imageResize box", len(v) == 9 and all(abs(int(a) - b) <= 0x010101 if i not in (6, 7, 8) else int(a) == b for i, (a, b) in enumerate(zip(v, exp))), (r.stdout + r.stderr)[:300])
+import shutil; shutil.rmtree(T, ignore_errors=True)
+print("картинки (PNG/JPEG): %d OK, %d провалів" % (passes, fails))
+sys.exit(1 if fails else 0)

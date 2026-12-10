@@ -555,8 +555,24 @@ func n_appendFileBytes(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int6
 }
 
 // writeFilePrivate(шлях, текст): файл лише для власника (0600 на Linux/macOS) - приватні ключі (ACME, TLS).
-// Старий файл видаляється, новий одразу створюється з режимом 0600 (не 0644 з наступним chmod - без проміжку,
-// коли ключ читає будь-хто). На Windows - звичайний запис (файли в профілі й так лише для власника)
+// Пишемо в тимчасовий «шлях.nxprv» (одразу 0600, O_EXCL), fsync, потім rename поверх: ні проміжку, коли ключ
+// читає будь-хто, ні моменту, коли старого ключа вже нема, а новий не дописано (аудит 5.6). Симлінк на місці
+// шляху замінюється звичайним файлом. На Windows - звичайний запис (файли в профілі й так лише для власника)
+func _fsWriteAll(fd: int64, t: ptr<uint8>, n: int64) -> bool {
+    var off: int64 = 0
+    while off < n {
+        var w = fdWrite(fd, t + off, n - off)
+        if w == -4 {
+            continue
+        }
+        if w <= 0 {
+            return false
+        }
+        off = off + w
+    }
+    return true
+}
+
 func n_writeFilePrivate(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     if !hNeed(vm, argc, 2) {
         return 2
@@ -564,30 +580,33 @@ func n_writeFilePrivate(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int
     var p = hStr(vm, argv[0])
     var t = hStr(vm, argv[1])
     var n = strLen(t)
-    var fd: int64 = -1
+    var ok = false
     if p[0] != 0 && hKind(p) != 2 {
         if isWindows() {
-            fd = fileCreate(p)
+            var fd = fileCreate(p)
+            if fd >= 0 {
+                ok = _fsWriteAll(fd, t, n)
+                fdClose(fd)
+            }
         } else {
-            removeFile(p)                                   // unlink: новий inode з правильним режимом
-            fd = syscall(2, p, 524288 | 1 | 64 | 512, 384)  // O_CLOEXEC|O_WRONLY|O_CREAT|O_TRUNC, 0600
-        }
-    }
-    var ok = fd >= 0
-    if ok {
-        var off: int64 = 0
-        while off < n {
-            var w = fdWrite(fd, t + off, n - off)
-            if w == -4 {
-                continue
+            var tmp = hCat3(p, ".nxprv", "")
+            removeFile(tmp)                                          // залишок після обриву
+            var fd2 = syscall(2, tmp, 524288 | 1 | 64 | 128, 384)   // O_CLOEXEC|O_WRONLY|O_CREAT|O_EXCL, 0600
+            if fd2 >= 0 {
+                ok = _fsWriteAll(fd2, t, n)
+                if ok && syscall(74, fd2) < 0 {
+                    ok = false
+                }
+                fdClose(fd2)
+                if ok && syscall(82, tmp, p) < 0 {
+                    ok = false
+                }
+                if !ok {
+                    removeFile(tmp)
+                }
             }
-            if w <= 0 {
-                ok = false
-                break
-            }
-            off = off + w
+            free(tmp)
         }
-        fdClose(fd)
     }
     memset(t, 0, n)
     free(t)
