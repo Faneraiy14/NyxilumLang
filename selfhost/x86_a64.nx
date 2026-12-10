@@ -52,6 +52,10 @@ var xa_src: ptr<uint8> = null
 var xa_line: int64 = 0
 var xa_acq = false       // попередній рядок - «# acquire» (atomicLoad): наступне читання (%rax) - ldar
 var xa_mac = false       // ціль macOS (Mach-O, macho.nx): рантайм XNU, вхід від dyld, TLS - змінна
+// ціль .so для Android/Linux ARM64 (5.7, nxc --so): рантайм Linux, але процес чужий (bionic/ART):
+// tpidr_el0 належить libc - TLS у x27 (як на macOS); вхід - C-функція nx_main(argc, argv) на потоці
+// викликача, емульований стек x28 - свій mmap 64 МБ; exit головного потоку nx повертає код викликачу
+var xa_so = false
 
 func xaFail(msg: ptr<uint8>) {
     var b = strBufNew()
@@ -1199,8 +1203,8 @@ func xIns(mn: ptr<uint8>, ops: ptr<Vec>) {
             if !xIsReg(b, 8) || a.disp != 0 {
                 xaFail("лише mov %fs:0, %r64")
             }
-            if xa_mac {
-                // macOS: база TLS - регістр x27 (свій у кожного потоку; перекладений код x19-x27 не чіпає)
+            if xa_mac || xa_so {
+                // macOS і .so: база TLS - регістр x27 (свій у кожного потоку; перекладений код x19-x27 не чіпає)
                 xE("mov x16, x27")
             } else {
                 xE("mrs x16, tpidr_el0")
@@ -1675,7 +1679,9 @@ func xLineOf(s0: ptr<uint8>, n0: int64) {
         xa_out.addN(s, i + 1)
         xa_out.byte(10)
         if i == 6 && memEq(s, "_start", 6) {
-            if xa_mac {
+            if xa_so {
+                xSoEntry()
+            } else if xa_mac {
                 // dyld кличе main(argc, argv, envp, apple). C-код (dlopen, AppKit, pthread) лишається на рідному
                 // стеку головного потоку - sp не чіпаємо (межі стеку, які знають pthread/CoreFoundation/libunwind,
                 // правдиві). Емульований стек x28 - власний регіон mmap 64 МБ, нижня сторінка 16 КБ - PROT_NONE
@@ -1893,6 +1899,125 @@ func xFprem(o: ptr<StrBuf>) {
     o.add(".Lfp_ret:\n    ret\n")
 }
 
+// .so (5.7): вхід nx_main(argc, argv, envp) за AAPCS64 (envp може бути 0) на потоці викликача (напр. потік Java через JNI).
+// Збережені регістри викликача (x19-x30, d8-d15) - на його стеку, sp - у .Lso_sp; sp далі не чіпаємо (стек
+// потоку викликача - його), емульований стек x28 - власний mmap 64 МБ, нижня сторінка 16 КБ - PROT_NONE.
+// На верх x28 - розкладка Linux: [x28] argc, argv..., 0, envp..., 0. Повторний виклик nx_main у
+// тому самому процесі не підтримано (глобальні змінні вже ініціалізовані) - перевіряє .Lso_used, код -16.
+func xSoEntry() {
+    xa_out.add("nx_main:\n")
+    xE("sub sp, sp, #176")
+    xE("stp x19, x20, [sp]")
+    xE("stp x21, x22, [sp, #16]")
+    xE("stp x23, x24, [sp, #32]")
+    xE("stp x25, x26, [sp, #48]")
+    xE("stp x27, x28, [sp, #64]")
+    xE("stp x29, x30, [sp, #80]")
+    xE("stp d8, d9, [sp, #96]")
+    xE("stp d10, d11, [sp, #112]")
+    xE("stp d12, d13, [sp, #128]")
+    xE("stp d14, d15, [sp, #144]")
+    xE("adrp x16, .Lso_used")
+    xE("add x16, x16, :lo12:.Lso_used")
+    xa_out.add(".Lso_lk:\n")
+    xE("ldaxr x17, [x16]")
+    // рантайм (.Lso_busy, .Lso_nomem) - у кінці коду, далі за 1 МБ умовного переходу: b
+    xE("cbz x17, .Lso_free")
+    xE("b .Lso_busy")
+    xa_out.add(".Lso_free:\n")
+    xE("mov x17, #1")
+    xE("stlxr w15, x17, [x16]")
+    xE("cbnz w15, .Lso_lk")
+    xE("adrp x16, .Lso_sp")
+    xE("mov x17, sp")
+    xE("str x17, [x16, :lo12:.Lso_sp]")
+    xE("mov x21, x0")
+    xE("mov x22, x1")
+    xE("mov x23, x2")
+    xE("mov x20, #0")
+    xE("mov x27, #0")
+    // mmap(0, 64 МБ, RW, PRIVATE|ANON, -1, 0)
+    xE("mov x0, #0")
+    xE("movz x1, #1024, lsl #16")
+    xE("mov x2, #3")
+    xE("mov x3, #34")
+    xE("mov x4, #-1")
+    xE("mov x5, #0")
+    xE("mov x8, #222")
+    xE("svc #0")
+    xE("cmn x0, #4095")
+    xE("b.ls .Lso_mm")
+    xE("b .Lso_nomem")
+    xa_out.add(".Lso_mm:\n")
+    xE("adrp x16, .Lso_stk")
+    xE("str x0, [x16, :lo12:.Lso_stk]")
+    xE("mov x24, x0")
+    // нижня сторінка - PROT_NONE (переповнення x28 - SIGSEGV, а не затирання чужої пам'яті)
+    xE("mov x1, #16384")
+    xE("mov x2, #0")
+    xE("mov x8, #226")
+    xE("svc #0")
+    xE("movz x9, #1024, lsl #16")
+    xE("add x9, x24, x9")
+    // слотів: argc + (argc + 1) argv + (envc + 1) envp; argc < 0 або argv = 0 - як argc 0; envp = 0 - порожнє
+    xE("cmp x21, #0")
+    xE("csel x21, x21, xzr, gt")
+    xE("cbnz x22, .Lso_a1")
+    xE("mov x21, #0")
+    xa_out.add(".Lso_a1:\n")
+    xE("mov x11, #0")
+    xE("cbz x23, .Lso_e2")
+    xE("mov x10, x23")
+    xa_out.add(".Lso_e1:\n")
+    xE("ldr x12, [x10], #8")
+    xE("cbz x12, .Lso_e2")
+    xE("add x11, x11, #1")
+    xE("b .Lso_e1")
+    xa_out.add(".Lso_e2:\n")
+    xE("mov x25, x11")
+    xE("add x11, x11, x21")
+    xE("add x11, x11, #3")
+    xE("lsl x11, x11, #3")
+    xE("sub x28, x9, x11")
+    xE("and x28, x28, #-16")
+    xE("str x21, [x28]")
+    xE("add x13, x28, #8")
+    xE("mov x14, x21")
+    xE("cbz x14, .Lso_a3")
+    xa_out.add(".Lso_a2:\n")
+    xE("ldr x12, [x22], #8")
+    xE("str x12, [x13], #8")
+    xE("sub x14, x14, #1")
+    xE("cbnz x14, .Lso_a2")
+    xa_out.add(".Lso_a3:\n")
+    xE("str xzr, [x13], #8")
+    xE("cbz x25, .Lso_e4")
+    xa_out.add(".Lso_e3:\n")
+    xE("ldr x12, [x23], #8")
+    xE("str x12, [x13], #8")
+    xE("sub x25, x25, #1")
+    xE("cbnz x25, .Lso_e3")
+    xa_out.add(".Lso_e4:\n")
+    xE("str xzr, [x13]")
+}
+
+// exit/exit_group (x86 60/231) у .so: головний потік nx (x20 = 0) - повернути код із nx_main (стек x28
+// звільняється; потоки nx, що ще живі, мають завершитись раніше - join); інший потік: exit - свій кінець,
+// exit_group - кінець процесу (як exit() libc з будь-якого потоку)
+func xSoExit(o: ptr<StrBuf>) {
+    o.add(".Lso_exit:\n    cbnz x20, .Lso_thexit\n")
+    o.add("    mov x19, x0\n    adrp x16, .Lso_stk\n    ldr x0, [x16, :lo12:.Lso_stk]\n    movz x1, #1024, lsl #16\n    mov x8, #215\n    svc #0\n")
+    o.add("    mov x0, x19\n")
+    o.add(".Lso_ret:\n    adrp x16, .Lso_sp\n    ldr x17, [x16, :lo12:.Lso_sp]\n    mov sp, x17\n")
+    o.add(".Lso_ret2:\n    ldp x21, x22, [sp, #16]\n    ldp x23, x24, [sp, #32]\n    ldp x25, x26, [sp, #48]\n    ldp x27, x28, [sp, #64]\n")
+    o.add("    ldp x29, x30, [sp, #80]\n    ldp d8, d9, [sp, #96]\n    ldp d10, d11, [sp, #112]\n    ldp d12, d13, [sp, #128]\n    ldp d14, d15, [sp, #144]\n")
+    o.add("    ldp x19, x20, [sp]\n    add sp, sp, #176\n    ret\n")
+    o.add(".Lso_nomem:\n    mov x0, #-12\n    b .Lso_ret\n")
+    o.add(".Lso_busy:\n    mov x0, #-16\n    b .Lso_ret2\n")
+    o.add(".Lso_thexit:\n    cmp x8, #231\n    mov x8, #93\n    b.ne .Lso_th2\n    mov x8, #94\n.Lso_th2:\n    svc #0\n")
+    o.add(".section .data\n.balign 8\n.Lso_sp:\n    .quad 0\n.Lso_stk:\n    .quad 0\n.Lso_used:\n    .quad 0\n.section .text\n")
+}
+
 // рантайм перекладу: __nx_sys (syscall x86-64 на AArch64) і __nx_fprem (fmod як x87 fprem)
 func xRuntime() {
     var o = xa_out
@@ -1929,6 +2054,10 @@ func xRuntime() {
     o.add("    cmp x8, #89\n    b.eq .Lsys_readlink\n")
     o.add("    cmp x8, #90\n    b.eq .Lsys_chmod\n")
     o.add("    cmp x8, #158\n    b.eq .Lsys_arch_prctl\n")
+    if xa_so {
+        o.add("    cmp x8, #60\n    b.eq .Lso_exit\n")
+        o.add("    cmp x8, #231\n    b.eq .Lso_exit\n")
+    }
     o.add("    cmp x8, #262\n    b.eq .Lsys_fstatat\n")
     o.add("    cmp x8, #257\n    b.eq .Lsys_openat\n")
     // прямий переклад за таблицею
@@ -1974,7 +2103,13 @@ func xRuntime() {
     // clone(flags, sp, ptid, ctid, tls) -> clone(flags, sp, ptid, tls, ctid); дитина з новим стеком:
     // x28 = sp, повернення через x10
     o.add(".Lsys_clone:\n    mov x16, x3\n    mov x3, x4\n    mov x4, x16\n    mov x16, x1\n    mov x8, #220\n    svc #0\n")
-    o.add("    cbnz x0, .Lsys_out\n    cbz x16, .Lsys_out\n    mov x28, sp\n    mov x30, x10\n    ret\n")
+    if xa_so {
+        // .so: дитина - не головний потік (x20 = 1), TLS - x27 = tls (CLONE_SETTLS ставить і tpidr_el0 дитини -
+        // потік наш, libc у ньому не працює)
+        o.add("    cbnz x0, .Lsys_out\n    cbz x16, .Lsys_out\n    mov x27, x3\n    mov x20, #1\n    mov x28, sp\n    mov x30, x10\n    ret\n")
+    } else {
+        o.add("    cbnz x0, .Lsys_out\n    cbz x16, .Lsys_out\n    mov x28, sp\n    mov x30, x10\n    ret\n")
+    }
     o.add(".Lsys_fork:\n    mov x0, #17\n    mov x1, #0\n    mov x2, #0\n    mov x3, #0\n    mov x4, #0\n    mov x8, #220\n    b .Lsys_call\n")
     o.add(".Lsys_rename:\n    mov x3, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x2, #-100\n    mov x4, #0\n    mov x8, #276\n    b .Lsys_call\n")
     o.add(".Lsys_mkdir:\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #34\n    b .Lsys_call\n")
@@ -1983,8 +2118,14 @@ func xRuntime() {
     o.add(".Lsys_readlink:\n    mov x3, x2\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #78\n    b .Lsys_call\n")
     o.add(".Lsys_chmod:\n    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x8, #53\n    b .Lsys_call\n")
     // arch_prctl(ARCH_SET_FS 0x1002 / ARCH_GET_FS 0x1003, addr) -> tpidr_el0
-    o.add(".Lsys_arch_prctl:\n    mov x16, #4098\n    cmp x0, x16\n    b.ne .Lsys_ap2\n    msr tpidr_el0, x1\n    mov x0, #0\n    b .Lsys_out\n")
-    o.add(".Lsys_ap2:\n    mov x16, #4099\n    cmp x0, x16\n    b.ne .Lsys_ap3\n    mrs x16, tpidr_el0\n    str x16, [x1]\n    mov x0, #0\n    b .Lsys_out\n")
+    if xa_so {
+        o.add(".Lsys_arch_prctl:\n    mov x16, #4098\n    cmp x0, x16\n    b.ne .Lsys_ap2\n    mov x27, x1\n    mov x0, #0\n    b .Lsys_out\n")
+        o.add(".Lsys_ap2:\n    mov x16, #4099\n    cmp x0, x16\n    b.ne .Lsys_ap3\n    str x27, [x1]\n    mov x0, #0\n    b .Lsys_out\n")
+        xSoExit(o)
+    } else {
+        o.add(".Lsys_arch_prctl:\n    mov x16, #4098\n    cmp x0, x16\n    b.ne .Lsys_ap2\n    msr tpidr_el0, x1\n    mov x0, #0\n    b .Lsys_out\n")
+        o.add(".Lsys_ap2:\n    mov x16, #4099\n    cmp x0, x16\n    b.ne .Lsys_ap3\n    mrs x16, tpidr_el0\n    str x16, [x1]\n    mov x0, #0\n    b .Lsys_out\n")
+    }
     o.add(".Lsys_ap3:\n    mov x0, #-22\n    b .Lsys_out\n")
     // __nx_div0: ділення на нуль - tgkill(getpid, gettid, SIGFPE), як апаратний #DE у x86
     o.add("__nx_div0:\n    mov x8, #178\n    svc #0\n    mov x1, x0\n    mov x8, #172\n    svc #0\n    mov x2, #8\n    mov x8, #131\n    svc #0\n    b __nx_div0\n")

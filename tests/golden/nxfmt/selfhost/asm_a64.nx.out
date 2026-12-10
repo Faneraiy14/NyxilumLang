@@ -2225,4 +2225,201 @@ func assembleElfA64(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<Str
     return out
 }
 
+// ---- 5.7: спільна бібліотека ELF64 AArch64 (ET_DYN) для Android/Linux (nxc --so) ----
+// Розкладка (адреса = зсув у файлі, база 0): R+X - заголовки, .dynsym, .dynstr, .hash, .rela.dyn, далі .text
+// з межі 16 КБ; RW - .rodata (у ній бувають .quad міток - релокації, а текстових релокацій bionic не приймає),
+// .data, .dynamic; у кінці файлу - заголовки секцій (завантажувач Android їх читає: без них - відмова).
+// Кожен abs64 (.quad мітка) - R_AARCH64_RELATIVE. Експорт - nx_main (вхід, x86_a64.nx xSoEntry).
+// Сегменти вирівняні на 16 КБ (Android 15 на пристроях із 16-КБ сторінками).
+func soStr(sb: ptr<StrBuf>, s: ptr<uint8>) -> int64 {
+    var off = sb.len
+    sb.add(s)
+    sb.byte(0)
+    return off
+}
+
+func soShdr(sb: ptr<StrBuf>, name: int64, typ: int64, flags: int64, a: int64, size: int64, link: int64, info: int64, align: int64, entsize: int64) {
+    put32(sb, name)
+    put32(sb, typ)
+    put64(sb, flags)
+    put64(sb, a)
+    put64(sb, a)
+    put64(sb, size)
+    put32(sb, link)
+    put32(sb, info)
+    put64(sb, align)
+    put64(sb, entsize)
+}
+
+func soPad(sb: ptr<StrBuf>, to: int64) {
+    while sb.len < to {
+        sb.byte(0)
+    }
+}
+
+func assembleSoA64(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>, soname: ptr<uint8>) -> ptr<StrBuf> {
+    a64Pass(text, n, listing)
+    var tx: ptr<StrBuf> = asptr(as_secs.get(AS_TEXT))
+    var ro: ptr<StrBuf> = asptr(as_secs.get(AS_RODATA))
+    var da: ptr<StrBuf> = asptr(as_secs.get(AS_DATA))
+    var page: int64 = 16384
+    var nrel: int64 = 0
+    for f in 0..as_fix.len {
+        var fx0: ptr<Fixup> = asptr(as_fix.get(f))
+        if fx0.kind == 2 {
+            if fx0.sec == AS_TEXT {
+                as_line = fx0.line
+                asFail(".so: адреса мітки (.quad) у коді - текстова релокація (Android не приймає)", fx0.a)
+            }
+            nrel = nrel + 1
+        }
+    }
+    var dynstr = strBufNew()
+    dynstr.byte(0)
+    var soOff = soStr(dynstr, soname)
+    var mainName = soStr(dynstr, "nx_main")
+    var nsym: int64 = 2
+    var nphdr: int64 = 4
+    var symOff = (64 + 56 * nphdr + 7) / 8 * 8
+    var strOff = symOff + 24 * nsym
+    var hashOff = (strOff + dynstr.len + 7) / 8 * 8
+    var hashLen = 4 * (2 + 1 + nsym)
+    var relaOff = (hashOff + hashLen + 7) / 8 * 8
+    var textOff = (relaOff + 24 * nrel + page - 1) / page * page
+    var roOff = (textOff + tx.len + page - 1) / page * page
+    var dataOff = (roOff + ro.len + 4095) / 4096 * 4096
+    var dynOff = (dataOff + da.len + 7) / 8 * 8
+    var ndyn: int64 = 11
+    var dynLen = 16 * ndyn
+    var rwEnd = dynOff + dynLen
+    as_base[AS_TEXT] = textOff
+    as_base[AS_RODATA] = roOff
+    as_base[AS_DATA] = dataOff
+    a64Fixups()
+    var entry = labelAddr("nx_main", 0)
+    var out = strBufNew()
+    out.byte(127)
+    out.add("ELF")
+    out.byte(2)
+    out.byte(1)
+    out.byte(1)
+    for z in 0..9 {
+        out.byte(0)
+    }
+    put16(out, 3)        // ET_DYN
+    put16(out, 183)      // EM_AARCH64
+    put32(out, 1)
+    put64(out, 0)
+    put64(out, 64)
+    var shOffPos = out.len
+    put64(out, 0)        // e_shoff - нижче
+    put32(out, 0)
+    put16(out, 64)
+    put16(out, 56)
+    put16(out, nphdr)
+    put16(out, 64)
+    put16(out, 10)       // секцій
+    put16(out, 9)        // .shstrtab
+    phdr(out, 1 | (5 << 32), 0, 0, textOff + tx.len, page)
+    phdr(out, 1 | (6 << 32), roOff, roOff, rwEnd - roOff, page)
+    phdr(out, 2 | (6 << 32), dynOff, dynOff, dynLen, 8)
+    phdr(out, 1685382481 | (6 << 32), 0, 0, 0, 16)
+    // .dynsym: 0 - порожній, 1 - nx_main (STB_GLOBAL | STT_FUNC, .text = секція 5)
+    soPad(out, symOff)
+    for z2 in 0..24 {
+        out.byte(0)
+    }
+    put32(out, mainName)
+    out.byte(18)
+    out.byte(0)
+    put16(out, 5)
+    put64(out, entry)
+    put64(out, 0)
+    out.addBuf(dynstr)
+    // .hash: один кошик, ланцюжок nsym-1 -> ... -> 1
+    soPad(out, hashOff)
+    put32(out, 1)
+    put32(out, nsym)
+    put32(out, nsym - 1)
+    put32(out, 0)
+    for k in 1..nsym {
+        put32(out, k - 1)
+    }
+    soPad(out, relaOff)
+    for f2 in 0..as_fix.len {
+        var fx: ptr<Fixup> = asptr(as_fix.get(f2))
+        if fx.kind == 2 {
+            put64(out, as_base[fx.sec] + fx.pos)
+            put64(out, 1027)       // R_AARCH64_RELATIVE
+            put64(out, labelAddr(fx.a, fx.line))
+        }
+    }
+    soPad(out, textOff)
+    out.addBuf(tx)
+    soPad(out, roOff)
+    out.addBuf(ro)
+    soPad(out, dataOff)
+    out.addBuf(da)
+    soPad(out, dynOff)
+    put64(out, 14)
+    put64(out, soOff)          // DT_SONAME
+    put64(out, 4)
+    put64(out, hashOff)        // DT_HASH
+    put64(out, 5)
+    put64(out, strOff)         // DT_STRTAB
+    put64(out, 6)
+    put64(out, symOff)         // DT_SYMTAB
+    put64(out, 10)
+    put64(out, dynstr.len)     // DT_STRSZ
+    put64(out, 11)
+    put64(out, 24)             // DT_SYMENT
+    put64(out, 7)
+    put64(out, relaOff)        // DT_RELA
+    put64(out, 8)
+    put64(out, 24 * nrel)      // DT_RELASZ
+    put64(out, 9)
+    put64(out, 24)             // DT_RELAENT
+    put64(out, 1879048185)
+    put64(out, nrel)           // DT_RELACOUNT
+    put64(out, 0)
+    put64(out, 0)              // DT_NULL
+    // .shstrtab і заголовки секцій (поза сегментами)
+    var shs = strBufNew()
+    shs.byte(0)
+    var nDynsym = soStr(shs, ".dynsym")
+    var nDynstr = soStr(shs, ".dynstr")
+    var nHash = soStr(shs, ".hash")
+    var nRela = soStr(shs, ".rela.dyn")
+    var nText = soStr(shs, ".text")
+    var nRo = soStr(shs, ".rodata")
+    var nData = soStr(shs, ".data")
+    var nDyn = soStr(shs, ".dynamic")
+    var nShs = soStr(shs, ".shstrtab")
+    var shsOff = out.len
+    out.addBuf(shs)
+    soPad(out, (out.len + 7) / 8 * 8)
+    patch64(out, shOffPos, out.len)
+    soShdr(out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    soShdr(out, nDynsym, 11, 2, symOff, 24 * nsym, 2, 1, 8, 24)
+    soShdr(out, nDynstr, 3, 2, strOff, dynstr.len, 0, 0, 1, 0)
+    soShdr(out, nHash, 5, 2, hashOff, hashLen, 1, 0, 8, 4)
+    soShdr(out, nRela, 4, 2, relaOff, 24 * nrel, 1, 0, 8, 24)
+    soShdr(out, nText, 1, 6, textOff, tx.len, 0, 0, 16, 0)
+    soShdr(out, nRo, 1, 3, roOff, ro.len, 0, 0, 16, 0)
+    soShdr(out, nData, 1, 3, dataOff, da.len, 0, 0, 16, 0)
+    soShdr(out, nDyn, 6, 3, dynOff, dynLen, 2, 0, 8, 16)
+    // .shstrtab: адреса 0 (не завантажується), зсув у файлі - поле sh_offset
+    put32(out, nShs)
+    put32(out, 3)
+    put64(out, 0)
+    put64(out, 0)
+    put64(out, shsOff)
+    put64(out, shs.len)
+    put32(out, 0)
+    put32(out, 0)
+    put64(out, 1)
+    put64(out, 0)
+    return out
+}
+
 [код 0]
