@@ -6,6 +6,7 @@
 //   nxc --asm файл.s -o програма --elf [--listing файл] - лише асемблювати готовий .s
 //   nxc --asm файл.s -o програма --elf --arch arm64 - те саме для AArch64 (asm_a64.nx, ELF ARM64)
 //   nxc файл.nx -o програма --macho - Mach-O для macOS ARM64 (macho.nx; виклики ОС - рантайм XNU)
+//   nxc файл.nx -o програма --macho --arch x64 - Mach-O для macOS на Intel (x86_mac.nx, крок 4.4)
 //   nxc файл.nx -o програма --elf --arch arm64 - статичний ELF для linux-arm64: x86-текст
 //       кодогенератора перекладає x86_a64.nx (-o файл.s без --elf - перекладений текст AArch64)
 //   nxc --bytecode файл.nx -o файл.nxb [--lib тека] - байткод .nxb, побайтово як
@@ -19,6 +20,7 @@ import "asm.nx"
 import "asm_a64.nx"
 import "x86_a64.nx"
 import "macho.nx"
+import "x86_mac.nx"
 import "bytecode.nx"
 
 func readSource(path: ptr<uint8>, n: ptr<int64>) -> ptr<uint8> {
@@ -410,6 +412,7 @@ func main() -> int32 {
     var asmIn = false
     var arm64 = false
     var macho = false
+    var x64 = false
     var listing: ptr<uint8> = asptr(0)
     var bytecode = false
     var lib: ptr<uint8> = asptr(0)
@@ -431,15 +434,15 @@ func main() -> int32 {
             if strEq(arg(i), "arm64") || strEq(arg(i), "aarch64") {
                 arm64 = true
                 cg_arm = true
-            } else if !strEq(arg(i), "x64") && !strEq(arg(i), "x86_64") {
+            } else if strEq(arg(i), "x64") || strEq(arg(i), "x86_64") {
+                x64 = true
+            } else {
                 fdWriteStr(2, "nxc: невідома архітектура (є x64, arm64)\n")
                 return 2
             }
         } else if strEq(a, "--macho") {
-            // macOS ARM64: Mach-O (macho.nx), виклики ОС - рантайм XNU у x86_a64.nx
+            // macOS: Mach-O (macho.nx); типово ARM64 (рантайм XNU у x86_a64.nx), з --arch x64 - Intel (x86_mac.nx)
             macho = true
-            arm64 = true
-            cg_arm = true
         } else if strEq(a, "--elf") {
             elf = true
         } else if strEq(a, "--pe") {
@@ -476,11 +479,23 @@ func main() -> int32 {
         i = i + 1
     }
     if input == null || output == null {
-        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--target linux-x64|windows-x64] [--obj] [--check] [-O] [--prelude X64Prelude.nx] [--lib тека] | -o програма --elf [--arch arm64] | -o програма.exe --pe --target windows-x64 [--listing файл] | -o програма --macho (macOS ARM64) | --asm файл.s -o програма (--elf|--pe|--macho) [--arch arm64] | --bytecode файл.nx -o файл.nxb [--lib тека]\n")
+        fdWriteStr(2, "використання: nxc файл.nx -o вихід.s [--target linux-x64|windows-x64] [--obj] [--check] [-O] [--prelude X64Prelude.nx] [--lib тека] | -o програма --elf [--arch arm64] | -o програма.exe --pe --target windows-x64 [--listing файл] | -o програма --macho [--arch x64] (macOS ARM64 або Intel) | --asm файл.s -o програма (--elf|--pe|--macho) [--arch arm64] | --bytecode файл.nx -o файл.nxb [--lib тека]\n")
         return 2
     }
     if bytecode {
         return buildBytecode(input, output, lib)
+    }
+    if macho && !x64 {
+        arm64 = true
+        cg_arm = true
+    }
+    if x64 && arm64 {
+        fdWriteStr(2, "nxc: --arch задано двічі по-різному\n")
+        return 2
+    }
+    if macho && (pe || cg_win || objOnly) {
+        fdWriteStr(2, "nxc: --macho - без --pe, --target windows-x64, --obj\n")
+        return 2
     }
     if arm64 && (pe || cg_win || objOnly) {
         fdWriteStr(2, "nxc: --arch arm64 - лише Linux ELF або .s (без --pe, --target windows-x64, --obj)\n")
@@ -495,7 +510,9 @@ func main() -> int32 {
             lb = strBufNew()
         }
         var ab: ptr<StrBuf> = asptr(0)
-        if macho {
+        if macho && x64 {
+            ab = assembleMachoX64(at, an, lb, moIdent(output))
+        } else if macho {
             ab = assembleMachoA64(at, an, lb, moIdent(output))
         } else if arm64 {
             ab = assembleElfA64(at, an, lb)
@@ -563,6 +580,29 @@ func main() -> int32 {
     }
     __parse_file = 0
     var out = compileProgram(prelude, program, objOnly)
+    if macho && x64 {
+        // macOS на Intel: x86-текст лишається x86 - syscall, %fs:0 і вхід перекладає x86_mac.nx
+        var mt = macX64(out.data, out.len)
+        if elf {
+            fdWriteStr(2, "nxc: --macho і --elf разом не можна\n")
+            return 2
+        }
+        var lstx: ptr<StrBuf> = asptr(0)
+        if listing != null {
+            lstx = strBufNew()
+        }
+        var abx = assembleMachoX64(mt.data, mt.len, lstx, moIdent(output))
+        if lstx != null {
+            fileWriteAll(listing, lstx.data, lstx.len)
+        }
+        removeFile(output)
+        if fileWriteAll(output, abx.data, abx.len) < 0 {
+            fdWriteStr(2, "nxc: не вдалося записати вихідний файл\n")
+            return 1
+        }
+        fileSetExec(output)
+        return 0
+    }
     if arm64 {
         // ARM64 крок 2: x86-текст кодогенератора -> AArch64 (x86_a64.nx) -> власний асемблер
         xa_mac = macho

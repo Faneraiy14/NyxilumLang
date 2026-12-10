@@ -1,0 +1,646 @@
+// x86_mac.nx - macOS на Intel (x86-64): `nxc файл.nx -o програма --macho --arch x64` (Етап 4, крок 4.4).
+// Кодогенератор і прелюдія лишаються Linux x86-64 (X64Prelude, номери syscall Linux) - як для ARM64-Mac
+// (x86_a64.nx), але перекладати інструкції не треба, лише три місця тексту:
+//   syscall          -> call __nx_sys: рантайм нижче перекладає номер, прапорці й структури Linux у XNU
+//                       (той самий договір, що в xRuntimeMac: номер у rax, аргументи rdi rsi rdx r10 r8 r9,
+//                       результат або -errno Linux у rax; змінюються лише rax, rcx, r11 - як у syscall);
+//   mov %fs:0, %rX   -> TSD потоку через %gs: база %fs у macOS для програм недоступна, а %gs вказує на
+//                       масив TSD pthread. Ключ - з pthread_key_create, у .Lm_k1 зберігається зсув key*8
+//                       (так само читає pthread_getspecific);
+//   _start:          -> вхід від dyld: main(argc, argv, envp, apple) на рідному стеку; розкладка Linux
+//                       (argc, argv..., 0, envp..., 0) копіюється на стек, далі - звичайний _start.
+// Потоки - pthread_create (clone): дитина «повертається з syscall» на своєму стеку з rax = 0, як у Linux.
+// Свій стан потоку - ще два ключі TSD: .Lm_k2 - кадр C у pthread (0 - головний потік: exit завершує
+// процес), .Lm_k3 - адреса ctid (CHILD_CLEARTID: 0 + __ulock_wake при виході).
+// XNU x86-64: syscall з rax = 0x2000000 + номер, ті самі регістри аргументів, помилка - прапорець CF і
+// errno (додатний) у rax; pipe і fork повертають друге значення в rdx.
+// Таблиці (номери, errno, сигнали, uname) - спільні з ARM64: xMacTables (x86_a64.nx).
+import "x86_a64.nx"
+
+var xm_o: ptr<StrBuf> = null
+
+func A(s: ptr<uint8>) {
+    xm_o.add(s)
+    xm_o.byte(10)
+}
+
+// виклик XNU номер n: mov $0x2000000+n, %eax; syscall
+func xmSys(n: int64) {
+    xm_o.add("    mov $")
+    xm_o.addInt(33554432 + n)
+    xm_o.add(", %eax\n    syscall\n")
+}
+
+// перехід до .Lm_call з номером XNU n (там - помилка й вихід)
+func xmCall(n: int64) {
+    xm_o.add("    mov $")
+    xm_o.addInt(n)
+    xm_o.add(", %eax\n    jmp .Lm_call\n")
+}
+
+func xmCase(n: int64, lab: ptr<uint8>) {
+    xm_o.add("    cmp $")
+    xm_o.addInt(n)
+    xm_o.add(", %rax\n    je ")
+    xm_o.add(lab)
+    xm_o.add("\n")
+}
+
+// біти: "біт значення ..." - dst = (src & keep) | значення за кожен увімкнений біт src (src копіюється в r11)
+func xmBits(dst: ptr<uint8>, src: ptr<uint8>, keep: int64, bits: ptr<uint8>, tag: ptr<uint8>) {
+    var o = xm_o
+    o.add("    mov ")
+    o.add(src)
+    o.add(", %r11\n")
+    if keep == 0 {
+        o.add("    xor ")
+        o.add(dst)
+        o.add(", ")
+        o.add(dst)
+        o.add("\n")
+    } else {
+        o.add("    mov %r11, ")
+        o.add(dst)
+        o.add("\n    and $")
+        o.addInt(keep)
+        o.add(", ")
+        o.add(dst)
+        o.add("\n")
+    }
+    var p: int64 = 0
+    var k: int64 = 0
+    while bits[p] != 0 {
+        var a: int64 = 0
+        while bits[p] != 32 {
+            a = a * 10 + int64(bits[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        var b: int64 = 0
+        while bits[p] != 32 {
+            b = b * 10 + int64(bits[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        o.add("    test $")
+        o.addInt(1 << a)
+        o.add(", %r11\n    jz .Lmb_")
+        o.add(tag)
+        o.addInt(k)
+        o.add("\n    or $")
+        o.addInt(b)
+        o.add(", ")
+        o.add(dst)
+        o.add("\n.Lmb_")
+        o.add(tag)
+        o.addInt(k)
+        o.add(":\n")
+        k = k + 1
+    }
+}
+
+// sockaddr Linux (u16 family) -> XNU (u8 len, u8 family) у тимчасовий буфер на стеку (128 байтів):
+// адреса в ra, довжина в rl; результат - ra = %rsp (після виклику XNU: lea 128(%rsp), %rsp)
+func xmSaIn(ra: ptr<uint8>, rl: ptr<uint8>, tag: ptr<uint8>) {
+    var o = xm_o
+    o.add("    sub $128, %rsp\n    xor %ecx, %ecx\n.Lsa_")
+    o.add(tag)
+    o.add(":\n    cmp ")
+    o.add(rl)
+    o.add(", %rcx\n    jae .Lsa2_")
+    o.add(tag)
+    o.add("\n    cmp $128, %rcx\n    jae .Lsa2_")
+    o.add(tag)
+    o.add("\n    movzbq (")
+    o.add(ra)
+    o.add(",%rcx), %r11\n    mov %r11b, (%rsp,%rcx)\n    add $1, %rcx\n    jmp .Lsa_")
+    o.add(tag)
+    o.add("\n.Lsa2_")
+    o.add(tag)
+    o.add(":\n    movzwq (%rsp), %r11\n    cmp $10, %r11\n    jne .Lsa3_")
+    o.add(tag)
+    o.add("\n    mov $30, %r11\n.Lsa3_")
+    o.add(tag)
+    o.add(":\n    mov %r11b, 1(%rsp)\n    mov ")
+    o.add(rl)
+    o.add(", %r11\n    mov %r11b, (%rsp)\n    mov %rsp, ")
+    o.add(ra)
+    o.add("\n")
+}
+
+// sockaddr XNU -> Linux на місці (адреса в ra, 0 - пропуск)
+func xmSaOut(ra: ptr<uint8>, tag: ptr<uint8>) {
+    var o = xm_o
+    o.add("    test ")
+    o.add(ra)
+    o.add(", ")
+    o.add(ra)
+    o.add("\n    jz .Lso_")
+    o.add(tag)
+    o.add("\n    movzbq 1(")
+    o.add(ra)
+    o.add("), %r11\n    cmp $30, %r11\n    jne .Lso2_")
+    o.add(tag)
+    o.add("\n    mov $10, %r11\n.Lso2_")
+    o.add(tag)
+    o.add(":\n    mov %r11w, (")
+    o.add(ra)
+    o.add(")\n.Lso_")
+    o.add(tag)
+    o.add(":\n")
+}
+
+// виклик функції C з libSystem (імпорт __nx_imp_ІМ'Я): аргументи вже в rdi..r9; стек вирівнюється, xmm0-15
+// зберігаються (код nx тримає в них лише скаляри - досить movsd). rbp зберігається тут; rbx, r12-r15 C не
+// чіпає, решту відновлює вихід __nx_sys
+func xmCcall(name: ptr<uint8>) {
+    A("    push %rbp")
+    A("    mov %rsp, %rbp")
+    A("    sub $144, %rsp")
+    A("    and $-16, %rsp")
+    for i in 0..16 {
+        xm_o.add("    movsd %xmm")
+        xm_o.addInt(i)
+        xm_o.add(", ")
+        xm_o.addInt(i * 8)
+        xm_o.add("(%rsp)\n")
+    }
+    xm_o.add("    call *__nx_imp_")
+    xm_o.add(name)
+    xm_o.add("(%rip)\n")
+    for j in 0..16 {
+        xm_o.add("    movsd ")
+        xm_o.addInt(j * 8)
+        xm_o.add("(%rsp), %xmm")
+        xm_o.addInt(j)
+        xm_o.add("\n")
+    }
+    A("    mov %rbp, %rsp")
+    A("    pop %rbp")
+}
+
+// вхід від dyld (одразу після мітки _start): rdi argc, rsi argv, rdx envp, rcx apple
+func xmEntry() {
+    A("    mov %rcx, .Lm_apple(%rip)")
+    A("    mov %rdi, %r12")
+    A("    mov %rsi, %r13")
+    A("    mov %rdx, %r14")
+    A("    and $-16, %rsp")
+    // три ключі TSD: TLS, кадр C потоку, ctid; у .Lm_kN - зсув key*8 від бази %gs
+    A("    lea .Lm_k1(%rip), %rdi")
+    A("    xor %esi, %esi")
+    A("    call *__nx_imp_pthread_key_create(%rip)")
+    A("    lea .Lm_k2(%rip), %rdi")
+    A("    xor %esi, %esi")
+    A("    call *__nx_imp_pthread_key_create(%rip)")
+    A("    lea .Lm_k3(%rip), %rdi")
+    A("    xor %esi, %esi")
+    A("    call *__nx_imp_pthread_key_create(%rip)")
+    A("    mov .Lm_k1(%rip), %rax\n    shl $3, %rax\n    mov %rax, .Lm_k1(%rip)")
+    A("    mov .Lm_k2(%rip), %rax\n    shl $3, %rax\n    mov %rax, .Lm_k2(%rip)")
+    A("    mov .Lm_k3(%rip), %rax\n    shl $3, %rax\n    mov %rax, .Lm_k3(%rip)")
+    // envc + 1 у rbx
+    A("    xor %ebx, %ebx")
+    A(".Lm_envn:")
+    A("    mov (%r14,%rbx,8), %rax")
+    A("    add $1, %rbx")
+    A("    test %rax, %rax")
+    A("    jnz .Lm_envn")
+    // слотів: argc + (argc + 1) + (envc + 1)
+    A("    lea 2(%r12,%rbx), %rax")
+    A("    shl $3, %rax")
+    A("    sub %rax, %rsp")
+    A("    and $-16, %rsp")
+    A("    mov %r12, (%rsp)")
+    A("    xor %ecx, %ecx")
+    A(".Lm_argcp:")
+    A("    mov (%r13,%rcx,8), %rax")
+    A("    mov %rax, 8(%rsp,%rcx,8)")
+    A("    add $1, %rcx")
+    A("    cmp %r12, %rcx")
+    A("    jbe .Lm_argcp")
+    A("    lea 16(%rsp,%r12,8), %rdi")
+    A("    xor %ecx, %ecx")
+    A(".Lm_envcp:")
+    A("    mov (%r14,%rcx,8), %rax")
+    A("    mov %rax, (%rdi,%rcx,8)")
+    A("    add $1, %rcx")
+    A("    cmp %rbx, %rcx")
+    A("    jb .Lm_envcp")
+}
+
+func xmTrim(s0: ptr<uint8>, n0: int64, nOut: ptr<int64>) -> ptr<uint8> {
+    var s = s0
+    var n = n0
+    while n > 0 && isSp(int64(s[0])) {
+        s = s + 1
+        n = n - 1
+    }
+    while n > 0 && isSp(int64(s[n - 1])) {
+        n = n - 1
+    }
+    nOut[0] = n
+    return s
+}
+
+// x86-текст кодогенератора (Linux) -> x86-текст для macOS + рантайм XNU
+func macX64(text: ptr<uint8>, n: int64) -> ptr<StrBuf> {
+    xm_o = strBufNew()
+    var st: int64 = 0
+    for i in 0..(n + 1) {
+        if i == n || text[i] == 10 {
+            var m: int64 = 0
+            var t = xmTrim(text + st, i - st, addr(m))
+            if m == 7 && memEq(t, "syscall", 7) {
+                A("    call __nx_sys")
+            } else if m == 7 && memEq(t, "_start:", 7) {
+                A("_start:")
+                xmEntry()
+            } else if m > 13 && memEq(t, "mov %fs:0, %", 12) {
+                var r = strNDup(t + 11, m - 11)
+                xm_o.add("    mov .Lm_k1(%rip), ")
+                xm_o.add(r)
+                xm_o.add("\n    mov %gs:(")
+                xm_o.add(r)
+                xm_o.add("), ")
+                xm_o.add(r)
+                xm_o.add("\n")
+            } else if i > st {
+                xm_o.addN(text + st, i - st)
+                xm_o.byte(10)
+            }
+            st = i + 1
+        }
+    }
+    xmRuntime()
+    return xm_o
+}
+
+func xmRuntime() {
+    var o = xm_o
+    // імпорти з libSystem (bind у macho.nx), лічильник номерів потоків, вектор apple, ключі TSD
+    A(".section .data")
+    A(".balign 8")
+    var imps = "pthread_create pthread_detach dlopen dlsym pthread_key_create clock_gettime "
+    var ip: int64 = 0
+    while imps[ip] != 0 {
+        var ie = ip
+        while imps[ie] != 32 {
+            ie = ie + 1
+        }
+        o.add("__nx_imp_")
+        o.addN(imps + ip, ie - ip)
+        o.add(":\n    .quad 0\n")
+        ip = ie + 1
+    }
+    A(".Lm_tidctr:\n    .quad 1\n.Lm_apple:\n    .quad 0\n.Lm_k1:\n    .quad 0\n.Lm_k2:\n    .quad 0\n.Lm_k3:\n    .quad 0")
+    A(".section .text")
+    A("__nx_sys:")
+    // збережені: 0 r12, 8 rbx, 16 r10, 24 r9, 32 r8, 40 rdi, 48 rsi, 56 rdx; 64 - адреса повернення
+    A("    push %rdx\n    push %rsi\n    push %rdi\n    push %r8\n    push %r9\n    push %r10\n    push %rbx\n    push %r12")
+    xmCase(2, ".Lm_open")
+    xmCase(257, ".Lm_openat")
+    xmCase(4, ".Lm_stat")
+    xmCase(6, ".Lm_lstat")
+    xmCase(5, ".Lm_fstat")
+    xmCase(262, ".Lm_fstatat")
+    xmCase(9, ".Lm_mmap")
+    xmCase(14, ".Lm_sigmask")
+    xmCase(16, ".Lm_ioctl")
+    xmCase(22, ".Lm_pipe")
+    xmCase(293, ".Lm_pipe2")
+    xmCase(24, ".Lm_zero")
+    xmCase(35, ".Lm_nanosleep")
+    xmCase(41, ".Lm_socket")
+    xmCase(42, ".Lm_connect")
+    xmCase(49, ".Lm_bind")
+    xmCase(51, ".Lm_getsockname")
+    xmCase(54, ".Lm_setsockopt")
+    xmCase(55, ".Lm_getsockopt")
+    xmCase(45, ".Lm_recvfrom")
+    xmCase(44, ".Lm_sendto")
+    xmCase(288, ".Lm_accept4")
+    xmCase(43, ".Lm_accept")
+    xmCase(57, ".Lm_fork")
+    xmCase(63, ".Lm_uname")
+    xmCase(72, ".Lm_fcntl")
+    xmCase(79, ".Lm_getcwd")
+    xmCase(158, ".Lm_arch_prctl")
+    xmCase(56, ".Lm_clone")
+    xmCase(89, ".Lm_readlink")
+    xmCase(60, ".Lm_exit")
+    xmCase(202, ".Lm_futex")
+    xmCase(217, ".Lm_getdents")
+    xmCase(228, ".Lm_clock")
+    xmCase(62, ".Lm_kill")
+    xmCase(61, ".Lm_wait4")
+    xmCase(318, ".Lm_getrandom")
+    // 1000 (виклик функції C за AAPCS64, Cocoa) на x86-64 поки нема - -ENOSYS; 1001 - імпорти dlopen/dlsym
+    xmCase(1001, ".Lm_cimp")
+    // номери від 0x2000000 - сирі виклики XNU (lib/sys/macos.nx), без перекладу
+    A("    cmp $33554432, %rax\n    jae .Lm_call")
+    A("    cmp $335, %rax\n    jae .Lm_nosys")
+    A("    lea .Lm_tab(%rip), %r11\n    movzwq (%r11,%rax,2), %rax")
+    A("    cmp $65535, %rax\n    je .Lm_nosys")
+    A(".Lm_call:\n    or $33554432, %rax\n    syscall\n    jb .Lm_err")
+    A(".Lm_out:")
+    A("    pop %r12\n    pop %rbx\n    pop %r10\n    pop %r9\n    pop %r8\n    pop %rdi\n    pop %rsi\n    pop %rdx\n    ret")
+    // errno XNU -> Linux, -errno
+    A(".Lm_err:\n    cmp $107, %rax\n    jae .Lm_err2\n    lea .Lm_errno(%rip), %r11\n    movzbq (%r11,%rax), %rax")
+    A(".Lm_err2:\n    neg %rax\n    jmp .Lm_out")
+    A(".Lm_nosys:\n    mov $-38, %rax\n    jmp .Lm_out")
+    A(".Lm_einval:\n    mov $-22, %rax\n    jmp .Lm_out")
+    A(".Lm_zero:\n    xor %eax, %eax\n    jmp .Lm_out")
+    // open(path, flags, mode) / openat(dirfd, path, flags, mode): AT_FDCWD -100 -> -2
+    A(".Lm_open:")
+    xmBits("%rsi", "%rsi", 3, "6 512 7 2048 8 131072 9 1024 10 8 11 4 12 4194304 16 1048576 17 256 19 16777216 ", "op")
+    xmCall(5)
+    A(".Lm_openat:\n    cmp $-100, %rdi\n    jne .Lm_oa2\n    mov $-2, %rdi\n.Lm_oa2:")
+    xmBits("%rdx", "%rdx", 3, "6 512 7 2048 8 131072 9 1024 10 8 11 4 12 4194304 16 1048576 17 256 19 16777216 ", "oa")
+    xmCall(463)
+    // stat64/lstat64/fstat64/fstatat64 у тимчасовий буфер (160 на стеку), потім розмітка Linux у буфер (rbx)
+    A(".Lm_stat:\n    mov $338, %eax\n    jmp .Lm_st1")
+    A(".Lm_lstat:\n    mov $340, %eax\n    jmp .Lm_st1")
+    A(".Lm_fstat:\n    mov $339, %eax")
+    A(".Lm_st1:\n    mov %rsi, %rbx\n    sub $160, %rsp\n    mov %rsp, %rsi\n    or $33554432, %rax\n    syscall\n    jmp .Lm_stfix")
+    A(".Lm_fstatat:\n    cmp $-100, %rdi\n    jne .Lm_sa1\n    mov $-2, %rdi\n.Lm_sa1:\n    mov %rdx, %rbx")
+    A("    mov %r10, %r11\n    xor %r10, %r10\n    test $256, %r11\n    jz .Lm_sa2\n    mov $32, %r10\n.Lm_sa2:")
+    A("    sub $160, %rsp\n    mov %rsp, %rdx")
+    xmSys(470)
+    A(".Lm_stfix:\n    jae .Lm_stok\n    lea 160(%rsp), %rsp\n    jmp .Lm_err")
+    A(".Lm_stok:")
+    A("    mov (%rsp), %r11d\n    mov %r11, (%rbx)\n    mov 8(%rsp), %r11\n    mov %r11, 8(%rbx)")
+    A("    movzwq 6(%rsp), %r11\n    mov %r11, 16(%rbx)\n    movzwq 4(%rsp), %r11\n    mov %r11d, 24(%rbx)")
+    A("    mov 16(%rsp), %r11d\n    mov %r11d, 28(%rbx)\n    mov 20(%rsp), %r11d\n    mov %r11d, 32(%rbx)\n    xor %r11d, %r11d\n    mov %r11d, 36(%rbx)")
+    A("    mov 24(%rsp), %r11d\n    mov %r11, 40(%rbx)\n    mov 96(%rsp), %r11\n    mov %r11, 48(%rbx)")
+    A("    mov 112(%rsp), %r11d\n    mov %r11, 56(%rbx)\n    mov 104(%rsp), %r11\n    mov %r11, 64(%rbx)")
+    A("    mov 32(%rsp), %r11\n    mov %r11, 72(%rbx)\n    mov 40(%rsp), %r11\n    mov %r11, 80(%rbx)")
+    A("    mov 48(%rsp), %r11\n    mov %r11, 88(%rbx)\n    mov 56(%rsp), %r11\n    mov %r11, 96(%rbx)")
+    A("    mov 64(%rsp), %r11\n    mov %r11, 104(%rbx)\n    mov 72(%rsp), %r11\n    mov %r11, 112(%rbx)")
+    A("    xor %r11d, %r11d\n    mov %r11, 120(%rbx)\n    mov %r11, 128(%rbx)\n    mov %r11, 136(%rbx)")
+    A("    add $160, %rsp\n    xor %eax, %eax\n    jmp .Lm_out")
+    // mmap: MAP_SHARED/PRIVATE/FIXED однакові, MAP_ANONYMOUS 0x20 -> 0x1000, MAP_NORESERVE -> 0x40
+    A(".Lm_mmap:")
+    xmBits("%r10", "%r10", 0, "0 1 1 2 4 16 5 4096 14 64 ", "mm")
+    xmCall(197)
+    // rt_sigprocmask(how, set, old, 8): how 0/1/2 -> 1/2/3
+    A(".Lm_sigmask:\n    add $1, %rdi")
+    xmCall(48)
+    // ioctl: TIOCGWINSZ, FIONBIO, FIONREAD, TIOCSWINSZ, TIOCSCTTY (решта - XNU як є)
+    A(".Lm_ioctl:\n    cmp $21523, %rsi\n    jne .Lm_io2\n    movabs $1074295912, %rsi\n    jmp .Lm_io9")
+    A(".Lm_io2:\n    cmp $21537, %rsi\n    jne .Lm_io3\n    movabs $2147772030, %rsi\n    jmp .Lm_io9")
+    A(".Lm_io3:\n    cmp $21531, %rsi\n    jne .Lm_io4\n    movabs $1074030207, %rsi\n    jmp .Lm_io9")
+    A(".Lm_io4:\n    cmp $21524, %rsi\n    jne .Lm_io5\n    movabs $2148037735, %rsi\n    jmp .Lm_io9")
+    A(".Lm_io5:\n    cmp $21518, %rsi\n    jne .Lm_io9\n    movabs $536900705, %rsi")
+    A(".Lm_io9:")
+    xmCall(54)
+    // pipe(fds) / pipe2(fds, flags): XNU повертає обидва fd у rax, rdx
+    A(".Lm_pipe:\n    xor %r12, %r12\n    jmp .Lm_pp1")
+    A(".Lm_pipe2:\n    mov %rsi, %r12")
+    A(".Lm_pp1:\n    mov %rdi, %rbx")
+    xmSys(42)
+    A("    jb .Lm_err\n    mov %eax, (%rbx)\n    mov %edx, 4(%rbx)")
+    A("    mov %rax, %rdi\n    call .Lm_fdflags\n    mov 4(%rbx), %edi\n    call .Lm_fdflags\n    xor %eax, %eax\n    jmp .Lm_out")
+    // .Lm_nosig: rdi - fd сокета; SO_NOSIGPIPE (0x1022): запис у розірване з'єднання дає -EPIPE, а не SIGPIPE
+    // (на Linux - MSG_NOSIGNAL, якого XNU не має). Змінює rax, rsi, rdx, r8, r10, rcx, r11
+    A(".Lm_nosig:\n    sub $16, %rsp\n    mov $1, %eax\n    mov %eax, (%rsp)\n    mov $65535, %esi\n    mov $4130, %edx\n    mov %rsp, %r10\n    mov $4, %r8")
+    xmSys(105)
+    A("    add $16, %rsp\n    ret")
+    // .Lm_fdflags: rdi - fd, r12 - прапорці Linux (O_CLOEXEC, O_NONBLOCK) -> fcntl; rdi зберігається
+    A(".Lm_fdflags:\n    push %rdi\n    test $524288, %r12\n    jz .Lm_ff2\n    mov $2, %esi\n    mov $1, %edx")
+    xmSys(92)
+    A("    mov (%rsp), %rdi")
+    A(".Lm_ff2:\n    test $2048, %r12\n    jz .Lm_ff3\n    mov $4, %esi\n    mov $4, %edx")
+    xmSys(92)
+    A(".Lm_ff3:\n    pop %rdi\n    ret")
+    // nanosleep(req, rem) -> select(0, 0, 0, 0, &timeval)
+    A(".Lm_nanosleep:\n    sub $16, %rsp\n    mov (%rdi), %r11\n    mov %r11, (%rsp)\n    mov 8(%rdi), %rax\n    xor %edx, %edx\n    mov $1000, %ecx\n    div %rcx")
+    A("    mov %eax, 8(%rsp)\n    xor %r11d, %r11d\n    mov %r11d, 12(%rsp)")
+    A("    xor %edi, %edi\n    xor %esi, %esi\n    xor %edx, %edx\n    xor %r10, %r10\n    mov %rsp, %r8")
+    xmSys(93)
+    A("    lea 16(%rsp), %rsp\n    jb .Lm_err\n    xor %eax, %eax\n    jmp .Lm_out")
+    // socket(domain, type, proto): AF_INET6 10 -> 30; SOCK_NONBLOCK/SOCK_CLOEXEC - через fcntl
+    A(".Lm_socket:\n    mov %rsi, %r12\n    and $15, %rsi\n    cmp $10, %rdi\n    jne .Lm_so2\n    mov $30, %edi")
+    A(".Lm_so2:")
+    xmSys(97)
+    A("    jb .Lm_err\n    mov %rax, %rbx\n    mov %rax, %rdi\n    call .Lm_nosig\n    mov %rbx, %rdi\n    call .Lm_fdflags\n    mov %rbx, %rax\n    jmp .Lm_out")
+    // connect/bind(fd, addr, len)
+    A(".Lm_connect:\n    mov $98, %ebx\n    jmp .Lm_cb")
+    A(".Lm_bind:\n    mov $104, %ebx")
+    A(".Lm_cb:")
+    xmSaIn("%rsi", "%rdx", "cb")
+    A("    mov %rbx, %rax\n    or $33554432, %rax\n    syscall\n    lea 128(%rsp), %rsp\n    jb .Lm_err\n    jmp .Lm_out")
+    // sendto(fd, buf, len, flags, addr, alen)
+    A(".Lm_sendto:")
+    xmBits("%r10", "%r10", 7, "5 16 6 128 8 64 ", "sf")
+    A("    test %r8, %r8\n    jz .Lm_st0")
+    xmSaIn("%r8", "%r9", "sd")
+    xmSys(133)
+    A("    lea 128(%rsp), %rsp\n    jb .Lm_err\n    jmp .Lm_out")
+    A(".Lm_st0:")
+    xmCall(133)
+    // getsockname / recvfrom / accept / accept4: sockaddr XNU -> Linux у буфері користувача
+    A(".Lm_getsockname:\n    mov %rsi, %rbx")
+    xmSys(32)
+    A("    jb .Lm_err")
+    xmSaOut("%rbx", "gn")
+    A("    jmp .Lm_out")
+    A(".Lm_recvfrom:")
+    xmBits("%r10", "%r10", 7, "5 16 6 128 8 64 ", "rf0")
+    A("    mov %r8, %rbx")
+    xmSys(29)
+    A("    jb .Lm_err\n    mov %rax, %r12")
+    xmSaOut("%rbx", "rf")
+    A("    mov %r12, %rax\n    jmp .Lm_out")
+    A(".Lm_accept:\n    xor %r10, %r10")
+    // XNU: прийнятий сокет успадковує O_NONBLOCK слухача (Linux - ні) - скинути F_SETFL 0
+    A(".Lm_accept4:\n    mov %r10, %r12\n    mov %rsi, %rbx")
+    xmSys(30)
+    A("    jb .Lm_err\n    push %rax\n    mov %rax, %rdi\n    mov $4, %esi\n    xor %edx, %edx")
+    xmSys(92)
+    xmSaOut("%rbx", "ac")
+    A("    mov (%rsp), %rdi\n    call .Lm_nosig\n    mov (%rsp), %rdi\n    call .Lm_fdflags\n    pop %rax\n    jmp .Lm_out")
+    // setsockopt/getsockopt(fd, level, opt, val, len): SOL_SOCKET 1 -> 0xffff і номери SO_*
+    A(".Lm_setsockopt:\n    mov $105, %ebx\n    jmp .Lm_sk")
+    A(".Lm_getsockopt:\n    mov $118, %ebx")
+    A(".Lm_sk:\n    cmp $41, %rsi\n    jne .Lm_sk1\n    cmp $26, %rdx\n    jne .Lm_sk9\n    mov $27, %edx\n    jmp .Lm_sk9")
+    A(".Lm_sk1:\n    cmp $1, %rsi\n    jne .Lm_sk9\n    mov $65535, %esi")
+    var so = "2 4 15 512 9 8 4 4103 7 4097 8 4098 20 4102 21 4101 6 32 13 128 "
+    var p: int64 = 0
+    var k: int64 = 0
+    while so[p] != 0 {
+        var a: int64 = 0
+        while so[p] != 32 {
+            a = a * 10 + int64(so[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        var b: int64 = 0
+        while so[p] != 32 {
+            b = b * 10 + int64(so[p]) - 48
+            p = p + 1
+        }
+        p = p + 1
+        o.add("    cmp $")
+        o.addInt(a)
+        o.add(", %rdx\n    jne .Lm_so_")
+        o.addInt(k)
+        o.add("\n    mov $")
+        o.addInt(b)
+        o.add(", %edx\n    jmp .Lm_sk9\n.Lm_so_")
+        o.addInt(k)
+        o.add(":\n")
+        k = k + 1
+    }
+    A(".Lm_sk9:\n    mov %rbx, %rax\n    jmp .Lm_call")
+    // fork: у дитини rdx = 1; дитина - єдиний потік, тож кадр C (ключ 2) = 0: exit завершує процес
+    A(".Lm_fork:")
+    xmSys(2)
+    A("    jb .Lm_err\n    test %edx, %edx\n    jz .Lm_out\n    mov .Lm_k2(%rip), %r11\n    xor %eax, %eax\n    mov %rax, %gs:(%r11)\n    jmp .Lm_out")
+    // uname: сталий struct utsname (6 полів по 65)
+    A(".Lm_uname:\n    lea .Lm_uts(%rip), %rsi\n    mov $390, %ecx\n    cld\n    rep movsb\n    xor %eax, %eax\n    jmp .Lm_out")
+    // fcntl: F_DUPFD_CLOEXEC 1030 -> 67; F_SETFL / F_GETFL - O_NONBLOCK 4, O_APPEND 8
+    A(".Lm_fcntl:\n    cmp $1030, %rsi\n    jne .Lm_fc2\n    mov $67, %esi\n    jmp .Lm_fc9")
+    A(".Lm_fc2:\n    cmp $4, %rsi\n    jne .Lm_fc3")
+    xmBits("%rdx", "%rdx", 3, "10 8 11 4 ", "fs")
+    A("    jmp .Lm_fc9")
+    A(".Lm_fc3:\n    cmp $3, %rsi\n    jne .Lm_fc9")
+    xmSys(92)
+    A("    jb .Lm_err")
+    xmBits("%rax", "%rax", 3, "2 2048 3 1024 ", "fg")
+    A("    jmp .Lm_out")
+    A(".Lm_fc9:")
+    xmCall(92)
+    // getcwd(buf, size): open(".") + fcntl(F_GETPATH) + close; результат - довжина з нулем
+    A(".Lm_getcwd:\n    mov %rdi, %rbx\n    mov %rsi, %r12\n    sub $1040, %rsp")
+    A("    lea .Lm_dot(%rip), %rdi\n    xor %esi, %esi\n    xor %edx, %edx")
+    xmSys(5)
+    A("    jb .Lm_cw_e")
+    xmPath("cw")
+    A("    xor %ecx, %ecx\n.Lm_cw1:\n    movzbq (%rsp,%rcx), %r11\n    add $1, %rcx\n    test %r11, %r11\n    jnz .Lm_cw1")
+    A("    cmp %r12, %rcx\n    jbe .Lm_cw2\n    add $1040, %rsp\n    mov $-34, %rax\n    jmp .Lm_out")
+    A(".Lm_cw2:\n    mov %rcx, %r8\n    mov %rbx, %rdi\n    mov %rsp, %rsi\n    cld\n    rep movsb\n    add $1040, %rsp\n    mov %r8, %rax\n    jmp .Lm_out")
+    A(".Lm_cw_e:\n    lea 1040(%rsp), %rsp\n    jmp .Lm_err")
+    // cimp(n) - адреса імпорту з libSystem: 0 - dlopen, 1 - dlsym
+    A(".Lm_cimp:\n    test %rdi, %rdi\n    jnz .Lm_ci1\n    mov __nx_imp_dlopen(%rip), %rax\n    jmp .Lm_out")
+    A(".Lm_ci1:\n    cmp $1, %rdi\n    jne .Lm_nosys\n    mov __nx_imp_dlsym(%rip), %rax\n    jmp .Lm_out")
+    // arch_prctl(ARCH_SET_FS / ARCH_GET_FS, addr) -> TSD (ключ 1)
+    A(".Lm_arch_prctl:\n    mov .Lm_k1(%rip), %r11\n    cmp $4098, %rdi\n    jne .Lm_ap2\n    mov %rsi, %gs:(%r11)\n    xor %eax, %eax\n    jmp .Lm_out")
+    A(".Lm_ap2:\n    cmp $4099, %rdi\n    jne .Lm_einval\n    mov %gs:(%r11), %r11\n    mov %r11, (%rsi)\n    xor %eax, %eax\n    jmp .Lm_out")
+    // clone(flags, stack, ptid, ctid, tls) -> pthread_create (прелюдія: CLONE_VM|SETTLS|PARENT_SETTID|
+    // CHILD_CLEARTID). Номер потоку - лічильник, пишеться в *ptid ДО запуску (інакше потік може скінчитись і
+    // обнулити ctid раніше). Дитині під її стеком: [-8] адреса повернення, [-16] tls, [-24] ctid
+    A(".Lm_clone:\n    mov 64(%rsp), %r11\n    mov %r11, -8(%rsi)\n    mov %r8, -16(%rsi)\n    mov %r10, -24(%rsi)")
+    A("    mov $1, %eax\n    lock xadd %rax, .Lm_tidctr(%rip)\n    add $1, %rax\n    mov %eax, (%rdx)\n    mov %rax, %r12\n    mov %rsi, %rbx")
+    // pthread_t - у слоті 8(%rsp) кадру нижче (rbx, r12 - callee-saved у C)
+    A("    sub $16, %rsp\n    lea 8(%rsp), %rdi\n    xor %esi, %esi\n    lea .Lm_thstart(%rip), %rdx\n    mov %rbx, %rcx")
+    xmCcall("pthread_create")
+    A("    test %eax, %eax\n    jnz .Lm_cl2\n    mov 8(%rsp), %rdi")
+    xmCcall("pthread_detach")
+    A("    mov %r12, %rax\n    jmp .Lm_cl3")
+    A(".Lm_cl2:\n    movslq %eax, %rax\n    neg %rax\n    cmp $-35, %rax\n    jne .Lm_cl3\n    mov $-11, %rax")
+    A(".Lm_cl3:\n    add $16, %rsp\n    jmp .Lm_out")
+    // точка входу потоку (C: rdi = стек дитини): callee-saved - на стеку pthread, кадр - у ключ 2, ctid - 3,
+    // tls - 1; далі - «повернення з clone» на стеку дитини з rax = 0
+    A(".Lm_thstart:\n    push %rbx\n    push %rbp\n    push %r12\n    push %r13\n    push %r14\n    push %r15")
+    A("    mov .Lm_k2(%rip), %r11\n    mov %rsp, %gs:(%r11)")
+    A("    mov -24(%rdi), %rax\n    mov .Lm_k3(%rip), %r11\n    mov %rax, %gs:(%r11)")
+    A("    mov -16(%rdi), %rax\n    mov .Lm_k1(%rip), %r11\n    mov %rax, %gs:(%r11)")
+    A("    lea -8(%rdi), %rsp\n    xor %eax, %eax\n    xor %ebp, %ebp\n    ret")
+    // exit(60): у головному потоці - кінець процесу; у потоці - CHILD_CLEARTID (0 у ctid + розбудити join) і
+    // повернення в pthread зі збереженого кадру
+    A(".Lm_exit:\n    mov .Lm_k2(%rip), %r11\n    mov %gs:(%r11), %rbx\n    test %rbx, %rbx\n    jnz .Lm_ex2")
+    xmSys(1)
+    A(".Lm_ex2:\n    mov .Lm_k3(%rip), %r11\n    mov %gs:(%r11), %rsi\n    test %rsi, %rsi\n    jz .Lm_ex3\n    xor %eax, %eax\n    mov %eax, (%rsi)\n    mov $257, %edi\n    xor %edx, %edx")
+    xmSys(516)
+    A(".Lm_ex3:\n    mov %rbx, %rsp\n    pop %r15\n    pop %r14\n    pop %r13\n    pop %r12\n    pop %rbp\n    pop %rbx\n    xor %eax, %eax\n    ret")
+    // readlink(path, buf, n): "/proc/self/exe" -> executable_path з вектора apple, абсолютний
+    // (open + fcntl F_GETPATH); інше - як є (58)
+    A(".Lm_readlink:\n    lea .Lm_pse(%rip), %r11\n    xor %ecx, %ecx")
+    A(".Lm_rl1:\n    movzbq (%rdi,%rcx), %rbx\n    movzbq (%r11,%rcx), %r12\n    cmp %r12, %rbx\n    jne .Lm_rl0\n    add $1, %rcx\n    test %rbx, %rbx\n    jnz .Lm_rl1\n    jmp .Lm_rl2")
+    A(".Lm_rl0:")
+    xmCall(58)
+    A(".Lm_rl2:\n    mov %rsi, %rbx\n    mov %rdx, %r12\n    mov .Lm_apple(%rip), %r8\n    test %r8, %r8\n    jz .Lm_rl_ne")
+    A(".Lm_rl3:\n    mov (%r8), %r9\n    add $8, %r8\n    test %r9, %r9\n    jz .Lm_rl_ne\n    lea .Lm_exep(%rip), %r11\n    xor %ecx, %ecx")
+    A(".Lm_rl4:\n    movzbq (%r11,%rcx), %rax\n    test %rax, %rax\n    jz .Lm_rl5\n    movzbq (%r9,%rcx), %rdx\n    cmp %rax, %rdx\n    jne .Lm_rl3\n    add $1, %rcx\n    jmp .Lm_rl4")
+    A(".Lm_rl_ne:\n    mov $-2, %rax\n    jmp .Lm_out")
+    A(".Lm_rl5:\n    lea (%r9,%rcx), %rdi\n    sub $1040, %rsp\n    xor %esi, %esi\n    xor %edx, %edx")
+    xmSys(5)
+    A("    jb .Lm_rl_e")
+    xmPath("rl")
+    A("    xor %ecx, %ecx\n.Lm_rl6:\n    movzbq (%rsp,%rcx), %r11\n    test %r11, %r11\n    jz .Lm_rl7\n    add $1, %rcx\n    jmp .Lm_rl6")
+    A(".Lm_rl7:\n    cmp %r12, %rcx\n    jbe .Lm_rl8\n    mov %r12, %rcx")
+    A(".Lm_rl8:\n    mov %rcx, %r8\n    mov %rbx, %rdi\n    mov %rsp, %rsi\n    cld\n    rep movsb\n    add $1040, %rsp\n    mov %r8, %rax\n    jmp .Lm_out")
+    A(".Lm_rl_e:\n    lea 1040(%rsp), %rsp\n    jmp .Lm_err")
+    // futex(addr, op, val, timeout): WAIT -> __ulock_wait(1, addr, val, мкс), WAKE -> __ulock_wake
+    A(".Lm_futex:\n    and $127, %rsi\n    jnz .Lm_fx2\n    xor %ebx, %ebx\n    test %r10, %r10\n    jz .Lm_fx1")
+    A("    mov (%r10), %rax\n    mov $1000000, %ecx\n    imul %rcx, %rax\n    mov %rax, %rbx\n    mov 8(%r10), %rax\n    xor %edx, %edx\n    mov $1000, %ecx\n    div %rcx")
+    A("    add %rax, %rbx\n    test %rbx, %rbx\n    jnz .Lm_fx1\n    mov $1, %ebx")
+    A(".Lm_fx1:\n    mov %rdi, %rsi\n    mov $1, %edi\n    mov 56(%rsp), %rdx\n    mov %rbx, %r10")
+    xmSys(515)
+    A("    jb .Lm_err\n    xor %eax, %eax\n    jmp .Lm_out")
+    A(".Lm_fx2:\n    cmp $1, %rsi\n    jne .Lm_nosys\n    mov %rdi, %rsi\n    mov $1, %edi\n    cmp $1, %rdx\n    jbe .Lm_fx3\n    mov $257, %edi")
+    A(".Lm_fx3:\n    xor %edx, %edx")
+    xmSys(516)
+    A("    xor %eax, %eax\n    jmp .Lm_out")
+    // getdents64(fd, buf, n) -> getdirentries64 + запис dirent64 Linux на місці
+    A(".Lm_getdents:\n    mov %rsi, %rbx\n    sub $16, %rsp\n    mov %rsp, %r10")
+    xmSys(344)
+    A("    lea 16(%rsp), %rsp\n    jb .Lm_err\n    mov %rax, %r12\n    mov %rbx, %rdx\n    lea (%rbx,%rax), %r8")
+    A(".Lm_gd1:\n    cmp %r8, %rdx\n    jae .Lm_gd9\n    movzwq 16(%rdx), %r9\n    movzwq 18(%rdx), %r10\n    movzbq 20(%rdx), %r11\n    mov %r11b, 18(%rdx)")
+    A("    add $1, %r10\n    xor %ecx, %ecx")
+    A(".Lm_gd2:\n    movzbq 21(%rdx,%rcx), %r11\n    mov %r11b, 19(%rdx,%rcx)\n    add $1, %rcx\n    cmp %r10, %rcx\n    jb .Lm_gd2")
+    A("    test %r9, %r9\n    jz .Lm_gd9\n    add %r9, %rdx\n    jmp .Lm_gd1")
+    A(".Lm_gd9:\n    mov %r12, %rax\n    jmp .Lm_out")
+    // clock_gettime(clk, ts): REALTIME (0) і _COARSE (5) - gettimeofday; PROCESS_CPUTIME 2 -> 12,
+    // THREAD_CPUTIME 3 -> 16, решта (MONOTONIC, _RAW, BOOTTIME...) - CLOCK_MONOTONIC 6 через clock_gettime
+    // libSystem (timespec однаковий)
+    A(".Lm_clock:\n    test %rdi, %rdi\n    jz .Lm_ckw\n    cmp $5, %rdi\n    je .Lm_ckw\n    mov $6, %r11\n    cmp $2, %rdi\n    jne .Lm_ck3\n    mov $12, %r11")
+    A(".Lm_ck3:\n    cmp $3, %rdi\n    jne .Lm_ck4\n    mov $16, %r11\n.Lm_ck4:\n    mov %r11, %rdi")
+    xmCcall("clock_gettime")
+    A("    xor %eax, %eax\n    jmp .Lm_out")
+    A(".Lm_ckw:\n    mov %rsi, %rbx\n    sub $16, %rsp\n    xor %eax, %eax\n    mov %rax, (%rsp)\n    mov %rax, 8(%rsp)\n    mov %rsp, %rdi\n    xor %esi, %esi\n    xor %edx, %edx")
+    xmSys(116)
+    A("    jae .Lm_ck1\n    lea 16(%rsp), %rsp\n    jmp .Lm_err")
+    A(".Lm_ck1:\n    mov (%rsp), %rcx\n    movslq 8(%rsp), %r11\n    add $16, %rsp\n    test %rcx, %rcx\n    jnz .Lm_ck2\n    mov %rax, %rcx\n    movslq %edx, %r11")
+    A(".Lm_ck2:\n    mov $1000, %eax\n    imul %r11, %rax\n    mov %rcx, (%rbx)\n    mov %rax, 8(%rbx)\n    xor %eax, %eax\n    jmp .Lm_out")
+    // сигнали: номери Linux -> XNU у kill (третій аргумент posix = 1, як у libc), XNU -> Linux у статусі wait4
+    A(".Lm_kill:\n    cmp $32, %rsi\n    jae .Lm_einval\n    lea .Lm_sigto(%rip), %r11\n    movzbq (%r11,%rsi), %rcx")
+    A("    test %rsi, %rsi\n    jz .Lm_kl1\n    test %rcx, %rcx\n    jz .Lm_einval\n.Lm_kl1:\n    mov %rcx, %rsi\n    mov $1, %edx")
+    xmCall(37)
+    // WNOHANG без змін (0) - статус ядро не писало, не чіпати
+    A(".Lm_wait4:\n    mov %rsi, %rbx")
+    xmSys(7)
+    A("    jb .Lm_err\n    test %rax, %rax\n    jz .Lm_out\n    test %rbx, %rbx\n    jz .Lm_out")
+    A("    mov (%rbx), %ecx\n    mov %rcx, %r11\n    and $127, %r11\n    jz .Lm_out\n    lea .Lm_sigfrom(%rip), %r12")
+    A("    cmp $127, %r11\n    je .Lm_w4s\n    cmp $32, %r11\n    jae .Lm_out\n    movzbq (%r12,%r11), %r11\n    and $-128, %rcx\n    or %r11, %rcx\n    mov %ecx, (%rbx)\n    jmp .Lm_out")
+    A(".Lm_w4s:\n    mov %rcx, %r11\n    shr $8, %r11\n    and $255, %r11\n    cmp $32, %r11\n    jae .Lm_out\n    movzbq (%r12,%r11), %r11\n    shl $8, %r11")
+    A("    and $-65281, %rcx\n    or %r11, %rcx\n    mov %ecx, (%rbx)\n    jmp .Lm_out")
+    // getrandom(buf, n, flags) -> getentropy частинами по 256
+    A(".Lm_getrandom:\n    mov %rdi, %rbx\n    mov %rsi, %r12\n    xor %r8, %r8")
+    A(".Lm_gr1:\n    cmp %r12, %r8\n    jae .Lm_gr9\n    mov %r12, %rsi\n    sub %r8, %rsi\n    cmp $256, %rsi\n    jbe .Lm_gr2\n    mov $256, %esi")
+    A(".Lm_gr2:\n    mov %rsi, %r9\n    lea (%rbx,%r8), %rdi")
+    xmSys(500)
+    A("    jb .Lm_err\n    add %r9, %r8\n    jmp .Lm_gr1")
+    A(".Lm_gr9:\n    mov %r12, %rax\n    jmp .Lm_out")
+    xMacTables(o, "x86_64")
+}
+
+// після open у rax (fd): fcntl(fd, F_GETPATH, буфер %rsp) і close(fd); помилка будь-якого - .Lm_TAG_e
+// (rax - errno XNU). fd - у 1032(%rsp), код fcntl - у r8, прапорець помилки - r9
+func xmPath(tag: ptr<uint8>) {
+    var o = xm_o
+    A("    mov %rax, 1032(%rsp)\n    mov %rax, %rdi\n    mov $50, %esi\n    mov %rsp, %rdx")
+    xmSys(92)
+    o.add("    mov %rax, %r8\n    mov $0, %r9\n    jae .Lmp_")
+    o.add(tag)
+    o.add("\n    mov $1, %r9\n.Lmp_")
+    o.add(tag)
+    o.add(":\n    mov 1032(%rsp), %rdi\n")
+    xmSys(6)
+    o.add("    mov %r8, %rax\n    test %r9, %r9\n    jnz .Lm_")
+    o.add(tag)
+    o.add("_e\n")
+}
+
+[код 0]
