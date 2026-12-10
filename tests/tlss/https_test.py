@@ -159,6 +159,12 @@ for _ in range(30):
         break
 ok("поновлення на ходу: за <=30 с нові з'єднання - з новим сертифікатом (Ed25519)", cn == "two", cn)
 
+# tlsCert = null (osEnv без змінної) - помилка, а не мовчазний HTTP
+bad = os.path.join(T, "bad.nx")
+open(bad, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", func(r) { return "x" })\nmapSet(h, "tlsCert", null)\nmapSet(h, "tlsKey", null)\n'
+                     'try {\n    httpServe(%d, h)\n    print("ЗАПУСТИВСЯ")\n} catch (e) {\n    print("ВІДМОВА " + toString(e))\n}\n' % (PORT + 1))
+r = subprocess.run([NX, bad], capture_output=True, text=True, timeout=20, env=dict(os.environ, NX_NO_CACHE="1"))
+ok("tlsCert/tlsKey = null -> відмова запуску (не мовчазний звичайний HTTP)", "ВІДМОВА" in r.stdout and "tlsCert" in r.stdout, r.stdout + r.stderr)
 urllib.request.urlopen(URL + "/stop", context=ctx, timeout=5).read()
 try:
     out = srv.communicate(timeout=10)[0].decode(errors="replace")

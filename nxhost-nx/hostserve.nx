@@ -68,6 +68,37 @@ struct HsServer {
     keyPath: ptr<uint8>
     certSig: int64         // розмір і час зміни файлів сертифіката - поновлення без перезапуску (ACME)
     certCheck: int64       // мс наступної перевірки файлів
+    hsPerIp: int64         // HTTPS: нових з'єднань з однієї IP за 10 с (0 - без межі); рукостискання = ECDSA + ECDHE
+    hsTab: ptr<int64>      //   у циклі подій (~10 мс CPU), тож без межі одна IP займала б весь процесор (аудит 5.4)
+}
+
+// кошики «нові з'єднання з IP за вікно 10 с»: 256 пар (хеш IP, лічильник) + початок вікна; збіг хешів - спільний кошик
+func hsHsAllow(s: ptr<HsServer>, ip: ptr<uint8>) -> bool {
+    if s.certs == null || s.hsPerIp <= 0 {
+        return true
+    }
+    var now = hsNow()
+    if s.hsTab == null {
+        s.hsTab = asptr(alloc(257 * 8))
+        memset(s.hsTab, 0, 257 * 8)
+        s.hsTab[256] = now
+    }
+    if now - s.hsTab[256] >= 10000 {
+        memset(s.hsTab, 0, 256 * 8)
+        s.hsTab[256] = now
+    }
+    var h: uint64 = 14695981039346656037
+    var i: int64 = 0
+    while ip[i] != 0 {
+        h = (h ^ uint64(ip[i])) * 1099511628211
+        i = i + 1
+    }
+    var slot = int64(h & 255)
+    if s.hsTab[slot] >= s.hsPerIp {
+        return false
+    }
+    s.hsTab[slot] = s.hsTab[slot] + 1
+    return true
 }
 
 var HS_CUR: ptr<HsServer>   // для serveStop (сервер - у потоці головної VM); нуль спочатку
@@ -757,6 +788,7 @@ func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
     }
     hnConnTouch(sc)
     sc.acc.addN(tmp, rd)
+    memset(tmp, 0, rd)   // відкритий текст запиту (HTTPS) - не лишати в купі
     free(tmp)
     hsHttpParse(s, hc)
     // TLS: розшифроване понад 16 КБ лишилося в TlsS, а poll про нього не знає - дочитати (обмежено: не більше
@@ -847,7 +879,7 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
                 same = same + 1
             }
         }
-        if s.conns.len >= s.maxConns || (s.maxPerIp > 0 && same >= s.maxPerIp) {
+        if s.conns.len >= s.maxConns || (s.maxPerIp > 0 && same >= s.maxPerIp) || !hsHsAllow(s, ip) {
             fdClose(fd)   // перевантаження: відмовити одразу, без відповіді (не тратити запис)
             continue
         }
@@ -1083,8 +1115,13 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     s.maxOut = hsNum(vm, hm, "maxOutQueue", 16777216)
     var tcv: int64 = nyx_null()
     var tkv: int64 = nyx_null()
-    nyx_field_get(vm, hm, "tlsCert", addr(tcv))
-    nyx_field_get(vm, hm, "tlsKey", addr(tkv))
+    var hasC = nyx_field_get(vm, hm, "tlsCert", addr(tcv)) != 0
+    var hasK = nyx_field_get(vm, hm, "tlsKey", addr(tkv)) != 0
+    if (hasC || hasK) && (nyx_type(tcv) != T_STRING || nyx_type(tkv) != T_STRING) {
+        // аудит 5.4: tlsCert = null (osEnv без змінної) мовчки вмикав звичайний HTTP на живих даних
+        free(s)
+        return nyx_raise(vm, "httpServe: tlsCert і tlsKey мають бути рядками - шляхами до PEM (без них - приберіть обидва ключі)")
+    }
     if nyx_type(tcv) == T_STRING || nyx_type(tkv) == T_STRING {
         if nyx_type(tcv) != T_STRING || nyx_type(tkv) != T_STRING {
             free(s)
@@ -1100,6 +1137,7 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
         }
         s.certs = asptr(alloc(16))
         s.certs[0] = cert
+        s.hsPerIp = hsNumMin(vm, hm, "tlsHandshakesPerIp", 200, 0.0)
         s.certSig = hsCertSig(s)
         s.certCheck = hsNow() + 10000
     }
@@ -1267,6 +1305,9 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     free(b)
     s.conns.release()
     HS_CUR = asptr(0)
+    if s.hsTab != null {
+        free(s.hsTab)
+    }
     free(s)
     ret[0] = nyx_null()
     return 0
