@@ -166,6 +166,13 @@ out = run(os.path.join(T, "src2"), "backup", 3, os.path.join(T, "bk3"), live2)
 n, holes, o2 = dump(live2)
 ok("бекап поверх теки з непорожнім журналом (жива база) - відмова, її дані цілі", "журнал з даними" in out and n == 5, out + o2)
 
+d = os.path.join(T, "zero2")
+shutil.copytree(base, d)   # 40 кадрів у журналі, знімка нема
+with open(os.path.join(d, "nyxilumdb.wal"), "r+b") as f:
+    f.write(b"\0" * 8)
+out = run(d, "dump")
+ok("нулі замість заголовка, а далі цілі кадри (пошкоджений носій) - помилка, а не тихе відкидання", "сигнатуру" in out and os.path.getsize(os.path.join(d, "nyxilumdb.wal")) == len(wal), out)
+
 # --- 6. нулі замість заголовка журналу (обрив між обнуленням і fsync) і тека без права читання
 d = os.path.join(T, "zero")
 shutil.copytree(base, d)

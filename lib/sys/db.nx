@@ -502,14 +502,17 @@ func _dbFsyncDir(dir: ptr<uint8>) -> int64 {
         return 0
     } else {
         var fd = syscall(2, dir, 0, 0)   // O_RDONLY (без O_DIRECTORY: його число різне на x86 / ARM64 / XNU)
+        if fd == -13 || fd == -1 {
+            return 0   // теку не відкрити на читання (права 0300) - fsync неможливий, а раніше база тут працювала
+        }
         if fd < 0 {
-            return 0   // теку не відкрити на читання (права 0300 тощо) - fsync неможливий, раніше це працювало
+            return fd
         }
         var rc = syscall(74, fd)
         syscall(3, fd)
         // провал - лише справжня відмова диска (EIO, ENOSPC, EDQUOT); EINVAL/EOPNOTSUPP/ENOSYS/EPERM - ФС без fsync
         // тек (мережеві, FUSE) - нема чого робити (аудит 5.3)
-        if rc == -5 || rc == -28 || rc == -122 {
+        if rc == -5 || rc == -28 || rc == -122 || rc == -24 || rc == -23 || rc == -12 {
             return rc
         }
         return 0
@@ -790,6 +793,27 @@ func _dbSnapRead(d: ptr<Db>, err: ptr<ptr<uint8>>) -> int64 {
 }
 
 // WalReader.Replay + застосування записів; good[0] - LastGoodOffset, discarded[0] - DiscardedBytes
+// решта файла (після прочитаного) - самі нулі? Лише тоді нульовий заголовок - «порожній журнал»; нулі на місці
+// заголовка, а далі дані - це пошкоджений носій: помилка сигнатури, а не тихе відкидання кадрів (повторний аудит 5.3)
+func _dbRestZero(f: ptr<ZFile>) -> bool {
+    var buf: ptr<uint8> = asptr(alloc(65536))
+    var zero = true
+    while zero {
+        var n = f.read(buf, 65536)
+        if n <= 0 {
+            break
+        }
+        for i in 0..n {
+            if buf[i] != 0 {
+                zero = false
+                break
+            }
+        }
+    }
+    free(buf)
+    return zero
+}
+
 func _dbWalReplay(d: ptr<Db>, good: ptr<int64>, discarded: ptr<int64>, err: ptr<ptr<uint8>>) -> int64 {
     good[0] = _DB_WAL_HEADER
     discarded[0] = 0
@@ -809,7 +833,7 @@ func _dbWalReplay(d: ptr<Db>, good: ptr<int64>, discarded: ptr<int64>, err: ptr<
     }
     var hdr: ptr<uint8> = stackbuf(8)
     var rd8 = f.read(hdr, 8)
-    if rd8 == 8 && hdr[0] == 0 && hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 0 && hdr[4] == 0 && hdr[5] == 0 && hdr[6] == 0 && hdr[7] == 0 {
+    if rd8 == 8 && hdr[0] == 0 && hdr[1] == 0 && hdr[2] == 0 && hdr[3] == 0 && hdr[4] == 0 && hdr[5] == 0 && hdr[6] == 0 && hdr[7] == 0 && _dbRestZero(f) {
         // нулі замість заголовка: обрив між truncate+write заголовка і fsync (розмір уже на диску, дані - ні,
         // буває на XFS/btrfs) - журнал «порожній», заголовок перепишеться; інакше база не відкривалась би ніколи
         f.close()
@@ -882,10 +906,13 @@ func _dbWriteHeader(f: ptr<ZFile>, magic: ptr<uint8>) -> ptr<uint8> {
 
 // null - гаразд, інакше текст
 func _dbWalReset(d: ptr<Db>) -> ptr<uint8> {
-    if _dbTruncate(d.wal, 0) != 0 || !d.wal.seek(0) {
+    if _dbTruncate(d.wal, 0) != 0 {
         return _zipIoErr(d.walPath, 5, false)
     }
     d.walLen = 0   // заголовок ще не записано: _dbWalAppend допише його перед кадром
+    if !d.wal.seek(0) {
+        return _zipIoErr(d.walPath, 5, false)
+    }
     var e = _dbWriteHeader(d.wal, "AWAL")
     if e != null {
         return e
@@ -1033,8 +1060,9 @@ func dbOpen(dir: ptr<uint8>, e: ptr<DbError>) -> ptr<Db> {
         var tf = _dbFsync(t)
         t.close()
         if tf != 0 {
+            var tm = _zipIoErr(d.walPath, 0 - tf, false)   // до _dbFree: він звільняє d.walPath
             _dbFree(d)
-            _dbSetErr(e, _zipIoErr(d.walPath, 5, false))
+            _dbSetErr(e, tm)
             return asptr(0)
         }
     }
@@ -1059,9 +1087,16 @@ func dbOpen(dir: ptr<uint8>, e: ptr<DbError>) -> ptr<Db> {
             _dbSetErr(e, he)
             return asptr(0)
         }
+        var fwr = _dbFsync(d.wal)
         var fdr = _dbFsyncDir(d.dir)
-        if _dbFsync(d.wal) != 0 || fdr != 0 {
-            var fe = _zipIoErr(d.walPath, 5, false)
+        if fwr != 0 || fdr != 0 {
+            var code: int64 = 5
+            if fwr < 0 {
+                code = 0 - fwr
+            } else if fdr < 0 {
+                code = 0 - fdr
+            }
+            var fe = _zipIoErr(d.walPath, code, false)
             _dbFree(d)
             _dbSetErr(e, fe)
             return asptr(0)
@@ -1331,51 +1366,46 @@ func _dbFileSize(path: ptr<uint8>) -> int64 {
     return n
 }
 
-// та сама тека на диску: Linux/macOS - пристрій + inode (stat), Windows - повний шлях без урахування регістру
+// та сама тека на диску (ідентифікатор, не рядок шляху)
 func _dbSameDir(a: ptr<uint8>, b: ptr<uint8>) -> bool {
+    var ia: ptr<int64> = asptr(stackbuf(16))
+    var ib: ptr<int64> = asptr(stackbuf(16))
+    if !_dbDirId(a, ia) || !_dbDirId(b, ib) {
+        return false
+    }
+    return ia[0] == ib[0] && ia[1] == ib[1]
+}
+
+// ідентифікатор теки на диску: Linux/macOS - st_dev і st_ino (stat); Windows - номер тому й індекс файла
+// (GetFileInformationByHandle): ловить і «./», відносні шляхи, симлінки, junction, \\?\, імена 8.3, subst
+func _dbDirId(p: ptr<uint8>, out: ptr<int64>) -> bool {
     if isWindows() {
-        var fa = _zipFullPath(a)
-        var fb = _zipFullPath(b)
-        var n = strLen(fa)
-        while n > 1 && (fa[n - 1] == 92 || fa[n - 1] == 47) {
-            n = n - 1
-        }
-        var m = strLen(fb)
-        while m > 1 && (fb[m - 1] == 92 || fb[m - 1] == 47) {
-            m = m - 1
-        }
-        var same = n == m
-        var i: int64 = 0
-        while same && i < n {
-            var ca = int64(fa[i])
-            var cb = int64(fb[i])
-            if ca >= 65 && ca <= 90 {
-                ca = ca + 32
-            }
-            if cb >= 65 && cb <= 90 {
-                cb = cb + 32
-            }
-            if ca == 47 {
-                ca = 92
-            }
-            if cb == 47 {
-                cb = 92
-            }
-            same = ca == cb
-            i = i + 1
-        }
-        free(fa)
-        free(fb)
-        return same
-    } else {
-        var sa: ptr<uint8> = stackbuf(144)
-        var sbb: ptr<uint8> = stackbuf(144)
-        if syscall(4, a, sa) != 0 || syscall(4, b, sbb) != 0 {
+        var w = __nx_wpath(p)
+        // FILE_READ_ATTRIBUTES, спільний доступ - усі, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (теку можна відкрити)
+        var h = wincall("CreateFileW", w, 128, 7, 0, 3, 33554432, 0)
+        free(w)
+        if h == -1 || h == 4294967295 {
             return false
         }
-        var da: ptr<int64> = asptr(sa)
-        var db: ptr<int64> = asptr(sbb)
-        return da[0] == db[0] && da[1] == db[1]   // st_dev, st_ino
+        var info: ptr<uint8> = stackbuf(64)
+        var okI = (wincall("GetFileInformationByHandle", h, info) & 4294967295) != 0
+        wincall("CloseHandle", h)
+        if !okI {
+            return false
+        }
+        var u: ptr<uint32> = asptr(info)
+        out[0] = int64(u[7])                                  // dwVolumeSerialNumber
+        out[1] = (int64(u[11]) << 32) | int64(u[12])          // nFileIndexHigh, nFileIndexLow
+        return true
+    } else {
+        var st: ptr<uint8> = stackbuf(144)
+        if syscall(4, p, st) != 0 {
+            return false
+        }
+        var d: ptr<int64> = asptr(st)
+        out[0] = d[0]   // st_dev
+        out[1] = d[1]   // st_ino
+        return true
     }
     return false
 }
