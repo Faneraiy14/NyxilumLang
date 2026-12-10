@@ -869,6 +869,7 @@ struct HnReq {
     ck: ptr<Vec>           // свої заголовки вмісту (Content-Language тощо)
     cv: ptr<Vec>
     timeoutS: int64
+    noRedirect: bool       // httpFetch: переадресацію віддати як є (ACME: Location - адреса створеного)
 }
 
 struct HnResp {
@@ -878,6 +879,7 @@ struct HnResp {
     blen: int64
     ctype: ptr<uint8>
     location: ptr<uint8>
+    head: ptr<uint8>       // httpFetch: сирий блок заголовків останньої відповіді
 }
 
 func hnReqNew(method: ptr<uint8>, timeoutS: int64) -> ptr<HnReq> {
@@ -1253,6 +1255,10 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
     }
     rs.ctype = hnFindHeader(head, hl, "Content-Type")
     rs.location = hnFindHeader(head, hl, "Location")
+    if rs.head != null {
+        free(rs.head)   // лише httpFetch (там head не null): інші запити заголовків не збирають
+        rs.head = hDup(head)
+    }
     var te = hnFindHeader(head, hl, "Transfer-Encoding")
     var cl = hnFindHeader(head, hl, "Content-Length")
     var body = strBufNew()
@@ -1370,7 +1376,7 @@ func hnExchange(url: ptr<uint8>, rq: ptr<HnReq>, rs: ptr<HnResp>) -> ptr<uint8> 
             return err
         }
         var s = rs.status
-        var redir = (s == 300 || s == 301 || s == 302 || s == 303 || s == 307 || s == 308) && rs.location != null && hop < 50
+        var redir = (s == 300 || s == 301 || s == 302 || s == 303 || s == 307 || s == 308) && rs.location != null && hop < 50 && !rq.noRedirect
         if !redir {
             break
         }
@@ -1584,6 +1590,76 @@ func hnIsContentHeader(k: ptr<uint8>) -> bool {
 }
 
 func n_httpRequest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return hnRequestImpl(vm, argc, argv, ret, false)
+}
+
+// httpFetch(url, method, body, headers) - як httpRequest, але без переадресацій і з заголовками відповіді:
+// {status, body, headers: мапа (імена малими літерами, повтори - через ", ")} (ACME: Replay-Nonce, Location)
+func n_httpFetch(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    return hnRequestImpl(vm, argc, argv, ret, true)
+}
+
+// блок заголовків -> мапа VM
+func hnHeadMap(vm: ptr<VM>, head: ptr<uint8>) -> int64 {
+    var m = nyx_map_new(vm)
+    if head == null {
+        return m
+    }
+    var i: int64 = 0
+    while head[i] != 0 && head[i] != 10 {
+        i = i + 1   // рядок статусу
+    }
+    while head[i] == 10 {
+        i = i + 1
+        var ls = i
+        while head[i] != 0 && head[i] != 10 {
+            i = i + 1
+        }
+        var le = i
+        if le > ls && head[le - 1] == 13 {
+            le = le - 1
+        }
+        var c = ls
+        while c < le && head[c] != 58 {
+            c = c + 1
+        }
+        if c >= le || c == ls {
+            continue
+        }
+        var k = hSub(head, ls, c)
+        var j: int64 = 0
+        while k[j] != 0 {
+            if k[j] >= 65 && k[j] <= 90 {
+                k[j] = k[j] + 32
+            }
+            j = j + 1
+        }
+        var vs = c + 1
+        while vs < le && (head[vs] == 32 || head[vs] == 9) {
+            vs = vs + 1
+        }
+        var ve = le
+        while ve > vs && (head[ve - 1] == 32 || head[ve - 1] == 9) {
+            ve = ve - 1
+        }
+        var v = hSub(head, vs, ve)
+        var old: int64 = nyx_null()
+        if nyx_field_get(vm, m, k, addr(old)) != 0 && nyx_type(old) == T_STRING {
+            var o = hnToStr(vm, old)
+            var j2 = hCat3(o, ", ", v)
+            nyx_field_set(vm, m, k, nyx_string(vm, j2))
+            free(j2)
+            free(o)
+        } else {
+            nyx_field_set(vm, m, k, nyx_string(vm, v))
+        }
+        free(k)
+        free(v)
+    }
+    return m
+}
+
+func hnRequestImpl(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, full: bool) -> int32 {
     if !hNeed(vm, argc, 1) {
         return 2
     }
@@ -1647,6 +1723,10 @@ func n_httpRequest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
         }
     }
     var rs = new(HnResp)
+    rq.noRedirect = full
+    if full {
+        rs.head = hDup("")   // не null - збирати заголовки
+    }
     var err = hnExchange(url, rq, rs)
     if err != null {
         return nyx_raise(vm, err)
@@ -1655,6 +1735,10 @@ func n_httpRequest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     var m = nyx_map_new(vm)
     nyx_field_set(vm, m, "status", nyx_number(float64(rs.status)))
     nyx_field_set(vm, m, "body", nyx_string(vm, s))
+    if full {
+        nyx_field_set(vm, m, "headers", hnHeadMap(vm, rs.head))
+        free(rs.head)
+    }
     free(s)
     free(rs.body)
     ret[0] = m
@@ -3523,6 +3607,7 @@ func registerNet(vm: ptr<VM>) {
     hReg(vm, "urlStatus", 0 - 1, funcaddr(n_urlStatus))
     hReg(vm, "httpPost", 0 - 1, funcaddr(n_httpPost))
     hReg(vm, "httpRequest", 0 - 1, funcaddr(n_httpRequest))
+    hReg(vm, "httpFetch", 0 - 1, funcaddr(n_httpFetch))
     hReg(vm, "wsConnect", 0 - 1, funcaddr(n_wsConnect))
     hReg(vm, "wsSend", 0 - 1, funcaddr(n_wsSend))
     hReg(vm, "wsReceive", 0 - 1, funcaddr(n_wsReceive))

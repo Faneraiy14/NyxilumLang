@@ -1,0 +1,468 @@
+// lib/acme.nx — свій клієнт ACME (RFC 8555): сертифікат Let's Encrypt для httpServe (крок 5.4). Лише для nx
+// (nxhost-nx): потрібні httpFetch і крипта господаря. Перевірка домену - HTTP-01 через той самий httpServe на
+// 80-му порту. Клієнт - машина станів: acmeTick робить один короткий крок (один запит до CA) і повертається, тож
+// цикл подій сервера між кроками встигає відповісти CA на перевірку. ЕКСПЕРИМЕНТАЛЬНИЙ до аудиту.
+//
+//   import "acme"
+//   var cfg = newMap()
+//   mapSet(cfg, "directory", "https://acme-v02.api.letsencrypt.org/directory")
+//   mapSet(cfg, "accountKey", "/srv/obriy/acme-account.pem")   // створиться, якщо нема (P-256, PKCS#8)
+//   mapSet(cfg, "email", "admin@example.com")                  // необов'язково
+//   mapSet(cfg, "domains", ["example.com", "www.example.com"])
+//   mapSet(cfg, "certPath", "/srv/obriy/cert.pem")             // той самий шлях, що tlsCert у httpServe
+//   mapSet(cfg, "keyPath", "/srv/obriy/key.pem")
+//   var acme = acmeNew(cfg)
+//   // у request(req) сервера на 80-му:  var r = acmeHttp01(acme, req)   if r != null { return r }
+//   // у tick():                         acmeTick(acme)
+// Поновлення - за 30 днів до кінця (renewDays) або на останній третині строку, що раніше (короткі сертифікати).
+// httpServe з tlsCert сам перечитує файли за ~10 с після заміни. Помилка - повтор через retryMs (типово 1 год).
+// Стан: mapGet(acme, "state") ("idle" - чекає строку), "lastError", "issued" (скільки разів видано).
+import "webcrypto.nx"
+
+extern func httpFetch(url, method, body, headers)
+
+func _acmeB64u(b) { return base64UrlEncode(b) }
+
+// заголовки запиту: User-Agent обов'язковий (RFC 8555 §6.1), Content-Type - для JWS
+func _acmeHd(ctype) {
+    var hd = newMap()
+    mapSet(hd, "User-Agent", "NyxilumLang-acme/1")
+    if (ctype != null) { mapSet(hd, "Content-Type", ctype) }
+    return hd
+}
+
+func _acmeLog(a, msg) {
+    if (mapGet(a, "quiet") != true) { print("[acme] " + msg) }
+}
+
+// ---------- PEM / DER ----------
+
+func _acmePem(label, der) {
+    var b = base64Encode(der)
+    var out = "-----BEGIN " + label + "-----\n"
+    var i = 0
+    while (i < len(b)) {
+        var e = i + 64
+        if (e > len(b)) { e = len(b) }
+        out = out + substring(b, i, e - i) + "\n"
+        i = e
+    }
+    return out + "-----END " + label + "-----\n"
+}
+
+// перший блок PEM з міткою -> байти; null - нема
+func _acmeUnpem(text, label) {
+    var begin = "-----BEGIN " + label + "-----"
+    var p = indexOf(text, begin)
+    if (p < 0) { return null }
+    var rest = substring(text, p + len(begin), len(text) - p - len(begin))
+    var q = indexOf(rest, "-----END " + label + "-----")
+    if (q < 0) { return null }
+    var body = replace(replace(replace(substring(rest, 0, q), "\r", ""), "\n", ""), " ", "")
+    return base64Decode(body)
+}
+
+// INTEGER з беззнакових байтів big-endian (без зайвих нулів, 0x00 попереду, якщо старший біт)
+func _acmeDerInt(v) {
+    var s = 0
+    while (s < len(v) - 1 && v[s] == 0) { s = s + 1 }
+    var body = []
+    if (v[s] >= 128) { append(body, 0) }
+    for i in s..len(v) { append(body, v[i]) }
+    return _wcTlv(2, body)
+}
+
+// дні від 1970-01-01 для дати (григоріанський календар)
+func _acmeDays(y, m, d) {
+    if (m <= 2) { y = y - 1 }
+    var era = floor(y / 400)
+    var yoe = y - era * 400
+    var mp = (m + 9) % 12
+    var doy = floor((153 * mp + 2) / 5) + d - 1
+    var doe = yoe * 365 + floor(yoe / 4) - floor(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+}
+
+func _acmeNum(b, from, to) {
+    var n = 0
+    for i in from..to {
+        if (b[i] < 48 || b[i] > 57) { return -1 }
+        n = n * 10 + b[i] - 48
+    }
+    return n
+}
+
+// UTCTime / GeneralizedTime (з Z) -> секунди Unix; null - не той формат
+func _acmeTime(b, t) {
+    var s = mapGet(t, "start")
+    var n = mapGet(t, "end") - s
+    var y = 0
+    if (mapGet(t, "tag") == 23 && n == 13) {
+        y = _acmeNum(b, s, s + 2)
+        if (y < 50) { y = y + 2000 } else { y = y + 1900 }
+        s = s + 2
+    } else if (mapGet(t, "tag") == 24 && n == 15) {
+        y = _acmeNum(b, s, s + 4)
+        s = s + 4
+    } else {
+        return null
+    }
+    if (b[s + 10] != 90) { return null }
+    var mo = _acmeNum(b, s, s + 2)
+    var d = _acmeNum(b, s + 2, s + 4)
+    var h = _acmeNum(b, s + 4, s + 6)
+    var mi = _acmeNum(b, s + 6, s + 8)
+    var se = _acmeNum(b, s + 8, s + 10)
+    if (y < 0 || mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 60) { return null }
+    return _acmeDays(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+}
+
+// строк дії першого сертифіката PEM: мапа notBefore, notAfter (секунди Unix); null - не розібрано
+func acmeCertValidity(pem) {
+    var der = _acmeUnpem(pem, "CERTIFICATE")
+    if (der == null) { return null }
+    var c = _wcRead(der, 0, len(der))
+    if (c == null || mapGet(c, "tag") != 48) { return null }
+    var tbs = _wcRead(der, mapGet(c, "start"), mapGet(c, "end"))
+    if (tbs == null || mapGet(tbs, "tag") != 48) { return null }
+    var end = mapGet(tbs, "end")
+    var p = mapGet(tbs, "start")
+    var f = _wcRead(der, p, end)
+    if (f != null && mapGet(f, "tag") == 160) {
+        p = mapGet(f, "end")   // [0] version
+    }
+    // serialNumber, signature, issuer, validity
+    for k in 0..3 {
+        f = _wcRead(der, p, end)
+        if (f == null) { return null }
+        p = mapGet(f, "end")
+    }
+    var v = _wcRead(der, p, end)
+    if (v == null || mapGet(v, "tag") != 48) { return null }
+    var t1 = _wcRead(der, mapGet(v, "start"), mapGet(v, "end"))
+    if (t1 == null) { return null }
+    var t2 = _wcRead(der, mapGet(t1, "end"), mapGet(v, "end"))
+    if (t2 == null) { return null }
+    var nb = _acmeTime(der, t1)
+    var na = _acmeTime(der, t2)
+    if (nb == null || na == null) { return null }
+    var m = newMap()
+    mapSet(m, "notBefore", nb)
+    mapSet(m, "notAfter", na)
+    return m
+}
+
+// CSR PKCS#10 для доменів (SAN), підпис ECDSA P-256 SHA-256 ключем certPriv
+func acmeCsr(domains, certPriv, certPub) {
+    var cn = domains[0]
+    var subject = _wcTlv(48, [])
+    if (len(cn) <= 64) {
+        var atv = _wcTlv(48, bytesConcat([6, 3, 85, 4, 3], _wcTlv(12, utf8Encode(cn))))
+        subject = _wcTlv(48, _wcTlv(49, atv))
+    }
+    var names = []
+    for d in domains {
+        names = bytesConcat(names, _wcTlv(130, asciiBytes(d)))
+    }
+    var san = _wcTlv(48, bytesConcat([6, 3, 85, 29, 17], _wcTlv(4, _wcTlv(48, names))))
+    var extReq = bytesConcat([6, 9, 42, 134, 72, 134, 247, 13, 1, 9, 14], _wcTlv(49, _wcTlv(48, san)))
+    var attrs = _wcTlv(160, _wcTlv(48, extReq))
+    var info = _wcTlv(48, bytesConcat(bytesConcat(bytesConcat([2, 1, 0], subject), ecSpkiEncode("P-256", certPub)), attrs))
+    var sig = ecdsaSign("P-256", "SHA-256", certPriv, info)
+    var r = []
+    var s = []
+    for i in 0..32 {
+        append(r, sig[i])
+        append(s, sig[32 + i])
+    }
+    var sigDer = _wcTlv(48, bytesConcat(_acmeDerInt(r), _acmeDerInt(s)))
+    var alg = _wcTlv(48, [6, 8, 42, 134, 72, 206, 61, 4, 3, 2])
+    return _wcTlv(48, bytesConcat(bytesConcat(info, alg), _wcTlv(3, bytesConcat([0], sigDer))))
+}
+
+// ---------- ключ акаунта, JWS ----------
+
+func _acmeLoadAccount(a) {
+    var path = mapGet(a, "accountKey")
+    var key = null
+    if (fileExists(path)) {
+        var der = _acmeUnpem(readFile(path), "PRIVATE KEY")
+        if (der != null) { key = ecPkcs8Decode(der) }
+        if (key == null || mapGet(key, "curve") != "P-256") {
+            throw "ключ акаунта " + path + " - не PKCS#8 EC P-256"
+        }
+    } else {
+        var priv = ecGenerate("P-256")
+        key = newMap()
+        mapSet(key, "curve", "P-256")
+        mapSet(key, "priv", priv)
+        mapSet(key, "pub", ecPublic("P-256", priv))
+        writeFile(path, _acmePem("PRIVATE KEY", ecPkcs8Encode("P-256", priv, mapGet(key, "pub"))))
+        _acmeLog(a, "створено ключ акаунта " + path)
+    }
+    var pub = mapGet(key, "pub")
+    var x = []
+    var y = []
+    for i in 0..32 {
+        append(x, pub[1 + i])
+        append(y, pub[33 + i])
+    }
+    // JWK з полями в лексикографічному порядку - він же вхід відбитка (RFC 7638)
+    var jwk = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + _acmeB64u(x) + "\",\"y\":\"" + _acmeB64u(y) + "\"}"
+    mapSet(a, "priv", mapGet(key, "priv"))
+    mapSet(a, "jwk", jwk)
+    mapSet(a, "thumb", _acmeB64u(sha256(utf8Encode(jwk))))
+}
+
+func _acmeHeader(res, name) {
+    var h = mapGet(res, "headers")
+    if (h == null || !mapHas(h, name)) { return null }
+    return mapGet(h, name)
+}
+
+func _acmeNonce(a) {
+    var res = httpFetch(mapGet(mapGet(a, "dir"), "newNonce"), "HEAD", "", _acmeHd(null))
+    var n = _acmeHeader(res, "replay-nonce")
+    if (n == null) { throw "CA не дав Replay-Nonce" }
+    mapSet(a, "nonce", n)
+}
+
+// підписаний POST (payload - рядок JSON; null - POST-as-GET). Повертає відповідь; badNonce - один повтор
+func _acmePost(a, url, payload) {
+    for attempt in 0..2 {
+        if (mapGet(a, "nonce") == null) { _acmeNonce(a) }
+        var who = "\"jwk\":" + mapGet(a, "jwk")
+        if (mapGet(a, "kid") != null) { who = "\"kid\":" + toJson(mapGet(a, "kid")) }
+        var prot = "{\"alg\":\"ES256\"," + who + ",\"nonce\":" + toJson(mapGet(a, "nonce")) + ",\"url\":" + toJson(url) + "}"
+        var p64 = _acmeB64u(utf8Encode(prot))
+        var pl64 = ""
+        if (payload != null) { pl64 = _acmeB64u(utf8Encode(payload)) }
+        var sig = ecdsaSign("P-256", "SHA-256", mapGet(a, "priv"), utf8Encode(p64 + "." + pl64))
+        var body = "{\"protected\":\"" + p64 + "\",\"payload\":\"" + pl64 + "\",\"signature\":\"" + _acmeB64u(sig) + "\"}"
+        var res = httpFetch(url, "POST", body, _acmeHd("application/jose+json"))
+        mapSet(a, "nonce", _acmeHeader(res, "replay-nonce"))
+        var st = mapGet(res, "status")
+        if (st < 400) { return res }
+        var err = null
+        try {
+            err = fromJson(mapGet(res, "body"))
+        } catch (e) {
+            err = null
+        }
+        var typ = ""
+        if (err != null && typeOf(err) == "map" && mapHas(err, "type")) { typ = mapGet(err, "type") }
+        if (typ == "urn:ietf:params:acme:error:badNonce" && attempt == 0) {
+            mapSet(a, "nonce", null)
+            continue
+        }
+        var detail = mapGet(res, "body")
+        if (err != null && typeOf(err) == "map" && mapHas(err, "detail")) { detail = typ + ": " + mapGet(err, "detail") }
+        throw "CA відповів " + toString(st) + " на " + url + ": " + detail
+    }
+    throw "CA: badNonce двічі поспіль"
+}
+
+func _acmeJson(res) { return fromJson(mapGet(res, "body")) }
+
+// ---------- публічне ----------
+
+func acmeNew(cfg) {
+    var a = newMap()
+    for k in mapKeys(cfg) { mapSet(a, k, mapGet(cfg, k)) }
+    if (mapGet(a, "directory") == null || mapGet(a, "accountKey") == null || mapGet(a, "certPath") == null || mapGet(a, "keyPath") == null) {
+        throw "acmeNew: потрібні directory, accountKey, certPath, keyPath і domains"
+    }
+    var ds = mapGet(a, "domains")
+    if (ds == null || typeOf(ds) != "array" || len(ds) == 0) { throw "acmeNew: domains - непорожній масив" }
+    for d in ds {
+        if (typeOf(d) != "string" || len(d) == 0 || len(d) > 253 || contains(d, "/") || contains(d, " ") || contains(d, "*")) {
+            throw "acmeNew: поганий домен (HTTP-01 не дає wildcard): " + toString(d)
+        }
+    }
+    if (mapGet(a, "renewDays") == null) { mapSet(a, "renewDays", 30) }
+    if (mapGet(a, "retryMs") == null) { mapSet(a, "retryMs", 3600000) }
+    if (mapGet(a, "pollMs") == null) { mapSet(a, "pollMs", 2000) }
+    mapSet(a, "state", "idle")
+    mapSet(a, "nextAt", 0)
+    mapSet(a, "challenges", newMap())
+    mapSet(a, "issued", 0)
+    mapSet(a, "lastError", null)
+    return a
+}
+
+// чи час поновлювати: файла нема, не розбирається, домени інші або лишилось менше min(renewDays, 1/3 строку)
+func acmeNeedsRenew(a) {
+    var cp = mapGet(a, "certPath")
+    if (!fileExists(cp) || !fileExists(mapGet(a, "keyPath"))) { return true }
+    var v = acmeCertValidity(readFile(cp))
+    if (v == null) { return true }
+    var life = mapGet(v, "notAfter") - mapGet(v, "notBefore")
+    var margin = mapGet(a, "renewDays") * 86400
+    if (life / 3 < margin) { margin = life / 3 }
+    return timestamp() >= mapGet(v, "notAfter") - margin
+}
+
+// відповідь на перевірку HTTP-01 (для request сервера на 80-му); null - запит не до ACME
+func acmeHttp01(a, req) {
+    var path = mapGet(req, "path")
+    var pre = "/.well-known/acme-challenge/"
+    if (path == null || !startsWith(path, pre)) { return null }
+    var token = substring(path, len(pre), len(path) - len(pre))
+    var ch = mapGet(a, "challenges")
+    var m = newMap()
+    if (mapHas(ch, token)) {
+        mapSet(m, "status", 200)
+        mapSet(m, "body", mapGet(ch, token))
+    } else {
+        mapSet(m, "status", 404)
+        mapSet(m, "body", "")
+    }
+    mapSet(m, "contentType", "application/octet-stream")
+    return m
+}
+
+// один крок; true - щойно записано новий сертифікат
+func acmeTick(a) {
+    if (timeMs() < mapGet(a, "nextAt")) { return false }
+    var done = false
+    try {
+        done = _acmeStep(a)
+    } catch (e) {
+        mapSet(a, "lastError", toString(e))
+        _acmeLog(a, "помилка: " + toString(e) + " - повтор через " + toString(floor(mapGet(a, "retryMs") / 1000)) + " с")
+        mapSet(a, "state", "idle")
+        mapSet(a, "challenges", newMap())
+        mapSet(a, "nonce", null)
+        mapSet(a, "nextAt", timeMs() + mapGet(a, "retryMs"))
+    }
+    return done
+}
+
+func _acmeWait(a) { mapSet(a, "nextAt", timeMs() + mapGet(a, "pollMs")) }
+
+func _acmeStep(a) {
+    var st = mapGet(a, "state")
+    if (st == "idle") {
+        if (!acmeNeedsRenew(a)) {
+            mapSet(a, "nextAt", timeMs() + 3600000)   // строк перевіряти щогодини
+            return false
+        }
+        _acmeLog(a, "отримую сертифікат для " + join(mapGet(a, "domains"), ", "))
+        if (mapGet(a, "priv") == null) { _acmeLoadAccount(a) }
+        var res = httpFetch(mapGet(a, "directory"), "GET", "", _acmeHd(null))
+        if (mapGet(res, "status") != 200) { throw "каталог ACME: статус " + toString(mapGet(res, "status")) }
+        mapSet(a, "dir", _acmeJson(res))
+        mapSet(a, "state", "account")
+        return false
+    }
+    if (st == "account") {
+        if (mapGet(a, "kid") == null) {
+            var p = "{\"termsOfServiceAgreed\":true"
+            if (mapGet(a, "email") != null) { p = p + ",\"contact\":[" + toJson("mailto:" + mapGet(a, "email")) + "]" }
+            var res = _acmePost(a, mapGet(mapGet(a, "dir"), "newAccount"), p + "}")
+            var kid = _acmeHeader(res, "location")
+            if (kid == null) { throw "newAccount без Location" }
+            mapSet(a, "kid", kid)
+        }
+        mapSet(a, "state", "order")
+        return false
+    }
+    if (st == "order") {
+        var ids = []
+        for d in mapGet(a, "domains") { append(ids, "{\"type\":\"dns\",\"value\":" + toJson(d) + "}") }
+        var res = _acmePost(a, mapGet(mapGet(a, "dir"), "newOrder"), "{\"identifiers\":[" + join(ids, ",") + "]}")
+        var o = _acmeJson(res)
+        mapSet(a, "orderUrl", _acmeHeader(res, "location"))
+        mapSet(a, "finalize", mapGet(o, "finalize"))
+        mapSet(a, "authz", mapGet(o, "authorizations"))
+        mapSet(a, "pendingAuthz", [])
+        // кожна авторизація: виклик http-01 - відповідь у challenges, потім «готово» CA
+        for az in mapGet(o, "authorizations") {
+            var z = _acmeJson(_acmePost(a, az, null))
+            if (mapGet(z, "status") == "valid") { continue }
+            var ch = null
+            for c in mapGet(z, "challenges") {
+                if (mapGet(c, "type") == "http-01") { ch = c }
+            }
+            if (ch == null) { throw "CA не пропонує http-01 для " + az }
+            var token = mapGet(ch, "token")
+            if (token == null || len(token) < 16 || contains(token, "/") || contains(token, ".")) { throw "поганий token від CA" }
+            mapSet(mapGet(a, "challenges"), token, token + "." + mapGet(a, "thumb"))
+            append(mapGet(a, "pendingAuthz"), az)
+            _acmePost(a, mapGet(ch, "url"), "{}")
+        }
+        mapSet(a, "state", "authz")
+        _acmeWait(a)
+        return false
+    }
+    if (st == "authz") {
+        var left = []
+        for az in mapGet(a, "pendingAuthz") {
+            var z = _acmeJson(_acmePost(a, az, null))
+            var s = mapGet(z, "status")
+            if (s == "valid") { continue }
+            if (s == "invalid" || s == "deactivated" || s == "expired" || s == "revoked") {
+                var why = ""
+                for c in mapGet(z, "challenges") {
+                    if (mapHas(c, "error")) { why = toJson(mapGet(c, "error")) }
+                }
+                throw "перевірку домену не пройдено (" + s + "): " + why
+            }
+            append(left, az)
+        }
+        mapSet(a, "pendingAuthz", left)
+        if (len(left) > 0) {
+            _acmeWait(a)
+            return false
+        }
+        mapSet(a, "challenges", newMap())
+        mapSet(a, "state", "finalize")
+        return false
+    }
+    if (st == "finalize") {
+        var priv = ecGenerate("P-256")
+        var pub = ecPublic("P-256", priv)
+        mapSet(a, "certPriv", priv)
+        mapSet(a, "certPub", pub)
+        var csr = acmeCsr(mapGet(a, "domains"), priv, pub)
+        _acmePost(a, mapGet(a, "finalize"), "{\"csr\":\"" + _acmeB64u(csr) + "\"}")
+        mapSet(a, "state", "cert")
+        _acmeWait(a)
+        return false
+    }
+    if (st == "cert") {
+        var o = _acmeJson(_acmePost(a, mapGet(a, "orderUrl"), null))
+        var s = mapGet(o, "status")
+        if (s == "invalid") { throw "замовлення відхилено: " + toJson(mapGet(o, "error")) }
+        if (s != "valid" || mapGet(o, "certificate") == null) {
+            _acmeWait(a)
+            return false
+        }
+        var pem = mapGet(_acmePost(a, mapGet(o, "certificate"), null), "body")
+        var v = acmeCertValidity(pem)
+        if (v == null) { throw "CA віддав не PEM-сертифікат" }
+        _acmeInstall(a, pem)
+        mapSet(a, "issued", mapGet(a, "issued") + 1)
+        mapSet(a, "lastError", null)
+        mapSet(a, "state", "idle")
+        mapSet(a, "certPriv", null)
+        mapSet(a, "nextAt", timeMs() + 60000)
+        _acmeLog(a, "сертифікат записано, дійсний до " + toString(mapGet(v, "notAfter")) + " (Unix)")
+        return true
+    }
+    throw "невідомий стан " + toString(st)
+}
+
+// записати ключ і ланцюжок: спершу .new, потім заміна (httpServe між ними бачить невідповідність ключа й
+// сертифіката, лишає старий і перевіряє знову за 10 с)
+func _acmeInstall(a, pem) {
+    var kp = mapGet(a, "keyPath")
+    var cp = mapGet(a, "certPath")
+    var keyPem = _acmePem("PRIVATE KEY", ecPkcs8Encode("P-256", mapGet(a, "certPriv"), mapGet(a, "certPub")))
+    writeFile(kp + ".new", keyPem)
+    writeFile(cp + ".new", pem)
+    if (fileExists(kp)) { deleteFile(kp) }
+    movePath(kp + ".new", kp)
+    if (fileExists(cp)) { deleteFile(cp) }
+    movePath(cp + ".new", cp)
+}
