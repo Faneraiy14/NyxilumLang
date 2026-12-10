@@ -5,7 +5,7 @@
 # (з репо letsencrypt/pebble). Перевіряє: видача (акаунт ES256, замовлення, HTTP-01 через httpServe, CSR, finalize),
 # ланцюжок до кореня Pebble і SAN, повторний запуск без зайвої видачі (той самий акаунт), поновлення зіпсованого
 # сертифіката, HTTPS httpServe на виданому сертифікаті (curl з коренем Pebble), CSR на кілька доменів.
-import json, os, socket, ssl, subprocess, sys, tempfile, time, urllib.request
+import json, os, re, socket, ssl, subprocess, sys, tempfile, time, urllib.request
 
 NX = os.path.abspath(sys.argv[1])
 PEB = os.path.abspath(sys.argv[2])
@@ -100,7 +100,7 @@ open(probe, "w").write('import "acme"\nvar k = ecGenerate("P-256")\nwriteFileByt
                        '%s' % (os.path.join(T, "csr.der"), 'print(toJson(acmeCertValidity(readFile("%s"))))\n' % cert))
 r = subprocess.run([NX, probe], capture_output=True, text=True, timeout=30, env=dict(os.environ, NX_NO_CACHE="1"))
 q = subprocess.run(["openssl", "req", "-inform", "DER", "-in", os.path.join(T, "csr.der"), "-noout", "-verify", "-text"], capture_output=True, text=True)
-ok("CSR: підпис правильний, CN і SAN на два домени", q.returncode == 0 and "DNS:a.example, DNS:www.a.example" in q.stdout and "CN=a.example" in q.stdout,
+ok("CSR: підпис правильний, CN і SAN на два домени", q.returncode == 0 and "DNS:a.example, DNS:www.a.example" in q.stdout and re.search(r"CN ?= ?a\.example", q.stdout) is not None,
    q.stdout[-300:] + q.stderr + r.stderr)
 end = subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-enddate", "-dateopt", "iso_8601"], capture_output=True, text=True).stdout
 try:
