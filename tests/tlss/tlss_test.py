@@ -106,7 +106,9 @@ ok("ALPN http/1.1", out == b"hello nx\nBYE\n" and got.startswith("ok "), err[-30
 ctx = ssl.create_default_context(cafile=P("ca.pem"))
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 c = ctx.wrap_socket(socket.create_connection(("127.0.0.1", PORT), 10), server_hostname="localhost")
-blob = os.urandom(2 * 1024 * 1024)
+# без байтів «B» і «S»: echo.nx закриває з'єднання на «BYE» і зупиняється на «STOP» - у випадкових 2 МБ «BYE»
+# трапляється в ~12% прогонів (нестабільний тест у CI)
+blob = os.urandom(2 * 1024 * 1024).translate(bytes(b if b not in (66, 83) else 65 for b in range(256)))
 got_b = b""
 c.settimeout(20)
 for off in range(0, len(blob), 65536):   # шматками з дочитуванням луни - без взаємного блокування буферів
