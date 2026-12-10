@@ -95,30 +95,31 @@ func pgErrorText(body) {
     if constraint != "" {
         text = text + " {" + constraint + "}"
     }
+    PG_ERR_TEXT = text
+    PG_ERR_CODE = sqlstate
+    PG_ERR_CONSTRAINT = constraint
     return text
 }
 
-// Код SQLSTATE з тексту помилки pgQuery/pgExec ("23505" - порушено UNIQUE) або "" (не помилка сервера)
+// Код SQLSTATE останньої помилки сервера ("23505" - порушено UNIQUE), якщо e - саме її текст; інакше "".
+// Не розбираємо текст: повідомлення й деталі містять дані користувача (там може бути і "[23505]", і "{...}").
+var PG_ERR_TEXT = null
+var PG_ERR_CODE = ""
+var PG_ERR_CONSTRAINT = ""
+
 func pgErrorCode(e) {
-    var t = toString(e)
-    var m = regexMatch(t, "\\[[0-9A-Z]{5}\\]")
-    if !startsWith(t, "Postgres: ") || isNull(m) {
+    if PG_ERR_TEXT == null || toString(e) != PG_ERR_TEXT {
         return ""
     }
-    return substring(m, 1, 5)
+    return PG_ERR_CODE
 }
 
 // Ім'я обмеження (constraint), яке порушив запит, або ""
 func pgErrorConstraint(e) {
-    var t = toString(e)
-    if !startsWith(t, "Postgres: ") || !endsWith(t, "}") {
+    if PG_ERR_TEXT == null || toString(e) != PG_ERR_TEXT {
         return ""
     }
-    var i = len(t) - 1
-    while i > 0 && substring(t, i, 1) != "{" {
-        i = i - 1
-    }
-    return substring(t, i + 1, len(t) - i - 2)
+    return PG_ERR_CONSTRAINT
 }
 
 // ---------------------------------------------------------------- SCRAM-SHA-256 (RFC 5802/7677)
@@ -316,7 +317,26 @@ func pgConvert(text, oid) {
 }
 
 // Один цикл Parse/Bind/Describe/Execute/Sync. Повертає {rows, affected}.
+// Параметр-масив чисел 0..255 іде двійково (для bytea: без hex-тексту вдвічі більшого розміру).
 func pgRun(conn, sql, params) {
+    return _pgRun(conn, sql, params, false)
+}
+
+// Двійковий результат: кожне значення - сирі байти (масив), без перетворення типів. Для bytea:
+//   pgQueryBytes(db, "SELECT data FROM files WHERE id = $1", [id]) -> байти першого стовпця першого рядка або null
+func pgQueryBytes(conn, sql, params) {
+    var rows = mapGet(_pgRun(conn, sql, params, true), "rows")
+    if len(rows) == 0 {
+        return null
+    }
+    var v = mapValues(rows[0])
+    if len(v) == 0 {
+        return null
+    }
+    return v[0]
+}
+
+func _pgRun(conn, sql, params, binResults) {
     var sock = mapGet(conn, "sock")
     var packet = []
 
@@ -327,12 +347,33 @@ func pgRun(conn, sql, params) {
 
     var bind = pgCString("")
     bytesAppend(bind, pgCString(""))
-    bytesAppend(bind, u16be(0))
+    // формати параметрів: 0 текст, 1 двійковий (масив байтів)
+    var anyBin = false
+    for pv in params {
+        if isArray(pv) {
+            anyBin = true
+        }
+    }
+    if anyBin {
+        bytesAppend(bind, u16be(len(params)))
+        for pv2 in params {
+            if isArray(pv2) {
+                bytesAppend(bind, u16be(1))
+            } else {
+                bytesAppend(bind, u16be(0))
+            }
+        }
+    } else {
+        bytesAppend(bind, u16be(0))
+    }
     bytesAppend(bind, u16be(len(params)))
     var i = 0
     while i < len(params) {
         if isNull(params[i]) {
             bytesAppend(bind, [255, 255, 255, 255])
+        } else if isArray(params[i]) {
+            bytesAppend(bind, u32be(len(params[i])))
+            bytesAppend(bind, params[i])
         } else {
             var pb = pgParamBytes(params[i])
             bytesAppend(bind, u32be(len(pb)))
@@ -340,7 +381,12 @@ func pgRun(conn, sql, params) {
         }
         i = i + 1
     }
-    bytesAppend(bind, u16be(0))
+    if binResults {
+        bytesAppend(bind, u16be(1))
+        bytesAppend(bind, u16be(1))
+    } else {
+        bytesAppend(bind, u16be(0))
+    }
     bytesAppend(packet, pgMessage("B", bind))
 
     var describe = asciiBytes("P")
@@ -384,6 +430,9 @@ func pgRun(conn, sql, params) {
                 off2 = off2 + 4
                 if clen < 0 {
                     mapSet(row, names[c], null)
+                } else if binResults {
+                    mapSet(row, names[c], slice(body, off2, off2 + clen))
+                    off2 = off2 + clen
                 } else {
                     mapSet(row, names[c], pgConvert(utf8Decode(slice(body, off2, off2 + clen)), oids[c]))
                     off2 = off2 + clen
