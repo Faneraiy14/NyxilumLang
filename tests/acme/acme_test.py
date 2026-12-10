@@ -54,6 +54,9 @@ m1 = subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-pubkey"], captu
 m2 = subprocess.run(["openssl", "pkey", "-in", os.path.join(OUT, "key.pem"), "-pubout"], capture_output=True, text=True).stdout
 ok("key.pem відповідає сертифікату", m1 and m1 == m2)
 
+import stat
+mk = lambda n: stat.S_IMODE(os.stat(os.path.join(OUT, n)).st_mode)
+ok("приватні ключі (key.pem, account.pem) - права 0600", mk("key.pem") == 0o600 and mk("account.pem") == 0o600, "%o %o" % (mk("key.pem"), mk("account.pem")))
 acc = open(os.path.join(OUT, "account.pem")).read()
 o = run(OUT)
 ok("повторний запуск: сертифікат свіжий - не перевидає", "НЕ ТРЕБА False" in o and "ВИДАНО" not in o, o[-300:])
@@ -61,6 +64,15 @@ open(cert, "w").write("зіпсовано\n")
 o = run(OUT)
 ok("зіпсований сертифікат -> поновлення тим самим акаунтом", "ВИДАНО 1" in o and open(os.path.join(OUT, "account.pem")).read() == acc
    and "створено ключ акаунта" not in o, o[-400:])
+
+# ключ не до сертифіката (обрив між заміною файлів) - самолікування: поновлення
+subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", os.path.join(OUT, "key.pem")], capture_output=True)
+o = run(OUT)
+m1 = subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-pubkey"], capture_output=True, text=True).stdout
+m2 = subprocess.run(["openssl", "pkey", "-in", os.path.join(OUT, "key.pem"), "-pubout"], capture_output=True, text=True).stdout
+ok("key.pem не до cert.pem -> перевидано, пара знову збігається", "ВИДАНО 1" in o and m1 == m2, o[-300:])
+o = run(os.path.join(T, "b"), domains="Bücher.example")
+ok("домен не ASCII (без punycode) -> відмова в acmeNew", "поганий домен" in o, o[-300:])
 
 # HTTPS на виданому сертифікаті
 s0 = socket.socket(); s0.bind(("127.0.0.1", 0)); PORT = s0.getsockname()[1]; s0.close()
