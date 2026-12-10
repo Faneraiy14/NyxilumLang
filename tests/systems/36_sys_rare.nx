@@ -1,0 +1,132 @@
+// expect-exit: 42
+// Рідкісні шляхи рантайму (аудит кроку 4.4: на macOS їх перекладає x86_mac.nx/x86_a64.nx, а тести не
+// заходили): fork із не-головного потоку, exit(60) потоку посеред функції, exit_group з потоку,
+// UDP (sendto/recvfrom з адресою), getdents великої теки, readlink /proc/self/exe.
+// Windows: syscall там нема (WinPrelude) - лише рядок-заглушка і той самий код виходу (.win.expected).
+
+// fork у потоці: дитина (лише цей потік) виходить із кодом 5, батьківський потік чекає wait4
+func forker(arg: ptr<void>) -> int64 {
+    if !isWindows() {
+        var p = syscall(57)
+        if p == 0 {
+            syscall(231, 5)
+        }
+        if p < 0 {
+            return -1
+        }
+        var st: ptr<int32> = asptr(alloc(8))
+        st[0] = 0
+        var r = syscall(61, p, st, 0, 0)
+        var code = (int64(st[0]) >> 8) & 255
+        free(st)
+        if r != p {
+            return -2
+        }
+        return code
+    }
+    return 0
+}
+
+// потік завершується syscall exit(60) посеред функції - join має дочекатися (ctid обнулено)
+func quitter(arg: ptr<void>) -> int64 {
+    var p: ptr<int64> = asptr(arg)
+    p[0] = 11
+    if !isWindows() {
+        syscall(60, 0)
+    }
+    p[0] = 99   // сюди не доходимо
+    return 1
+}
+
+// exit_group із потоку завершує весь процес
+func killer(arg: ptr<void>) -> int64 {
+    exit(42)
+    return 0
+}
+
+func main() {
+    if isWindows() {
+        print("Windows: лише POSIX-шляхи, пропущено")
+        exit(42)
+    } else {
+        rare()
+    }
+}
+
+func rare() {
+    if !isWindows() {
+        var t = spawn(funcaddr(forker), asptr(0))
+        print(join(t))
+
+        var cell: ptr<int64> = asptr(alloc(8))
+        cell[0] = 0
+        var q = spawn(funcaddr(quitter), asptr(cell))
+        join(q)
+        print(cell[0])
+        free(cell)
+
+        // UDP на 127.0.0.1: сам собі
+        var fd = syscall(41, 2, 2, 0)
+        var sa: ptr<uint8> = asptr(alloc(16))
+        __nx_sockaddr(sa, ipv4(127, 0, 0, 1), 0)
+        print(syscall(49, fd, sa, 16))
+        var port = sockPort(fd)
+        print(port > 0)
+        __nx_sockaddr(sa, ipv4(127, 0, 0, 1), port)
+        var msg: ptr<uint8> = "датаграма"
+        print(syscall(44, fd, msg, strLen(msg), 0, sa, 16) == strLen(msg))
+        var buf: ptr<uint8> = asptr(alloc(64))
+        var from: ptr<uint8> = asptr(alloc(32))
+        var flen: ptr<int32> = asptr(alloc(8))
+        flen[0] = 32
+        var n = syscall(45, fd, buf, 63, 0, from, flen)
+        buf[n] = 0
+        print(strEq(buf, msg))
+        // адреса відправника - у формі Linux: family 2 (u16), порт big-endian, 127.0.0.1
+        print(int64(from[0]) | int64(from[1]) << 8)
+        print((int64(from[2]) << 8 | int64(from[3])) == port)
+        print(from[4] == 127 && from[7] == 1)
+        fdClose(fd)
+        free(sa)
+        free(buf)
+        free(from)
+        free(flen)
+
+        // тека на 300 файлів: getdents читається кількома порціями
+        makeDir("t36dir")
+        var nb: ptr<uint8> = asptr(alloc(64))
+        var nm: ptr<uint8> = "t36dir/файл_000"
+        var nl = strLen(nm)
+        for i in 0..300 {
+            memcpy(nb, nm, nl + 1)
+            nb[nl - 3] = uint8(48 + i / 100)
+            nb[nl - 2] = uint8(48 + i / 10 % 10)
+            nb[nl - 1] = uint8(48 + i % 10)
+            fileWriteAll(nb, "x", 1)
+        }
+        var d = dirOpen("t36dir")
+        var cnt: int64 = 0
+        var name = d.next()
+        while name != null {
+            if !d.lastIsDir() {
+                cnt = cnt + 1
+                var p2 = strCat("t36dir/", name)
+                removeFile(p2)
+                free(p2)
+            }
+            name = d.next()
+        }
+        d.close()
+        removeDir("t36dir")
+        free(nb)
+        print(cnt)
+        print(isDir("t36dir"))
+
+        var ex = exePath()
+        print(ex != null && strLen(ex) > 0 && ex[0] == 47)
+
+        var k = spawn(funcaddr(killer), asptr(0))
+        join(k)
+        print(-1)   // сюди не доходимо
+    }
+}
