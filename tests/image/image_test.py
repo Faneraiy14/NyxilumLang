@@ -3,7 +3,7 @@
 базовий (1/3 компоненти, 4:4:4, 4:2:2, 4:2:0, перезапуски, EXIF-орієнтація) - звірка з PIL; зіпсовані й «бомби» -
 null без падіння; surfaceImage/imageResize. Запуск: python3 tests/image/image_test.py шлях/до/nx"""
 import warnings; warnings.simplefilter("ignore")
-import io, os, struct, subprocess, sys, tempfile, zlib
+import io, os, struct, subprocess, sys, tempfile, time, zlib
 from PIL import Image
 NX = sys.argv[1]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -130,6 +130,21 @@ ok("PNG 7000x7000 (49 млн пікселів, «бомба» %d КБ) -> зав
 huge = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 100, 100, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\0" * 50000000, 9)) + chunk(b"IEND", b"")
 sz, px = dump(huge, True)
 ok("PNG 100x100, IDAT розпаковується в 50 МБ -> не роздуває пам'ять (береться лише потрібне)", sz == (100, 100), sz)
+
+# JPEG (аудит 10.12): перевантажена таблиця Хаффмана писала за межі look; повторні SOS і великий SOF без даних - DoS
+def jseg(m, b): return b"\xff" + bytes([m]) + struct.pack(">H", len(b) + 2) + b
+sz, _ = dump(b"\xff\xd8" + jseg(0xc4, b"\x00" + bytes([200] + [0] * 15) + bytes(200)) + b"\xff\xd9", True)
+ok("JPEG: DHT з 200 кодами довжини 1 -> зіпсовано, без запису за межі", isinstance(sz, str) and sz.startswith("ERR"), sz)
+def jbig(nscan):
+    cnt = bytes([0, 1] + [0] * 14)
+    o = b"\xff\xd8" + jseg(0xdb, b"\x00" + bytes([1] * 64)) + jseg(0xc4, b"\x00" + cnt + b"\x00") + jseg(0xc4, b"\x10" + cnt + b"\x01")
+    o += jseg(0xc0, b"\x08" + struct.pack(">HH", 2441, 16384) + b"\x01\x01\x11\x00")
+    return o + jseg(0xda, b"\x01\x01\x00\x00\x3f\x00") * nscan + b"\xff\xd9"
+t0 = time.time()
+r1, _ = dump(jbig(1), True)
+r10, _ = dump(jbig(10), True)
+ok("JPEG: SOF 16384x2441 без даних і 10 повторних SOS -> зіпсовано швидко (%.1f с)" % (time.time() - t0),
+   isinstance(r1, str) and isinstance(r10, str) and r1.startswith("ERR") and r10.startswith("ERR") and time.time() - t0 < 10, (r1, r10))
 
 # --- surfaceImage / imageResize ---
 src = Image.new("RGBA", (40, 20), (255, 0, 0, 255))

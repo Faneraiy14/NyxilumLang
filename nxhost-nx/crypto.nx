@@ -413,6 +413,126 @@ func n_cryptoHkdf(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
     return 0
 }
 
+func crShaClone(s0: ptr<Sha>) -> ptr<Sha> {
+    var c = new(Sha)
+    c.alg = s0.alg
+    c.h = asptr(alloc(64))
+    memcpy(c.h, s0.h, 64)
+    c.buf = asptr(alloc(128))
+    memcpy(c.buf, s0.buf, 128)
+    c.used = s0.used
+    c.total = s0.total
+    return c
+}
+
+// HMAC з наперед порахованими станами після блоку ipad/opad (2 стиснення замість 4 на виклик)
+func crHmacPre(ist: ptr<Sha>, ost: ptr<Sha>, data: ptr<uint8>, n: int64, hl: int64, out: ptr<uint8>) {
+    var ih = stackbuf(64)
+    var a = crShaClone(ist)
+    a.update(data, n)
+    a.final(ih)
+    var b = crShaClone(ost)
+    b.update(ih, hl)
+    b.final(out)
+    memset(ih, 0, 64)
+}
+
+// cryptoPbkdf2(alg, пароль, сіль, ітерацій, довжина) -> байти (RFC 8018, PRF = HMAC-alg; як PBKDF2 у WebCrypto)
+func n_cryptoPbkdf2(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 5) {
+        return 2
+    }
+    var alg = crAlg(vm, argv[0], "cryptoPbkdf2")
+    if alg == 0 {
+        return 2
+    }
+    var iters: int64 = 0
+    var len: int64 = 0
+    if !hTrunc(vm, argv[3], addr(iters)) || !hTrunc(vm, argv[4], addr(len)) {
+        return 2
+    }
+    if iters < 1 || iters > 10000000 || len < 1 || len > 1024 {
+        return hRaise(vm, "cryptoPbkdf2: ітерацій 1..10000000, довжина 1..1024")
+    }
+    var pn: int64 = 0
+    var sn: int64 = 0
+    var pw = crBytes(vm, argv[1], "cryptoPbkdf2", "пароль", addr(pn))
+    if pw == null {
+        return 2
+    }
+    var salt = crBytes(vm, argv[2], "cryptoPbkdf2", "сіль", addr(sn))
+    if salt == null {
+        memset(pw, 0, pn)
+        free(pw)
+        return 2
+    }
+    var hl = shaLen(alg)
+    var out: ptr<uint8> = asptr(alloc(len + 1))
+    var sb: ptr<uint8> = asptr(alloc(sn + 4))
+    memcpy(sb, salt, sn)
+    var u = stackbuf(64)
+    var t = stackbuf(64)
+    // стани HMAC після ipad/opad - раз на весь виклик
+    var bl = shaBlockLen(alg)
+    var k = stackbuf(128)
+    memset(k, 0, 128)
+    if pn > bl {
+        shaOnce(alg, pw, pn, k)
+    } else {
+        memcpy(k, pw, pn)
+    }
+    var pad = stackbuf(128)
+    for j in 0..bl {
+        pad[j] = k[j] ^ 0x36
+    }
+    var ist = shaNew(alg)
+    ist.update(pad, bl)
+    for j in 0..bl {
+        pad[j] = k[j] ^ 0x5c
+    }
+    var ost = shaNew(alg)
+    ost.update(pad, bl)
+    memset(k, 0, 128)
+    memset(pad, 0, 128)
+    var blk: int64 = 1
+    var done: int64 = 0
+    while done < len {
+        sb[sn] = uint8((blk >> 24) & 255)
+        sb[sn + 1] = uint8((blk >> 16) & 255)
+        sb[sn + 2] = uint8((blk >> 8) & 255)
+        sb[sn + 3] = uint8(blk & 255)
+        crHmacPre(ist, ost, sb, sn + 4, hl, u)
+        memcpy(t, u, hl)
+        var i: int64 = 1
+        while i < iters {
+            crHmacPre(ist, ost, u, hl, hl, u)
+            for q in 0..hl {
+                t[q] = t[q] ^ u[q]
+            }
+            i = i + 1
+        }
+        var take = hl
+        if len - done < take {
+            take = len - done
+        }
+        memcpy(out + done, t, take)
+        done = done + take
+        blk = blk + 1
+    }
+    memset(u, 0, 64)
+    memset(t, 0, 64)
+    var dummy = stackbuf(64)
+    ist.final(dummy)   // final звільняє стан (і затирає його)
+    ost.final(dummy)
+    memset(dummy, 0, 64)
+    memset(pw, 0, pn)
+    free(pw)
+    free(salt)
+    free(sb)
+    ret[0] = crArr(vm, out, len)
+    return 0
+}
+
 // cryptoAesGcm(шифрувати?, ключ 16/32, iv 12, дані, aad) -> шифротекст || тег 16 (або відкритий текст);
 // розшифрування з поганим тегом -> null
 func n_cryptoAesGcm(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -716,6 +836,7 @@ func registerCrypto(vm: ptr<VM>) {
     hReg(vm, "cryptoDigest", -1, funcaddr(n_cryptoDigest))
     hReg(vm, "cryptoHmac", -1, funcaddr(n_cryptoHmac))
     hReg(vm, "cryptoHkdf", -1, funcaddr(n_cryptoHkdf))
+    hReg(vm, "cryptoPbkdf2", -1, funcaddr(n_cryptoPbkdf2))
     hReg(vm, "cryptoAesGcm", -1, funcaddr(n_cryptoAesGcm))
     hReg(vm, "cryptoEcGenerate", -1, funcaddr(n_cryptoEcGenerate))
     hReg(vm, "cryptoEcPublic", -1, funcaddr(n_cryptoEcPublic))

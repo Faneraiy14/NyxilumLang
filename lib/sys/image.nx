@@ -350,11 +350,12 @@ func _pngDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
                 while zlen + clen > zcap {
                     zcap = zcap * 2
                 }
-                z = asptr(realloc(z, zcap))
-                if z == null {
+                var z2: ptr<uint8> = asptr(realloc(z, zcap))
+                if z2 == null {
                     err = IMG_MEM
                     break
                 }
+                z = z2
             }
             memcpy(z + zlen, cd, clen)
             zlen = zlen + clen
@@ -403,6 +404,13 @@ func _pngDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
     var zs = new(_PngZ)
     zs.cap = need
     zs.buf = asptr(alloc(need + 1))
+    if zs.buf == null {
+        free(zs)
+        free(z)
+        free(pi.pal)
+        free(pi)
+        return _imgFail(IMG_MEM)
+    }
     zs.p = z + 2
     zs.n = zlen - 2
     var st = inflateStream(false, funcaddr(_pngRd), funcaddr(_pngWr), zs)
@@ -493,6 +501,7 @@ struct _JComp {
     bh: int64
     plane: ptr<uint8>     // bw*8 x bh*8
     dc: int64
+    scanned: bool         // уже був скан цієї компоненти (повторний - відкинути: інакше DoS)
 }
 
 struct _Jpg {
@@ -514,6 +523,7 @@ struct _Jpg {
     restart: int64
     orient: int64
     bad: bool
+    pad: int64            // скільки нульових байтів підставлено після кінця даних скану
 }
 
 func _jHuffBuild(hf: ptr<_JHuff>, counts: ptr<uint8>, vals: ptr<uint8>, nv: int64) {
@@ -528,9 +538,14 @@ func _jHuffBuild(hf: ptr<_JHuff>, counts: ptr<uint8>, vals: ptr<uint8>, nv: int6
     memcpy(hf.vals, vals, nv)
     var code: int64 = 0
     var k: int64 = 0
-    hf.ok = true
+    // ok - лише коли таблицю побудовано повністю: перевантажені лічильники (кодів довжини l більше,
+    // ніж 2^l) інакше писали б у look за межі 512 елементів
+    hf.ok = false
     for l in 1..17 {
         var c = int64(counts[l - 1])
+        if code + c > (1 << l) || k + c > nv {
+            return
+        }
         hf.valptr[l] = k
         hf.mincode[l] = code
         if c > 0 {
@@ -549,12 +564,10 @@ func _jHuffBuild(hf: ptr<_JHuff>, counts: ptr<uint8>, vals: ptr<uint8>, nv: int6
             code = code + 1
             k = k + 1
         }
-        if code > (1 << l) {
-            hf.ok = false
-        }
         code = code << 1
     }
     hf.maxcode[17] = 0x7fffffff
+    hf.ok = true
 }
 
 // бітовий потік ентропійних даних: FF 00 -> FF; маркер - кінець (далі нулі)
@@ -576,6 +589,14 @@ func _jFill(j: ptr<_Jpg>) {
                 }
             } else {
                 j.pos = j.pos + 1
+            }
+        }
+        if j.marker || j.pos >= j.n {
+            // даних скану нема, а блоки ще лишились: трохи нулів допускаємо (кінець бітового потоку),
+            // більше - зіпсований/ворожий файл (інакше крихітний файл з великим SOF рахувався б секундами)
+            j.pad = j.pad + 1
+            if j.pad > 4096 {
+                j.bad = true
             }
         }
         j.bits = (j.bits << 8) | b
@@ -787,6 +808,7 @@ func _jRestart(j: ptr<_Jpg>) {
     while j.pos + 1 < j.n {
         if j.d[j.pos] == 255 && int64(j.d[j.pos + 1]) >= 208 && int64(j.d[j.pos + 1]) <= 215 {
             j.pos = j.pos + 2
+            j.pad = 0   // лише справжній RSTn: без нього ліміт нулів діє на весь скан
             break
         }
         j.pos = j.pos + 1
@@ -818,6 +840,10 @@ func _jScan(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
             return IMG_BAD
         }
         var cf: ptr<_JComp> = j.comps + found
+        if cf.scanned {
+            return IMG_BAD
+        }
+        cf.scanned = true
         cf.td = tt >> 4
         cf.ta = tt & 15
         var hd: ptr<_JHuff> = j.dch + cf.td
@@ -836,6 +862,7 @@ func _jScan(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
     j.bits = 0
     j.nbits = 0
     j.marker = false
+    j.pad = 0
     for i2 in 0..j.nc {
         var cz: ptr<_JComp> = j.comps + i2
         cz.dc = 0

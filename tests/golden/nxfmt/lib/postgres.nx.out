@@ -16,10 +16,9 @@
 // Типи результату: bool -> true/false, int2/4/8, float4/8, numeric, oid ->
 // число (⚠️ int8/numeric точні лише до 2^53), NULL -> null, решта -> рядок.
 //
-// ⚠️ SCRAM: PBKDF2 на 4096 ітерацій у VM рахується ~9 с у релізній збірці nx
-// (~38 с у Debug-збірці з репозиторію). Результат
-// кешується на весь час роботи процесу (SCRAM це дозволяє), тож повільне
-// лише ПЕРШЕ підключення з даним паролем. SASLprep пароля не виконується -
+// SCRAM: PBKDF2 рахує господар (pbkdf2Native, десятки мс), результат ще й кешується на весь процес.
+// Помилки сервера - виняток-рядок "Postgres: текст [SQLSTATE] - деталі {обмеження}"; pgErrorCode(e) дає
+// SQLSTATE ("23505" - порушено UNIQUE), pgErrorConstraint(e) - ім'я обмеження. SASLprep пароля не виконується -
 // ASCII і звичайні Unicode-паролі працюють, екзотичні (з нормалізацією) ні.
 import "bytes.nx"
 import "crypto.nx"
@@ -70,6 +69,7 @@ func pgErrorText(body) {
     var message = ""
     var sqlstate = ""
     var detail = ""
+    var constraint = ""
     var off = 0
     while off < len(body) && body[off] != 0 {
         var code = fromCharCode(body[off])
@@ -80,6 +80,8 @@ func pgErrorText(body) {
             sqlstate = r[0]
         } else if code == "D" {
             detail = r[0]
+        } else if code == "n" {
+            constraint = r[0]
         }
         off = r[1]
     }
@@ -90,7 +92,33 @@ func pgErrorText(body) {
     if detail != "" {
         text = text + " - " + detail
     }
+    if constraint != "" {
+        text = text + " {" + constraint + "}"
+    }
     return text
+}
+
+// Код SQLSTATE з тексту помилки pgQuery/pgExec ("23505" - порушено UNIQUE) або "" (не помилка сервера)
+func pgErrorCode(e) {
+    var t = toString(e)
+    var m = regexMatch(t, "\\[[0-9A-Z]{5}\\]")
+    if !startsWith(t, "Postgres: ") || isNull(m) {
+        return ""
+    }
+    return substring(m, 1, 5)
+}
+
+// Ім'я обмеження (constraint), яке порушив запит, або ""
+func pgErrorConstraint(e) {
+    var t = toString(e)
+    if !startsWith(t, "Postgres: ") || !endsWith(t, "}") {
+        return ""
+    }
+    var i = len(t) - 1
+    while i > 0 && substring(t, i, 1) != "{" {
+        i = i - 1
+    }
+    return substring(t, i + 1, len(t) - i - 2)
 }
 
 // ---------------------------------------------------------------- SCRAM-SHA-256 (RFC 5802/7677)
@@ -103,7 +131,8 @@ func pgScramSaltedPassword(password, saltB64, iterations) {
     if mapHas(PG_SCRAM_CACHE, key) {
         return mapGet(PG_SCRAM_CACHE, key)
     }
-    var salted = pbkdf2Sha256(utf8Encode(password), base64Decode(saltB64), iterations, 32)
+    // pbkdf2Native - у господарі (раніше pbkdf2Sha256 на самій мові: секунди на кожне підключення)
+    var salted = pbkdf2Native(utf8Encode(password), base64Decode(saltB64), iterations, 32)
     mapSet(PG_SCRAM_CACHE, key, salted)
     return salted
 }
