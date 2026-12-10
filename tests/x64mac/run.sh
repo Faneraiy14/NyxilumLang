@@ -57,7 +57,7 @@ export NXC="$T/nxc"
 # відомості ОС без /proc (lib/sys/macos.nx): правдоподібні числа і procKill усього дерева
 yes > /dev/null & YES=$!
 sleep 1
-if tmo 60 "$A/nx/nx" tests/a64/mac_os_check.nx $YES "$(sysctl -n hw.activecpu)" "$(uname -r)"; then :; else echo "❌ mac_os_check"; fail=1; fi
+if tmo 60 "$A/nx/nx" tests/a64/mac_os_check.nx $YES "$(sysctl -n hw.activecpu)" "$(uname -r)" X64; then :; else echo "❌ mac_os_check"; fail=1; fi
 kill $YES 2>/dev/null; wait $YES 2>/dev/null
 # nx з інструментами, як в архіві релізу - check, format, lint, compile-native (типова ціль - ця машина)
 S="$(mktemp -d)"
