@@ -26,6 +26,12 @@ W="$(mktemp -d)"
 "$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
 "$W/fx" > "$OUT/forms.expected"
 rm -rf "$W"
+# GUI Cocoa: міст викликів C (SysV), рантайм Objective-C, вікно AppKit
+"$NXC" tests/a64/mac_cocoa.nx -o "$OUT/mac_cocoa" $M --prelude $P --lib lib
+# nx (nxhost-nx) і інструменти для macOS Intel - як в архіві релізу; run.sh кличе їх через NX_TOOLS
+NXC="$NXC" bash nxhost-nx/build.sh "$OUT/nx" --macho-x64 > /dev/null
+NXC="$NXC" sh tools/build_tools.sh "$OUT/tools" --macho-x64 > /dev/null
+cp -R lib "$OUT/nx/lib"
 # лістинг nxc (адреси -> рядки) - для звітів про збої на macOS
 "$NXC" selfhost/nxc.nx -o "$OUT/nxc_lst" $M --listing "$OUT/nxc.lst" --prelude $P && rm -f "$OUT/nxc_lst"
 echo "x64mac/build: $(ls "$OUT" | wc -l) файлів у $OUT"

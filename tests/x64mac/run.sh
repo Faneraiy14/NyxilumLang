@@ -40,6 +40,46 @@ else
     echo "❌ nxc на macOS Intel: самозбирання не зійшлося"; fail=1
 fi
 rm -rf "$W"
+chmod +x "$A/mac_cocoa"
+if tmo 60 "$A/mac_cocoa"; then :; else echo "❌ mac_cocoa: код $?"; fail=1; fi
+# nx (nxhost-nx) для macOS Intel - мовні тести; nxc для інструментів - Mach-O-обгортка
+chmod +x "$A/nx/nx" "$A"/tools/nx* 2>/dev/null
+"$A/nx/nx" --version || fail=1
+o=$(NX_HEADLESS=0 NX_TOOLS="$A/tools" tmo 60 "$A/nx/nx" tests/a64/mac_surface.nx 2>&1); rc=$?; echo "$o"; echo "mac_surface: код виходу $rc"
+case "$o" in *"mac_surface: OK"*) ;; *) echo "❌ mac_surface"; fail=1 ;; esac
+T="$(mktemp -d)"
+printf '#!/bin/sh\nexec "%s" "$@" --macho --arch x64\n' "$A/nxc1" > "$T/nxc" && chmod +x "$T/nxc"
+command -v timeout > /dev/null || {
+    printf '#!/bin/sh\ns=${1%%s}; shift\nexec perl -e '"'"'alarm shift; exec @ARGV or die "timeout: $!\\n"'"'"' "$s" "$@"\n' > "$T/timeout"
+    chmod +x "$T/timeout"; export PATH="$T:$PATH"
+}
+export NXC="$T/nxc"
+# відомості ОС без /proc (lib/sys/macos.nx): правдоподібні числа і procKill усього дерева
+yes > /dev/null & YES=$!
+sleep 1
+if tmo 60 "$A/nx/nx" tests/a64/mac_os_check.nx $YES "$(sysctl -n hw.activecpu)" "$(uname -r)"; then :; else echo "❌ mac_os_check"; fail=1; fi
+kill $YES 2>/dev/null; wait $YES 2>/dev/null
+# nx з інструментами, як в архіві релізу - check, format, lint, compile-native (типова ціль - ця машина)
+S="$(mktemp -d)"
+printf 'import "strings"\nprint("привіт, " + capitalize("nx"))\n' > "$S/h.nx"
+printf 'import "sys/std"\nfunc main() {\n    print("привіт, нативно")\n}\n' > "$S/n.nx"
+if (cd "$S" && [ "$(NX_TOOLS="$A/tools" "$A/nx/nx" check h.nx)" = OK ] && NX_TOOLS="$A/tools" "$A/nx/nx" format h.nx > /dev/null &&
+   NX_TOOLS="$A/tools" "$A/nx/nx" lint h.nx > /dev/null && NX_TOOLS="$A/tools" "$A/nx/nx" compile-native n.nx -o n &&
+   [ "$(./n)" = "привіт, нативно" ]); then echo "✅ nx check/format/lint/compile-native з інструментами"
+else echo "❌ nx з інструментами (check/format/lint/compile-native)"; fail=1; fi
+rm -rf "$S"
+printf 'import "crypto"\nimport "bytes"\nvar t0 = timestamp()\npbkdf2Native(utf8Encode("p"), utf8Encode("salt"), 600000, 32)\nprint(timestamp() - t0)\n' > "$T/pb.nx"
+echo "pbkdf2 600000 на macOS Intel: $(cd tests && "$A/nx/nx" "$T/pb.nx") с"
+NX_EXTRA_SKIP="test_chacha20.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
+grep -E -A6 "^(Успішно|  test|Проблемні)|❌" "$T/ra.log" | head -40
+KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
+tail -12 "$T/cmp.log"
+for t in ${MAC_DIAG:-}; do
+    echo "--- $t"
+    c=0; (cd tests && tmo 60 "$A/nx/nx" "$t" < /dev/null > "$T/o.txt" 2>&1) || c=$?
+    { cat "$T/o.txt"; echo "[код $c]"; } | diff - "tests/golden/compare/$t.out" | head -25
+done
+rm -rf "$T"
 # звіти macOS про збої (~/Library/Logs/DiagnosticReports): rip відносно початку образу
 python3 - <<'PY'
 import glob, json, os

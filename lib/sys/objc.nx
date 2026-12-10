@@ -1,4 +1,4 @@
-// sys/objc - виклик функцій C і рантайму Objective-C на macOS ARM64 (Етап 3, крок 3.26 - GUI Cocoa):
+// sys/objc - виклик функцій C і рантайму Objective-C на macOS (Етап 3, крок 3.26 - GUI Cocoa; Intel - крок 4.4):
 // import "sys/objc"
 //
 // Програма для macOS - перекладений x86-код (selfhost/x86_a64.nx), тож функцію C напряму не викликати:
@@ -9,7 +9,8 @@
 // знаходиться через них. Цілі й дробові аргументи йдуть у свої регістри незалежно, тож будь-яка
 // не-variadic функція C і objc_msgSend (на arm64 - і для дробових, і для структур у відповіді) кличуться
 // однаково. Колбеків з C назад у Nyx нема: події вікна - опитуванням (nextEventMatchingMask).
-// Лише macOS ARM64 (ocInit() поверне false деінде); не потокобезпечно - один спільний блок
+// macOS ARM64 і Intel (на Intel рантайм x86_mac.nx кличе за SysV з того самого блоку; прямокутники - ocSendR і
+// ocSendRect, бо там NSRect іде через пам'ять). ocInit() поверне false деінде; не потокобезпечно - один спільний блок
 // (AppKit і так працює лише в головному потоці).
 // Не підтримано: variadic-функції (NSLog, stringWithFormat: - на Apple arm64 їхні змінні аргументи йдуть
 // у стек, а не в регістри), відповідь-структура понад 16 байтів не-HFA (sret через x8) і понад 64 байти
@@ -26,6 +27,8 @@ var __oc_getcls: int64 = 0    // objc_getClass
 var __oc_selreg: int64 = 0    // sel_registerName
 var __oc_objc: int64 = 0      // дескриптор libobjc
 var __oc_state: int64 = 0     // 0 - ще не пробували, 1 - готово, 2 - не вийшло
+var __oc_x86 = false          // macOS на Intel (крок 4.4): виклик за SysV, рантайм x86_mac.nx
+var __oc_msgst: int64 = 0     // objc_msgSend_stret (x86: відповідь-структура понад 16 байтів)
 
 // чистий блок виклику (спільний)
 func ocBlk() -> ptr<int64> {
@@ -38,6 +41,19 @@ func ocBlk() -> ptr<int64> {
 
 // виконати блок: x0 функції (дробові відповіді - ocRetF)
 func ocRun(b: ptr<int64>) -> int64 {
+    if __oc_x86 && (b[7] != 0 || b[8] != 0) {
+        // SysV: цілих регістрів шість - сьомий і восьмий аргументи йдуть першими в стек (по 8 байтів;
+        // останні 16 байтів стеку блоку при цьому губляться)
+        var i: int64 = 27
+        while i >= 22 {
+            b[i + 2] = b[i]
+            i = i - 1
+        }
+        b[22] = b[7]
+        b[23] = b[8]
+        b[7] = 0
+        b[8] = 0
+    }
     if isWindows() {
         return 0
     } else {
@@ -95,6 +111,10 @@ func ocInit() -> bool {
     if isWindows() {
         return false
     } else {
+        // процесор: uname machine (поле 5, зсув 260) - "x86_64" на Intel, "arm64" на Apple Silicon
+        var u: ptr<uint8> = stackbuf(390)
+        memset(u, 0, 390)
+        __oc_x86 = syscall(63, u) == 0 && strStarts(u + 260, "x86_64")
         __oc_dlopen = syscall(1001, 0)
         __oc_dlsym = syscall(1001, 1)
     }
@@ -110,6 +130,12 @@ func ocInit() -> bool {
     __oc_selreg = ocDlsym(__oc_objc, "sel_registerName")
     if __oc_msg == 0 || __oc_getcls == 0 || __oc_selreg == 0 {
         return false
+    }
+    if __oc_x86 {
+        __oc_msgst = ocDlsym(__oc_objc, "objc_msgSend_stret")
+        if __oc_msgst == 0 {
+            return false
+        }
     }
     __oc_state = 1
     return true
@@ -154,6 +180,50 @@ func ocSendF(obj: int64, sel: ptr<uint8>, f0: float64, f1: float64, f2: float64,
     f[11] = f2
     f[12] = f3
     return ocRun(k)
+}
+
+// [obj sel: NSRect a b c] - прямокутник першим аргументом (x, y, ширина, висота). На ARM64 - у d0-d3, як
+// ocSendF; на x86-64 структура 32 байти йде в стек (SysV, клас MEMORY), цілі - далі в регістрах
+func ocSendR(obj: int64, sel: ptr<uint8>, x: float64, y: float64, w: float64, h: float64, a: int64, b: int64, c: int64) -> int64 {
+    if !__oc_x86 {
+        return ocSendF(obj, sel, x, y, w, h, a, b, c)
+    }
+    var s = ocSel(sel)
+    var k = ocBlk()
+    var f: ptr<float64> = asptr(k)
+    k[0] = __oc_msg
+    k[1] = obj
+    k[2] = s
+    k[3] = a
+    k[4] = b
+    k[5] = c
+    f[22] = x
+    f[23] = y
+    f[24] = w
+    f[25] = h
+    return ocRun(k)
+}
+
+// [obj sel] з відповіддю NSRect - далі ocRetF(0..3). На ARM64 структура (HFA) - у d0-d3; на x86-64 - через
+// objc_msgSend_stret у пам'ять (адреса - прихований перший аргумент)
+func ocSendRect(obj: int64, sel: ptr<uint8>) {
+    if !__oc_x86 {
+        ocSend(obj, sel, 0, 0, 0, 0)
+        return
+    }
+    var s = ocSel(sel)
+    var k = ocBlk()
+    var f: ptr<float64> = asptr(k)
+    k[0] = __oc_msgst
+    k[1] = int64(k) + 176
+    k[2] = obj
+    k[3] = s
+    ocRun(k)
+    var i: int64 = 0
+    while i < 4 {
+        f[18 + i] = f[22 + i]
+        i = i + 1
+    }
 }
 
 // NSString з рядка UTF-8 (autorelease)

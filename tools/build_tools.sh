@@ -2,8 +2,9 @@
 # H8 крок 11: зібрати інструменти нового nx у теку (типово nxhost/build/tools/ - поруч із nx-next):
 #   nxfmt nxlint nxcheck nxpkg nxrepl (nxc, системний діалект) + сам nxc і prelude/ для compile-native,
 #   update-self.nx (скрипт для `nx update-self`).
-#   sh tools/build_tools.sh [тека] [--pe | --arm64 | --macho]
-#     --pe - Windows .exe, --arm64 - Linux ARM64 ELF, --macho - macOS ARM64 (крок 3.25); усе збирає
+#   sh tools/build_tools.sh [тека] [--pe | --arm64 | --macho | --macho-x64]
+#     --pe - Windows .exe, --arm64 - Linux ARM64 ELF, --macho - macOS ARM64 (крок 3.25), --macho-x64 - macOS Intel
+#     (крок 4.4); усе збирає
 #     той самий Linux-nxc, на машині користувача компілятора-господаря не треба.
 # nxc - tests/common.sh (кеш/насіння).
 set -e
@@ -12,7 +13,7 @@ OUT=${1:-$ROOT/nxhost/build/tools}
 PE=""; [ "${2:-}" = --pe ] && PE=1
 # ARM64: формат виходу для nxc (той самий x86-текст, перекладений у AArch64)
 A64=""
-case "${2:-}" in --arm64) A64="--elf --arch arm64" ;; --macho) A64="--macho" ;; esac
+case "${2:-}" in --arm64) A64="--elf --arch arm64" ;; --macho) A64="--macho" ;; --macho-x64) A64="--macho --arch x64" ;; esac
 . "$ROOT/tests/common.sh"
 nx_need_nxc
 mkdir -p "$OUT/prelude"
