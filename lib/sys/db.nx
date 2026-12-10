@@ -15,6 +15,10 @@
 //   dbCheckpoint(d, e)                                      // знімок + порожній журнал; false - помилка
 //   dbClose(d, e)                                           // знімок і закриття (далі будь-яка операція - помилка; повторний dbClose - нічого)
 //   dbRelease(d)                                            // віддати хендл: пам'ять звільняється, коли посилань не лишилось
+//   dbBackup(d, "тека-бекапу", e)                           // бекап на ходу: цілісний знімок без зупинки бази; false - помилка
+// Обрив живлення: dbSet повертається лише після fsync журналу (помилка fsync - помилка dbSet, недописаний кадр
+// зрізається); перейменування знімка й нові файли - з fsync теки, тож обрізаний журнал ніколи не «випереджає»
+// знімок на диску.
 // e може бути null (текст помилки тоді губиться); e.msg - alloc, замінюється наступним викликом.
 // Якщо базу не закрили dbClose, а лише dbRelease, - дані лишаються в журналі й відтворяться при відкритті.
 //
@@ -60,6 +64,7 @@ struct Db {
     snapPath: ptr<uint8>
     tmpPath: ptr<uint8>
     walPath: ptr<uint8>
+    dir: ptr<uint8>                // тека бази (fsync теки після перейменування й створення файлів)
     crc: ptr<uint32>               // таблиця CRC-32C (своя в кожної бази: без глобального стану)
     disposed: bool
     refs: int64
@@ -488,6 +493,26 @@ func _dbFsync(f: ptr<ZFile>) -> int64 {
     return 0
 }
 
+// fsync теки: інакше перейменування (знімок) чи новий файл після обриву живлення можуть «не статися»,
+// хоча дані в них уже записані. Windows: NTFS журналює метадані сам - нічого
+func _dbFsyncDir(dir: ptr<uint8>) -> int64 {
+    if isWindows() {
+        return 0
+    } else {
+        var fd = syscall(2, dir, 0, 0)   // O_RDONLY (без O_DIRECTORY: його число різне на x86 / ARM64 / XNU)
+        if fd < 0 {
+            return fd
+        }
+        var rc = syscall(74, fd)
+        syscall(3, fd)
+        if rc == -22 {
+            return 0   // ФС без fsync тек (деякі мережеві) - нема чого робити
+        }
+        return rc
+    }
+    return 0
+}
+
 func _dbTruncate(f: ptr<ZFile>, len: int64) -> int64 {
     if isWindows() {
         // ftruncate: SetFilePointerEx(len) + SetEndOfFile, позиція файла - як була
@@ -851,8 +876,10 @@ func _dbWalReset(d: ptr<Db>) -> ptr<uint8> {
     if e != null {
         return e
     }
-    _dbFsync(d.wal)
     d.walLen = _DB_WAL_HEADER
+    if _dbFsync(d.wal) != 0 {
+        return _zipIoErr(d.walPath, 5, false)
+    }
     return asptr(0)
 }
 
@@ -863,14 +890,8 @@ func _dbFlush(f: ptr<ZFile>, sb: ptr<StrBuf>) -> ptr<uint8> {
     return e
 }
 
-// CheckpointLocked: знімок у .tmp + fsync, перейменування поверх .snap, журнал - до заголовка; текст помилки або null
-func _dbCheckpoint(d: ptr<Db>) -> ptr<uint8> {
-    var oerr: ptr<uint8> = asptr(0)
-    var f = _dbOpenFile(d.tmpPath, 2, 2, 0, addr(oerr))
-    if f == null {
-        return oerr
-    }
-    var sb = strBufNew()
+// знімок (формат .snap): f == null - увесь у sb (пам'ять), інакше - у файл f шматками; текст помилки або null
+func _dbSnapWrite(d: ptr<Db>, f: ptr<ZFile>, sb: ptr<StrBuf>) -> ptr<uint8> {
     sb.add("ASNP")
     sb.byte(1)
     sb.byte(0)
@@ -892,7 +913,7 @@ func _dbCheckpoint(d: ptr<Db>) -> ptr<uint8> {
         var plen = sb.len - start - 8
         _dbWr32(sb.data + start, plen)
         _dbWr32(sb.data + start + 4, _dbCrc(d.crc, sb.data + start + 8, plen))
-        if sb.len >= 65536 {
+        if f != null && sb.len >= 65536 {
             werr = _dbFlush(f, sb)
         }
         i = i + 1
@@ -903,8 +924,23 @@ func _dbCheckpoint(d: ptr<Db>) -> ptr<uint8> {
         _dbWr32(foot + 4, 0)
         _dbWr32(foot + 8, _dbCrc(d.crc, foot, 8))
         sb.addN(foot, 12)
-        werr = _dbFlush(f, sb)
+        if f != null {
+            werr = _dbFlush(f, sb)
+        }
     }
+    return werr
+}
+
+// CheckpointLocked: знімок у .tmp + fsync, перейменування поверх .snap, fsync теки, і лише тоді журнал - до
+// заголовка (інакше після обриву живлення: перейменування не дійшло до диска, а журнал уже порожній - втрата)
+func _dbCheckpoint(d: ptr<Db>) -> ptr<uint8> {
+    var oerr: ptr<uint8> = asptr(0)
+    var f = _dbOpenFile(d.tmpPath, 2, 2, 0, addr(oerr))
+    if f == null {
+        return oerr
+    }
+    var sb = strBufNew()
+    var werr = _dbSnapWrite(d, f, sb)
     sb.release()
     if werr != null {
         f.close()
@@ -920,6 +956,9 @@ func _dbCheckpoint(d: ptr<Db>) -> ptr<uint8> {
     if mv != null {
         return mv
     }
+    if _dbFsyncDir(d.dir) != 0 {
+        return _zipIoErr(d.dir, 5, false)   // журнал не чіпаємо: дані цілі (у старому знімку + журналі)
+    }
     return _dbWalReset(d)
 }
 
@@ -932,6 +971,7 @@ func _dbFree(d: ptr<Db>) {
     free(d.snapPath)
     free(d.tmpPath)
     free(d.walPath)
+    free(d.dir)
     free(d.crc)
     free(d)
 }
@@ -951,6 +991,7 @@ func dbOpen(dir: ptr<uint8>, e: ptr<DbError>) -> ptr<Db> {
     d.snapPath = _zipCombine(dir, "nyxilumdb.snap")
     d.tmpPath = _zipCombine(dir, "nyxilumdb.snap.tmp")
     d.walPath = _zipCombine(dir, "nyxilumdb.wal")
+    d.dir = _zipDup(dir)
     var good: int64 = 0
     var discarded: int64 = 0
     var oerr: ptr<uint8> = asptr(0)
@@ -998,7 +1039,12 @@ func dbOpen(dir: ptr<uint8>, e: ptr<DbError>) -> ptr<Db> {
             _dbSetErr(e, he)
             return asptr(0)
         }
-        _dbFsync(d.wal)
+        if _dbFsync(d.wal) != 0 || _dbFsyncDir(d.dir) != 0 {
+            var fe = _zipIoErr(d.walPath, 5, false)
+            _dbFree(d)
+            _dbSetErr(e, fe)
+            return asptr(0)
+        }
         d.walLen = d.wal.size()
     }
     d.wal.seek(d.walLen)
@@ -1048,11 +1094,17 @@ func _dbWalAppend(d: ptr<Db>, op: int64, k: ptr<uint8>, kn: int64, v: ptr<uint8>
     _dbWr32(fr + 4, _dbCrc(d.crc, pl, plen))
     var err = d.wal.write(fr, 8 + plen)
     free(fr)
+    if err == null && _dbFsync(d.wal) != 0 {
+        err = _zipIoErr(d.walPath, 5, false)
+    }
     if err != null {
+        // зрізати недописаний (чи не підтверджений диском) кадр: інакше наступні записи лягли б після
+        // сміття, і відтворення журналу зупинилось би на ньому - вони б загубились, хоча dbSet сказав «гаразд»
+        _dbTruncate(d.wal, d.walLen)
+        d.wal.seek(d.walLen)
         return err
     }
     d.walLen = d.walLen + 8 + plen
-    _dbFsync(d.wal)
     return asptr(0)
 }
 
@@ -1231,6 +1283,74 @@ func dbCheckpoint(d: ptr<Db>, e: ptr<DbError>) -> bool {
         err = _dbCheckpoint(d)
     }
     d.lk.unlock()
+    _dbSetErr(e, err)
+    return err == null
+}
+
+// Бекап на ходу: під замком лише копія стану в пам'ять (знімок), запис на диск - уже без замка, тож база
+// працює далі. У теці бекапу - звичайна база (знімок + порожній журнал): dbOpen(тека) відкриває її як є.
+// Тека - порожня або попередній бекап (її журнал обнуляється). Обрив посеред бекапу лишає попередній бекап цілим:
+// новий знімок пишеться в .tmp і з'являється одним перейменуванням (з fsync файла й теки).
+func dbBackup(d: ptr<Db>, dir: ptr<uint8>, e: ptr<DbError>) -> bool {
+    _dbSetErr(e, asptr(0))
+    var mk = _zipMkdirs(dir)
+    if mk != null {
+        _dbSetErr(e, mk)
+        return false
+    }
+    var snap = _zipCombine(dir, "nyxilumdb.snap")
+    var tmp = _zipCombine(dir, "nyxilumdb.snap.tmp")
+    var wal = _zipCombine(dir, "nyxilumdb.wal")
+    var err: ptr<uint8> = asptr(0)
+    if strEq(snap, d.snapPath) {
+        err = _zipDup("dbBackup: тека бекапу - це тека самої бази")
+    }
+    var sb = strBufNew()
+    if err == null {
+        d.lk.lock()
+        if d.disposed {
+            err = _zipDup(_DB_DISPOSED)
+        } else {
+            err = _dbSnapWrite(d, asptr(0), sb)
+        }
+        d.lk.unlock()
+    }
+    if err == null {
+        var f = _dbOpenFile(tmp, 2, 2, 0, addr(err))
+        if f != null {
+            err = f.write(sb.data, sb.len)
+            if err == null && _dbFsync(f) != 0 {
+                err = _zipIoErr(tmp, 5, false)
+            }
+            f.close()
+        }
+    }
+    sb.release()
+    if err == null {
+        // журнал бекапу - порожній (інакше старі записи лягли б поверх нового знімка); share 0 - якщо цю теку
+        // хтось відкрив як базу, тут буде помилка, а не зіпсований бекап
+        var w = _dbOpenFile(wal, 3, 1, 0, addr(err))
+        if w != null {
+            if _dbTruncate(w, 0) != 0 || !w.seek(0) {
+                err = _zipIoErr(wal, 5, false)
+            } else {
+                err = _dbWriteHeader(w, "AWAL")
+                if err == null && _dbFsync(w) != 0 {
+                    err = _zipIoErr(wal, 5, false)
+                }
+            }
+            w.close()
+        }
+    }
+    if err == null {
+        err = _dbMoveReplace(tmp, snap)
+    }
+    if err == null && _dbFsyncDir(dir) != 0 {
+        err = _zipIoErr(dir, 5, false)
+    }
+    free(snap)
+    free(tmp)
+    free(wal)
     _dbSetErr(e, err)
     return err == null
 }
