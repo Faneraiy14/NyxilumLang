@@ -22,6 +22,17 @@
 // за визначенням групового закону. u1*G + u2*Q - одним проходом (прийом Шаміра).
 // Сталий час не потрібен (усе публічне): розгалуження за бітами скалярів і за особливими
 // випадками додавання (P = Q, P = -Q, нескінченність) лишено.
+//
+// Секретні скаляри (10.12.2026, Етап 5.1 — Обрій): ecdhPublic, ecdhShared і ecdsaSign множать точку
+// за сталий час (_ecMulCT): однорідні проєктивні координати (x = X/Z, y = Y/Z) і ПОВНІ формули
+// додавання для a = -3 (Renes, Costello, Batina, «Complete addition formulas for prime order elliptic
+// curves», 2016, алгоритм 4) - без особливих випадків, тож і подвоєння - те саме додавання; вікно 4 біти,
+// рядок таблиці вибирається масками з проходом по всіх 16 (без індексу за секретом).
+//
+//   ecdsaSign(ECDSA_P256(), priv, hash, 32, sig)     // priv - 32 байти BE; sig - r || s (64 байти, як WebCrypto)
+//   ecdsaVerifyRaw(key, hash, 32, sig, 64)           // перевірка підпису r || s (IEEE P1363, як WebCrypto)
+// k - детермінований за RFC 6979 (HMAC-DRBG; SHA-256 для P-256, SHA-384 для P-384): без випадковості, тож
+// слабкий генератор не видасть ключ, а результат перевіряється векторами RFC 6979 A.2.5 / A.2.6.
 
 import "sha2.nx"
 import "asn1.nx"
@@ -412,9 +423,8 @@ func ecdsaVerify(key: ptr<EcKey>, hash: ptr<uint8>, hashLen: int64, sig: ptr<uin
     return emEq(zi, r, k)
 }
 
-// ---------- ECDH (TLS 1.3 key_share secp256r1 / secp384r1) ----------
-// Ключ сеансу одноразовий (новий на кожне з'єднання), тож множення не стале в часі (_ecMul2) - як і в
-// ecdsaVerify; для довгоживучих секретних ключів так робити не можна.
+// ---------- ECDH (TLS 1.3 key_share, ключі Обрію) ----------
+// Множення - за сталий час (_ecMulCT): ключ може бути довгоживучим (pkcs8 користувача Обрію).
 
 // pub = priv * G у вигляді 04||X||Y (1 + 2 nb байтів); priv - nb байтів BE. false - priv не в [1, n-1]
 // (тоді візьми інші випадкові байти)
@@ -428,18 +438,13 @@ func ecdhPublic(curve: int64, priv: ptr<uint8>, pub: ptr<uint8>) -> bool {
     if emIsZero(d, c.k) || !emLt(d, c.n.m, c.k) {
         return false
     }
-    var zero: [uint64; 14]
-    for j in 0..c.k {
-        zero[j] = 0
-    }
-    var inf = _ecPt()
     var x = _ecPt()
-    _ecMul2(c, x, d, inf, zero)
-    var ok = _ecAffineOut(c, x, pub)
+    _ecMulCT(c, x, d, c.g)
+    var ok = _ecProjOut(c, x, pub)
     for j in 0..c.k {
         d[j] = 0
     }
-    free(inf)
+    memset(asptr(x), 0, 36 * 8)
     free(x)
     return ok
 }
@@ -461,14 +466,10 @@ func ecdhShared(curve: int64, priv: ptr<uint8>, pub: ptr<uint8>, pubLen: int64, 
     }
     var d: [uint64; 14]
     emFromBE(d, c.k, priv, c.nb)
-    var zero: [uint64; 14]
-    for j in 0..c.k {
-        zero[j] = 0
-    }
     var x = _ecPt()
-    _ecMul2(c, x, zero, q, d)
+    _ecMulCT(c, x, d, q)
     var pt = stackbuf(97)
-    var ok = _ecAffineOut(c, x, pt)
+    var ok = _ecProjOut(c, x, pt)
     if ok {
         memcpy(out, pt + 1, c.nb)
     }
@@ -480,6 +481,296 @@ func ecdhShared(curve: int64, priv: ptr<uint8>, pub: ptr<uint8>, pubLen: int64, 
     free(q)
     free(x)
     return ok
+}
+
+// ---------- сталий час: проєктивні координати, повні формули ----------
+
+// o = a + b (однорідні проєктивні, a = -3; RCB 2016, алгоритм 4 - повні: працюють і для a = b, a = -b,
+// нескінченності (0 : 1 : 0)); o може збігатися з a чи b. Лише mul/add/sub поля - сталий час.
+func _ecAddC(c: ptr<EcCurve>, o: ptr<uint64>, a: ptr<uint64>, b: ptr<uint64>) {
+    var f = c.p
+    var k = c.k
+    var t0: [uint64; 14]
+    var t1: [uint64; 14]
+    var t2: [uint64; 14]
+    var t3: [uint64; 14]
+    var t4: [uint64; 14]
+    var x3: [uint64; 14]
+    var y3: [uint64; 14]
+    var z3: [uint64; 14]
+    var x1 = a
+    var y1 = a + 12
+    var z1 = a + 24
+    var x2 = b
+    var y2 = b + 12
+    var z2 = b + 24
+    f.mul(t0, x1, x2)
+    f.mul(t1, y1, y2)
+    f.mul(t2, z1, z2)
+    f.add(t3, x1, y1)
+    f.add(t4, x2, y2)
+    f.mul(t3, t3, t4)
+    f.add(t4, t0, t1)
+    f.sub(t3, t3, t4)
+    f.add(t4, y1, z1)
+    f.add(x3, y2, z2)
+    f.mul(t4, t4, x3)
+    f.add(x3, t1, t2)
+    f.sub(t4, t4, x3)
+    f.add(x3, x1, z1)
+    f.add(y3, x2, z2)
+    f.mul(x3, x3, y3)
+    f.add(y3, t0, t2)
+    f.sub(y3, x3, y3)
+    f.mul(z3, c.b, t2)
+    f.sub(x3, y3, z3)
+    f.add(z3, x3, x3)
+    f.add(x3, x3, z3)
+    f.sub(z3, t1, x3)
+    f.add(x3, t1, x3)
+    f.mul(y3, c.b, y3)
+    f.add(t1, t2, t2)
+    f.add(t2, t1, t2)
+    f.sub(y3, y3, t2)
+    f.sub(y3, y3, t0)
+    f.add(t1, y3, y3)
+    f.add(y3, t1, y3)
+    f.add(t1, t0, t0)
+    f.add(t0, t1, t0)
+    f.sub(t0, t0, t2)
+    f.mul(t1, t4, y3)
+    f.mul(t2, t0, y3)
+    f.mul(y3, x3, z3)
+    f.add(y3, y3, t2)
+    f.mul(x3, x3, t3)
+    f.sub(x3, x3, t1)
+    f.mul(z3, t4, z3)
+    f.mul(t1, t3, t0)
+    f.add(z3, z3, t1)
+    for j in 0..k {
+        o[j] = x3[j]
+        o[12 + j] = y3[j]
+        o[24 + j] = z3[j]
+    }
+}
+
+// o = d * q за сталий час; q - проєктивна точка (якобіанова з Z = 1 - те саме), d - звичайне число
+// (k кінцівок, будь-яке < 2^(32k)). Вікно 4 біти від старших: 4 подвоєння, потім + T[ніббл].
+func _ecMulCT(c: ptr<EcCurve>, o: ptr<uint64>, d: ptr<uint64>, q: ptr<uint64>) {
+    var k = c.k
+    // T[i] = i * q, i = 0..15; T[0] - нескінченність (0 : 1 : 0)
+    var tab: ptr<uint64> = asptr(alloc(16 * 36 * 8))
+    memset(asptr(tab), 0, 16 * 36 * 8)
+    for j in 0..k {
+        tab[12 + j] = c.p.one[j]
+    }
+    _ecCopy(tab + 36, q)
+    for i in 2..16 {
+        _ecAddC(c, tab + i * 36, tab + (i - 1) * 36, q)
+    }
+    var r = _ecPt()
+    for j in 0..k {
+        r[12 + j] = c.p.one[j]
+    }
+    var sel = _ecPt()
+    var w = k * 8 - 1
+    while w >= 0 {
+        for _ in 0..4 {
+            _ecAddC(c, r, r, r)
+        }
+        var nib = (d[w / 8] >> uint64((w % 8) * 4)) & 15
+        // sel = T[nib]: прохід по всіх рядках, маска 1...1 лише для потрібного
+        for j in 0..36 {
+            sel[j] = 0
+        }
+        for i in 0..16 {
+            var m = 0 - (((nib ^ uint64(i)) - 1) >> 63)
+            var row = tab + i * 36
+            for j in 0..36 {
+                sel[j] = sel[j] | (row[j] & m)
+            }
+        }
+        _ecAddC(c, r, r, sel)
+        w = w - 1
+    }
+    _ecCopy(o, r)
+    memset(asptr(tab), 0, 16 * 36 * 8)
+    memset(asptr(sel), 0, 36 * 8)
+    memset(asptr(r), 0, 36 * 8)
+    free(tab)
+    free(sel)
+    free(r)
+}
+
+// проєктивна точка -> 04||X||Y (x = X/Z, y = Y/Z; BE); false - нескінченність
+func _ecProjOut(c: ptr<EcCurve>, x: ptr<uint64>, out: ptr<uint8>) -> bool {
+    if _ecIsInf(c, x) {
+        return false
+    }
+    var zi: [uint64; 14]
+    var ax: [uint64; 14]
+    var ay: [uint64; 14]
+    c.p.inv(zi, x + 24)
+    c.p.mul(ax, x, zi)
+    c.p.mul(ay, x + 12, zi)
+    c.p.fromM(ax, ax)
+    c.p.fromM(ay, ay)
+    out[0] = 4
+    _ecToBE(out + 1, ax, c.nb)
+    _ecToBE(out + 1 + c.nb, ay, c.nb)
+    return true
+}
+
+// ---------- підпис ECDSA (SEC 1 §4.1.3), k - RFC 6979 ----------
+
+// HMAC_K(V || [b] || x || h) (b < 0 - без байта і без x, h) -> out
+func _ec6979Mac(alg: int64, key: ptr<uint8>, v: ptr<uint8>, hl: int64, b: int64, x: ptr<uint8>, h: ptr<uint8>, nb: int64, out: ptr<uint8>) {
+    var m = stackbuf(256)
+    memcpy(m, v, hl)
+    var n = hl
+    if b >= 0 {
+        m[n] = uint8(b)
+        memcpy(m + n + 1, x, nb)
+        memcpy(m + n + 1 + nb, h, nb)
+        n = n + 1 + 2 * nb
+    }
+    hmacSha(alg, key, hl, m, n, out)
+    memset(m, 0, 256)
+}
+
+// sig = r || s (2 nb байтів BE) для дайджесту hash ключем priv (nb байтів BE). false - priv не в [1, n-1]
+// чи невідома крива. Хеш довший за n обрізається до старших байтів (як у ecdsaVerify).
+func ecdsaSign(curve: int64, priv: ptr<uint8>, hash: ptr<uint8>, hashLen: int64, sig: ptr<uint8>) -> bool {
+    var c = _ecCurve(curve)
+    if c == null || hashLen < 0 {
+        return false
+    }
+    var k = c.k
+    var nb = c.nb
+    var d: [uint64; 14]
+    emFromBE(d, k, priv, nb)
+    if !_ecInRange(c, d) {
+        return false
+    }
+    var alg = SHA256()
+    if curve == 2 {
+        alg = SHA384()
+    }
+    var hl = shaLen(alg)   // = nb для обох кривих
+    // e = bits2int(hash) mod n; h1 = int2octets(e) (= bits2octets(hash), RFC 6979 §2.3.4)
+    var hn = hashLen
+    if hn > nb {
+        hn = nb
+    }
+    var e: [uint64; 14]
+    emFromBE(e, k, hash, hn)
+    c.n.reduce(e, e)
+    var h1 = stackbuf(48)
+    _ecToBE(h1, e, nb)
+    // HMAC-DRBG (RFC 6979 §3.2 b-h)
+    var V = stackbuf(64)
+    var K = stackbuf(64)
+    memset(V, 1, hl)
+    memset(K, 0, hl)
+    _ec6979Mac(alg, K, V, hl, 0, priv, h1, nb, K)
+    _ec6979Mac(alg, K, V, hl, -1, priv, h1, nb, V)
+    _ec6979Mac(alg, K, V, hl, 1, priv, h1, nb, K)
+    _ec6979Mac(alg, K, V, hl, -1, priv, h1, nb, V)
+    var kk: [uint64; 14]
+    var r: [uint64; 14]
+    var sv: [uint64; 14]
+    var pt = _ecPt()
+    var ok = false
+    var tries = 0
+    while !ok && tries < 64 {
+        tries = tries + 1
+        // T = V (hl = nb: одного блоку досить); k = bits2int(T)
+        _ec6979Mac(alg, K, V, hl, -1, priv, h1, nb, V)
+        emFromBE(kk, k, V, nb)
+        if _ecInRange(c, kk) {
+            _ecMulCT(c, pt, kk, c.g)
+            // r = x(kG) mod n
+            var zi: [uint64; 14]
+            c.p.inv(zi, pt + 24)
+            c.p.mul(r, pt, zi)
+            c.p.fromM(r, r)
+            c.n.reduce(r, r)
+            if !emIsZero(r, k) {
+                // s = k^-1 (e + r d) mod n (у формі Монтгомері; показник оберненого n - 2 публічний)
+                var km: [uint64; 14]
+                var t: [uint64; 14]
+                var u: [uint64; 14]
+                c.n.toM(km, kk)
+                c.n.inv(km, km)
+                c.n.toM(t, r)
+                c.n.toM(u, d)
+                c.n.mul(t, t, u)
+                c.n.toM(u, e)
+                c.n.add(t, t, u)
+                c.n.mul(sv, km, t)
+                c.n.fromM(sv, sv)
+                ok = !emIsZero(sv, k)
+                for j in 0..k {
+                    km[j] = 0
+                    u[j] = 0
+                    t[j] = 0
+                }
+            }
+        }
+        if !ok {
+            // §3.2 h.3: K = HMAC_K(V || 0x00), V = HMAC_K(V)
+            var vb = stackbuf(64)
+            memcpy(vb, V, hl)
+            vb[hl] = 0
+            hmacSha(alg, K, hl, vb, hl + 1, K)
+            _ec6979Mac(alg, K, V, hl, -1, priv, h1, nb, V)
+        }
+    }
+    if ok {
+        _ecToBE(sig, r, nb)
+        _ecToBE(sig + nb, sv, nb)
+    }
+    for j in 0..k {
+        d[j] = 0
+        kk[j] = 0
+    }
+    memset(V, 0, 64)
+    memset(K, 0, 64)
+    memset(asptr(pt), 0, 36 * 8)
+    free(pt)
+    return ok
+}
+
+// перевірка підпису r || s (2 nb байтів, IEEE P1363 - формат WebCrypto): переводимо в DER і - ecdsaVerify
+func ecdsaVerifyRaw(key: ptr<EcKey>, hash: ptr<uint8>, hashLen: int64, sig: ptr<uint8>, sigLen: int64) -> bool {
+    var c = _ecCurve(key.curve)
+    if c == null || sigLen != 2 * c.nb {
+        return false
+    }
+    var der = stackbuf(120)
+    var n = 2
+    for h in 0..2 {
+        var p = sig + h * c.nb
+        var i: int64 = 0
+        while i < c.nb - 1 && p[i] == 0 {
+            i = i + 1
+        }
+        var pad = 0
+        if (p[i] & 128) != 0 {
+            pad = 1
+        }
+        var len = c.nb - i + pad
+        der[n] = 2
+        der[n + 1] = uint8(len)
+        if pad == 1 {
+            der[n + 2] = 0
+        }
+        memcpy(der + n + 2 + pad, p + i, c.nb - i)
+        n = n + 2 + len
+    }
+    der[0] = 48
+    der[1] = uint8(n - 2)
+    return ecdsaVerify(key, hash, hashLen, der, n)
 }
 
 // якобіанова точка -> 04||X||Y (афінні, BE); false - нескінченність
