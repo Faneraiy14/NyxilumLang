@@ -45,8 +45,8 @@ def free_port():
 
 # ---------- SMTP-заглушка ----------
 class Smtp:
-    def __init__(self, mode, auths="PLAIN LOGIN", starttls=True, password="секрет-123"):
-        self.mode, self.auths, self.starttls, self.password = mode, auths, starttls, password
+    def __init__(self, mode, auths="PLAIN LOGIN", starttls=True, password="секрет-123", inject=False):
+        self.mode, self.auths, self.starttls, self.password, self.inject = mode, auths, starttls, password, inject
         self.log = []; self.mail = None; self.rcpt = []; self.data = None; self.auth_tls = None
         self.port = free_port()
         self.ls = socket.socket(); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -81,7 +81,10 @@ class Smtp:
                     for i, cp in enumerate(caps):
                         say("250" + ("-" if i < len(caps) - 1 else " ") + cp)
                 elif u == "STARTTLS":
-                    say("220 go")
+                    if self.inject:
+                        c.sendall(b"220 go\r\n250 AUTH PLAIN\r\n")   # CVE-2011-0411: «відповідь» до TLS
+                    else:
+                        say("220 go")
                     c = sctx.wrap_socket(c, server_side=True); tls = True
                     f = c.makefile("rb")
                 elif u.startswith("AUTH PLAIN "):
@@ -133,6 +136,9 @@ SUBJ = "Код для Обрію: 123456 — довга тема з літера
 s = Smtp("starttls")
 out = send_mail(s, "starttls")
 ok("STARTTLS + AUTH PLAIN: лист прийнято", out == "НАДІСЛАНО", out + str(s.log))
+si = Smtp("starttls", inject=True)
+oi = send_mail(si, "starttls")
+ok("STARTTLS: відкритий текст після «220» -> відмова (CVE-2011-0411), MAIL не надіслано", "до початку TLS" in oi and si.mail is None, oi + str(si.log))
 ok("AUTH лише після TLS", s.auth_tls is True, s.auth_tls)
 ok("MAIL FROM і два RCPT", s.mail == "<noreply@obriy.test>" and s.rcpt == ["<user@example.org>", "<friend@example.org>"], "%r %r" % (s.mail, s.rcpt))
 m = email.message_from_bytes(s.data or b"", policy=email.policy.default)

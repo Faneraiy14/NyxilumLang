@@ -71,6 +71,9 @@ o = run(OUT)
 m1 = subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-pubkey"], capture_output=True, text=True).stdout
 m2 = subprocess.run(["openssl", "pkey", "-in", os.path.join(OUT, "key.pem"), "-pubout"], capture_output=True, text=True).stdout
 ok("key.pem не до cert.pem -> перевидано, пара знову збігається", "ВИДАНО 1" in o and m1 == m2, o[-300:])
+os.chmod(os.path.join(OUT, "account.pem"), 0o644)
+run(OUT)
+ok("старий ключ акаунта 0644 -> переписано 0600", mk("account.pem") == 0o600, "%o" % mk("account.pem"))
 o = run(os.path.join(T, "b"), domains="Bücher.example")
 ok("домен не ASCII (без punycode) -> відмова в acmeNew", "поганий домен" in o, o[-300:])
 

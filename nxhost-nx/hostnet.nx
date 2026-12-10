@@ -1747,6 +1747,14 @@ func hnRequestImpl(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
             var k = hnToStr(vm, kv)
             nyx_field_get(vm, argv[3], k, addr(val))
             var v = hnToStr(vm, val)
+            var ci: int64 = 0
+            while v[ci] != 0 {
+                if v[ci] == 13 || v[ci] == 10 {
+                    // як .NET: CR/LF у значенні - ін'єкція заголовків (аудит 5.5)
+                    return nyx_raise(vm, "New-line characters are not allowed in header values.")
+                }
+                ci = ci + 1
+            }
             if hnIEq(k, "Content-Type") {
                 // свій Content-Type замінює типовий (лише якщо є вміст)
                 if rq.body != null {
@@ -1881,6 +1889,44 @@ func n_tcpConnect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
     return 0
 }
 
+// unixConnect(шлях) - з'єднання через unix-сокет (Linux/macOS; D-Bus для системних сповіщень). Повертає те саме
+// з'єднання, що й tcpConnect (tcpSend/tcpReceive/tcpClose). Шлях, що починається з "@", - абстрактний (Linux)
+func n_unixConnect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    if isWindows() {
+        return nyx_raise(vm, "unixConnect: на Windows немає")
+    }
+    var path = hStr(vm, argv[0])
+    var n = strLen(path)
+    if n == 0 || n > 107 {
+        free(path)
+        return nyx_raise(vm, "unixConnect: шлях порожній або довший за 107 байт")
+    }
+    var sa = stackbuf(110)
+    memset(sa, 0, 110)
+    sa[0] = 1   // AF_UNIX
+    memcpy(sa + 2, path, n)
+    if path[0] == 64 {
+        sa[2] = 0   // абстрактна адреса: \0 + ім'я, довжина без завершального нуля
+    } else {
+        n = n + 1
+    }
+    var fd = _httpDialSa(1, sa, 2 + n, HN_TCP_TIMEOUT)
+    if fd < 0 {
+        var r = hRaise3(vm, "unixConnect: ", hOsError(0 - fd), "")
+        free(path)
+        return r
+    }
+    free(path)
+    var t = new(HnTcp)
+    t.c = httpConnNew(fd, HN_TCP_TIMEOUT)
+    t.refs = 1
+    ret[0] = nyx_object(vm, nyx_class_find(vm, "NxTcpConnection"), asptr(t))
+    return 0
+}
+
 // текст помилки запису/читання сокета за останньою помилкою з'єднання
 func hnIoErr(c: ptr<HttpConn>) -> ptr<uint8> {
     if c.err != 0 {
@@ -2002,6 +2048,11 @@ func n_tcpStartTls(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     var verify = argc < 3 || nyx_type(argv[2]) != T_BOOL || nyx_to_bool(argv[2]) != 0
     if t.disposed {
         return hnTcpDisposed(vm, t)
+    }
+    // байти, що прийшли відкритим текстом до рукостискання, не можна віддати як дані з TLS (CVE-2011-0411,
+    // RFC 3207 §4.2): MITM вкидає «відповіді» в той самий сегмент, що й «220 go"
+    if t.c.pos < t.c.len {
+        return nyx_raise(vm, "tcpStartTls: сервер надіслав дані до початку TLS (можлива атака на STARTTLS)")
     }
     var host = hStr(vm, argv[1])
     var err = hnTlsStart(t.c, host, verify)
@@ -3642,6 +3693,7 @@ func registerNet(vm: ptr<VM>) {
     nyx_class_shareable(nyx_class_new(vm, "NxTcpConnection", funcaddr(hnTcpFinalize), asptr(0)), funcaddr(hnTcpRetain))
     nyx_class_shareable(nyx_class_new(vm, "NxWebSocket", funcaddr(hnWsFinalize), asptr(0)), funcaddr(hnWsRetain))
     hReg(vm, "tcpConnect", 0 - 1, funcaddr(n_tcpConnect))
+    hReg(vm, "unixConnect", 0 - 1, funcaddr(n_unixConnect))
     hReg(vm, "tcpSend", 0 - 1, funcaddr(n_tcpSend))
     hReg(vm, "tcpReceive", 0 - 1, funcaddr(n_tcpReceive))
     hReg(vm, "tcpStartTls", 0 - 1, funcaddr(n_tcpStartTls))
