@@ -1,0 +1,664 @@
+// lib/ui.nx — елементи інтерфейсу для ПК поверх полотна surface* (крок 5.6): кнопка, напис, однорядкове й
+// багаторядкове поле вводу (кирилиця, курсор, виділення мишею й Shift, Ctrl+A/C/X/V, перенесення слів, прокрутка),
+// список з віртуальною прокруткою (тисячі рядків - малюються лише видимі), смуга прокрутки.
+// Стиль - «негайний» (immediate mode): кожен кадр програма викликає віджети заново; стан полів і списків - у мапах,
+// які програма тримає в себе (uiField(), uiListState()). Так немає дерева об'єктів і синхронізації з даними.
+//
+//   import "ui"
+//   var s = surfaceOpen("Чат", 900, 600)
+//   var ui = uiNew(s)
+//   var msg = uiField()                      // мапа: text, caret, anchor, scroll
+//   while (surfaceIsOpen(s)) {
+//       uiFrame(ui, 50)                      // події кадру (чекає до 50 мс)
+//       surfaceClear(s, mapGet(mapGet(ui, "theme"), "bg"))
+//       uiTextArea(ui, "msg", msg, 10, 500, 700, 80)
+//       if (uiButton(ui, "send", "Надіслати", 720, 500, 160, 40)) { ... mapGet(msg, "text") ... }
+//       surfacePresent(s)
+//   }
+// Фокус - клік або Tab; Enter у полі uiInput повертає true («надіслати»); у uiTextArea Enter - новий рядок,
+// Ctrl+Enter - true. Тема - mapGet(ui, "theme"): bg, panel, text, muted, accent, accentText, sel, border.
+
+func uiNew(s) {
+    var ui = newMap()
+    mapSet(ui, "s", s)
+    var t = newMap()
+    mapSet(t, "bg", 0x1e1e2e)
+    mapSet(t, "panel", 0x2a2a3c)
+    mapSet(t, "hover", 0x34344a)
+    mapSet(t, "text", 0xe6e6f0)
+    mapSet(t, "muted", 0x8a8aa0)
+    mapSet(t, "accent", 0x89b4fa)
+    mapSet(t, "accentText", 0x11111b)
+    mapSet(t, "sel", 0x44598a)
+    mapSet(t, "border", 0x45475a)
+    mapSet(ui, "theme", t)
+    mapSet(ui, "size", 16)
+    mapSet(ui, "font", "sans")
+    mapSet(ui, "events", [])
+    mapSet(ui, "focus", null)
+    mapSet(ui, "active", null)       // віджет, на якому натиснули мишу (кнопка/виділення тягнеться)
+    mapSet(ui, "mx", -1)
+    mapSet(ui, "my", -1)
+    mapSet(ui, "down", false)
+    mapSet(ui, "order", [])          // id віджетів з фокусом у порядку малювання (Tab)
+    mapSet(ui, "prevOrder", [])
+    mapSet(ui, "tabTo", null)
+    mapSet(ui, "blink", timeMs())
+    mapSet(ui, "clickTime", 0)
+    mapSet(ui, "clicks", 0)
+    mapSet(ui, "clickX", -100)
+    mapSet(ui, "clickY", -100)
+    surfaceFont(mapGet(ui, "font"))
+    return ui
+}
+
+// стан поля вводу
+func uiField() {
+    var f = newMap()
+    mapSet(f, "text", "")
+    mapSet(f, "caret", 0)
+    mapSet(f, "anchor", 0)
+    mapSet(f, "scroll", 0)
+    return f
+}
+
+// стан списку
+func uiListState() {
+    var l = newMap()
+    mapSet(l, "scroll", 0)
+    mapSet(l, "selected", -1)
+    return l
+}
+
+// зібрати події кадру; waitMs - скільки чекати першої (0 - не чекати)
+func uiFrame(ui, waitMs) {
+    var s = mapGet(ui, "s")
+    var evs = []
+    var e = surfaceNextEvent(s, waitMs)
+    while (e != null) {
+        append(evs, e)
+        if (e.type == "mousemove" || e.type == "mousedown" || e.type == "mouseup") {
+            mapSet(ui, "mx", e.x)
+            mapSet(ui, "my", e.y)
+        }
+        if (e.type == "mousedown" && e.button == 1) {
+            mapSet(ui, "down", true)
+            var now = timeMs()
+            if (now - mapGet(ui, "clickTime") < 400 && abs(e.x - mapGet(ui, "clickX")) <= 5 && abs(e.y - mapGet(ui, "clickY")) <= 5) {
+                mapSet(ui, "clicks", mapGet(ui, "clicks") + 1)
+            } else {
+                mapSet(ui, "clicks", 1)
+            }
+            mapSet(ui, "clickTime", now)
+            mapSet(ui, "clickX", e.x)
+            mapSet(ui, "clickY", e.y)
+        }
+        if (e.type == "mouseup" && e.button == 1) { mapSet(ui, "down", false) }
+        if (len(evs) > 500) { break }
+        e = surfaceNextEvent(s, 0)
+    }
+    // клік у порожнє місце - фокус знімається (віджет під мишею в цьому кадрі поставить свій)
+    for ev in evs {
+        if (ev.type == "mousedown" && ev.button == 1) { mapSet(ui, "focus", null) }
+    }
+    // Tab - наступний віджет із фокусом (порядок - з минулого кадру)
+    for ev in evs {
+        if (ev.type == "key" && ev.key == "Tab") {
+            var order = mapGet(ui, "order")
+            if (len(order) > 0) {
+                var i = indexOfArr(order, mapGet(ui, "focus"))
+                if (ev.shift) { i = i - 1 } else { i = i + 1 }
+                if (i < 0) { i = len(order) - 1 }
+                if (i >= len(order)) { i = 0 }
+                mapSet(ui, "focus", order[i])
+                mapSet(ui, "blink", timeMs())
+            }
+        }
+    }
+    mapSet(ui, "events", evs)
+    mapSet(ui, "prevOrder", mapGet(ui, "order"))
+    mapSet(ui, "order", [])
+    if (!mapGet(ui, "down")) { mapSet(ui, "active", null) }
+    return evs
+}
+
+func indexOfArr(a, v) {
+    for i in 0..len(a) {
+        if (a[i] == v) { return i }
+    }
+    return -1
+}
+
+func _uiIn(ui, x, y, w, h) {
+    var mx = mapGet(ui, "mx")
+    var my = mapGet(ui, "my")
+    return mx >= x && mx < x + w && my >= y && my < y + h
+}
+
+// клік лівою в прямокутнику в цьому кадрі (mousedown)
+func _uiPressed(ui, x, y, w, h) {
+    for e in mapGet(ui, "events") {
+        if (e.type == "mousedown" && e.button == 1 && e.x >= x && e.x < x + w && e.y >= y && e.y < y + h) { return true }
+    }
+    return false
+}
+
+func _uiReleasedIn(ui, x, y, w, h) {
+    for e in mapGet(ui, "events") {
+        if (e.type == "mouseup" && e.button == 1 && e.x >= x && e.x < x + w && e.y >= y && e.y < y + h) { return true }
+    }
+    return false
+}
+
+// колесо над прямокутником: сума dy
+func _uiWheel(ui, x, y, w, h) {
+    var d = 0
+    if (!_uiIn(ui, x, y, w, h)) { return 0 }
+    for e in mapGet(ui, "events") {
+        if (e.type == "wheel") { d = d + e.dy }
+    }
+    return d
+}
+
+// напис; повертає ширину
+func uiLabel(ui, text, x, y, color) {
+    if (color == null) { color = mapGet(mapGet(ui, "theme"), "text") }
+    return surfaceText(mapGet(ui, "s"), text, x, y, mapGet(ui, "size"), color, false)
+}
+
+// кнопка; true - натиснуто (відпущено над нею) або Enter/пробіл, коли в неї фокус
+func uiButton(ui, id, text, x, y, w, h) {
+    var s = mapGet(ui, "s")
+    var t = mapGet(ui, "theme")
+    append(mapGet(ui, "order"), id)
+    if (_uiPressed(ui, x, y, w, h)) {
+        mapSet(ui, "active", id)
+        mapSet(ui, "focus", id)
+    }
+    var clicked = mapGet(ui, "active") == id && _uiReleasedIn(ui, x, y, w, h)
+    if (mapGet(ui, "focus") == id) {
+        for e in mapGet(ui, "events") {
+            if (e.type == "key" && (e.key == "Enter" || e.key == "Space")) { clicked = true }
+        }
+    }
+    var bg = mapGet(t, "accent")
+    if (mapGet(ui, "active") == id && _uiIn(ui, x, y, w, h)) {
+        bg = mapGet(t, "sel")
+    } else if (_uiIn(ui, x, y, w, h)) {
+        bg = mapGet(t, "text")
+    }
+    surfaceRoundRect(s, x, y, w, h, 8, bg)
+    if (mapGet(ui, "focus") == id) { surfaceRectLine(s, x - 2, y - 2, w + 4, h + 4, mapGet(t, "accent"), 1) }
+    var sz = mapGet(ui, "size")
+    var tw = textWidth(text, sz)
+    surfaceText(s, text, x + floor((w - tw) / 2), y + floor((h - textHeight(sz)) / 2), sz, mapGet(t, "accentText"), true)
+    return clicked
+}
+
+// ---------- текст: розбиття на візуальні рядки ----------
+
+// масив пар [початок, кінець) у символах; перенесення по словах у межах ширини w (wrap false - лише по \n)
+func uiWrap(text, size, w, wrap) {
+    var out = []
+    var n = len(text)
+    var ls = 0
+    while (ls <= n) {
+        var nl = indexOfFrom(text, "\n", ls)
+        var le = n
+        if (nl >= 0) { le = nl }
+        if (!wrap || textWidth(substring(text, ls, le - ls), size) <= w) {
+            append(out, [ls, le])
+        } else {
+            // жадібно: найдовший префікс, що влазить; розрив на останньому пробілі, якщо є
+            var a = ls
+            while (a < le) {
+                var lo = a + 1
+                var hi = le
+                while (lo < hi) {
+                    var mid = floor((lo + hi + 1) / 2)
+                    if (textWidth(substring(text, a, mid - a), size) <= w) { lo = mid } else { hi = mid - 1 }
+                }
+                var cut = lo
+                if (cut < le) {
+                    var sp = cut
+                    while (sp > a && substring(text, sp - 1, 1) != " ") { sp = sp - 1 }
+                    if (sp > a) { cut = sp }
+                }
+                append(out, [a, cut])
+                a = cut
+            }
+            if (a == ls) { append(out, [ls, le]) }
+        }
+        if (nl < 0) { break }
+        ls = nl + 1
+    }
+    return out
+}
+
+func indexOfFrom(s, sub, from) {
+    if (from >= len(s)) { return -1 }
+    var i = indexOf(substring(s, from, len(s) - from), sub)
+    if (i < 0) { return -1 }
+    return from + i
+}
+
+// візуальний рядок, на якому символ c (кінець рядка - на ньому, якщо це не початок наступного)
+func _uiLineOf(lines, c) {
+    for i in 0..len(lines) {
+        var ln = lines[i]
+        if (c >= ln[0] && c <= ln[1]) {
+            if (c == ln[1] && i + 1 < len(lines) && lines[i + 1][0] == c) { continue }
+            return i
+        }
+    }
+    return len(lines) - 1
+}
+
+// символ у рядку ln, найближчий до x (пікселі від лівого краю тексту)
+func _uiColAt(text, ln, size, x) {
+    var a = ln[0]
+    var b = ln[1]
+    var best = a
+    var bestD = 1000000000
+    for c in a..(b + 1) {
+        var px = textWidth(substring(text, a, c - a), size)
+        var d = abs(px - x)
+        if (d < bestD) {
+            bestD = d
+            best = c
+        }
+    }
+    return best
+}
+
+// буфер обміну системи; без нього (полотно без вікна, нема X-сервера) - внутрішній запасний
+func _uiClipSet(ui, t) {
+    mapSet(ui, "clip", t)
+    clipboardSet(t)
+}
+
+func _uiClipGet(ui) {
+    var p = clipboardGet()
+    if (p == null || p == "") { p = mapGet(ui, "clip") }
+    return p
+}
+
+func _uiSelRange(f) {
+    var a = mapGet(f, "anchor")
+    var c = mapGet(f, "caret")
+    if (a < c) { return [a, c] }
+    return [c, a]
+}
+
+func _uiReplaceSel(f, ins) {
+    var r = _uiSelRange(f)
+    var t = mapGet(f, "text")
+    mapSet(f, "text", substring(t, 0, r[0]) + ins + substring(t, r[1], len(t) - r[1]))
+    mapSet(f, "caret", r[0] + len(ins))
+    mapSet(f, "anchor", r[0] + len(ins))
+}
+
+func _uiIsWordChar(ch) {
+    return ch != " " && ch != "\n" && ch != "\t" && ch != "." && ch != "," && ch != "!" && ch != "?" && ch != ";" && ch != ":"
+}
+
+// клавіші редагування; повертає "enter" / "ctrlenter" / null
+func _uiEditKeys(ui, f, lines, size, multi, maxLen) {
+    var res = null
+    for e in mapGet(ui, "events") {
+        var t = mapGet(f, "text")
+        var c = mapGet(f, "caret")
+        if (e.type == "text") {
+            var ins = e.text
+            if (!multi) { ins = replace(ins, "\n", " ") }
+            if (ins != "" && ins != "\r" && (maxLen <= 0 || len(t) - (_uiSelRange(f)[1] - _uiSelRange(f)[0]) + len(ins) <= maxLen)) {
+                var code = charCode(ins)
+                if (code >= 32) { _uiReplaceSel(f, ins) }
+            }
+            continue
+        }
+        if (e.type != "key") { continue }
+        var k = e.key
+        var sh = e.shift
+        var ctrl = e.ctrl
+        var moved = -1
+        if (ctrl && (k == "a" || k == "A")) {
+            mapSet(f, "anchor", 0)
+            mapSet(f, "caret", len(t))
+        } else if (ctrl && (k == "c" || k == "C" || k == "x" || k == "X")) {
+            var r = _uiSelRange(f)
+            if (r[1] > r[0]) {
+                _uiClipSet(ui, substring(t, r[0], r[1] - r[0]))
+                if (k == "x" || k == "X") { _uiReplaceSel(f, "") }
+            }
+        } else if (ctrl && (k == "v" || k == "V")) {
+            var p = _uiClipGet(ui)
+            if (p != null && p != "") {
+                p = replace(p, "\r\n", "\n")
+                if (!multi) { p = replace(p, "\n", " ") }
+                if (maxLen > 0) {
+                    var room = maxLen - (len(t) - (_uiSelRange(f)[1] - _uiSelRange(f)[0]))
+                    if (room < 0) { room = 0 }
+                    if (len(p) > room) { p = substring(p, 0, room) }
+                }
+                _uiReplaceSel(f, p)
+            }
+        } else if (k == "Backspace") {
+            var r2 = _uiSelRange(f)
+            if (r2[1] > r2[0]) {
+                _uiReplaceSel(f, "")
+            } else if (c > 0) {
+                var from = c - 1
+                if (ctrl) {
+                    while (from > 0 && !_uiIsWordChar(substring(t, from, 1))) { from = from - 1 }
+                    while (from > 0 && _uiIsWordChar(substring(t, from - 1, 1))) { from = from - 1 }
+                }
+                mapSet(f, "anchor", from)
+                _uiReplaceSel(f, "")
+            }
+        } else if (k == "Delete") {
+            var r3 = _uiSelRange(f)
+            if (r3[1] > r3[0]) {
+                _uiReplaceSel(f, "")
+            } else if (c < len(t)) {
+                mapSet(f, "anchor", c + 1)
+                _uiReplaceSel(f, "")
+            }
+        } else if (k == "Left") {
+            var r4 = _uiSelRange(f)
+            if (!sh && r4[1] > r4[0]) { moved = r4[0] } else if (c > 0) {
+                moved = c - 1
+                if (ctrl) {
+                    while (moved > 0 && !_uiIsWordChar(substring(t, moved, 1))) { moved = moved - 1 }
+                    while (moved > 0 && _uiIsWordChar(substring(t, moved - 1, 1))) { moved = moved - 1 }
+                }
+            } else { moved = 0 }
+        } else if (k == "Right") {
+            var r5 = _uiSelRange(f)
+            if (!sh && r5[1] > r5[0]) { moved = r5[1] } else if (c < len(t)) {
+                moved = c + 1
+                if (ctrl) {
+                    while (moved < len(t) && _uiIsWordChar(substring(t, moved, 1))) { moved = moved + 1 }
+                    while (moved < len(t) && !_uiIsWordChar(substring(t, moved, 1))) { moved = moved + 1 }
+                }
+            } else { moved = len(t) }
+        } else if (k == "Home") {
+            if (ctrl) { moved = 0 } else { moved = lines[_uiLineOf(lines, c)][0] }
+        } else if (k == "End") {
+            if (ctrl) { moved = len(t) } else { moved = lines[_uiLineOf(lines, c)][1] }
+        } else if ((k == "Up" || k == "Down") && multi) {
+            var li = _uiLineOf(lines, c)
+            var x = textWidth(substring(t, lines[li][0], c - lines[li][0]), size)
+            if (mapGet(f, "goalX") != null) { x = mapGet(f, "goalX") }
+            var nli = li - 1
+            if (k == "Down") { nli = li + 1 }
+            if (nli < 0) { moved = 0 } else if (nli >= len(lines)) { moved = len(t) } else { moved = _uiColAt(t, lines[nli], size, x) }
+            mapSet(f, "goalX", x)
+        } else if (k == "Enter") {
+            if (multi && !ctrl) {
+                if (maxLen <= 0 || len(t) < maxLen) { _uiReplaceSel(f, "\n") }
+            } else if (ctrl) {
+                res = "ctrlenter"
+            } else {
+                res = "enter"
+            }
+        }
+        if (k != "Up" && k != "Down") { mapSet(f, "goalX", null) }
+        if (moved >= 0) {
+            mapSet(f, "caret", moved)
+            if (!sh) { mapSet(f, "anchor", moved) }
+        }
+        // після правок текст міг змінитись - розбиття оновить викликач у наступному кадрі; межі - тут
+        var tl = len(mapGet(f, "text"))
+        if (mapGet(f, "caret") > tl) { mapSet(f, "caret", tl) }
+        if (mapGet(f, "anchor") > tl) { mapSet(f, "anchor", tl) }
+        lines = uiWrap(mapGet(f, "text"), size, mapGet(f, "_w"), multi)
+        mapSet(ui, "blink", timeMs())
+    }
+    return res
+}
+
+// поле (спільне для uiInput і uiTextArea); повертає "enter" / "ctrlenter" / null
+func _uiEdit(ui, id, f, x, y, w, h, multi, placeholder, maxLen) {
+    var s = mapGet(ui, "s")
+    var t = mapGet(ui, "theme")
+    var size = mapGet(ui, "size")
+    var lh = textHeight(size) + 4
+    var pad = 8
+    var iw = w - 2 * pad
+    if (multi) { iw = iw - 8 }
+    mapSet(f, "_w", iw)
+    append(mapGet(ui, "order"), id)
+    var text = mapGet(f, "text")
+    if (mapGet(f, "caret") > len(text)) { mapSet(f, "caret", len(text)) }
+    if (mapGet(f, "anchor") > len(text)) { mapSet(f, "anchor", len(text)) }
+    var lines = uiWrap(text, size, iw, multi)
+    var focused = mapGet(ui, "focus") == id
+    // миша: клік ставить курсор (Shift - розширює виділення), подвійний - слово, тягнення - виділення
+    if (_uiPressed(ui, x, y, w, h)) {
+        mapSet(ui, "focus", id)
+        mapSet(ui, "active", id)
+        focused = true
+        mapSet(ui, "blink", timeMs())
+    }
+    var pressX = -1
+    var pressY = -1
+    for e in mapGet(ui, "events") {
+        if (e.type == "mousedown" && e.button == 1 && e.x >= x && e.x < x + w && e.y >= y && e.y < y + h) {
+            pressX = e.x
+            pressY = e.y
+        }
+    }
+    if (mapGet(ui, "active") == id && (mapGet(ui, "down") || pressX >= 0)) {
+        var px = mapGet(ui, "mx")
+        var py = mapGet(ui, "my")
+        if (pressX >= 0 && !mapGet(ui, "down")) {
+            px = pressX   // натиснули й відпустили в одному кадрі - позиція натискання
+            py = pressY
+        }
+        var row = 0
+        if (multi) { row = floor((py - y - pad + mapGet(f, "scroll")) / lh) }
+        if (row < 0) { row = 0 }
+        if (row >= len(lines)) { row = len(lines) - 1 }
+        var sx = 0
+        if (!multi) { sx = mapGet(f, "scroll") }
+        var c = _uiColAt(text, lines[row], size, px - x - pad + sx)
+        var shiftDown = false
+        var pressedNow = false
+        for e in mapGet(ui, "events") {
+            if (e.type == "mousedown" && e.button == 1) {
+                pressedNow = true
+                if (e.shift) { shiftDown = true }
+            }
+        }
+        mapSet(f, "caret", c)
+        if (pressedNow && !shiftDown) {
+            mapSet(f, "anchor", c)
+            if (mapGet(ui, "clicks") == 2) {
+                var a = c
+                var b = c
+                while (a > 0 && _uiIsWordChar(substring(text, a - 1, 1))) { a = a - 1 }
+                while (b < len(text) && _uiIsWordChar(substring(text, b, 1))) { b = b + 1 }
+                mapSet(f, "anchor", a)
+                mapSet(f, "caret", b)
+            } else if (mapGet(ui, "clicks") >= 3) {
+                mapSet(f, "anchor", lines[row][0])
+                mapSet(f, "caret", lines[row][1])
+            }
+        }
+    }
+    var res = null
+    if (focused) {
+        res = _uiEditKeys(ui, f, lines, size, multi, maxLen)
+        text = mapGet(f, "text")
+        lines = uiWrap(text, size, iw, multi)
+    }
+    // прокрутка: колесо (багаторядкове) і «курсор завжди видно»
+    var caret = mapGet(f, "caret")
+    var cl = _uiLineOf(lines, caret)
+    if (multi) {
+        var content = len(lines) * lh
+        var view = h - 2 * pad
+        var sc = mapGet(f, "scroll") - _uiWheel(ui, x, y, w, h) * lh * 3
+        if (focused && res == null) {
+            var cy = cl * lh
+            var hadKeys = false
+            for e in mapGet(ui, "events") {
+                if (e.type == "key" || e.type == "text") { hadKeys = true }
+            }
+            if (hadKeys || mapGet(ui, "active") == id) {
+                if (cy < sc) { sc = cy }
+                if (cy + lh > sc + view) { sc = cy + lh - view }
+            }
+        }
+        if (sc > content - view) { sc = content - view }
+        if (sc < 0) { sc = 0 }
+        mapSet(f, "scroll", sc)
+    } else {
+        var cx = textWidth(substring(text, 0, caret), size)
+        var sc2 = mapGet(f, "scroll")
+        if (cx < sc2) { sc2 = cx }
+        if (cx > sc2 + iw) { sc2 = cx - iw }
+        var full = textWidth(text, size)
+        if (sc2 > full - iw) { sc2 = full - iw }
+        if (sc2 < 0) { sc2 = 0 }
+        mapSet(f, "scroll", sc2)
+    }
+    // малювання
+    surfaceRoundRect(s, x, y, w, h, 8, mapGet(t, "panel"))
+    var bc = mapGet(t, "border")
+    if (focused) { bc = mapGet(t, "accent") }
+    surfaceRectLine(s, x, y, w, h, bc, 1)
+    surfaceClip(s, x + pad, y + 2, iw, h - 4)
+    var scroll = mapGet(f, "scroll")
+    var ty = y + pad - scroll
+    var tx = x + pad
+    if (!multi) {
+        ty = y + floor((h - textHeight(size)) / 2)
+        tx = x + pad - scroll
+    }
+    var sel = _uiSelRange(f)
+    if (text == "" && placeholder != null && !focused) {
+        surfaceText(s, placeholder, x + pad, ty, size, mapGet(t, "muted"), false)
+    }
+    for i in 0..len(lines) {
+        var ly = ty + i * lh
+        if (ly + lh < y || ly > y + h) { continue }
+        var ln = lines[i]
+        if (sel[1] > sel[0] && sel[0] <= ln[1] && sel[1] >= ln[0]) {
+            var a2 = sel[0]
+            if (a2 < ln[0]) { a2 = ln[0] }
+            var b2 = sel[1]
+            if (b2 > ln[1]) { b2 = ln[1] }
+            var sx1 = tx + textWidth(substring(text, ln[0], a2 - ln[0]), size)
+            var sx2 = tx + textWidth(substring(text, ln[0], b2 - ln[0]), size)
+            if (sel[1] > ln[1] && i + 1 < len(lines)) { sx2 = sx2 + 4 }
+            surfaceRect(s, sx1, ly - 1, sx2 - sx1, lh, mapGet(t, "sel"))
+        }
+        surfaceText(s, substring(text, ln[0], ln[1] - ln[0]), tx, ly, size, mapGet(t, "text"), false)
+    }
+    if (focused && floor((timeMs() - mapGet(ui, "blink")) / 530) % 2 == 0) {
+        var ln2 = lines[cl]
+        var cx2 = tx + textWidth(substring(text, ln2[0], caret - ln2[0]), size)
+        surfaceRect(s, cx2, ty + cl * lh - 1, 2, textHeight(size) + 2, mapGet(t, "text"))
+    }
+    surfaceUnclip(s)
+    if (multi) {
+        _uiScrollbar(ui, x + w - 8, y + 4, 4, h - 8, len(lines) * lh, h - 2 * pad, mapGet(f, "scroll"))
+    }
+    return res
+}
+
+// однорядкове поле; true - Enter
+func uiInput(ui, id, f, x, y, w, h, placeholder) {
+    var maxLen = mapGet(f, "maxLen")
+    if (maxLen == null) { maxLen = 0 }
+    return _uiEdit(ui, id, f, x, y, w, h, false, placeholder, maxLen) == "enter"
+}
+
+// багаторядкове поле; true - Ctrl+Enter
+func uiTextArea(ui, id, f, x, y, w, h, placeholder) {
+    var maxLen = mapGet(f, "maxLen")
+    if (maxLen == null) { maxLen = 0 }
+    return _uiEdit(ui, id, f, x, y, w, h, true, placeholder, maxLen) == "ctrlenter"
+}
+
+func _uiScrollbar(ui, x, y, w, h, content, view, scroll) {
+    if (content <= view || content <= 0) { return }
+    var t = mapGet(ui, "theme")
+    var th = floor(h * view / content)
+    if (th < 20) { th = 20 }
+    var ty = y + floor((h - th) * scroll / (content - view))
+    surfaceRoundRect(mapGet(ui, "s"), x, ty, w, th, 2, mapGet(t, "border"))
+}
+
+// список: count рядків висотою rowH; drawRow(ui, index, x, y, w, rowH, selected, hover) малює рядок.
+// Повертає індекс, по якому клікнули в цьому кадрі (або -1). Стан - uiListState(): scroll, selected.
+// Клавіші (коли список у фокусі): Up/Down/PageUp/PageDown/Home/End змінюють selected.
+func uiList(ui, id, st, count, x, y, w, h, rowH, drawRow) {
+    var s = mapGet(ui, "s")
+    var t = mapGet(ui, "theme")
+    append(mapGet(ui, "order"), id)
+    var content = count * rowH
+    var sc = mapGet(st, "scroll") - _uiWheel(ui, x, y, w, h) * rowH * 3
+    var clicked = -1
+    if (_uiPressed(ui, x, y, w, h)) {
+        mapSet(ui, "focus", id)
+        var idx = floor((mapGet(ui, "my") - y + sc) / rowH)
+        if (idx >= 0 && idx < count) {
+            mapSet(st, "selected", idx)
+            clicked = idx
+        }
+    }
+    if (mapGet(ui, "focus") == id && count > 0) {
+        var sel = mapGet(st, "selected")
+        var page = floor(h / rowH)
+        var movedSel = false
+        for e in mapGet(ui, "events") {
+            if (e.type != "key") { continue }
+            if (e.key == "Down") { sel = sel + 1 }
+            else if (e.key == "Up") { sel = sel - 1 }
+            else if (e.key == "PageDown") { sel = sel + page }
+            else if (e.key == "PageUp") { sel = sel - page }
+            else if (e.key == "Home") { sel = 0 }
+            else if (e.key == "End") { sel = count - 1 }
+            else if (e.key == "Enter" && sel >= 0) { clicked = sel }
+            else { continue }
+            movedSel = true
+        }
+        if (movedSel) {
+            if (sel < 0) { sel = 0 }
+            if (sel >= count) { sel = count - 1 }
+            mapSet(st, "selected", sel)
+            if (sel * rowH < sc) { sc = sel * rowH }
+            if ((sel + 1) * rowH > sc + h) { sc = (sel + 1) * rowH - h }
+        }
+    }
+    if (sc > content - h) { sc = content - h }
+    if (sc < 0) { sc = 0 }
+    mapSet(st, "scroll", sc)
+    surfaceClip(s, x, y, w, h)
+    var first = floor(sc / rowH)
+    var last = floor((sc + h) / rowH)
+    if (last >= count) { last = count - 1 }
+    var i = first
+    while (i <= last) {
+        var ry = y + i * rowH - sc
+        var hover = _uiIn(ui, x, ry, w, rowH) && _uiIn(ui, x, y, w, h)
+        drawRow(ui, i, x, ry, w - 8, rowH, i == mapGet(st, "selected"), hover)
+        i = i + 1
+    }
+    surfaceUnclip(s)
+    _uiScrollbar(ui, x + w - 6, y + 2, 4, h - 4, content, h, sc)
+    if (mapGet(ui, "focus") == id) { surfaceRectLine(s, x, y, w, h, mapGet(t, "border"), 1) }
+    return clicked
+}
+
+// прокрутити список так, щоб видно було кінець (чат: нове повідомлення)
+func uiListScrollToEnd(st, count, h, rowH) {
+    var m = count * rowH - h
+    if (m < 0) { m = 0 }
+    mapSet(st, "scroll", m)
+}
+
+[код 0]
