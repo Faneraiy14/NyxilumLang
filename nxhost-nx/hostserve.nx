@@ -34,6 +34,7 @@ struct HsConn {
     linger: int64          // > 0: черга пішла, запис закрито (shutdown) - дочитувати й відкидати вхід до цього мс
                            // (413 посеред тіла: інакше ядро шле RST і клієнт не встигає прочитати відповідь)
     lastOut: int64         // мс останнього просування черги відправки (застрягла довше idleMs - розрив)
+    halfClosed: bool       // HTTP: клієнт закрив запис (EOF) - дообробити запити з буфера, потім закрити
     lastIn: int64          // WS: мс останніх даних від клієнта
     lastPing: int64        // WS: мс останнього нашого ping
 }
@@ -654,6 +655,9 @@ func hsUpgrade(s: ptr<HsServer>, hc: ptr<HsConn>, r: ptr<HnSReq>) -> bool {
 
 // прочитати й обробити HTTP-з'єднання
 func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
+    if hc.isWs || hc.sc == null || hc.halfClosed {
+        return
+    }
     var sc = hc.sc
     var tmp: ptr<uint8> = asptr(alloc(16384))
     var rd = fdRead(hc.fd, tmp, 16384)
@@ -663,10 +667,10 @@ func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
     }
     if rd == 0 {
         free(tmp)
-        // клієнт закрив лише запис (half-close: nc, printf |) - дослати відповідь, потім м'яко закрити
-        // (shutdown перед close: Windows/wine інакше може відкинути те, що ще в буфері сокета)
-        hc.closing = true
-        hc.linger = 1
+        // клієнт закрив лише запис (half-close: nc, printf |): дообробити вже прийняті запити (конвеєр),
+        // дослати відповіді, потім м'яко закрити - див. hsHousekeep (повторний аудит 5.2: губився 2-й запит)
+        hc.halfClosed = true
+        hsHttpParse(s, hc)
         return
     }
     if rd < 0 {
@@ -713,6 +717,7 @@ func hsHttpParse(s: ptr<HsServer>, hc: ptr<HsConn>) {
             hnSReqFree(rq)
             if bad {
                 hc.closing = true
+                hc.linger = 1
             }
             return
         }
@@ -720,6 +725,7 @@ func hsHttpParse(s: ptr<HsServer>, hc: ptr<HsConn>) {
         hnSReqFree(rq)
         if cl2 {
             hc.closing = true   // закрити, коли черга відправки спорожніє
+            hc.linger = 1       // і м'яко: непрочитаний конвеєр у ядрі інакше дав би RST і обрізав відповідь
             return
         }
     }
@@ -823,6 +829,9 @@ func hsHousekeep(s: ptr<HsServer>, now: int64) {
         if cn != null {
             totalOut = totalOut + cn.pending()
         }
+        if hc.isWs && cn != null && cn.pending() > 0 && now - hc.lastOut <= s.idleMs {
+            hc.lastIn = now   // черга просувається - клієнт живий (вхід ми самі не читаємо понад 1 МБ черги)
+        }
         if hc.isWs {
             var h = hc.h
             if !h.disposed && h.state != 4 && h.w.conn.eof {
@@ -843,6 +852,14 @@ func hsHousekeep(s: ptr<HsServer>, now: int64) {
         } else if hc.linger > 1 {
             if now > hc.linger {
                 hc.dead = true
+            }
+        } else if hc.halfClosed && !hc.closing {
+            if hc.sc.c.pending() == 0 {
+                hsHttpParse(s, hc)   // решта конвеєра після EOF клієнта
+                if !hc.isWs && !hc.dead && !hc.closing && hc.sc.c.pending() == 0 {
+                    hc.closing = true
+                    hc.linger = 1
+                }
             }
         } else if hc.closing {
             if hc.sc.c.pending() == 0 {
@@ -926,9 +943,13 @@ func hsReady(s: ptr<HsServer>, hc: ptr<HsConn>) {
     if hc.closing {
         return
     }
-    if c.pending() == 0 && hc.sc.acc.len - hc.sc.pos > 0 && hc.sc.needUntil == 0 {
+    if c.pending() > 0 {
+        return   // зворотний тиск: поки відповідь не пішла, не читати (і не ловити EOF раніше за конвеєр)
+    }
+    if hc.sc.acc.len - hc.sc.pos > 0 && hc.sc.needUntil == 0 {
         hsHttpParse(s, hc)   // відповідь пішла - черговий запит, що вже чекає в буфері (конвеєр)
-        if hc.dead || hc.closing || c.pending() > 0 {
+        // після Upgrade hc.sc звільнено (повторний аудит 5.2: тут був segfault у hsHttpRead)
+        if hc.isWs || hc.dead || hc.closing || c.pending() > 0 {
             return
         }
     }
@@ -1058,7 +1079,7 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
                 rd = pend < 1048576   // клієнт не читає наші повідомлення - не читати й нові від нього
             } else {
                 wantOut = hc2.sc.c.pending() > 0
-                rd = (!hc2.closing && !wantOut) || hc2.linger > 1
+                rd = (!hc2.closing && !hc2.halfClosed && !wantOut) || hc2.linger > 1
             }
             if rd || wantOut {
                 hsPfSet(pf, nl + np, hc2.fd, rd, wantOut)

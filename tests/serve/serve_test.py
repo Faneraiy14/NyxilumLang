@@ -2,7 +2,7 @@
 # tests/serve/serve_test.py - httpServe (крок 5.2): HTTP, двійкові тіла, межі, тайм-аути, WebSocket зі спільним
 # станом між з'єднаннями. Сирі сокети - без сторонніх бібліотек.
 #   python3 tests/serve/serve_test.py NX   (запускає tests/serve/server.nx сам)
-import base64, os, socket, struct, subprocess, sys, time
+import base64, os, socket, struct, subprocess, sys, threading, time
 
 NX = sys.argv[1]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -205,6 +205,45 @@ g4.shutdown(socket.SHUT_WR)
 all4 = recv_all(g4)
 g4.close()
 ok("half-close (shutdown запису) - відповідь 4 МБ ціла", len(split(all4)[2]) == 4000000, str(len(all4)))
+# half-close після конвеєра: обидва запити отримують відповідь
+g5 = conn(20)
+g5.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n")
+g5.shutdown(socket.SHUT_WR)
+all5 = recv_all(g5)
+g5.close()
+ok("half-close після конвеєра (2 запити) - обидві відповіді", all5.count(b"HTTP/1.1 200 OK") == 2, str(all5.count(b"HTTP/1.1 200 OK")))
+# Upgrade, відкладений за великою відповіддю, і потік кадрів одразу - сервер не падає (повторний аудит: segfault)
+g6 = socket.socket()
+g6.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+g6.settimeout(20)
+g6.connect(("127.0.0.1", PORT))
+key6 = base64.b64encode(os.urandom(16)).decode()
+g6.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n" + ("GET /ws?name=late HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % key6).encode())
+ping6 = bytes([0x89, 0x80]) + os.urandom(4)
+stop6 = [False]
+def spam6():
+    try:
+        while not stop6[0]:
+            g6.send(ping6)
+            time.sleep(0.0005)
+    except OSError:
+        pass
+th6 = threading.Thread(target=spam6, daemon=True)
+th6.start()
+got6 = 0
+try:
+    while got6 < 4000000:   # читаємо відповідь - черга спорожніє, і Upgrade обробиться під потоком кадрів
+        d6 = g6.recv(2000)
+        if not d6:
+            break
+        got6 += len(d6)
+except OSError:
+    pass
+stop6[0] = True
+th6.join(2)
+g6.close()
+time.sleep(0.3)
+ok("Upgrade за великою відповіддю + потік кадрів - сервер живий", srv.poll() is None and split(http(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))[0].startswith("HTTP/1.1 200"), str(srv.poll()))
 
 # --- тайм-аути
 s = conn()
@@ -366,7 +405,7 @@ time.sleep(0.5)
 st, h, b = split(http(b"GET /stats HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
 stats = b.decode()
 parts = sorted(stats.split("closes=")[1].split(","))
-ok("tick працює, wsClose викликано для кожного (1009, 1000, 4001, 1006)", stats.startswith("ticks>0=True users=0") and parts == sorted(["1009", "1000", "4001", "1006"]), stats)
+ok("tick працює, wsClose викликано для кожного (1009, 1000, 4001, 1006 x2)", stats.startswith("ticks>0=True users=0") and parts == sorted(["1009", "1000", "4001", "1006", "1006"]), stats)
 ok("у wsClose wsIsOpen(ws) - false (і після обриву)", "openInClose=0 " in stats, stats)
 c2, _ = ws_open("carl")
 ws_recv(c2)
