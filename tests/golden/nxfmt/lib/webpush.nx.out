@@ -1,0 +1,104 @@
+// lib/webpush.nx — web push (крок 5.5): сповіщення в браузер/телефон, коли сайт закритий. Сумісний з npm web-push:
+// ті самі ключі VAPID (base64url: відкритий 65 байтів, приватний 32), ті самі підписки з браузера
+// (PushSubscription.toJSON(): endpoint, keys.p256dh, keys.auth). Лише для nx (nxhost-nx): httpFetch і крипта господаря.
+//   - шифрування вмісту: RFC 8291 (Message Encryption for Web Push) поверх RFC 8188 aes128gcm, один запис;
+//   - VAPID: RFC 8292 - JWT ES256 {aud: походження endpoint, exp, sub}, заголовок Authorization: vapid t=..., k=...
+//
+//   import "webpush"
+//   var keys = webpushKeys()                  // один раз: мапа publicKey, privateKey (зберегти; publicKey - браузеру)
+//   var opts = newMap()
+//   mapSet(opts, "publicKey", ...)   mapSet(opts, "privateKey", ...)   mapSet(opts, "subject", "mailto:admin@example.com")
+//   var r = webpushSend(subscription, "{\"title\":\"...\"}", opts)   // "ok" | "gone" (видалити підписку) | "error"
+//   // необов'язково в opts: ttl (секунди, типово 86400), urgency ("very-low" | "low" | "normal" | "high"), topic
+// Вміст до 3993 байтів (межа push-сервісів - 4096 байтів тіла). Адресу endpoint бібліотека не обмежує - перевіряти,
+// що це справжній push-сервіс (а не внутрішня адреса), має викликач (див. obriy push.js isPushServiceUrl).
+import "webcrypto.nx"
+
+extern func httpFetch(url, method, body, headers)
+
+// нова пара ключів VAPID (base64url, як npx web-push generate-vapid-keys)
+func webpushKeys() {
+    var priv = ecGenerate("P-256")
+    var m = newMap()
+    mapSet(m, "publicKey", base64UrlEncode(ecPublic("P-256", priv)))
+    mapSet(m, "privateKey", base64UrlEncode(priv))
+    return m
+}
+
+// походження (scheme://host[:port]) адреси - aud у VAPID
+func _wpOrigin(url) {
+    var p = indexOf(url, "://")
+    if (p < 0) { throw "webpush: endpoint без схеми: " + url }
+    var rest = substring(url, p + 3, len(url) - p - 3)
+    var q = indexOf(rest, "/")
+    if (q >= 0) { rest = substring(rest, 0, q) }
+    return substring(url, 0, p + 3) + rest
+}
+
+// JWT VAPID (ES256)
+func webpushVapidJwt(aud, subject, priv, exp) {
+    var h = base64UrlEncode(utf8Encode("{\"typ\":\"JWT\",\"alg\":\"ES256\"}"))
+    var c = base64UrlEncode(utf8Encode("{\"aud\":" + toJson(aud) + ",\"exp\":" + toString(exp) + ",\"sub\":" + toJson(subject) + "}"))
+    var sig = ecdsaSign("P-256", "SHA-256", priv, utf8Encode(h + "." + c))
+    return h + "." + c + "." + base64UrlEncode(sig)
+}
+
+// RFC 8291: тіло aes128gcm для підписки (uaPublic 65 байтів, auth 16), вміст - масив байтів.
+// asPriv і salt - лише для тестових векторів (null - випадкові)
+func webpushEncrypt(uaPublic, auth, plain, asPriv, salt) {
+    if (len(uaPublic) != 65 || uaPublic[0] != 4 || !ecPointValid("P-256", uaPublic)) { throw "webpush: поганий ключ підписки p256dh" }
+    if (len(auth) != 16) { throw "webpush: auth має бути 16 байтів" }
+    if (len(plain) > 3993) { throw "webpush: вміст понад 3993 байти" }
+    if (asPriv == null) { asPriv = ecGenerate("P-256") }
+    if (salt == null) { salt = randomBytes(16) }
+    var asPublic = ecPublic("P-256", asPriv)
+    var shared = ecdh("P-256", asPriv, uaPublic)
+    if (shared == null) { throw "webpush: ECDH не вдався" }
+    var keyInfo = bytesConcat(bytesConcat(asciiBytes("WebPush: info"), [0]), bytesConcat(uaPublic, asPublic))
+    var ikm = hkdf("SHA-256", shared, auth, keyInfo, 32)
+    var cek = hkdf("SHA-256", ikm, salt, bytesConcat(asciiBytes("Content-Encoding: aes128gcm"), [0]), 16)
+    var nonce = hkdf("SHA-256", ikm, salt, bytesConcat(asciiBytes("Content-Encoding: nonce"), [0]), 12)
+    var ct = aesGcmEncrypt(cek, nonce, bytesConcat(plain, [2]), [])   // 0x02 - роздільник останнього запису
+    var header = bytesConcat(salt, [0, 0, 16, 0, 65])                  // rs = 4096, idlen = 65
+    return bytesConcat(bytesConcat(header, asPublic), ct)
+}
+
+// надіслати; повертає "ok" | "gone" | "error" (деталі - mapGet(opts, "lastStatus"/"lastError"))
+func webpushSend(sub, payload, opts) {
+    mapSet(opts, "lastStatus", 0)
+    mapSet(opts, "lastError", null)
+    try {
+        var endpoint = mapGet(sub, "endpoint")
+        var keys = mapGet(sub, "keys")
+        if (typeOf(endpoint) != "string" || keys == null || typeOf(keys) != "map") { throw "webpush: погана підписка" }
+        if (!startsWith(endpoint, "https://") && mapGet(opts, "allowHttp") != true) { throw "webpush: endpoint не https" }
+        var plain = payload
+        if (typeOf(payload) == "string") { plain = utf8Encode(payload) }
+        var body = webpushEncrypt(base64UrlDecode(mapGet(keys, "p256dh")), base64UrlDecode(mapGet(keys, "auth")), plain, null, null)
+        var priv = base64UrlDecode(mapGet(opts, "privateKey"))
+        var subject = mapGet(opts, "subject")
+        if (subject == null) { subject = "mailto:admin@example.invalid" }
+        var jwt = webpushVapidJwt(_wpOrigin(endpoint), subject, priv, floor(timestamp()) + 12 * 3600)
+        var ttl = mapGet(opts, "ttl")
+        if (ttl == null) { ttl = 86400 }
+        var hd = newMap()
+        mapSet(hd, "Authorization", "vapid t=" + jwt + ", k=" + mapGet(opts, "publicKey"))
+        mapSet(hd, "TTL", toString(ttl))
+        mapSet(hd, "Content-Encoding", "aes128gcm")
+        mapSet(hd, "Content-Type", "application/octet-stream")
+        if (mapGet(opts, "urgency") != null) { mapSet(hd, "Urgency", mapGet(opts, "urgency")) }
+        if (mapGet(opts, "topic") != null) { mapSet(hd, "Topic", mapGet(opts, "topic")) }
+        var res = httpFetch(endpoint, "POST", body, hd)
+        var st = mapGet(res, "status")
+        mapSet(opts, "lastStatus", st)
+        if (st >= 200 && st < 300) { return "ok" }
+        if (st == 404 || st == 410) { return "gone" }
+        mapSet(opts, "lastError", toString(st) + " " + mapGet(res, "body"))
+        return "error"
+    } catch (e) {
+        mapSet(opts, "lastError", toString(e))
+        return "error"
+    }
+}
+
+[код 0]

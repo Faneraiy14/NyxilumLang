@@ -1,0 +1,290 @@
+// lib/smtp.nx — свій клієнт SMTP (крок 5.5): лист через поштовий сервер (свій VPS, Gmail, будь-який з SMTP AUTH).
+// RFC 5321 (SMTP), 3207 (STARTTLS), 4954 + 4616 (AUTH PLAIN/LOGIN), 5322 + 2045-2047 (формат листа, MIME, UTF-8).
+// Лише для nx (nxhost-nx): tcpConnect/tcpStartTls господаря.
+//
+//   import "smtp"
+//   var cfg = newMap()
+//   mapSet(cfg, "host", "smtp.example.com")
+//   mapSet(cfg, "port", 587)                  // 587 + "starttls" (типово), 465 + "tls", 25 + "none" (лише локально)
+//   mapSet(cfg, "security", "starttls")
+//   mapSet(cfg, "user", "noreply@example.com")   mapSet(cfg, "pass", "...")
+//   var msg = newMap()
+//   mapSet(msg, "from", "Обрій <noreply@example.com>")
+//   mapSet(msg, "to", ["user@example.org"])   // рядок або масив
+//   mapSet(msg, "subject", "Код для Обрію: 123456")
+//   mapSet(msg, "text", "...")                // і/або "html"
+//   smtpSend(cfg, msg)                        // true; помилка - виняток з відповіддю сервера
+// Без пароля через незашифроване з'єднання не автентифікується (security "none" + user - виняток).
+import "bytes.nx"
+
+
+func _smtpLine(c) {
+    var b = []
+    while (true) {
+        var x = tcpReceive(c, 1)[0]
+        if (x == 10) { break }
+        if (x != 13) { append(b, x) }
+        if (len(b) > 4096) { throw "smtp: завеликий рядок відповіді" }
+    }
+    return utf8Decode(b)
+}
+
+// відповідь (багаторядкова: "250-..." ... "250 ..."): мапа code, text (рядки через \n)
+func _smtpReply(c) {
+    var lines = []
+    var code = 0
+    while (true) {
+        var l = _smtpLine(c)
+        if (len(l) < 3) { throw "smtp: зіпсована відповідь: " + l }
+        code = toInt(substring(l, 0, 3))
+        if (len(l) > 4) { append(lines, substring(l, 4, len(l) - 4)) } else { append(lines, "") }
+        if (len(l) < 4 || substring(l, 3, 1) != "-") { break }
+        if (len(lines) > 200) { throw "smtp: забагато рядків відповіді" }
+    }
+    var m = newMap()
+    mapSet(m, "code", code)
+    mapSet(m, "text", join(lines, "\n"))
+    return m
+}
+
+func _smtpCmd(c, line, want) {
+    if (line != null) { tcpSend(c, utf8Encode(line + "\r\n")) }
+    var r = _smtpReply(c)
+    var code = mapGet(r, "code")
+    var ok = false
+    for w in want {
+        if (code == w) { ok = true }
+    }
+    if (!ok) {
+        var shown = line
+        if (shown != null && (startsWith(shown, "AUTH") || mapGet(r, "secret") == true)) { shown = "AUTH ..." }
+        if (shown != null && !startsWith(shown, "AUTH") && !startsWith(shown, "MAIL") && !startsWith(shown, "RCPT") && !startsWith(shown, "EHLO") && shown != "STARTTLS" && shown != "DATA" && shown != "QUIT") { shown = "(дані AUTH LOGIN)" }
+        throw "smtp: на «" + toString(shown) + "» сервер відповів " + toString(code) + " " + mapGet(r, "text")
+    }
+    return r
+}
+
+func _smtpNoCrlf(s, what) {
+    if (contains(s, "\r") || contains(s, "\n") || contains(s, fromCharCode(0))) { throw "smtp: перенесення рядка в " + what }
+    return s
+}
+
+// "Ім'я <a@b>" або "a@b" -> мапа name, addr
+func _smtpAddr(s) {
+    _smtpNoCrlf(s, "адресі")
+    var m = newMap()
+    var lt = indexOf(s, "<")
+    var a = trim(s)
+    var name = ""
+    if (lt >= 0) {
+        var gt = indexOf(s, ">")
+        if (gt < lt) { throw "smtp: погана адреса " + s }
+        a = trim(substring(s, lt + 1, gt - lt - 1))
+        name = trim(substring(s, 0, lt))
+        if (startsWith(name, "\"") && endsWith(name, "\"") && len(name) >= 2) { name = substring(name, 1, len(name) - 2) }
+    }
+    var at = indexOf(a, "@")
+    if (at <= 0 || at == len(a) - 1 || contains(a, " ") || contains(a, "<") || contains(a, ">") || contains(a, ",") || len(a) > 254) {
+        throw "smtp: погана адреса " + s
+    }
+    mapSet(m, "name", name)
+    mapSet(m, "addr", a)
+    return m
+}
+
+func _smtpAscii(s) {
+    for b in utf8Encode(s) {
+        if (b >= 128) { return false }
+    }
+    return true
+}
+
+// RFC 2047: не-ASCII - =?UTF-8?B?...?= (шматками до ~45 байтів, не рвучи символи UTF-8)
+func _smtpWord(s) {
+    if (_smtpAscii(s)) { return s }
+    var b = utf8Encode(s)
+    var out = []
+    var i = 0
+    while (i < len(b)) {
+        var e = i + 45
+        if (e >= len(b)) {
+            e = len(b)
+        } else {
+            while (e > i && b[e] >= 128 && b[e] < 192) { e = e - 1 }
+        }
+        var part = []
+        for k in i..e { append(part, b[k]) }
+        append(out, "=?UTF-8?B?" + base64Encode(part) + "?=")
+        i = e
+    }
+    return join(out, "\r\n ")
+}
+
+func _smtpAddrHeader(m) {
+    var n = mapGet(m, "name")
+    if (n == "") { return mapGet(m, "addr") }
+    if (_smtpAscii(n)) {
+        n = "\"" + replace(replace(n, "\\", "\\\\"), "\"", "\\\"") + "\""
+    } else {
+        n = _smtpWord(n)
+    }
+    return n + " <" + mapGet(m, "addr") + ">"
+}
+
+func _smtpB64Body(s) {
+    var b = base64Encode(utf8Encode(s))
+    var out = ""
+    var i = 0
+    while (i < len(b)) {
+        var e = i + 76
+        if (e > len(b)) { e = len(b) }
+        out = out + substring(b, i, e - i) + "\r\n"
+        i = e
+    }
+    return out
+}
+
+func _smtp2(n) {
+    if (n < 10) { return "0" + toString(n) }
+    return toString(n)
+}
+
+// дата RFC 5322 (UTC) з секунд Unix
+func _smtpDate(t) {
+    var days = floor(t / 86400)
+    var rem = t - days * 86400
+    var wds = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    var wd = wds[days % 7]
+    var z = days + 719468
+    var era = floor(z / 146097)
+    var doe = z - era * 146097
+    var yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    var y = yoe + era * 400
+    var doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    var mp = floor((5 * doy + 2) / 153)
+    var d = doy - floor((153 * mp + 2) / 5) + 1
+    var mo = mp + 3
+    if (mo > 12) { mo = mo - 12 }
+    if (mo <= 2) { y = y + 1 }
+    var mns = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    var mn = mns[mo - 1]
+    return wd + ", " + toString(d) + " " + mn + " " + toString(y) + " " + _smtp2(floor(rem / 3600)) + ":" + _smtp2(floor(rem / 60) % 60) + ":" + _smtp2(rem % 60) + " +0000"
+}
+
+// текст листа (заголовки + тіло, CRLF)
+func smtpMessage(msg) {
+    var from = _smtpAddr(mapGet(msg, "from"))
+    var tos = mapGet(msg, "to")
+    if (typeOf(tos) == "string") { tos = [tos] }
+    var toH = []
+    for t in tos { append(toH, _smtpAddrHeader(_smtpAddr(t))) }
+    var subject = _smtpNoCrlf(toString(mapGet(msg, "subject")), "темі")
+    var domain = substring(mapGet(from, "addr"), indexOf(mapGet(from, "addr"), "@") + 1, len(mapGet(from, "addr")) - indexOf(mapGet(from, "addr"), "@") - 1)
+    var h = "From: " + _smtpAddrHeader(from) + "\r\nTo: " + join(toH, ",\r\n ") + "\r\nSubject: " + _smtpWord(subject) + "\r\n"
+    if (mapGet(msg, "replyTo") != null) { h = h + "Reply-To: " + _smtpAddrHeader(_smtpAddr(mapGet(msg, "replyTo"))) + "\r\n" }
+    h = h + "Date: " + _smtpDate(floor(timestamp())) + "\r\nMessage-ID: <" + bytesToHex(secureRandomBytes(16)) + "@" + domain + ">\r\nMIME-Version: 1.0\r\n"
+    var text = mapGet(msg, "text")
+    var html = mapGet(msg, "html")
+    if (text == null && html == null) { throw "smtp: лист без text і html" }
+    var part = "Content-Transfer-Encoding: base64\r\n"
+    if (text != null && html != null) {
+        var bnd = "=_nx" + bytesToHex(secureRandomBytes(12))
+        return h + "Content-Type: multipart/alternative; boundary=\"" + bnd + "\"\r\n\r\n"
+            + "--" + bnd + "\r\nContent-Type: text/plain; charset=utf-8\r\n" + part + "\r\n" + _smtpB64Body(text)
+            + "--" + bnd + "\r\nContent-Type: text/html; charset=utf-8\r\n" + part + "\r\n" + _smtpB64Body(html)
+            + "--" + bnd + "--\r\n"
+    }
+    if (html != null) { return h + "Content-Type: text/html; charset=utf-8\r\n" + part + "\r\n" + _smtpB64Body(html) }
+    return h + "Content-Type: text/plain; charset=utf-8\r\n" + part + "\r\n" + _smtpB64Body(text)
+}
+
+func _smtpHas(ehlo, word) {
+    for l in split(mapGet(ehlo, "text"), "\n") {
+        var u = toUpper(trim(l))
+        if (u == word || startsWith(u, word + " ")) { return true }
+    }
+    return false
+}
+
+func _smtpAuthMechs(ehlo) {
+    for l in split(mapGet(ehlo, "text"), "\n") {
+        var u = toUpper(trim(l))
+        if (startsWith(u, "AUTH ") || startsWith(u, "AUTH=")) { return " " + substring(u, 5, len(u) - 5) + " " }
+    }
+    return ""
+}
+
+func smtpSend(cfg, msg) {
+    var host = mapGet(cfg, "host")
+    var sec = mapGet(cfg, "security")
+    if (sec == null) { sec = "starttls" }
+    if (sec != "starttls" && sec != "tls" && sec != "none") { throw "smtp: security - starttls, tls або none" }
+    var port = mapGet(cfg, "port")
+    if (port == null) {
+        port = 587
+        if (sec == "tls") { port = 465 }
+        if (sec == "none") { port = 25 }
+    }
+    var verify = mapGet(cfg, "verify") != false
+    var user = mapGet(cfg, "user")
+    if (user != null && sec == "none") { throw "smtp: пароль через незашифроване з'єднання не надсилаю (security none)" }
+    var helo = mapGet(cfg, "helo")
+    if (helo == null) { helo = "localhost" }
+    var from = _smtpAddr(mapGet(msg, "from"))
+    var tos = mapGet(msg, "to")
+    if (typeOf(tos) == "string") { tos = [tos] }
+    if (len(tos) == 0) { throw "smtp: нема одержувачів" }
+    var data = smtpMessage(msg)
+    var c = tcpConnect(host, port)
+    try {
+        if (sec == "tls") { tcpStartTls(c, host, verify) }
+        _smtpCmd(c, null, [220])
+        var ehlo = _smtpCmd(c, "EHLO " + _smtpNoCrlf(helo, "helo"), [250])
+        if (sec == "starttls") {
+            if (!_smtpHas(ehlo, "STARTTLS")) { throw "smtp: сервер не пропонує STARTTLS" }
+            _smtpCmd(c, "STARTTLS", [220])
+            tcpStartTls(c, host, verify)
+            ehlo = _smtpCmd(c, "EHLO " + helo, [250])   // після TLS - заново (RFC 3207)
+        }
+        if (user != null) {
+            var mech = _smtpAuthMechs(ehlo)
+            var pass = toString(mapGet(cfg, "pass"))
+            if (contains(mech, " PLAIN ")) {
+                var cred = bytesConcat(bytesConcat([0], utf8Encode(user)), bytesConcat([0], utf8Encode(pass)))
+                _smtpCmd(c, "AUTH PLAIN " + base64Encode(cred), [235])
+            } else if (contains(mech, " LOGIN ")) {
+                _smtpCmd(c, "AUTH LOGIN", [334])
+                _smtpCmd(c, base64Encode(utf8Encode(user)), [334])
+                tcpSend(c, utf8Encode(base64Encode(utf8Encode(pass)) + "\r\n"))
+                var r = _smtpReply(c)
+                if (mapGet(r, "code") != 235) { throw "smtp: AUTH LOGIN відхилено: " + toString(mapGet(r, "code")) + " " + mapGet(r, "text") }
+            } else {
+                throw "smtp: сервер не пропонує AUTH PLAIN/LOGIN"
+            }
+        }
+        _smtpCmd(c, "MAIL FROM:<" + mapGet(from, "addr") + ">", [250])
+        for t in tos { _smtpCmd(c, "RCPT TO:<" + mapGet(_smtpAddr(t), "addr") + ">", [250, 251]) }
+        _smtpCmd(c, "DATA", [354])
+        // крапка на початку рядка подвоюється (RFC 5321 §4.5.2); тіло в base64, заголовки - без крапок, але про всяк
+        var lines = split(data, "\r\n")
+        var out = []
+        for l in lines {
+            if (startsWith(l, ".")) { append(out, "." + l) } else { append(out, l) }
+        }
+        var body = join(out, "\r\n")
+        if (!endsWith(body, "\r\n")) { body = body + "\r\n" }
+        tcpSend(c, utf8Encode(body + ".\r\n"))
+        _smtpCmd(c, null, [250])
+        try {
+            _smtpCmd(c, "QUIT", [221])
+        } catch (e) {
+        }
+    } catch (e) {
+        tcpClose(c)
+        throw e
+    }
+    tcpClose(c)
+    return true
+}
+
+[код 0]

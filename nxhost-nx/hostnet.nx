@@ -870,6 +870,7 @@ struct HnReq {
     cv: ptr<Vec>
     timeoutS: int64
     noRedirect: bool       // httpFetch: переадресацію віддати як є (ACME: Location - адреса створеного)
+    blen: int64            // > 0: довжина body (двійкове тіло httpFetch, може містити нулі); 0 - strLen
 }
 
 struct HnResp {
@@ -1178,6 +1179,9 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
     var blen: int64 = 0
     if rq.body != null {
         blen = strLen(rq.body)
+        if rq.blen > 0 {
+            blen = rq.blen
+        }
         if rq.ctype != null {
             q.add("Content-Type: ")
             q.add(rq.ctype)
@@ -1681,7 +1685,28 @@ func hnRequestImpl(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
         method = hDup("GET")
     }
     var body: ptr<uint8> = null
-    if argc > 2 {
+    var binLen: int64 = 0
+    if full && argc > 2 && nyx_type(argv[2]) == T_ARRAY {
+        // httpFetch: масив байтів - двійкове тіло (web push: aes128gcm)
+        binLen = int64(nyx_array_len(argv[2]))
+        body = asptr(alloc(binLen + 1))
+        for bi in 0..binLen {
+            var be = nyx_array_get(argv[2], int32(bi))
+            var bf: float64 = -1.0
+            if nyx_type(be) == T_NUMBER {
+                bf = nyx_to_number(be)
+            }
+            var bv = int64(bf)
+            if !(bf >= 0.0 && bf <= 255.0) || float64(bv) != bf {
+                free(body)
+                return nyx_raise(vm, "httpFetch: тіло-масив має містити байти 0..255")
+            }
+            body[bi] = uint8(bv)
+        }
+        body[binLen] = 0
+    } else if full && (argc <= 2 || nyx_type(argv[2]) == T_NULL) {
+        body = hDup("")   // httpFetch: null - без тіла (httpRequest лишає старе: рядок "null", як C#)
+    } else if argc > 2 {
         body = hnToStr(vm, argv[2])
     } else {
         body = hDup("")
@@ -1693,7 +1718,11 @@ func hnRequestImpl(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
         return nyx_raise(vm, "The format of the HTTP method is invalid.")
     }
     var rq = hnReqNew(method, 100)
-    if body[0] != 0 {
+    if binLen > 0 {
+        rq.body = body
+        rq.blen = binLen
+        rq.ctype = hDup("application/octet-stream")
+    } else if body[0] != 0 {
         rq.body = body
         rq.ctype = hDup("application/json; charset=utf-8")
     }
