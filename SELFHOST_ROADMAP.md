@@ -463,8 +463,9 @@ pty, сигнали; швидкість перекладу; релізи linux-a
     стеку. Потоки — `pthread_create`, вікна Cocoa — виклик C за SysV із того самого блоку (`objc.nx`: NSRect у стек —
     `ocSendR`, у відповіді — `objc_msgSend_stret`, `ocSendRect`). nx: `nxhost-nx/build.sh --macho-x64`, інструменти —
     `tools/build_tools.sh --macho-x64`, `nx compile-native --target macos-x64` (типова на Intel-Маку). CI: job
-    `macos-x64` (macos-15-intel, `tests/x64mac/`). Далі: реліз osx-x64 з nxhost-nx (NyxilumNode release-v2.yml), job
-    `macos` на C — лише за розкладом.
+    `macos-x64` (macos-15-intel, `tests/x64mac/`). Перевірено на справжньому Intel-Маку (CI
+    зелений 10.12), злито в main. Job `macos` на C став `c-reference-macos` (лише за розкладом); реліз osx-x64 —
+    з nxhost-nx (NyxilumNode release-v2.yml).
 - **Етап 5 (С, 10.12): у мові — усе для Обрію**, потім сесія Обрію переписує його на nx (сервер → ПК → телефон;
   Electron/Tauri і PHP/Node відпадають). Рішення й поправки С — `.arch/decisions.txt` 10.12: без nginx (свій TLS
   сервера), web push і SMTP — загальні бібліотеки, формат крипти — байт-у-байт як `obriy/public/crypto-utils.js`.
