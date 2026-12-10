@@ -1,0 +1,262 @@
+// lib/webcrypto.nx — крипта, сумісна з браузерним WebCrypto байт-у-байт (Етап 5.1, 10.12.2026: Обрій на
+// NyxilumLang мусить читати ключі й шифротексти, які зробив веб-клієнт, і навпаки). Лише для nx (nxhost-nx):
+// функції crypto* реєструє господар (у C# і C nx їх нема). Байти - масиви чисел 0..255 (lib/bytes.nx).
+//
+//   import "webcrypto"
+//   var h = sha256(utf8Encode("текст"))                      // також sha384, sha512, digest("SHA-512", ...)
+//   var mac = hmac("SHA-256", key, data)
+//   var k = hkdf("SHA-256", ikm, salt, info, 32)             // = deriveBits({name: "HKDF", ...}, 256)
+//   var ct = aesGcmEncrypt(key, iv, plain, aad)              // шифротекст || тег (16), як WebCrypto
+//   var pt = aesGcmDecrypt(key, iv, ct, aad)                 // null - не той ключ або підробка
+//   var priv = ecGenerate("P-256")                           // приватний (32 байти)
+//   var pub = ecPublic("P-256", priv)                        // 04 || X || Y (65) = exportKey("raw", ...)
+//   var shared = ecdh("P-256", priv, peerPub)                // = deriveBits({name: "ECDH"}, 256); null - погана точка
+//   var sig = ecdsaSign("P-256", "SHA-256", priv, data)      // r || s (64) - формат WebCrypto
+//   ecdsaVerify("P-256", "SHA-256", pub, data, sig)          // true / false
+//   var der = ecPkcs8Encode("P-256", priv, pub)              // = exportKey("pkcs8", ...)
+//   var key = ecPkcs8Decode(der)                             // мапа curve, priv, pub (або null)
+//   ecSpkiEncode / ecSpkiDecode                              // = exportKey("spki") / importKey("spki")
+//   ecJwk("P-256", priv, pub)                                // мапа kty, crv, x, y, d (= exportKey("jwk"))
+//   var kd = argon2id(pass, salt, 3, 65536, 1, 64)           // RFC 9106 (Обрій: hash-wasm, ті самі параметри)
+//   var r = randomBytes(16)                                  // генератор ОС
+// ECDSA-підпис детермінований (RFC 6979): WebCrypto підписує з випадковим k, але перевіряє будь-який
+// правильний підпис, тож обидва боки сумісні. Помилки параметрів - виняток; «не той ключ» - null/false.
+import "bytes.nx"
+
+extern func cryptoDigest(alg, data)
+extern func cryptoHmac(alg, key, data)
+extern func cryptoHkdf(alg, ikm, salt, info, len)
+extern func cryptoAesGcm(enc, key, iv, data, aad)
+extern func cryptoEcGenerate(curve)
+extern func cryptoEcPublic(curve, priv)
+extern func cryptoEcdh(curve, priv, pub)
+extern func cryptoEcdsaSign(curve, alg, priv, data)
+extern func cryptoEcdsaVerify(curve, alg, pub, data, sig)
+extern func cryptoArgon2id(pass, salt, t, m, p, len)
+
+func digest(alg, data) { return cryptoDigest(alg, data) }
+func sha256(data) { return cryptoDigest("SHA-256", data) }
+func sha384(data) { return cryptoDigest("SHA-384", data) }
+func sha512(data) { return cryptoDigest("SHA-512", data) }
+func hmac(alg, key, data) { return cryptoHmac(alg, key, data) }
+func hkdf(alg, ikm, salt, info, len) { return cryptoHkdf(alg, ikm, salt, info, len) }
+func aesGcmEncrypt(key, iv, data, aad) { return cryptoAesGcm(true, key, iv, data, aad) }
+func aesGcmDecrypt(key, iv, data, aad) { return cryptoAesGcm(false, key, iv, data, aad) }
+func ecGenerate(curve) { return cryptoEcGenerate(curve) }
+func ecPublic(curve, priv) { return cryptoEcPublic(curve, priv) }
+func ecdh(curve, priv, pub) { return cryptoEcdh(curve, priv, pub) }
+func ecdsaSign(curve, alg, priv, data) { return cryptoEcdsaSign(curve, alg, priv, data) }
+func ecdsaVerify(curve, alg, pub, data, sig) { return cryptoEcdsaVerify(curve, alg, pub, data, sig) }
+func argon2id(pass, salt, t, m, p, len) { return cryptoArgon2id(pass, salt, t, m, p, len) }
+func randomBytes(n) { return secureRandomBytes(n) }
+
+// ---------- DER (лише те, що треба ключам EC) ----------
+
+// OID: id-ecPublicKey 1.2.840.10045.2.1; prime256v1 1.2.840.10045.3.1.7; secp384r1 1.3.132.0.34
+func _wcOidEcKey() { return [6, 7, 42, 134, 72, 206, 61, 2, 1] }
+func _wcOidCurve(curve) {
+    if (curve == "P-256") { return [6, 8, 42, 134, 72, 206, 61, 3, 1, 7] }
+    if (curve == "P-384") { return [6, 5, 43, 129, 4, 0, 34] }
+    throw "webcrypto: невідома крива (P-256 або P-384): " + curve
+}
+func _wcNb(curve) {
+    if (curve == "P-384") { return 48 }
+    return 32
+}
+
+// тег, довжина (коротка або 0x81/0x82), вміст
+func _wcTlv(tag, body) {
+    var n = len(body)
+    var out = [tag]
+    if (n < 128) {
+        append(out, n)
+    } else if (n < 256) {
+        append(out, 129)
+        append(out, n)
+    } else {
+        append(out, 130)
+        append(out, floor(n / 256))
+        append(out, n % 256)
+    }
+    return bytesConcat(out, body)
+}
+
+// розбір одного TLV з b від off (у межах end): мапа tag, start (вміст), end (кінець вмісту); null - зіпсовано
+func _wcRead(b, off, end) {
+    if (off + 2 > end) { return null }
+    var tag = b[off]
+    var n = b[off + 1]
+    var p = off + 2
+    if (n == 129) {
+        if (p + 1 > end) { return null }
+        n = b[p]
+        p = p + 1
+        if (n < 128) { return null }
+    } else if (n == 130) {
+        if (p + 2 > end) { return null }
+        n = b[p] * 256 + b[p + 1]
+        p = p + 2
+        if (n < 256) { return null }
+    } else if (n >= 128) {
+        return null
+    }
+    if (p + n > end) { return null }
+    var t = newMap()
+    mapSet(t, "tag", tag)
+    mapSet(t, "start", p)
+    mapSet(t, "end", p + n)
+    return t
+}
+
+func _wcEq(b, from, to, want) {
+    if (to - from != len(want)) { return false }
+    for i in 0..len(want) {
+        if (b[from + i] != want[i]) { return false }
+    }
+    return true
+}
+
+// AlgorithmIdentifier { id-ecPublicKey, крива } -> "P-256" / "P-384" / null
+func _wcAlgId(b, t) {
+    var o1 = _wcRead(b, mapGet(t, "start"), mapGet(t, "end"))
+    if (o1 == null) { return null }
+    var oidEnd = mapGet(o1, "end")
+    if (!_wcEq(b, mapGet(o1, "start") - 2, oidEnd, _wcOidEcKey())) { return null }
+    var c = _wcRead(b, oidEnd, mapGet(t, "end"))
+    if (c == null || mapGet(c, "end") != mapGet(t, "end")) { return null }
+    var curves = ["P-256", "P-384"]
+    for i in 0..2 {
+        if (_wcEq(b, oidEnd, mapGet(c, "end"), _wcOidCurve(curves[i]))) { return curves[i] }
+    }
+    return null
+}
+
+func _wcAlgIdEnc(curve) {
+    return _wcTlv(48, bytesConcat(_wcOidEcKey(), _wcOidCurve(curve)))
+}
+
+// ---------- PKCS#8 (RFC 5208 + RFC 5915 ECPrivateKey), як exportKey("pkcs8") у браузері й OpenSSL ----------
+
+func ecPkcs8Encode(curve, priv, pub) {
+    var nb = _wcNb(curve)
+    if (len(priv) != nb || len(pub) != 1 + 2 * nb) {
+        throw "ecPkcs8Encode: ключі мають бути " + toString(nb) + " і " + toString(1 + 2 * nb) + " байтів"
+    }
+    var ecpk = bytesConcat([2, 1, 1], _wcTlv(4, priv))
+    ecpk = bytesConcat(ecpk, _wcTlv(161, _wcTlv(3, bytesConcat([0], pub))))
+    var body = bytesConcat([2, 1, 0], _wcAlgIdEnc(curve))
+    body = bytesConcat(body, _wcTlv(4, _wcTlv(48, ecpk)))
+    return _wcTlv(48, body)
+}
+
+// мапа curve, priv, pub (pub - з ключа; якщо його в DER нема - обчислюється); null - не PKCS#8 EC P-256/384
+func ecPkcs8Decode(b) {
+    var n = len(b)
+    var top = _wcRead(b, 0, n)
+    if (top == null || mapGet(top, "tag") != 48 || mapGet(top, "end") != n) { return null }
+    var ver = _wcRead(b, mapGet(top, "start"), n)
+    if (ver == null || !_wcEq(b, mapGet(ver, "start") - 2, mapGet(ver, "end"), [2, 1, 0])) { return null }
+    var alg = _wcRead(b, mapGet(ver, "end"), n)
+    if (alg == null || mapGet(alg, "tag") != 48) { return null }
+    var curve = _wcAlgId(b, alg)
+    if (curve == null) { return null }
+    var oct = _wcRead(b, mapGet(alg, "end"), n)
+    if (oct == null || mapGet(oct, "tag") != 4) { return null }
+    // необов'язкові атрибути [0] після ключа - дозволені (пропускаємо)
+    var seq = _wcRead(b, mapGet(oct, "start"), mapGet(oct, "end"))
+    if (seq == null || mapGet(seq, "tag") != 48 || mapGet(seq, "end") != mapGet(oct, "end")) { return null }
+    var se = mapGet(seq, "end")
+    var v1 = _wcRead(b, mapGet(seq, "start"), se)
+    if (v1 == null || !_wcEq(b, mapGet(v1, "start") - 2, mapGet(v1, "end"), [2, 1, 1])) { return null }
+    var pk = _wcRead(b, mapGet(v1, "end"), se)
+    var nb = _wcNb(curve)
+    if (pk == null || mapGet(pk, "tag") != 4 || mapGet(pk, "end") - mapGet(pk, "start") != nb) { return null }
+    var priv = slice(b, mapGet(pk, "start"), mapGet(pk, "end"))
+    var pub = null
+    var p = mapGet(pk, "end")
+    while (p < se) {
+        var f = _wcRead(b, p, se)
+        if (f == null) { return null }
+        if (mapGet(f, "tag") == 160) {
+            // [0] параметри кривої - мають збігатися з AlgorithmIdentifier
+            if (!_wcEq(b, mapGet(f, "start"), mapGet(f, "end"), _wcOidCurve(curve))) { return null }
+        } else if (mapGet(f, "tag") == 161) {
+            var bs = _wcRead(b, mapGet(f, "start"), mapGet(f, "end"))
+            if (bs == null || mapGet(bs, "tag") != 3 || mapGet(bs, "end") != mapGet(f, "end") || b[mapGet(bs, "start")] != 0) { return null }
+            pub = slice(b, mapGet(bs, "start") + 1, mapGet(bs, "end"))
+        } else {
+            return null
+        }
+        p = mapGet(f, "end")
+    }
+    var calc = ecPublic(curve, priv)
+    if (calc == null) { return null }
+    if (pub != null && !bytesEqual(pub, calc)) { return null }
+    var r = newMap()
+    mapSet(r, "curve", curve)
+    mapSet(r, "priv", priv)
+    mapSet(r, "pub", calc)
+    return r
+}
+
+// ---------- SubjectPublicKeyInfo (RFC 5480), як exportKey("spki") ----------
+
+func ecSpkiEncode(curve, pub) {
+    if (len(pub) != 1 + 2 * _wcNb(curve)) { throw "ecSpkiEncode: відкритий ключ має бути 04 || X || Y" }
+    return _wcTlv(48, bytesConcat(_wcAlgIdEnc(curve), _wcTlv(3, bytesConcat([0], pub))))
+}
+
+// мапа curve, pub; null - не SPKI EC P-256/384 або точка не на кривій
+func ecSpkiDecode(b) {
+    var n = len(b)
+    var top = _wcRead(b, 0, n)
+    if (top == null || mapGet(top, "tag") != 48 || mapGet(top, "end") != n) { return null }
+    var alg = _wcRead(b, mapGet(top, "start"), n)
+    if (alg == null || mapGet(alg, "tag") != 48) { return null }
+    var curve = _wcAlgId(b, alg)
+    if (curve == null) { return null }
+    var bs = _wcRead(b, mapGet(alg, "end"), n)
+    if (bs == null || mapGet(bs, "tag") != 3 || mapGet(bs, "end") != n || b[mapGet(bs, "start")] != 0) { return null }
+    var pub = slice(b, mapGet(bs, "start") + 1, n)
+    if (len(pub) != 1 + 2 * _wcNb(curve) || !ecPointValid(curve, pub)) { return null }
+    var r = newMap()
+    mapSet(r, "curve", curve)
+    mapSet(r, "pub", pub)
+    return r
+}
+
+// точка на кривій (перевірка - через ECDH з ключем 1: та сама перевірка, що й у ecdh)
+func ecPointValid(curve, pub) {
+    var one = []
+    for i in 0.._wcNb(curve) - 1 { append(one, 0) }
+    append(one, 1)
+    return cryptoEcdh(curve, one, pub) != null
+}
+
+// ---------- JWK (RFC 7517/7518), як exportKey("jwk") ----------
+
+func base64UrlEncode(bytes) {
+    var s = replace(replace(base64Encode(bytes), "+", "-"), "/", "_")
+    while (endsWith(s, "=")) { s = substring(s, 0, len(s) - 1) }
+    return s
+}
+
+func base64UrlDecode(s) {
+    var t = replace(replace(s, "-", "+"), "_", "/")
+    while (len(t) % 4 != 0) { t = t + "=" }
+    return base64Decode(t)
+}
+
+// приватний JWK (priv = null - відкритий): kty, crv, x, y[, d]
+func ecJwk(curve, priv, pub) {
+    var nb = _wcNb(curve)
+    var j = newMap()
+    mapSet(j, "kty", "EC")
+    mapSet(j, "crv", curve)
+    mapSet(j, "x", base64UrlEncode(slice(pub, 1, 1 + nb)))
+    mapSet(j, "y", base64UrlEncode(slice(pub, 1 + nb, 1 + 2 * nb)))
+    if (priv != null) { mapSet(j, "d", base64UrlEncode(priv)) }
+    return j
+}
+
+[код 0]

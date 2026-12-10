@@ -1,0 +1,75 @@
+// check.nx - бік nx у webcrypto_test.sh: lib/webcrypto.nx проти випадків зі справжнього WebCrypto (gen.mjs).
+//   nx check.nx cases.json out.json  -> друкує «ok N» або розбіжності; out.json - підписи, шифротексти й pkcs8 від nx
+import "webcrypto"
+
+var BAD = 0
+
+func need(i, ok, what) {
+    if !ok {
+        print("#" + toString(i) + ": " + what)
+        BAD = BAD + 1
+    }
+}
+
+func main() {
+    var a = scriptArgs()
+    var cases = fromJson(readFile(a[0]))
+    var res = []
+    for i in 0..len(cases) {
+        var c = cases[i]
+        var curve = mapGet(c, "curve")
+        var hash = "SHA-256"
+        if curve == "P-384" { hash = "SHA-384" }
+        // pkcs8 WebCrypto -> ключ; відкритий = raw; spki і jwk - ті самі байти/рядки
+        var k = ecPkcs8Decode(hexToBytes(mapGet(c, "aPkcs8")))
+        need(i, k != null, "pkcs8 WebCrypto не розібрано")
+        if k == null { continue }
+        need(i, bytesToHex(mapGet(k, "pub")) == mapGet(c, "aRaw"), "відкритий ключ із pkcs8 != raw")
+        need(i, bytesToHex(ecSpkiEncode(curve, mapGet(k, "pub"))) == mapGet(c, "aSpki"), "spki != WebCrypto")
+        var sp = ecSpkiDecode(hexToBytes(mapGet(c, "aSpki")))
+        need(i, sp != null && bytesToHex(mapGet(sp, "pub")) == mapGet(c, "aRaw"), "spki WebCrypto не розібрано")
+        var j = ecJwk(curve, mapGet(k, "priv"), mapGet(k, "pub"))
+        var wj = mapGet(c, "aJwk")
+        need(i, mapGet(j, "d") == mapGet(wj, "d") && mapGet(j, "x") == mapGet(wj, "x") && mapGet(j, "y") == mapGet(wj, "y"), "jwk != WebCrypto")
+        var der = ecPkcs8Encode(curve, mapGet(k, "priv"), mapGet(k, "pub"))
+        need(i, bytesToHex(der) == mapGet(c, "aPkcs8"), "pkcs8 від nx != pkcs8 WebCrypto побайтово")
+        // ECDH
+        var sh = ecdh(curve, mapGet(k, "priv"), hexToBytes(mapGet(c, "bRaw")))
+        need(i, sh != null && bytesToHex(sh) == mapGet(c, "shared"), "ECDH != WebCrypto")
+        // ECDSA: підпис WebCrypto (випадковий k) приймаємо, зіпсований - ні; свій - віддаємо на перевірку WebCrypto
+        var sk = ecPkcs8Decode(hexToBytes(mapGet(c, "sPkcs8")))
+        var spub = hexToBytes(mapGet(c, "sRaw"))
+        var msg = hexToBytes(mapGet(c, "msg"))
+        var sig = hexToBytes(mapGet(c, "sig"))
+        need(i, ecdsaVerify(curve, hash, spub, msg, sig), "підпис WebCrypto не прийнято")
+        sig[3] = (sig[3] + 1) % 256
+        need(i, !ecdsaVerify(curve, hash, spub, msg, sig), "зіпсований підпис прийнято")
+        var mine = ecdsaSign(curve, hash, mapGet(sk, "priv"), msg)
+        // AES-GCM: шифротекст WebCrypto - побайтово наш; розшифровуємо; свій (новий iv) - на перевірку WebCrypto
+        var key = hexToBytes(mapGet(c, "key"))
+        var iv = hexToBytes(mapGet(c, "iv"))
+        var aad = hexToBytes(mapGet(c, "aad"))
+        var pt = hexToBytes(mapGet(c, "pt"))
+        need(i, bytesToHex(aesGcmEncrypt(key, iv, pt, aad)) == mapGet(c, "ct"), "AES-GCM != WebCrypto")
+        var dec = aesGcmDecrypt(key, iv, hexToBytes(mapGet(c, "ct")), aad)
+        need(i, dec != null && bytesToHex(dec) == mapGet(c, "pt"), "AES-GCM: не розшифровано")
+        var iv2 = randomBytes(12)
+        // HKDF і PBKDF2 (pbkdf2Native - уже наявна функція господаря)
+        need(i, bytesToHex(hkdf("SHA-256", hexToBytes(mapGet(c, "ikm")), hexToBytes(mapGet(c, "salt")), hexToBytes(mapGet(c, "info")), 64)) == mapGet(c, "hkdf"), "HKDF != WebCrypto")
+        need(i, bytesToHex(pbkdf2Native(hexToBytes(mapGet(c, "pw")), hexToBytes(mapGet(c, "salt")), 1000, 64)) == mapGet(c, "pbkdf2"), "PBKDF2 != WebCrypto")
+        var r = newMap()
+        mapSet(r, "mySig", bytesToHex(mine))
+        mapSet(r, "myIv", bytesToHex(iv2))
+        mapSet(r, "myCt", bytesToHex(aesGcmEncrypt(key, iv2, pt, aad)))
+        mapSet(r, "myPkcs8", bytesToHex(der))
+        append(res, r)
+    }
+    writeFile(a[1], toJson(res))
+    if BAD == 0 {
+        print("ok " + toString(len(cases)))
+    }
+}
+
+main()
+
+[код 0]

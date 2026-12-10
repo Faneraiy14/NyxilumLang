@@ -1,8 +1,14 @@
 // nxhost-nx: криптографія (nxhost/crypto.c): secureRandomBytes і pbkdf2Native (PBKDF2-HMAC-SHA256).
+// Етап 5.1 (10.12.2026, Обрій): функції crypto* для lib/webcrypto.nx (у C і C# їх нема - лише nx): дайджест,
+// HMAC, HKDF, AES-GCM, ключі/ECDH/ECDSA на P-256 і P-384, Argon2id - тонкі обгортки над lib/sys
+// (sha2, aesgcm, ecdsa, argon2). Байти - масиви чисел 0..255, як у secureRandomBytes.
 // SHA-256 - одна реалізація з lib/sys/sha2 (_sha256Block, hmacSha256); тут лише швидкий цикл PBKDF2
 // з наперед порахованими станами ipad/opad (як у C: 2 блоки на ітерацію).
 // Спільний простір імен: помічники з префіксом cr.
 import "sys/sha2"
+import "sys/aesgcm"
+import "sys/ecdsa"
+import "sys/argon2"
 
 // криптостійкі байти ОС; false - генератор недоступний
 func crOsRandom(buf: ptr<uint8>, n: int64) -> bool {
@@ -217,7 +223,474 @@ func n_pbkdf2Native(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     return 0
 }
 
+// ---------- crypto* (Етап 5.1, lib/webcrypto.nx) ----------
+
+// масив чисел -> байти (alloc, +1); null - помилку піднято (fname: what має бути масивом байтів)
+func crBytes(vm: ptr<VM>, v: int64, fname: ptr<uint8>, what: ptr<uint8>, outLen: ptr<int64>) -> ptr<uint8> {
+    var len = int64(nyx_array_len(v))
+    if len < 0 {
+        var m = hCat3(fname, ": ", what)
+        hRaise3(vm, m, " має бути масивом байтів", "")
+        free(m)
+        return null
+    }
+    var b: ptr<uint8> = asptr(alloc(len + 1))
+    for i in 0..len {
+        var x: int64 = 0
+        if !hInt32(vm, nyx_array_get(v, int32(i)), addr(x)) {
+            free(b)
+            return null
+        }
+        b[i] = uint8(x & 255)
+    }
+    outLen[0] = len
+    return b
+}
+
+// байти -> масив чисел; buf затирається й звільняється
+func crArr(vm: ptr<VM>, buf: ptr<uint8>, n: int64) -> int64 {
+    var a = nyx_array_new(vm)
+    for i in 0..n {
+        nyx_array_push(vm, a, nyx_number(float64(int64(buf[i]))))
+    }
+    memset(buf, 0, n)
+    free(buf)
+    return a
+}
+
+// "SHA-256" / "SHA-384" / "SHA-512" (назви WebCrypto) -> алгоритм sys/sha2; 0 - помилку піднято
+func crAlg(vm: ptr<VM>, v: int64, fname: ptr<uint8>) -> int64 {
+    var s = hStr(vm, v)
+    var a: int64 = 0
+    if strEq(s, "SHA-256") {
+        a = SHA256()
+    } else if strEq(s, "SHA-384") {
+        a = SHA384()
+    } else if strEq(s, "SHA-512") {
+        a = SHA512()
+    } else {
+        hRaise3(vm, fname, ": невідомий хеш (SHA-256, SHA-384 або SHA-512): ", s)
+    }
+    free(s)
+    return a
+}
+
+// "P-256" / "P-384" -> крива sys/ecdsa; 0 - помилку піднято
+func crCurve(vm: ptr<VM>, v: int64, fname: ptr<uint8>) -> int64 {
+    var s = hStr(vm, v)
+    var c: int64 = 0
+    if strEq(s, "P-256") {
+        c = ECDSA_P256()
+    } else if strEq(s, "P-384") {
+        c = ECDSA_P384()
+    } else {
+        hRaise3(vm, fname, ": невідома крива (P-256 або P-384): ", s)
+    }
+    free(s)
+    return c
+}
+
+func crNb(curve: int64) -> int64 {
+    if curve == 2 {
+        return 48
+    }
+    return 32
+}
+
+// cryptoDigest(хеш, дані)
+func n_cryptoDigest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var alg = crAlg(vm, argv[0], "cryptoDigest")
+    if alg == 0 {
+        return 2
+    }
+    var n: int64 = 0
+    var d = crBytes(vm, argv[1], "cryptoDigest", "дані", addr(n))
+    if d == null {
+        return 2
+    }
+    var out: ptr<uint8> = asptr(alloc(64))
+    shaOnce(alg, d, n, out)
+    free(d)
+    ret[0] = crArr(vm, out, shaLen(alg))
+    return 0
+}
+
+// cryptoHmac(хеш, ключ, дані)
+func n_cryptoHmac(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var alg = crAlg(vm, argv[0], "cryptoHmac")
+    if alg == 0 {
+        return 2
+    }
+    var kn: int64 = 0
+    var dn: int64 = 0
+    var k = crBytes(vm, argv[1], "cryptoHmac", "ключ", addr(kn))
+    if k == null {
+        return 2
+    }
+    var d = crBytes(vm, argv[2], "cryptoHmac", "дані", addr(dn))
+    if d == null {
+        free(k)
+        return 2
+    }
+    var out: ptr<uint8> = asptr(alloc(64))
+    hmacSha(alg, k, kn, d, dn, out)
+    memset(k, 0, kn)
+    free(k)
+    free(d)
+    ret[0] = crArr(vm, out, shaLen(alg))
+    return 0
+}
+
+// cryptoHkdf(хеш, ikm, сіль, info, довжина) - RFC 5869 (як deriveBits HKDF у WebCrypto)
+func n_cryptoHkdf(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 5) {
+        return 2
+    }
+    var alg = crAlg(vm, argv[0], "cryptoHkdf")
+    if alg == 0 {
+        return 2
+    }
+    var len: int64 = 0
+    if !hTrunc(vm, argv[4], addr(len)) {
+        return 2
+    }
+    if len < 1 || len > 255 * shaLen(alg) {
+        return hRaise(vm, "cryptoHkdf: довжина має бути від 1 до 255 * довжина хешу")
+    }
+    var a: int64 = 0
+    var b: int64 = 0
+    var c: int64 = 0
+    var ikm = crBytes(vm, argv[1], "cryptoHkdf", "ikm", addr(a))
+    if ikm == null {
+        return 2
+    }
+    var salt = crBytes(vm, argv[2], "cryptoHkdf", "сіль", addr(b))
+    if salt == null {
+        free(ikm)
+        return 2
+    }
+    var info = crBytes(vm, argv[3], "cryptoHkdf", "info", addr(c))
+    if info == null {
+        free(ikm)
+        free(salt)
+        return 2
+    }
+    var prk = stackbuf(64)
+    hkdfExtract(alg, salt, b, ikm, a, prk)
+    var out: ptr<uint8> = asptr(alloc(len + 1))
+    hkdfExpand(alg, prk, info, c, out, len)
+    memset(prk, 0, 64)
+    memset(ikm, 0, a)
+    free(ikm)
+    free(salt)
+    free(info)
+    ret[0] = crArr(vm, out, len)
+    return 0
+}
+
+// cryptoAesGcm(шифрувати?, ключ 16/32, iv 12, дані, aad) -> шифротекст || тег 16 (або відкритий текст);
+// розшифрування з поганим тегом -> null
+func n_cryptoAesGcm(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 5) {
+        return 2
+    }
+    var enc = nyx_to_bool(argv[0]) != 0
+    var kn: int64 = 0
+    var ivn: int64 = 0
+    var dn: int64 = 0
+    var an: int64 = 0
+    var k = crBytes(vm, argv[1], "cryptoAesGcm", "ключ", addr(kn))
+    if k == null {
+        return 2
+    }
+    var iv = crBytes(vm, argv[2], "cryptoAesGcm", "iv", addr(ivn))
+    if iv == null {
+        free(k)
+        return 2
+    }
+    var aad = crBytes(vm, argv[4], "cryptoAesGcm", "aad", addr(an))
+    if aad == null {
+        free(k)
+        free(iv)
+        return 2
+    }
+    // дані - у буфер на 16 байтів більший (тег)
+    var d0 = crBytes(vm, argv[3], "cryptoAesGcm", "дані", addr(dn))
+    if d0 == null {
+        free(k)
+        free(iv)
+        free(aad)
+        return 2
+    }
+    var rc: int32 = 0
+    if (kn != 16 && kn != 32) || ivn != 12 {
+        rc = hRaise(vm, "cryptoAesGcm: ключ має бути 16 або 32 байти, iv - 12 байтів")
+    } else if !enc && dn < 16 {
+        ret[0] = nyx_null()
+    } else {
+        var buf: ptr<uint8> = asptr(alloc(dn + 17))
+        memcpy(buf, d0, dn)
+        var g = new(AesGcm)
+        aesGcmInit(g, k, kn)
+        if enc {
+            g.seal(iv, aad, an, buf, dn)
+            ret[0] = crArr(vm, buf, dn + 16)
+        } else if g.open(iv, aad, an, buf, dn) {
+            ret[0] = crArr(vm, buf, dn - 16)
+        } else {
+            memset(buf, 0, dn + 17)
+            free(buf)
+            ret[0] = nyx_null()
+        }
+        g.wipe()
+        free(g)
+    }
+    memset(k, 0, kn)
+    memset(d0, 0, dn)
+    free(k)
+    free(iv)
+    free(aad)
+    free(d0)
+    return rc
+}
+
+// cryptoEcPublic(крива, приватний) -> 04||X||Y; приватний не в [1, n-1] -> null
+func n_cryptoEcPublic(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var c = crCurve(vm, argv[0], "cryptoEcPublic")
+    if c == 0 {
+        return 2
+    }
+    var n: int64 = 0
+    var d = crBytes(vm, argv[1], "cryptoEcPublic", "приватний ключ", addr(n))
+    if d == null {
+        return 2
+    }
+    var nb = crNb(c)
+    var out: ptr<uint8> = asptr(alloc(100))
+    if n == nb && ecdhPublic(c, d, out) {
+        ret[0] = crArr(vm, out, 1 + 2 * nb)
+    } else {
+        free(out)
+        ret[0] = nyx_null()
+    }
+    memset(d, 0, n)
+    free(d)
+    return 0
+}
+
+// cryptoEcGenerate(крива) -> приватний ключ (nb байтів, у [1, n-1]) з генератора ОС
+func n_cryptoEcGenerate(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var c = crCurve(vm, argv[0], "cryptoEcGenerate")
+    if c == 0 {
+        return 2
+    }
+    var nb = crNb(c)
+    var d: ptr<uint8> = asptr(alloc(64))
+    var pub = stackbuf(100)
+    // відкидання (не mod n): ймовірність повтору для P-256 ~2^-32, для P-384 ~2^-128
+    for t in 0..100 {
+        if !crOsRandom(d, nb) {
+            free(d)
+            return hRaise(vm, "cryptoEcGenerate: генератор ОС недоступний")
+        }
+        if ecdhPublic(c, d, pub) {
+            memset(pub, 0, 100)
+            ret[0] = crArr(vm, d, nb)
+            return 0
+        }
+    }
+    free(d)
+    return hRaise(vm, "cryptoEcGenerate: генератор ОС видає погані числа")
+}
+
+// cryptoEcdh(крива, приватний, чужий 04||X||Y) -> X спільної точки (nb байтів); погана точка -> null
+func n_cryptoEcdh(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var c = crCurve(vm, argv[0], "cryptoEcdh")
+    if c == 0 {
+        return 2
+    }
+    var n: int64 = 0
+    var pn: int64 = 0
+    var d = crBytes(vm, argv[1], "cryptoEcdh", "приватний ключ", addr(n))
+    if d == null {
+        return 2
+    }
+    var q = crBytes(vm, argv[2], "cryptoEcdh", "відкритий ключ", addr(pn))
+    if q == null {
+        free(d)
+        return 2
+    }
+    var nb = crNb(c)
+    var out: ptr<uint8> = asptr(alloc(64))
+    if n == nb && ecdhShared(c, d, q, pn, out) {
+        ret[0] = crArr(vm, out, nb)
+    } else {
+        free(out)
+        ret[0] = nyx_null()
+    }
+    memset(d, 0, n)
+    free(d)
+    free(q)
+    return 0
+}
+
+// дайджест для ECDSA, як у WebCrypto: дані хешуються обраним хешем
+func crSigHash(alg: int64, d: ptr<uint8>, n: int64, out: ptr<uint8>) -> int64 {
+    shaOnce(alg, d, n, out)
+    return shaLen(alg)
+}
+
+// cryptoEcdsaSign(крива, хеш, приватний, дані) -> r||s (2 nb байтів, k - RFC 6979); поганий ключ -> null
+func n_cryptoEcdsaSign(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 4) {
+        return 2
+    }
+    var c = crCurve(vm, argv[0], "cryptoEcdsaSign")
+    if c == 0 {
+        return 2
+    }
+    var alg = crAlg(vm, argv[1], "cryptoEcdsaSign")
+    if alg == 0 {
+        return 2
+    }
+    var n: int64 = 0
+    var dn: int64 = 0
+    var key = crBytes(vm, argv[2], "cryptoEcdsaSign", "приватний ключ", addr(n))
+    if key == null {
+        return 2
+    }
+    var d = crBytes(vm, argv[3], "cryptoEcdsaSign", "дані", addr(dn))
+    if d == null {
+        free(key)
+        return 2
+    }
+    var nb = crNb(c)
+    var h = stackbuf(64)
+    var hl = crSigHash(alg, d, dn, h)
+    var sig: ptr<uint8> = asptr(alloc(100))
+    if n == nb && ecdsaSign(c, key, h, hl, sig) {
+        ret[0] = crArr(vm, sig, 2 * nb)
+    } else {
+        free(sig)
+        ret[0] = nyx_null()
+    }
+    memset(key, 0, n)
+    free(key)
+    free(d)
+    return 0
+}
+
+// cryptoEcdsaVerify(крива, хеш, відкритий 04||X||Y, дані, r||s) -> true/false
+func n_cryptoEcdsaVerify(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 5) {
+        return 2
+    }
+    var c = crCurve(vm, argv[0], "cryptoEcdsaVerify")
+    if c == 0 {
+        return 2
+    }
+    var alg = crAlg(vm, argv[1], "cryptoEcdsaVerify")
+    if alg == 0 {
+        return 2
+    }
+    var pn: int64 = 0
+    var dn: int64 = 0
+    var sn: int64 = 0
+    var pub = crBytes(vm, argv[2], "cryptoEcdsaVerify", "відкритий ключ", addr(pn))
+    if pub == null {
+        return 2
+    }
+    var d = crBytes(vm, argv[3], "cryptoEcdsaVerify", "дані", addr(dn))
+    if d == null {
+        free(pub)
+        return 2
+    }
+    var sig = crBytes(vm, argv[4], "cryptoEcdsaVerify", "підпис", addr(sn))
+    if sig == null {
+        free(pub)
+        free(d)
+        return 2
+    }
+    var h = stackbuf(64)
+    var hl = crSigHash(alg, d, dn, h)
+    var key = ecKey(c, pub, pn)
+    ret[0] = nyx_bool(int32(ecdsaVerifyRaw(key, h, hl, sig, sn)))
+    free(key)
+    free(pub)
+    free(d)
+    free(sig)
+    return 0
+}
+
+// cryptoArgon2id(пароль, сіль, t, m КіБ, p, довжина) - RFC 9106
+func n_cryptoArgon2id(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 6) {
+        return 2
+    }
+    var t: int64 = 0
+    var m: int64 = 0
+    var p: int64 = 0
+    var len: int64 = 0
+    if !hTrunc(vm, argv[2], addr(t)) || !hTrunc(vm, argv[3], addr(m)) || !hTrunc(vm, argv[4], addr(p)) || !hTrunc(vm, argv[5], addr(len)) {
+        return 2
+    }
+    // межі: пам'ять до 4 ГіБ, проходів до 1000, смуг до 64, тег до 1024 (захист від випадкових величезних чисел)
+    if t < 1 || t > 1000 || p < 1 || p > 64 || m < 8 * p || m > 4194304 || len < 4 || len > 1024 {
+        return hRaise(vm, "cryptoArgon2id: t 1..1000, p 1..64, m 8p..4194304 КіБ, довжина 4..1024")
+    }
+    var pn: int64 = 0
+    var sn: int64 = 0
+    var pw = crBytes(vm, argv[0], "cryptoArgon2id", "пароль", addr(pn))
+    if pw == null {
+        return 2
+    }
+    var salt = crBytes(vm, argv[1], "cryptoArgon2id", "сіль", addr(sn))
+    if salt == null {
+        free(pw)
+        return 2
+    }
+    var out: ptr<uint8> = asptr(alloc(len + 1))
+    var ok = sn >= 8 && argon2id(pw, pn, salt, sn, t, m, p, out, len)
+    memset(pw, 0, pn)
+    free(pw)
+    free(salt)
+    if !ok {
+        free(out)
+        if sn < 8 {
+            return hRaise(vm, "cryptoArgon2id: сіль має бути щонайменше 8 байтів")
+        }
+        return hRaise(vm, "cryptoArgon2id: не вистачило пам'яті")
+    }
+    ret[0] = crArr(vm, out, len)
+    return 0
+}
+
 func registerCrypto(vm: ptr<VM>) {
     hReg(vm, "secureRandomBytes", -1, funcaddr(n_secureRandomBytes))
     hReg(vm, "pbkdf2Native", -1, funcaddr(n_pbkdf2Native))
+    hReg(vm, "cryptoDigest", -1, funcaddr(n_cryptoDigest))
+    hReg(vm, "cryptoHmac", -1, funcaddr(n_cryptoHmac))
+    hReg(vm, "cryptoHkdf", -1, funcaddr(n_cryptoHkdf))
+    hReg(vm, "cryptoAesGcm", -1, funcaddr(n_cryptoAesGcm))
+    hReg(vm, "cryptoEcGenerate", -1, funcaddr(n_cryptoEcGenerate))
+    hReg(vm, "cryptoEcPublic", -1, funcaddr(n_cryptoEcPublic))
+    hReg(vm, "cryptoEcdh", -1, funcaddr(n_cryptoEcdh))
+    hReg(vm, "cryptoEcdsaSign", -1, funcaddr(n_cryptoEcdsaSign))
+    hReg(vm, "cryptoEcdsaVerify", -1, funcaddr(n_cryptoEcdsaVerify))
+    hReg(vm, "cryptoArgon2id", -1, funcaddr(n_cryptoArgon2id))
 }
