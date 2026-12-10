@@ -108,7 +108,7 @@ rst = False
 try:
     for _ in range(30):
         s9.sendall(b"z" * 65536)
-except (BrokenPipeError, ConnectionResetError):
+except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):   # Windows: 10053
     rst = True
 try:
     resp9 = recv_all(s9)
@@ -154,7 +154,7 @@ closed = False
 try:
     for _ in range(200):
         s8.sendall(b"\r\n" * 1000)
-except (BrokenPipeError, ConnectionResetError):
+except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):   # Windows: 10053
     closed = True
 if not closed:
     try:
@@ -169,7 +169,7 @@ try:
     s7.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;")
     for _ in range(100):
         s7.sendall(b"A" * 65536)
-except (BrokenPipeError, ConnectionResetError):
+except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):   # Windows: 10053
     closed = True
 if not closed:
     try:
@@ -268,7 +268,7 @@ try:
         s.sendall(b"X")
     d = s.recv(100)
     closed = d == b""
-except (BrokenPipeError, ConnectionResetError):
+except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):   # Windows: 10053
     closed = True
 except socket.timeout:
     closed = False
