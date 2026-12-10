@@ -56,6 +56,7 @@ var xa_mac = false       // ціль macOS (Mach-O, macho.nx): рантайм XN
 // tpidr_el0 належить libc - TLS у x27 (як на macOS); вхід - C-функція nx_main(argc, argv) на потоці
 // викликача, емульований стек x28 - свій mmap 64 МБ; exit головного потоку nx повертає код викликачу
 var xa_so = false
+var xa_jni: ptr<uint8> = null   // .so з --jni КЛАС: ім'я експорту Java_<клас>_run (нуль - без мосту)
 
 func xaFail(msg: ptr<uint8>) {
     var b = strBufNew()
@@ -2016,7 +2017,45 @@ func xSoExit(o: ptr<StrBuf>) {
     o.add(".Lso_nomem:\n    adrp x16, .Lso_used\n    str xzr, [x16, :lo12:.Lso_used]\n    mov x0, #-12\n    b .Lso_ret\n")
     o.add(".Lso_busy:\n    mov x0, #-16\n    b .Lso_ret2\n")
     o.add(".Lso_thexit:\n    cmp x8, #231\n    mov x8, #93\n    b.ne .Lso_th2\n    mov x8, #94\n.Lso_th2:\n    svc #0\n")
+    if xa_jni != null {
+        xSoJni(o)
+    }
     o.add(".section .data\n.balign 8\n.Lso_sp:\n    .quad 0\n.Lso_stk:\n    .quad 0\n.Lso_used:\n    .quad 0\n.section .text\n")
+}
+
+// міст JNI (5.7): static native int run(String[] args) у класі --jni -> nx_main(n, argv, 0).
+// Рядки - GetStringUTFChars (modified UTF-8: U+0000 і символи поза BMP кодуються інакше, ніж у UTF-8).
+// Таблиця JNIEnv: DeleteLocalRef 23, GetStringUTFChars 169, ReleaseStringUTFChars 170, GetArrayLength 171,
+// GetObjectArrayElement 173. Масив на стеку викликача: argv (n+1) слотів і jstring n слотів; n понад
+// 4096 - відмова (-7, E2BIG); null-рядок - порожній аргумент.
+func xSoJni(o: ptr<StrBuf>) {
+    o.add(xa_jni)
+    o.add(":\n")
+    o.add("    stp x29, x30, [sp, #-80]!\n    mov x29, sp\n    stp x19, x20, [sp, #16]\n    stp x21, x22, [sp, #32]\n")
+    o.add("    stp x23, x24, [sp, #48]\n    stp x25, x26, [sp, #64]\n")
+    o.add("    mov x19, x0\n    mov x20, x2\n    mov x21, #0\n    cbz x20, .Lj_n\n")
+    o.add("    ldr x16, [x19]\n    ldr x16, [x16, #1368]\n    mov x0, x19\n    mov x1, x20\n    blr x16\n    sxtw x21, w0\n")
+    o.add(".Lj_n:\n    mov x26, #-7\n    cmp x21, #4096\n    b.hi .Lj_out\n    cmp x21, #0\n    csel x21, x21, xzr, gt\n")
+    // 16 байтів на аргумент + 8 (кінцевий 0 argv), вирівняно на 16
+    o.add("    lsl x24, x21, #4\n    add x24, x24, #23\n    and x24, x24, #-16\n    sub sp, sp, x24\n    mov x22, sp\n")
+    o.add("    add x25, x22, x21, lsl #3\n    add x25, x25, #8\n    mov x23, #0\n")
+    o.add(".Lj_get:\n    cmp x23, x21\n    b.ge .Lj_call\n")
+    o.add("    ldr x16, [x19]\n    ldr x16, [x16, #1384]\n    mov x0, x19\n    mov x1, x20\n    mov x2, x23\n    blr x16\n")
+    o.add("    str x0, [x25, x23, lsl #3]\n    adrp x1, .Lj_empty\n    add x1, x1, :lo12:.Lj_empty\n    cbz x0, .Lj_put\n")
+    o.add("    mov x1, x0\n    ldr x16, [x19]\n    ldr x16, [x16, #1352]\n    mov x0, x19\n    mov x2, #0\n    blr x16\n    mov x1, x0\n")
+    o.add("    cbnz x1, .Lj_put\n    adrp x1, .Lj_empty\n    add x1, x1, :lo12:.Lj_empty\n")
+    o.add(".Lj_put:\n    str x1, [x22, x23, lsl #3]\n    add x23, x23, #1\n    b .Lj_get\n")
+    o.add(".Lj_call:\n    str xzr, [x22, x21, lsl #3]\n    mov x0, x21\n    mov x1, x22\n    mov x2, #0\n    bl nx_main\n    mov x26, x0\n")
+    o.add("    mov x23, #0\n")
+    o.add(".Lj_rel:\n    cmp x23, x21\n    b.ge .Lj_free\n    ldr x1, [x25, x23, lsl #3]\n    cbz x1, .Lj_next\n")
+    o.add("    ldr x2, [x22, x23, lsl #3]\n    adrp x3, .Lj_empty\n    add x3, x3, :lo12:.Lj_empty\n    cmp x2, x3\n    b.eq .Lj_del\n")
+    o.add("    ldr x16, [x19]\n    ldr x16, [x16, #1360]\n    mov x0, x19\n    blr x16\n    ldr x1, [x25, x23, lsl #3]\n")
+    o.add(".Lj_del:\n    ldr x16, [x19]\n    ldr x16, [x16, #184]\n    mov x0, x19\n    blr x16\n")
+    o.add(".Lj_next:\n    add x23, x23, #1\n    b .Lj_rel\n")
+    o.add(".Lj_free:\n    add sp, sp, x24\n")
+    o.add(".Lj_out:\n    mov x0, x26\n    ldp x19, x20, [sp, #16]\n    ldp x21, x22, [sp, #32]\n    ldp x23, x24, [sp, #48]\n")
+    o.add("    ldp x25, x26, [sp, #64]\n    ldp x29, x30, [sp], #80\n    ret\n")
+    o.add(".section .rodata\n.Lj_empty:\n    .byte 0\n.section .text\n")
 }
 
 // рантайм перекладу: __nx_sys (syscall x86-64 на AArch64) і __nx_fprem (fmod як x87 fprem)

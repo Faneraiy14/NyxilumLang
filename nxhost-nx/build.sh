@@ -1,7 +1,8 @@
 #!/bin/bash
 # nxhost-nx -> нативний nx (Етап 2): bash nxhost-nx/build.sh ВИХІДНА_ТЕКА [--pe | --elf-arm64 | --so-arm64 | --macho | --macho-x64] [ВЕРСІЯ]
 #   ВИХІДНА_ТЕКА/nx (nx.exe з --pe; --elf-arm64 - linux-arm64 через nxc --arch arm64); компілятор - nxc ($NXC або з насіння, tests/common.sh).
-#   --so-arm64 (5.7) - ВИХІДНА_ТЕКА/libnx.so для Android: вхід nx_main(argc, argv, envp), argv як у nx.
+#   --so-arm64 (5.7) - ВИХІДНА_ТЕКА/libnx.so для Android: вхід nx_main(argc, argv, envp), argv як у nx;
+#   NX_JNI=пакет/Клас - ще міст JNI: static native int run(String[] args) (args як argv nx: "nx", скрипт, ...).
 #   Версія (nx --version) - третій аргумент або NX_VERSION, типово 2.0.0-dev (як cmake -DNX_VERSION).
 set -e
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,5 +21,6 @@ else RID=linux-x64; EXE="$OUT/nx"; PRE="$PRELUDE"; fi
 # version.nx - згенерований (у .gitignore), як -DNX_VERSION у cmake
 printf '// згенеровано nxhost-nx/build.sh\nvar NX_VERSION_NUM: ptr<uint8> = "%s"\nvar NX_RID: ptr<uint8> = "%s"\nvar NX_VERSION: ptr<uint8> = "Nx v%s (nyxvm)"\n' "$VER" "$RID" "$VER" > "$D/version.nx"
 if [ "$FMT" = --pe ]; then TGT="--target windows-x64"; elif [ "$FMT" = --elf-arm64 ]; then FMT=--elf; TGT="--arch arm64"; elif [ "$FMT" = --so-arm64 ]; then FMT=--so; TGT=""; elif [ "$FMT" = --macho-x64 ]; then FMT=--macho; TGT="--arch x64"; else TGT=""; fi
-"$NXC" "$D/main.nx" -o "$EXE" "$FMT" $TGT --prelude "$PRE" --lib "$ROOT/lib"
+JNI=""; [ -n "${NX_JNI:-}" ] && JNI="--jni $NX_JNI"
+"$NXC" "$D/main.nx" -o "$EXE" "$FMT" $TGT $JNI --prelude "$PRE" --lib "$ROOT/lib"
 echo "$EXE"
