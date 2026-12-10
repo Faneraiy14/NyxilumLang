@@ -345,6 +345,8 @@ func _pgRun(conn, sql, params, binResults) {
     bytesAppend(parse, u16be(0))
     bytesAppend(packet, pgMessage("P", parse))
 
+    // Bind: великі параметри-байти (bytea) не копіюються в пакет (цикл по байту у VM - секунди на 10 МБ),
+    // а йдуть у сокет окремими tcpSend; довжину повідомлення рахуємо наперед
     var bind = pgCString("")
     bytesAppend(bind, pgCString(""))
     // формати параметрів: 0 текст, 1 двійковий (масив байтів)
@@ -367,27 +369,44 @@ func _pgRun(conn, sql, params, binResults) {
         bytesAppend(bind, u16be(0))
     }
     bytesAppend(bind, u16be(len(params)))
+    var parts = []
+    var blen = len(bind)
     var i = 0
     while i < len(params) {
         if isNull(params[i]) {
-            bytesAppend(bind, [255, 255, 255, 255])
+            append(parts, [255, 255, 255, 255])
+            blen = blen + 4
         } else if isArray(params[i]) {
-            bytesAppend(bind, u32be(len(params[i])))
-            bytesAppend(bind, params[i])
+            append(parts, u32be(len(params[i])))
+            append(parts, params[i])
+            blen = blen + 4 + len(params[i])
         } else {
             var pb = pgParamBytes(params[i])
-            bytesAppend(bind, u32be(len(pb)))
-            bytesAppend(bind, pb)
+            append(parts, u32be(len(pb)))
+            append(parts, pb)
+            blen = blen + 4 + len(pb)
         }
         i = i + 1
     }
+    var btail = u16be(0)
     if binResults {
-        bytesAppend(bind, u16be(1))
-        bytesAppend(bind, u16be(1))
-    } else {
-        bytesAppend(bind, u16be(0))
+        btail = u16be(1)
+        bytesAppend(btail, u16be(1))
     }
-    bytesAppend(packet, pgMessage("B", bind))
+    blen = blen + len(btail)
+    bytesAppend(packet, asciiBytes("B"))
+    bytesAppend(packet, u32be(blen + 4))
+    bytesAppend(packet, bind)
+    for part in parts {
+        if len(part) > 65536 {
+            tcpSend(sock, packet)
+            packet = []
+            tcpSend(sock, part)
+        } else {
+            bytesAppend(packet, part)
+        }
+    }
+    bytesAppend(packet, btail)
 
     var describe = asciiBytes("P")
     bytesAppend(describe, pgCString(""))
