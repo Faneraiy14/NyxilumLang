@@ -455,6 +455,16 @@ pty, сигнали; швидкість перекладу; релізи linux-a
     самого часу) і «поточний рік-MM-DD». Лишилось: osfs `arch => X64` (на ARM osfs_test не ганяється),
     без C не перевіряється поведінка без TZ (/etc/localtime). Разом із цим — TLS: сервери без X25519
     (MySQL 8.4) через HelloRetryRequest -> secp256r1 і порожній Certificate на CertificateRequest.
+  - **4.4 (10.12, гілка krok-4.4): macOS на Intel без C** (рішення С: варіант 2 — не прибирати osx-x64, а навчити nxc).
+    `nxc файл.nx -o прог --macho --arch x64` — Mach-O x86-64 (`selfhost/x86_mac.nx` + той самий `macho.nx`). Не новий
+    бекенд: x86-текст кодогенератора лишається, переписуються три місця — `syscall` → `call __nx_sys` (рантайм XNU на
+    x86, договір той самий, що в ARM-рантаймі; таблиці спільні — `xMacTables`), `mov %fs:0` → TSD потоку через `%gs`
+    (ключ із `pthread_key_create`; база `%fs` у macOS програмам недоступна), `_start` → вхід dyld і розкладка Linux на
+    стеку. Потоки — `pthread_create`, вікна Cocoa — виклик C за SysV із того самого блоку (`objc.nx`: NSRect у стек —
+    `ocSendR`, у відповіді — `objc_msgSend_stret`, `ocSendRect`). nx: `nxhost-nx/build.sh --macho-x64`, інструменти —
+    `tools/build_tools.sh --macho-x64`, `nx compile-native --target macos-x64` (типова на Intel-Маку). CI: job
+    `macos-x64` (macos-15-intel, `tests/x64mac/`). Далі: реліз osx-x64 з nxhost-nx (NyxilumNode release-v2.yml), job
+    `macos` на C — лише за розкладом.
 - **Після швидкості (С, 04.12): прохід по вузьких місцях, гонках умов і вразливостях** — рантайм і потоки, nxhost-nx, lib/sys, nyxvm; кожна знахідка — виправлення + тест.
 
 ### Q3 — Пошук багів
