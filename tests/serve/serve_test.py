@@ -100,7 +100,22 @@ s.close()
 ok("keep-alive: два запити в одному з'єднанні", out.count(b"HTTP/1.1 200 OK") == 2)
 
 st, h, b = split(http(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 50000000000\r\n\r\n"))
-ok("Content-Length 50 ГБ - 413 одразу, без читання", st.startswith("HTTP/1.1 413"), st)
+ok("Content-Length 50 ГБ - 413 одразу, без читання; обробник error дав JSON", st.startswith("HTTP/1.1 413") and h.get("content-type") == "application/json" and b"error" in b and h.get("server") == "nx", st + repr(b))
+# 413 посеред надсилання тіла: сервер дочитує й відкидає (linger), клієнт читає відповідь без RST
+s9 = conn()
+s9.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n")
+rst = False
+try:
+    for _ in range(30):
+        s9.sendall(b"z" * 65536)
+except (BrokenPipeError, ConnectionResetError):
+    rst = True
+try:
+    resp9 = recv_all(s9)
+except ConnectionResetError:
+    resp9 = b""; rst = True
+s9.close()
+ok("413 посеред тіла - без RST, відповідь прочитано", resp9.startswith(b"HTTP/1.1 413") and not rst, repr(resp9[:40]) + " rst=%s" % rst)
 st, h, b = split(http(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1048577\r\n\r\n"))
 ok("тіло на 1 байт більше maxBody - 413", st.startswith("HTTP/1.1 413"), st)
 big = b"a" * 1048576
@@ -124,6 +139,72 @@ ok("HEAD - без тіла", st.startswith("HTTP/1.1 200") and b == b"")
 
 codes = [split(http(b"GET /limited HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))[0][9:12] for _ in range(5)]
 ok("rateHit: 3 спроби, далі 429", codes == ["200", "200", "200", "429", "429"], repr(codes))
+
+# суворий розбір (без проксі не вразливість, але за nginx - підміна запитів)
+for name, raw in [("CL + TE", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+                  ("два різні Content-Length", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd"),
+                  ("Content-Length: 3abc", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3abc\r\n\r\nabc"),
+                  ("chunk-розмір не hex", b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n\r\n"),
+                  ("понад 200 заголовків", b"GET / HTTP/1.1\r\nHost: x\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(250)) + b"\r\n")]:
+    st = split(http(raw))[0]
+    ok("400: " + name, st.startswith("HTTP/1.1 400"), st)
+# потік \r\n без запиту і chunked-рядок без кінця - не ростуть у пам'яті
+s8 = conn()
+closed = False
+try:
+    for _ in range(200):
+        s8.sendall(b"\r\n" * 1000)
+except (BrokenPipeError, ConnectionResetError):
+    closed = True
+if not closed:
+    try:
+        closed = s8.recv(4096) is not None
+    except (ConnectionResetError, socket.timeout):
+        closed = True
+s8.close()
+ok("потік порожніх рядків - 400 і розрив, а не ріст буфера", closed)
+s7 = conn()
+closed = False
+try:
+    s7.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;")
+    for _ in range(100):
+        s7.sendall(b"A" * 65536)
+except (BrokenPipeError, ConnectionResetError):
+    closed = True
+if not closed:
+    try:
+        d7 = s7.recv(4096)
+        closed = d7.startswith(b"HTTP/1.1 413") or d7 == b""
+    except ConnectionResetError:
+        closed = True
+s7.close()
+ok("chunked-рядок без кінця (6 МБ) - 413, а не ріст буфера", closed)
+
+st, h, b = split(http(b"GET /h204 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+ok("204 - без тіла, Content-Type і Content-Length", st.startswith("HTTP/1.1 204") and b == b"" and "content-length" not in h and "content-type" not in h, repr(h) + repr(b))
+st, h, b = split(http("GET /q?a=1+2&%D0%B1=%D1%82%D0%B0%D0%BA HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode()))
+ok("queryGet і req.url", b.decode() == "1 2|так|null|/q?a=1+2&%D0%B1=%D1%82%D0%B0%D0%BA", b.decode())
+
+# відповідь 20 МБ (більша за maxOutQueue 16 МБ) - доходить ціла
+g2 = conn(20)
+g2.sendall(b"GET /bigger HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+big2 = recv_all(g2)
+g2.close()
+ok("одна відповідь 20 МБ (понад maxOutQueue) - ціла", len(split(big2)[2]) == 20000000, str(len(big2)))
+# конвеєр 6 x /big від клієнта, що читає повільно - усе доходить, по черзі
+g3 = conn(20)
+g3.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n" * 5 + b"GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+time.sleep(1.0)
+all3 = recv_all(g3)
+g3.close()
+ok("конвеєр 6 x 4 МБ (зворотний тиск) - усі відповіді цілі", all3.count(b"HTTP/1.1 200 OK") == 6 and len(all3) > 24000000, str(len(all3)))
+# half-close: клієнт закрив запис - відповідь усе одно доходить
+g4 = conn(20)
+g4.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+g4.shutdown(socket.SHUT_WR)
+all4 = recv_all(g4)
+g4.close()
+ok("half-close (shutdown запису) - відповідь 4 МБ ціла", len(split(all4)[2]) == 4000000, str(len(all4)))
 
 # --- тайм-аути
 s = conn()
@@ -286,6 +367,15 @@ st, h, b = split(http(b"GET /stats HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
 stats = b.decode()
 parts = sorted(stats.split("closes=")[1].split(","))
 ok("tick працює, wsClose викликано для кожного (1009, 1000, 4001, 1006)", stats.startswith("ticks>0=True users=0") and parts == sorted(["1009", "1000", "4001", "1006"]), stats)
+ok("у wsClose wsIsOpen(ws) - false (і після обриву)", "openInClose=0 " in stats, stats)
+c2, _ = ws_open("carl")
+ws_recv(c2)
+ws_send(c2, "close4001")
+op, pl = ws_recv(c2)
+ok("wsClose(ws, 4001, причина) - кадр з кодом і причиною", op == 8 and pl == struct.pack("!H", 4001) + "причина".encode(), repr(pl))
+ws_send(c2, struct.pack("!H", 4001), op=8)
+c2.close()
+time.sleep(0.3)
 
 # немасковані кадри від клієнта - порушення протоколу
 e, _ = ws_open("eve")
@@ -324,8 +414,16 @@ while True:
 g.close()
 ok("повільне завантаження 4 МБ: інші відповіді одразу, файл дійшов цілим", st2.startswith("HTTP/1.1 200") and dt < 0.5 and got.endswith(b"q" * 1000) and len(split(got)[2]) == 4000000, "%.2f с, %d" % (dt, len(got)))
 
-# --- зупинка
+# --- зупинка: відкритий WebSocket отримує close 1001
+zz, _ = ws_open("zed")
+ws_recv(zz)
 st, h, b = split(http(b"GET /stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+try:
+    op, pl = ws_recv(zz)
+except Exception:
+    op, pl = None, b""
+ok("serveStop - відкритий WebSocket отримав close 1001", op == 8 and pl[:2] == b"\x03\xe9", repr(pl))
+zz.close()
 try:
     out, _ = srv.communicate(timeout=10)
 except subprocess.TimeoutExpired:
@@ -334,6 +432,61 @@ except subprocess.TimeoutExpired:
 txt = out.decode(errors="replace")
 ok("serveStop - httpServe повернувся, програма завершилась", srv.returncode == 0 and "сервер зупинено" in txt, txt[-300:])
 ok("помилки обробників - у виводі сервера", "request завершився з помилкою" in txt and "wsMessage завершився з помилкою" in txt)
+
+# пінги WS: окремий сервер з wsPingMs 600
+PORT = free_port()
+srv2 = subprocess.Popen([NX, os.path.join(HERE, "server.nx")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        env=dict(os.environ, SERVE_PORT=str(PORT), SERVE_PING="600", NX_NO_CACHE="1"))
+for _ in range(100):
+    try:
+        socket.create_connection(("127.0.0.1", PORT), 0.2).close()
+        break
+    except OSError:
+        time.sleep(0.1)
+p1, _ = ws_open("mute")
+ws_recv(p1)
+p1.settimeout(4)
+t0 = time.time()
+op1, _ = ws_recv(p1)
+gotPing = op1 == 9 and 0.4 < time.time() - t0 < 1.5
+d1 = b"timeout"
+try:
+    while True:   # не відповідаємо (pong) - сервер має закрити після 2,5 x 600 мс; ping-и між тим пропускаємо
+        x = p1.recv(10)
+        if x == b"":
+            d1 = b""
+            break
+except socket.timeout:
+    pass
+ok("WS: сервер шле ping після тиші і закриває того, хто мовчить", gotPing and d1 == b"", "%r %r" % (op1, d1))
+p1.close()
+p2, _ = ws_open("talk")
+ws_recv(p2)
+p2.settimeout(1)
+alive = True
+t0 = time.time()
+while time.time() - t0 < 2.5:
+    try:
+        op2, pl2 = ws_recv(p2)
+        if op2 == 9:
+            ws_send(p2, pl2, op=10)
+    except socket.timeout:
+        pass
+    except Exception:
+        alive = False
+        break
+ws_send(p2, "still")
+try:
+    alive = alive and ws_recv(p2) == (1, b"echo still")
+except Exception:
+    alive = False
+ok("WS: хто відповідає pong - живий після 2,5 с", alive)
+p2.close()
+http(b"GET /stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+try:
+    srv2.wait(10)
+except subprocess.TimeoutExpired:
+    srv2.kill()
 
 print("httpServe: %d OK, %d провалів" % (passes, fails))
 sys.exit(1 if fails else 0)

@@ -31,7 +31,11 @@ struct HsConn {
     ip: ptr<uint8>
     dead: bool             // прибрати в кінці кроку циклу (індекси під час обробників не зсуваються)
     closing: bool          // HTTP: відповідь із Connection: close - дочекатися відправки черги й закрити
+    linger: int64          // > 0: черга пішла, запис закрито (shutdown) - дочитувати й відкидати вхід до цього мс
+                           // (413 посеред тіла: інакше ядро шле RST і клієнт не встигає прочитати відповідь)
     lastOut: int64         // мс останнього просування черги відправки (застрягла довше idleMs - розрив)
+    lastIn: int64          // WS: мс останніх даних від клієнта
+    lastPing: int64        // WS: мс останнього нашого ping
 }
 
 struct HsServer {
@@ -43,7 +47,12 @@ struct HsServer {
     fMsg: int64
     fClose: int64
     fTick: int64
+    fErr: int64            // error(код, опис) -> відповідь на помилку розбору (413, 400...), необов'язковий
     tickMs: int64
+    pingMs: int64          // WS: ping після стількох мс тиші; тиша довше 2,5x - обрив (1006)
+    maxTotalOut: int64     // сума черг відправки всіх з'єднань (більше - розрив найбільших)
+    ipHeader: ptr<uint8>   // не null - req.ip з цього заголовка (за проксі: cf-connecting-ip, x-real-ip)
+    acceptPause: int64     // мс: до цього часу не приймати (EMFILE - інакше poll крутиться на 100% CPU)
     maxBody: int64
     maxWsMsg: int64
     maxConns: int64
@@ -98,10 +107,14 @@ func hsFn(vm: ptr<VM>, m: int64, k: ptr<uint8>) -> int64 {
 
 // поле-число мапи (ціле > 0), інакше типове
 func hsNum(vm: ptr<VM>, m: int64, k: ptr<uint8>, def: int64) -> int64 {
+    return hsNumMin(vm, m, k, def, 1.0)
+}
+
+func hsNumMin(vm: ptr<VM>, m: int64, k: ptr<uint8>, def: int64, lo: float64) -> int64 {
     var v: int64 = nyx_null()
     if nyx_field_get(vm, m, k, addr(v)) != 0 && nyx_type(v) == T_NUMBER {
         var d = nyx_to_number(v)
-        if d >= 1.0 && d <= 1099511627776.0 {
+        if d >= lo && d <= 1099511627776.0 {
             return int64(d)
         }
     }
@@ -254,6 +267,7 @@ func hsWrite(sc: ptr<HnSConn>, rq: ptr<HnSReq>, code: int64, ctype: ptr<uint8>, 
         keep = !(conn != null && httpHasToken(conn, "close"))
     }
     var closeIt = code == 400 || code == 408 || code == 411 || code == 413 || code == 500 || code == 503 || !keep || sc.reuses >= 1000
+    var noBody = code == 204 || code == 304 || (code >= 100 && code < 200)   // RFC 9110: без тіла
     var date = hnHttpDate()
     var b = strBufNew()
     b.add("HTTP/1.1 ")
@@ -263,7 +277,7 @@ func hsWrite(sc: ptr<HnSConn>, rq: ptr<HnSReq>, code: int64, ctype: ptr<uint8>, 
     b.add("\r\nServer: nx\r\nDate: ")
     b.add(date)
     b.add("\r\n")
-    if ctype != null && ctype[0] != 0 {
+    if ctype != null && ctype[0] != 0 && !noBody {
         b.add("Content-Type: ")
         b.add(ctype)
         b.add("\r\n")
@@ -271,16 +285,18 @@ func hsWrite(sc: ptr<HnSConn>, rq: ptr<HnSReq>, code: int64, ctype: ptr<uint8>, 
     if extra != null {
         b.addN(extra.data, extra.len)
     }
-    b.add("Content-Length: ")
-    b.addInt(blen)
-    b.add("\r\n")
+    if !noBody {
+        b.add("Content-Length: ")
+        b.addInt(blen)
+        b.add("\r\n")
+    }
     if closeIt {
         b.add("Connection: close\r\n")
     } else if rq.v10 {
         b.add("Connection: keep-alive\r\n")
     }
     b.add("\r\n")
-    if !strEq(rq.method, "HEAD") {
+    if !strEq(rq.method, "HEAD") && !noBody {
         b.addN(body, blen)
     }
     var ok = sc.c.writeBuf(b)
@@ -309,7 +325,17 @@ func hsRequestMap(vm: ptr<VM>, r: ptr<HnSReq>, ip: ptr<uint8>) -> int64 {
         free(v)
     }
     nyx_field_set(vm, m, "headers", hm)
-    nyx_field_set(vm, m, "ip", nyx_string(vm, ip))
+    var ipv = ip
+    if HS_CUR != null && HS_CUR.ipHeader != null {
+        var hv0 = hnSReqHeader(r, HS_CUR.ipHeader)
+        if hv0 != null && hv0[0] != 0 && strLen(hv0) <= 64 {
+            ipv = hv0   // за проксі: справжня адреса клієнта (проксі має перезаписувати цей заголовок)
+        }
+    }
+    nyx_field_set(vm, m, "ip", nyx_string(vm, ipv))
+    var u = hnUtf8Fix(r.target, strLen(r.target))
+    nyx_field_set(vm, m, "url", nyx_string(vm, u))
+    free(u)
     var ct = hnSReqHeader(r, "Content-Type")
     if ct != null && r.body != null {
         var lc = hDup(ct)
@@ -328,17 +354,50 @@ func hsRequestMap(vm: ptr<VM>, r: ptr<HnSReq>, ip: ptr<uint8>) -> int64 {
 
 // виклик request і відповідь; true - з'єднання закрити
 func hsHandle(s: ptr<HsServer>, hc: ptr<HsConn>, r: ptr<HnSReq>) -> bool {
+    var req = hsRequestMap(s.vm, r, hc.ip)
+    var res: int64 = nyx_null()
+    var failed = nyx_call_value(s.vm, s.fReq, 1, addr(req), addr(res)) != 0
+    if failed {
+        hsHandlerError(s.vm, "request")
+    }
+    return hsRespondValue(s, hc, r, res, failed, 200)
+}
+
+// помилка розбору запиту (413, 400, 411...): error(код, опис) зі скрипта або простий текст; true - закрити
+func hsErrorPage(s: ptr<HsServer>, hc: ptr<HsConn>, r: ptr<HnSReq>, code: int64, detail: ptr<uint8>) -> bool {
+    if r.method == null {
+        r.method = hDup("GET")   // рядок запиту не розібрано - для hsWrite (HEAD/keep-alive)
+    }
+    hc.linger = 1   // після відповіді закрити запис і дочитати вхід (див. linger)
+    if hsIsFn(s.fErr) {
+        var args = stackbuf(16)
+        var av: ptr<int64> = asptr(args)
+        av[0] = nyx_number(float64(code))
+        av[1] = nyx_string(s.vm, detail)
+        var res: int64 = nyx_null()
+        var failed = nyx_call_value(s.vm, s.fErr, 2, av, addr(res)) != 0
+        if failed {
+            hsHandlerError(s.vm, "error")
+        }
+        hsRespondValue(s, hc, r, res, failed, code)
+        return true
+    }
+    var t = hCat3(hnReason(code), "", "")
+    hsWrite(hc.sc, r, code, "text/plain; charset=utf-8", null, t, strLen(t))
+    free(t)
+    return true
+}
+
+// відповідь зі значення обробника (рядок або мапа); true - з'єднання закрити
+func hsRespondValue(s: ptr<HsServer>, hc: ptr<HsConn>, r: ptr<HnSReq>, res: int64, failed: bool, defStatus: int64) -> bool {
     var vm = s.vm
     var sc = hc.sc
-    var req = hsRequestMap(vm, r, hc.ip)
-    var res: int64 = nyx_null()
-    var status: int64 = 200
+    var status: int64 = defStatus
     var body: ptr<uint8> = null
     var blen: int64 = 0
     var ctype = hDup("text/html; charset=utf-8")
     var extra = strBufNew()
-    if nyx_call_value(vm, s.fReq, 1, addr(req), addr(res)) != 0 {
-        hsHandlerError(vm, "request")
+    if failed {
         body = hDup("Internal Server Error")
         blen = strLen(body)
         status = 500
@@ -434,15 +493,20 @@ func hsWsFinish(s: ptr<HsServer>, hc: ptr<HsConn>, code: int64, reason: ptr<uint
     }
     hc.dead = true
     var vm = s.vm
-    hsCallWs(s, s.fClose, "wsClose", 3, hc.wsv, nyx_number(float64(code)), nyx_string(vm, reason))
-    if hc.h.state != 4 {
-        hc.h.state = 3
+    // ще ДО wsClose: у ньому wsIsOpen(ws) - false, wsSend - помилка (аудит 5.2: після обриву було true)
+    if hc.h.state != 3 && hc.h.state != 4 {
+        if code == 1006 {
+            hc.h.state = 4
+        } else {
+            hc.h.state = 3
+        }
     }
+    hsCallWs(s, s.fClose, "wsClose", 3, hc.wsv, nyx_number(float64(code)), nyx_string(vm, reason))
     if !hc.h.disposed {
         hc.h.w.conn.flushOut()   // кадр close, якщо ще в черзі (без очікування)
     }
     hnWsDispose(hc.h)   // закриває сокет; об'єкт ws у скрипті лишається (wsSend - помилка «disposed»)
-    nyx_unpin(vm, hc.pin)
+    // pin знімає hsDrop: до того HnWs не може фіналізуватися (аудит 5.2: читання звільненого в hsDrop)
 }
 
 // дочитати доступне з сокета WebSocket і розібрати всі повні кадри
@@ -468,6 +532,7 @@ func hsWsRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
         hsWsFinish(s, hc, 1006, "")
         return
     }
+    hc.lastIn = hsNow()
     c.len = c.len + rd
     hsWsFrames(s, hc)
 }
@@ -577,6 +642,8 @@ func hsUpgrade(s: ptr<HsServer>, hc: ptr<HsConn>, r: ptr<HnSReq>) -> bool {
     hc.h = h
     hc.wsv = wsv
     hc.pin = nyx_pin(vm, wsv)
+    hc.lastIn = hsNow()
+    hc.lastPing = hc.lastIn
     var req = hsRequestMap(vm, r, hc.ip)
     hsCallWs(s, s.fOpen, "wsOpen", 2, wsv, req, nyx_null())
     if !hc.dead && !h.disposed {
@@ -594,7 +661,15 @@ func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
         free(tmp)
         return
     }
-    if rd <= 0 {
+    if rd == 0 {
+        free(tmp)
+        // клієнт закрив лише запис (half-close: nc, printf |) - дослати відповідь, потім м'яко закрити
+        // (shutdown перед close: Windows/wine інакше може відкинути те, що ще в буфері сокета)
+        hc.closing = true
+        hc.linger = 1
+        return
+    }
+    if rd < 0 {
         free(tmp)
         hc.dead = true
         return
@@ -609,8 +684,15 @@ func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
     hnConnTouch(sc)
     sc.acc.addN(tmp, rd)
     free(tmp)
+    hsHttpParse(s, hc)
+}
+
+// розібрати й обробити запити з буфера. Зворотний тиск: поки відповідь не відправлено (черга не порожня),
+// наступний запит не обробляється - конвеєр запитів від клієнта, що не читає, не роздуває пам'ять (аудит 5.2)
+func hsHttpParse(s: ptr<HsServer>, hc: ptr<HsConn>) {
+    var sc = hc.sc
     var wsOn = hsIsFn(s.fOpen) || hsIsFn(s.fMsg)
-    while !hc.dead && !hc.closing && !s.stop {
+    while !hc.dead && !hc.closing && !s.stop && sc.c.pending() == 0 {
         var rq: HnSReq
         var ecode: int64 = 0
         var edetail: ptr<uint8> = ""
@@ -620,13 +702,10 @@ func hsHttpRead(s: ptr<HsServer>, hc: ptr<HsConn>) {
             return
         }
         if p2 < 0 {
-            var cl = hnSrvErrorPage(sc, rq, ecode, edetail)
+            hsErrorPage(s, hc, rq, ecode, edetail)
             hnSReqFree(rq)
-            if cl {
-                hc.closing = true
-                return
-            }
-            continue
+            hc.closing = true
+            return
         }
         sc.sentContinue = false
         if wsOn && hnIsWsRequest(rq) {
@@ -652,6 +731,7 @@ func hsDrop(s: ptr<HsServer>, i: int64) {
         if !hc.h.disposed {
             hnWsDispose(hc.h)
         }
+        nyx_unpin(s.vm, hc.pin)   // після цього HnWs може фіналізуватися - hc.h більше не чіпаємо
     } else if hc.sc != null {
         hc.sc.c.close()
         hc.sc.acc.release()
@@ -669,6 +749,10 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
     while true {
         var ip = stackbuf(16)
         var fd = hsAccept(lfd, ip)
+        if fd == -24 || fd == -23 {
+            s.acceptPause = hsNow() + 100   // дескрипторів нема: не опитувати слухача 100 мс
+            return
+        }
         if fd < 0 {
             return
         }
@@ -679,7 +763,7 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
                 same = same + 1
             }
         }
-        if s.conns.len >= s.maxConns || same >= s.maxPerIp {
+        if s.conns.len >= s.maxConns || (s.maxPerIp > 0 && same >= s.maxPerIp) {
             fdClose(fd)   // перевантаження: відмовити одразу, без відповіді (не тратити запис)
             continue
         }
@@ -696,10 +780,159 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
         sc.c.outMax = s.maxOut
         sc.acc = strBufNew()
         sc.maxBody = s.maxBody
+        sc.strict = true
         sc.last = hsNow()
         hc.sc = sc
         s.conns.pushPtr(hc)
     }
+}
+
+// закрити запис сокета (FIN), читання лишається
+func hsShutWr(fd: int64) {
+    if isWindows() {
+        wincall("ws2_32.dll!shutdown", fd, 1)
+    } else {
+        syscall(48, fd, 1)
+    }
+}
+
+// тайм-аути, обриви, пінги WS, linger, межа суми черг
+func hsHousekeep(s: ptr<HsServer>, now: int64) {
+    var totalOut: int64 = 0
+    for i in 0..s.conns.len {
+        var hc: ptr<HsConn> = s.conns.getPtr(i)
+        if hc.dead {
+            continue
+        }
+        var cn: ptr<HttpConn> = asptr(0)
+        if hc.isWs {
+            if !hc.h.disposed {
+                cn = hc.h.w.conn
+            }
+        } else {
+            cn = hc.sc.c
+        }
+        if cn != null && cn.pending() == 0 {
+            hc.lastOut = now
+        }
+        // застій черги - за idleMs, не reqMs: ядро дає POLLOUT, лише коли звільниться частина буфера
+        // відправки, тож на повільному мобільному між просуваннями минають секунди
+        if cn != null && cn.pending() > 0 && now - hc.lastOut > s.idleMs {
+            cn.eof = true   // черга не просувається - клієнт не читає
+        }
+        if cn != null {
+            totalOut = totalOut + cn.pending()
+        }
+        if hc.isWs {
+            var h = hc.h
+            if !h.disposed && h.state != 4 && h.w.conn.eof {
+                h.state = 4
+            }
+            if h.disposed || h.state == 4 {
+                hsWsFinish(s, hc, 1006, "")
+            } else if h.state == 2 && now > h.closeAt {
+                hsWsFinish(s, hc, 1006, "")
+            } else if now - hc.lastIn > s.pingMs * 5 / 2 {
+                hsWsFinish(s, hc, 1006, "")   // зник без FIN (мобільна мережа) - не тримати слот вічно
+            } else if h.state == 0 && now - hc.lastIn >= s.pingMs && now - hc.lastPing >= s.pingMs {
+                h.w.sendFrame(9, true, asptr(0), 0)
+                hc.lastPing = now
+            }
+        } else if hc.sc.c.eof {
+            hc.dead = true
+        } else if hc.linger > 1 {
+            if now > hc.linger {
+                hc.dead = true
+            }
+        } else if hc.closing {
+            if hc.sc.c.pending() == 0 {
+                if hc.linger == 1 {
+                    hsShutWr(hc.fd)
+                    hc.linger = now + 2000
+                } else {
+                    hc.dead = true
+                }
+            }
+        } else if hc.sc.c.pending() == 0 && hnConnExpired(hc.sc, s.reqMs, s.idleMs) {
+            hc.dead = true
+        }
+    }
+    // сума черг понад межу - розривати найбільші (аудит 5.2: 1024 x 16 МБ = 16 ГБ)
+    while totalOut > s.maxTotalOut {
+        var big: ptr<HsConn> = asptr(0)
+        var bigN: int64 = 0
+        for i in 0..s.conns.len {
+            var o: ptr<HsConn> = s.conns.getPtr(i)
+            if o.dead || (o.isWs && o.h.disposed) {
+                continue
+            }
+            var on: int64 = 0
+            if o.isWs {
+                on = o.h.w.conn.pending()
+            } else {
+                on = o.sc.c.pending()
+            }
+            if on > bigN {
+                bigN = on
+                big = o
+            }
+        }
+        if big == null {
+            return
+        }
+        if big.isWs {
+            big.h.w.conn.eof = true
+            big.h.state = 4
+            hsWsFinish(s, big, 1006, "")
+        } else {
+            big.dead = true
+        }
+        totalOut = totalOut - bigN
+    }
+}
+
+// з'єднання готове (poll): дослати чергу, прочитати
+func hsReady(s: ptr<HsServer>, hc: ptr<HsConn>) {
+    var c: ptr<HttpConn> = asptr(0)
+    if hc.isWs {
+        c = hc.h.w.conn
+    } else {
+        c = hc.sc.c
+    }
+    if c.pending() > 0 {
+        var before = c.pending()
+        c.flushOut()
+        if c.pending() < before {
+            hc.lastOut = hsNow()
+        }
+    }
+    if c.eof {
+        return
+    }
+    if hc.isWs {
+        hsWsRead(s, hc)
+        return
+    }
+    if hc.linger > 1 {
+        // відкинути вхід (тіло, яке клієнт ще шле після 413); кінець від клієнта - закрити
+        var tmp: ptr<uint8> = asptr(alloc(16384))
+        var rd = fdRead(hc.fd, tmp, 16384)
+        free(tmp)
+        if rd == 0 || (rd < 0 && rd != -11 && rd != -4) {
+            hc.dead = true   // (не тримати слот до дедлайну: з межею на IP це відмови новим з'єднанням)
+        }
+        return
+    }
+    if hc.closing {
+        return
+    }
+    if c.pending() == 0 && hc.sc.acc.len - hc.sc.pos > 0 && hc.sc.needUntil == 0 {
+        hsHttpParse(s, hc)   // відповідь пішла - черговий запит, що вже чекає в буфері (конвеєр)
+        if hc.dead || hc.closing || c.pending() > 0 {
+            return
+        }
+    }
+    hsHttpRead(s, hc)
 }
 
 func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -732,7 +965,14 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     s.maxBody = hsNum(vm, hm, "maxBody", hnMaxBodyDefault())
     s.maxWsMsg = hsNum(vm, hm, "maxWsMessage", 262144)
     s.maxConns = hsNum(vm, hm, "maxConns", 1024)
-    s.maxPerIp = hsNum(vm, hm, "maxConnsPerIp", 64)
+    s.maxPerIp = hsNumMin(vm, hm, "maxConnsPerIp", 64, 0.0)   // 0 - без межі (за проксі: усі з однієї адреси)
+    s.fErr = hsFn(vm, hm, "error")
+    s.pingMs = hsNum(vm, hm, "wsPingMs", 30000)
+    s.maxTotalOut = hsNum(vm, hm, "maxTotalOutQueue", 268435456)
+    var ihv: int64 = nyx_null()
+    if nyx_field_get(vm, hm, "ipHeader", addr(ihv)) != 0 && nyx_type(ihv) == T_STRING {
+        s.ipHeader = hnToStr(vm, ihv)
+    }
     s.maxOut = hsNum(vm, hm, "maxOutQueue", 16777216)
     s.reqMs = hsNum(vm, hm, "requestTimeoutMs", 30000)
     s.idleMs = hsNum(vm, hm, "idleTimeoutMs", 120000)
@@ -781,50 +1021,7 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
             nextTick = hsNow() + s.tickMs
             now = hsNow()
         }
-        // тайм-аути, обриви, закриття, ініційовані скриптом
-        for i in 0..s.conns.len {
-            var hc: ptr<HsConn> = s.conns.getPtr(i)
-            if hc.dead {
-                continue
-            }
-            var cn: ptr<HttpConn> = asptr(0)
-            if hc.isWs {
-                if !hc.h.disposed {
-                    cn = hc.h.w.conn
-                }
-            } else {
-                cn = hc.sc.c
-            }
-            if cn != null && cn.pending() == 0 {
-                hc.lastOut = now
-            }
-            // застій черги - за idleMs, не reqMs: ядро дає POLLOUT, лише коли звільниться ~третина буфера
-            // відправки (мегабайти), тож на повільному мобільному між просуваннями минають секунди
-            if cn != null && cn.pending() > 0 && now - hc.lastOut > s.idleMs {
-                cn.eof = true   // черга не просувається - клієнт не читає
-            }
-            if hc.isWs {
-                var h = hc.h
-                if !h.disposed && h.state != 4 && h.w.conn.eof {
-                    h.state = 4
-                }
-                if h.disposed {
-                    hsWsFinish(s, hc, 1006, "")
-                } else if h.state == 4 {
-                    hsWsFinish(s, hc, 1006, "")
-                } else if h.state == 2 && now > h.closeAt {
-                    hsWsFinish(s, hc, 1006, "")
-                }
-            } else if hc.sc.c.eof {
-                hc.dead = true
-            } else if hc.closing {
-                if hc.sc.c.pending() == 0 {
-                    hc.dead = true
-                }
-            } else if hc.sc.c.pending() == 0 && hnConnExpired(hc.sc, s.reqMs, s.idleMs) {
-                hc.dead = true
-            }
-        }
+        hsHousekeep(s, now)
         var k: int64 = 0
         while k < s.conns.len {
             var hk: ptr<HsConn> = s.conns.getPtr(k)
@@ -838,22 +1035,42 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
             break
         }
         var nc = s.conns.len
-        var total = b.nl + nc
+        var lOn = now >= s.acceptPause
+        var nl: int64 = 0
+        if lOn {
+            nl = b.nl
+        }
+        var total = nl + nc
         var pf: ptr<uint8> = asptr(alloc(total * 16 + 16))
-        for i in 0..b.nl {
+        for i in 0..nl {
             hnPfSet(pf, i, b.lfd[i])
         }
+        // у pollfd - лише з'єднання, яким щось потрібно (WSAPoll на fd без подій відкидає весь виклик)
+        var idx: ptr<int64> = asptr(alloc(nc * 8 + 8))
+        var np: int64 = 0
         for i in 0..nc {
             var hc2: ptr<HsConn> = s.conns.getPtr(i)
+            var rd = true
             var wantOut = false
             if hc2.isWs {
-                wantOut = !hc2.h.disposed && hc2.h.w.conn.pending() > 0
+                var pend = hc2.h.w.conn.pending()
+                wantOut = pend > 0
+                rd = pend < 1048576   // клієнт не читає наші повідомлення - не читати й нові від нього
             } else {
                 wantOut = hc2.sc.c.pending() > 0
+                rd = (!hc2.closing && !wantOut) || hc2.linger > 1
             }
-            hsPfSet(pf, b.nl + i, hc2.fd, !hc2.closing, wantOut)
+            if rd || wantOut {
+                hsPfSet(pf, nl + np, hc2.fd, rd, wantOut)
+                idx[np] = i
+                np = np + 1
+            }
         }
+        total = nl + np
         var tmo: int64 = 1000
+        if !lOn {
+            tmo = 100
+        }
         if hsIsFn(s.fTick) {
             var left = nextTick - now
             if left < 0 {
@@ -866,58 +1083,47 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
         var pr = hnPoll(pf, total, tmo)
         if pr > 0 {
             // з'єднання, що є зараз (нові з'являються лише в hsAcceptAll нижче; прибирання - на початку кроку)
-            for i in 0..nc {
+            for j in 0..np {
                 if s.stop {
                     break
                 }
-                if !hnPfReady(pf, b.nl + i) {
+                if !hnPfReady(pf, nl + j) {
                     continue
                 }
-                var hc3: ptr<HsConn> = s.conns.getPtr(i)
+                var hc3: ptr<HsConn> = s.conns.getPtr(idx[j])
                 if hc3.dead {
                     continue
                 }
-                var c3: ptr<HttpConn> = asptr(0)
-                if hc3.isWs {
-                    if hc3.h.disposed {
-                        continue
-                    }
-                    c3 = hc3.h.w.conn
-                } else {
-                    c3 = hc3.sc.c
-                }
-                if c3.pending() > 0 {
-                    var before = c3.pending()
-                    c3.flushOut()
-                    if c3.pending() < before {
-                        hc3.lastOut = hsNow()
-                    }
-                }
-                if hc3.closing || c3.eof {
+                if hc3.isWs && hc3.h.disposed {
                     continue
                 }
-                if hc3.isWs {
-                    if !hc3.h.disposed {
-                        hsWsRead(s, hc3)
-                    }
-                } else {
-                    hsHttpRead(s, hc3)
-                }
+                hsReady(s, hc3)
             }
-            for i in 0..b.nl {
+            for i in 0..nl {
                 if hnPfReady(pf, i) {
                     hsAcceptAll(s, b.lfd[i])
                 }
             }
         }
         free(pf)
+        free(idx)
     }
-    // serveStop: закрити все
-    while s.conns.len > 0 {
-        var hl: ptr<HsConn> = s.conns.getPtr(s.conns.len - 1)
-        if hl.isWs && !hl.dead {
-            nyx_unpin(vm, hl.pin)
+    // serveStop: відкритим WebSocket - close 1001 і wsClose (рівно раз), черги - спроба дослати
+    for i in 0..s.conns.len {
+        var hw: ptr<HsConn> = s.conns.getPtr(i)
+        if hw.isWs && !hw.dead && !hw.h.disposed {
+            if hw.h.state == 0 || hw.h.state == 1 {
+                var cb = stackbuf(4)
+                cb[0] = 3
+                cb[1] = 233   // 1001 Going Away
+                hw.h.w.sendFrame(8, true, cb, 2)
+            }
+            hsWsFinish(s, hw, 1001, "")
+        } else if !hw.isWs && !hw.dead {
+            hw.sc.c.flushOut()
         }
+    }
+    while s.conns.len > 0 {
         hsDrop(s, s.conns.len - 1)
     }
     for i in 0..b.nl {

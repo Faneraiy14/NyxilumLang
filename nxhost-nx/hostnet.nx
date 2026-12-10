@@ -2188,12 +2188,29 @@ func n_wsClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
         return 2
     }
     if h.loop {
-        // httpServe: лише надіслати close; відповідь (і wsClose) - у циклі подій, до 5 с
+        // httpServe: лише надіслати close; відповідь (і wsClose) - у циклі подій, до 5 с.
+        // wsClose(ws, код, причина): код 1000 / 3000-4999, причина до 123 байтів
         if !h.disposed && h.state == 0 {
-            var code = stackbuf(4)
-            code[0] = 3
-            code[1] = 232
-            if h.w.sendFrame(8, true, code, 2) {
+            var cc: int64 = 1000
+            var why: ptr<uint8> = ""
+            if argc > 1 && nyx_type(argv[1]) == T_NUMBER {
+                cc = int64(nyx_to_number(argv[1]))
+                if cc != 1000 && (cc < 3000 || cc > 4999) {
+                    return nyx_raise(vm, "wsClose: код - 1000 або 3000..4999")
+                }
+            }
+            if argc > 2 && nyx_type(argv[2]) == T_STRING {
+                why = hnToStr(vm, argv[2])
+                if strLen(why) > 123 {
+                    why[123] = 0
+                }
+            }
+            var code = stackbuf(128)
+            code[0] = uint8(cc >> 8)
+            code[1] = uint8(cc & 255)
+            var wl = strLen(why)
+            memcpy(code + 2, why, wl)
+            if h.w.sendFrame(8, true, code, 2 + wl) {
                 h.w.sentClose = true
                 h.state = 2
                 h.closeAt = monoNanos() / 1000000 + 5000
@@ -2237,6 +2254,11 @@ struct HnSConn {
     maxBody: int64         // найбільше тіло запиту (більше - 413, з'єднання закривається)
     t0: int64              // мс (monoNanos/1e6), коли прийшов перший байт ще не розібраного запиту; 0 - нема
     last: int64            // мс останньої активності (простій keep-alive)
+    strict: bool           // httpServe: суворий розбір (CL+TE, кілька різних Content-Length, нецифровий CL,
+                           // не-hex розмір chunk - 400; понад 200 заголовків - 400): без проксі не вразливість,
+                           // але за nginx/Cloudflare - підміна запитів (аудит 5.2)
+    needUntil: int64       // > 0: заголовки вже розібрано, повний запит - коли в буфері стільки байтів від pos
+                           // (не розбирати заголовки наново на кожні 16 КБ тіла - аудит 5.2: квадратичний CPU)
 }
 
 // типова межа тіла запиту: NX_HTTP_MAX_BODY (байти) або 10 МБ. До 5.2 межі не було взагалі -
@@ -2291,6 +2313,21 @@ func hnConnExpired(sc: ptr<HnSConn>, reqMs: int64, idleMs: int64) -> bool {
     }
     sc.t0 = 0
     return now - sc.last > idleMs
+}
+
+// лише цифри (Content-Length суворого розбору)
+func hnDigits(s: ptr<uint8>) -> bool {
+    if s[0] == 0 {
+        return false
+    }
+    var i: int64 = 0
+    while s[i] != 0 {
+        if s[i] < 48 || s[i] > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
 }
 
 func hnTooLarge(sc: ptr<HnSConn>, ecode: ptr<int64>, edetail: ptr<ptr<uint8>>, adv: int64) -> int64 {
@@ -2436,10 +2473,21 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
     r.blen = 0
     var b = sc.acc.data + sc.pos
     var n = sc.acc.len - sc.pos
-    // порожні рядки перед запитом пропускаються
+    if sc.needUntil > 0 && n < sc.needUntil {
+        return 0   // тіло ще не все - заголовки вже перевірено
+    }
+    sc.needUntil = 0
+    // порожні рядки перед запитом пропускаються - не більше кількох (аудит 5.2: потік \r\n без кінця
+    // ріс у буфері без межі, бо межа заголовків рахувалась уже без них)
     var skip: int64 = 0
     while skip < n && (b[skip] == 13 || b[skip] == 10) {
         skip = skip + 1
+    }
+    if skip > 8 {
+        ecode[0] = 400
+        edetail[0] = "Bad Request"
+        sc.pos = sc.pos + skip
+        return -1
     }
     b = b + skip
     n = n - skip
@@ -2498,6 +2546,7 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
         return -1
     }
     // заголовки: повтор - останнє значення, ім'я - як уперше
+    var dupBad = false
     var p = le + 2
     var end = hl - 2
     while p < end {
@@ -2520,8 +2569,12 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
             var found = false
             for q in 0..r.hk.len {
                 if !found && hnIEq(r.hk.getPtr(q), k) {
+                    var nv = hSub(b, v, ve)
+                    if sc.strict && hnIEq(k, "Content-Length") && !strEq(r.hv.getPtr(q), nv) {
+                        dupBad = true
+                    }
                     free(r.hv.getPtr(q))
-                    r.hv.set(q, int64(hSub(b, v, ve)))
+                    r.hv.set(q, int64(nv))
                     found = true
                 }
             }
@@ -2530,6 +2583,9 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
             } else {
                 r.hk.pushPtr(k)
                 r.hv.pushPtr(hSub(b, v, ve))
+                if sc.strict && r.hk.len > 200 {
+                    dupBad = true
+                }
             }
         }
         p = e + 2
@@ -2540,7 +2596,22 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
     var have = n - hl
     var bp = b + hl
     var need = false
+    if sc.strict && (dupBad || (te != null && cl != null) || (cl != null && !hnDigits(cl))) {
+        ecode[0] = 400
+        edetail[0] = "Bad Request"
+        sc.pos = sc.pos + skip + hl
+        return -1
+    }
     if te != null && httpHasToken(te, "chunked") {
+        // chunked розбирається з початку на кожну порцію - тому межа самого дроту (розширення, трейлери,
+        // чанки по байту) і, в суворому режимі, тіло до 1 МБ (аудит 5.2: без межі - пам'ять і квадратичний CPU)
+        var cmax = sc.maxBody
+        if sc.strict && cmax > 1048576 {
+            cmax = 1048576
+        }
+        if have > cmax * 2 + 65536 {
+            return hnTooLarge(sc, ecode, edetail, skip + hl)
+        }
         var body = strBufNew()
         var ci: int64 = 0
         var done = false
@@ -2560,6 +2631,9 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
                     huge = true
                     break
                 }
+            }
+            if sc.strict && (k2 == ci || (bp[k2] != 59 && bp[k2] != 13 && bp[k2] != 10 && bp[k2] != 32 && bp[k2] != 9)) {
+                huge = true   // розмір не hex - не «кінець тіла», а 400
             }
             if huge {
                 // переповнення sz - крах (аудит 2.3)
@@ -2586,7 +2660,7 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
                 if !need {
                     done = true
                 }
-            } else if body.len + sz > sc.maxBody {
+            } else if body.len + sz > cmax {
                 body.release()
                 return hnTooLarge(sc, ecode, edetail, skip + hl)
             } else if have - ci < sz + 2 {
@@ -2610,6 +2684,9 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
         }
         if len > sc.maxBody {
             return hnTooLarge(sc, ecode, edetail, skip + hl)
+        }
+        if have < len {
+            sc.needUntil = skip + hl + len
         }
         if have >= len {
             r.body = hSub(bp, 0, len)
@@ -3408,9 +3485,9 @@ func n_httpServer(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
                 if fd < 0 {
                     break
                 }
-                if isWindows() {
-                    hnNonblock(fd, false)   // на Windows прийнятий сокет успадковує неблокувальність слухача
-                }
+                // неблокувальний: інакше writeTimeoutMs не діє - один блокувальний send на мегабайти чекав
+                // повільного клієнта без межі й зупиняв увесь сервер (аудит 5.2)
+                hnNonblock(fd, true)
                 var sc = new(HnSConn)
                 sc.fd = fd
                 sc.c = httpConnNew(fd, 30000)

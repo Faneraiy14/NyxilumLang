@@ -74,6 +74,9 @@ NX_EXTRA_SKIP="test_chacha20.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/
 grep -E -A6 "^(Успішно|  test|Проблемні)|❌" "$T/ra.log" | head -40
 KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx test_chacha20.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
 tail -12 "$T/cmp.log"
+# 5.2: httpServe (HTTP + WebSocket в одному циклі подій) на справжньому Маку
+python3 tests/serve/serve_test.py "$A/nx/nx" > "$T/serve.log" 2>&1 || { fail=1; grep -v "^  OK" "$T/serve.log"; }
+tail -1 "$T/serve.log"
 for t in ${MAC_DIAG:-}; do
     echo "--- $t"
     c=0; (cd tests && tmo 60 "$A/nx/nx" "$t" < /dev/null > "$T/o.txt" 2>&1) || c=$?

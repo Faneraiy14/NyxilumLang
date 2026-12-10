@@ -13,15 +13,44 @@
 //        ще bytes (масив 0..255)
 //   відповідь: рядок (200, text/html) або мапа status, body або bytes, contentType, headers
 // Налаштування в тій самій мапі: host ("localhost"; "0.0.0.0" - усі інтерфейси), maxBody (10 МБ - більше
-// дає 413), maxWsMessage (256 КБ - більше: close 1009), maxConns (1024), maxConnsPerIp (64),
-// requestTimeoutMs (30000: заголовки від першого байта, а тіло - доки немає тиші), idleTimeoutMs (120000).
+// дає 413), maxWsMessage (256 КБ - більше: close 1009), maxConns (1024), maxConnsPerIp (64; 0 - без межі, за
+// проксі), ipHeader (за проксі: req.ip з цього заголовка, напр. "cf-connecting-ip"), requestTimeoutMs (30000:
+// заголовки від першого байта, а тіло - доки немає тиші), idleTimeoutMs (120000), wsPingMs (30000: ping після
+// тиші, тиша довше 2,5x - обрив 1006), maxOutQueue (16 МБ), maxTotalOutQueue (256 МБ на всі з'єднання).
+// error(код, опис) - необов'язковий обробник помилок розбору (413, 400, 411): повертає відповідь, як request
+// (напр. JSON для API); без нього - простий текст. req також має url (як у рядку запиту).
 //
-// WebSocket: wsSend(ws, текст), wsClose(ws) (відповідь клієнта й wsClose - у циклі), wsIsOpen(ws).
-// wsReceive у httpServe не працює - повідомлення приходять у wsMessage.
+// WebSocket: wsSend(ws, текст), wsClose(ws [, код 1000/3000..4999 [, причина]]) (відповідь клієнта й
+// wsClose - у циклі), wsIsOpen(ws). wsReceive у httpServe не працює - повідомлення приходять у wsMessage.
+// serveStop(): відкритим WebSocket - close 1001 і wsClose, потім httpServe повертається.
+//
+// queryGet(req, ім'я) - значення параметра з query (розкодоване %XX і +), null - нема.
+
+import "url"
 
 extern func httpServe(port, handlers)
 extern func serveStop()
 extern func wsIsOpen(ws)
+
+func queryGet(req, name) {
+    var q = mapGet(req, "query")
+    if q == null || q == "" {
+        return null
+    }
+    for part in split(q, "&") {
+        var i = indexOf(part, "=")
+        var k = part
+        var v = ""
+        if i >= 0 {
+            k = substring(part, 0, i)
+            v = substring(part, i + 1, len(part) - i - 1)
+        }
+        if urlPercentDecode(replace(k, "+", " ")) == name {
+            return urlPercentDecode(replace(v, "+", " "))
+        }
+    }
+    return null
+}
 
 // Межа спроб у вікні часу (як loginAttempts в Обрію): rateNew(скільки, вікно мс);
 // rateHit(r, ключ) - true, якщо ще можна (і спробу пораховано), false - забагато.
@@ -35,7 +64,7 @@ func rateNew(limit, windowMs) {
 }
 
 func rateHit(r, key) {
-    var now = timestamp() * 1000
+    var now = timeMs()
     var ks = mapGet(r, "keys")
     var e = mapGet(ks, key)
     if e == null || now - mapGet(e, "start") >= mapGet(r, "window") {
@@ -51,8 +80,13 @@ func rateHit(r, key) {
     return true
 }
 
+// rateReset(r, ключ) - забути спроби (напр. після успішного входу)
+func rateReset(r, key) {
+    mapRemove(mapGet(r, "keys"), key)
+}
+
 func rateSweep(r) {
-    var now = timestamp() * 1000
+    var now = timeMs()
     var ks = mapGet(r, "keys")
     var old = []
     for k in mapKeys(ks) {
