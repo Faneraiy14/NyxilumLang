@@ -57,8 +57,8 @@ if [ -x "$CC" ] && command -v adb > /dev/null && [ "$(adb get-state 2>/dev/null)
         code=$(echo "$out" | tail -1); body=$(echo "$out" | sed '$d')
         if [ "$body" = "$(cat tests/systems/$b.expected)" ] && [ "$code" = "[код $ee]" ]; then ok=$((ok+1)); else fail "$b у bionic: $code (чекали $ee)"; fi
     done
-    out=$(adb shell "cd $D/nx && NX_LIB=$D/nx/lib timeout 60 ../run ./libnx.so dyn.nx 2>&1; echo \"[код \$?]\"" | tr -d '\r')
-    exp=$'nx у Android: 6765\n{"ім\'я":"Карта","заряд":87}\n3\n42\nпривіт файл\ndiv Infinity\nҐАНОК\nпотік: 42\nt>0: True\n[код 0]'
+    out=$(adb shell "cd $D/nx && NX_LIB=$D/nx/lib NX_PATH=$D/nx/lib timeout 60 ../run ./libnx.so dyn.nx 2>&1; echo \"[код \$?]\"" | tr -d '\r')
+    exp=$'nx у Android: 6765\n{"ім\'я":"Карта","заряд":87}\n3\n42\nпривіт файл\ndiv Infinity\nҐАНОК\nпотік: 42\nt>0: True\njava: null True\n[код 0]'
     if [ "$out" = "$exp" ]; then ok=$((ok+1)); else fail "libnx.so dyn.nx: $out"; fi
     # fork: дитина виходить з кодом 7, господар бачить лише один повернений код (5)
     out=$(adb shell "cd $D && NXSO_TRACE=1 timeout 30 ./run ./libfork.so 2>&1; echo \"[код \$?]\"" | tr -d '\r')

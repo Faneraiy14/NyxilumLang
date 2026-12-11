@@ -6,4 +6,10 @@ package com.nyxilum.nxtest;
 public final class Nx {
     static { System.loadLibrary("nx"); }
     public static native int run(String[] args);
+
+    // виклики з nx (javaCall, крок 5.7): static String метод(String)
+    static String echo(String s) { return "J[" + s.replace("\0", "<0>") + "]" + s.length(); }
+    static String boom(String s) { throw new IllegalStateException("бум " + s); }
+    static String again(String s) { return String.valueOf(run(new String[] {"nx"})); }
+    static String nul(String s) { return null; }
 }
