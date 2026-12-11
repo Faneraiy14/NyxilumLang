@@ -1,0 +1,1090 @@
+// lib/html.nx — розбір HTML на чистій NyxilumLang (для браузера Засліну, парсерів сторінок, тестів).
+// Токенізатор - за станами WHATWG HTML (спрощено): теги й атрибути (лапки, без лапок, без значення),
+// коментарі, DOCTYPE, сирий текст у script/style/xmp/iframe/noembed/noframes, RCDATA у title/textarea
+// (посилання на символи розгортаються), посилання на символи (&amp; &#169; &#x1F600; + поширені назви,
+// застарілі без «;»), заміни WHATWG для числових (0, сурогати, понад 0x10FFFF -> U+FFFD; 0x80-0x9F -> windows-1252).
+// Будівник дерева - спрощений: неявні html/head/body, порожні елементи (br, img, ...), неявне закриття p, li,
+// dt/dd, option, tr/td/th, h1-h6; кінцевий тег закриває до найближчого такого самого відкритого (без
+// «adoption agency» - перехрещені <b><i></b></i> дають трохи інше дерево, ніж у браузерах; без
+// перенесення тексту з таблиць). Глибина не більша за HTML_MAX_DEPTH (глибше - на рівень вище).
+//
+//   htmlTokenize(src)        -> масив токенів {type: "start"|"end"|"text"|"comment"|"doctype", ...}
+//   htmlParse(src)           -> документ {type: "document", children}; елемент {type: "element", tag, attrs, children},
+//                               текст {type: "text", text}, коментар {type: "comment", text}
+//   htmlText(node)           -> текст вузла (без script/style)
+//   htmlFind(node, sel)      -> перший елемент за селектором або null; htmlFindAll(node, sel) -> масив
+//                               селектор: "tag", "#id", ".class", "tag.class", "tag#id.class", "[attr]", "a[href]",
+//                               кілька через пробіл - нащадки ("div.post a")
+//   htmlAttr(el, name)       -> значення атрибута або null
+//   htmlEscape(s)            -> & < > " ' як посилання
+//   htmlDecode(s)            -> розгорнути посилання на символи
+//
+//                               Непідтримане (>, +, ~, [a=b], :псевдо, кома, порожні «.»/«#») - нічого не знаходить.
+//                               Пошук - лише в піддереві node (предки поза ним не враховуються; сам node теж може збігтися).
+// Пам'ять: ~420 байтів на байт входу (1,2 МБ -> ~0,5 ГБ) - браузеру обмежувати розмір сторінки (2-4 МБ).
+// На межі глибини елемент не відкривається: його діти й кінцевий тег стосуються батька.
+// Імена тегів і атрибутів - малими літерами; атрибути - мапа у порядку появи (повтор імені - лишається перший).
+
+var HTML_MAX_DEPTH = 256
+
+var _HTML_ENT = null
+
+func _htmlEntities() {
+    if _HTML_ENT != null {
+        return _HTML_ENT
+    }
+    var e = newMap()
+    var list = ["amp", 38, "lt", 60, "gt", 62, "quot", 34, "apos", 39, "nbsp", 160, "copy", 169, "reg", 174,
+        "trade", 8482, "hellip", 8230, "mdash", 8212, "ndash", 8211, "laquo", 171, "raquo", 187, "lsaquo", 8249,
+        "rsaquo", 8250, "ldquo", 8220, "rdquo", 8221, "lsquo", 8216, "rsquo", 8217, "sbquo", 8218, "bdquo", 8222,
+        "bull", 8226, "middot", 183, "deg", 176, "plusmn", 177, "times", 215, "divide", 247, "euro", 8364,
+        "pound", 163, "yen", 165, "cent", 162, "sect", 167, "para", 182, "frac12", 189, "frac14", 188,
+        "frac34", 190, "sup1", 185, "sup2", 178, "sup3", 179, "micro", 181, "shy", 173, "iexcl", 161,
+        "iquest", 191, "larr", 8592, "rarr", 8594, "uarr", 8593, "darr", 8595, "harr", 8596, "hearts", 9829,
+        "spades", 9824, "clubs", 9827, "diams", 9830, "check", 10003, "minus", 8722, "le", 8804, "ge", 8805,
+        "ne", 8800, "asymp", 8776, "infin", 8734, "sum", 8721, "prod", 8719, "radic", 8730, "permil", 8240,
+        "prime", 8242, "Prime", 8243, "dagger", 8224, "Dagger", 8225, "ensp", 8194, "emsp", 8195,
+        "thinsp", 8201, "zwnj", 8204, "zwj", 8205, "lrm", 8206, "rlm", 8207, "alpha", 945, "beta", 946,
+        "gamma", 947, "delta", 948, "pi", 960, "sigma", 963, "omega", 969, "Alpha", 913, "Omega", 937,
+        "Delta", 916, "Sigma", 931, "Pi", 928, "lambda", 955, "mu", 956, "theta", 952, "eacute", 233,
+        "Eacute", 201, "egrave", 232, "agrave", 224, "aacute", 225, "acirc", 226, "auml", 228, "ouml", 246,
+        "uuml", 252, "Auml", 196, "Ouml", 214, "Uuml", 220, "szlig", 223, "ccedil", 231, "ntilde", 241,
+        "oacute", 243, "iacute", 237, "uacute", 250, "ecirc", 234, "ocirc", 244, "aring", 229, "oslash", 248,
+        "aelig", 230, "Aring", 197, "Oslash", 216, "AElig", 198, "tab", 9, "newline", 10, "colon", 58,
+        "comma", 44, "period", 46, "excl", 33, "quest", 63, "num", 35, "dollar", 36, "percnt", 37,
+        "lpar", 40, "rpar", 41, "ast", 42, "plus", 43, "sol", 47, "semi", 59, "equals", 61, "commat", 64,
+        "lsqb", 91, "rsqb", 93, "bsol", 92, "lowbar", 95, "grave", 96, "lcub", 123, "rcub", 125, "verbar", 124]
+    var i = 0
+    while i < len(list) {
+        mapSet(e, list[i], list[i + 1])
+        i = i + 2
+    }
+    _HTML_ENT = e
+    return e
+}
+
+// назви, які HTML дозволяє й без «;» (застарілі; підмножина)
+var _HTML_LEGACY = ["amp", "lt", "gt", "quot", "nbsp", "copy", "reg", "shy", "deg", "times", "divide",
+    "plusmn", "middot", "laquo", "raquo", "para", "sect", "cent", "pound", "yen", "micro", "iexcl", "iquest",
+    "frac12", "frac14", "frac34", "sup1", "sup2", "sup3", "eacute", "egrave", "agrave", "aacute", "acirc",
+    "auml", "ouml", "uuml", "Auml", "Ouml", "Uuml", "szlig", "ccedil", "ntilde", "oacute", "iacute", "uacute",
+    "ecirc", "ocirc", "aring", "oslash", "aelig", "Aring", "Oslash", "AElig", "Eacute"]
+
+// windows-1252 для &#128;..&#159; (WHATWG); 0 - лишити як є
+var _HTML_C1 = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143,
+    144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376]
+
+// символ за кодом (сурогатна пара для понад 0xFFFF: fromCharCode бере лише 16 біт)
+func _htmlChr(cp) {
+    if cp >= 65536 {
+        var v = cp - 65536
+        return fromCharCode(55296 + floor(v / 1024)) + fromCharCode(56320 + v % 1024)
+    }
+    return fromCharCode(cp)
+}
+
+func _htmlIsAlpha(c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+func _htmlIsAlnum(c) {
+    return _htmlIsAlpha(c) || (c >= 48 && c <= 57)
+}
+
+func _htmlIsSpace(c) {
+    return c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+}
+
+func _htmlCode(s, i) {
+    if i >= len(s) {
+        return -1
+    }
+    return charCode(_htmlSub(s, i, 1))
+}
+
+func _htmlNumRef(cp) {
+    if cp == 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return 65533
+    }
+    if cp >= 128 && cp <= 159 {
+        return _HTML_C1[cp - 128]
+    }
+    return cp
+}
+
+// посилання на символ з позиції i (там «&»): [текст, нова позиція]; inAttr - правило атрибутів для назв без «;»
+func _htmlCharRef(s, i, inAttr) {
+    var n = len(s)
+    var j = i + 1
+    var c = _htmlCode(s, j)
+    if c == 35 {
+        j = j + 1
+        var hex = false
+        var c2 = _htmlCode(s, j)
+        if c2 == 120 || c2 == 88 {
+            hex = true
+            j = j + 1
+        }
+        var st = j
+        var v = 0
+        while j < n {
+            var d = _htmlCode(s, j)
+            var dv = -1
+            if d >= 48 && d <= 57 {
+                dv = d - 48
+            } else if hex && d >= 97 && d <= 102 {
+                dv = d - 87
+            } else if hex && d >= 65 && d <= 70 {
+                dv = d - 55
+            }
+            if dv < 0 {
+                break
+            }
+            if v <= 1114111 {
+                if hex {
+                    v = v * 16 + dv
+                } else {
+                    v = v * 10 + dv
+                }
+            }
+            j = j + 1
+        }
+        if j == st {
+            return ["&", i + 1]
+        }
+        if _htmlCode(s, j) == 59 {
+            j = j + 1
+        }
+        return [_htmlChr(_htmlNumRef(v)), j]
+    }
+    if !_htmlIsAlpha(c) {
+        return ["&", i + 1]
+    }
+    var st2 = j
+    while j < n && _htmlIsAlnum(_htmlCode(s, j)) && j - st2 < 32 {
+        j = j + 1
+    }
+    var name = _htmlSub(s, st2, j - st2)
+    var ents = _htmlEntities()
+    if _htmlCode(s, j) == 59 && mapHas(ents, name) {
+        return [_htmlChr(mapGet(ents, name)), j + 1]
+    }
+    // без «;»: найдовша застаріла назва-префікс
+    var best = ""
+    for nm in _HTML_LEGACY {
+        if len(nm) > len(best) && startsWith(name, nm) {
+            best = nm
+        }
+    }
+    if best != "" {
+        var after = _htmlCode(s, st2 + len(best))
+        if inAttr && (_htmlIsAlnum(after) || after == 61) {
+            return ["&", i + 1]
+        }
+        return [_htmlChr(mapGet(ents, best)), st2 + len(best)]
+    }
+    return ["&", i + 1]
+}
+
+func htmlDecode(s) {
+    if indexOf(s, "&") < 0 {
+        return s
+    }
+    var parts = []
+    var n = len(s)
+    var i = 0
+    var st = 0
+    while i < n {
+        if _htmlCode(s, i) == 38 {
+            append(parts, _htmlSub(s, st, i - st))
+            var r = _htmlCharRef(s, i, false)
+            append(parts, r[0])
+            i = r[1]
+            st = i
+        } else {
+            i = i + 1
+        }
+    }
+    append(parts, _htmlSub(s, st, n - st))
+    return join(parts, "")
+}
+
+func htmlEscape(s) {
+    return replace(replace(replace(replace(replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;"), "'", "&#39;")
+}
+
+func _htmlTok(type) {
+    var t = newMap()
+    mapSet(t, "type", type)
+    return t
+}
+
+func _htmlLowerAscii(s) {
+    // імена тегів/атрибутів: лише ASCII A-Z -> a-z (toLower чіпав би й інші абетки)
+    var out = []
+    var changed = false
+    for i in 0..len(s) {
+        var c = charCode(_htmlSub(s, i, 1))
+        if c >= 65 && c <= 90 {
+            append(out, fromCharCode(c + 32))
+            changed = true
+        } else {
+            append(out, _htmlSub(s, i, 1))
+        }
+    }
+    if !changed {
+        return s
+    }
+    return join(out, "")
+}
+
+var _HTML_RAW = ["script", "style", "xmp", "iframe", "noembed", "noframes", "plaintext"]
+var _HTML_RCDATA = ["title", "textarea"]
+
+// кінець сирого тексту: «</tag» без урахування регістру + пробіл, «/» або «>»; -1 - до кінця
+func _htmlFindEnd(s, from, tag) {
+    var n = len(s)
+    var tl = len(tag)
+    var i = from
+    while i < n {
+        if _htmlCode(s, i) == 60 && _htmlCode(s, i + 1) == 47 {
+            if _htmlLowerAscii(_htmlSub(s, i + 2, tl)) == tag {
+                var c = _htmlCode(s, i + 2 + tl)
+                if c == 62 || c == 47 || _htmlIsSpace(c) || c == -1 {
+                    return i
+                }
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+func htmlTokenize(src) {
+    var s = _htmlPre(src)
+    var toks = []
+    var n = len(s)
+    var i = 0
+    var textSt = 0
+    var textParts = []
+    while i < n {
+        var c = _htmlCode(s, i)
+        if c == 38 {
+            append(textParts, _htmlSub(s, textSt, i - textSt))
+            var r = _htmlCharRef(s, i, false)
+            append(textParts, r[0])
+            i = r[1]
+            textSt = i
+            continue
+        }
+        if c != 60 {
+            i = i + 1
+            continue
+        }
+        var c1 = _htmlCode(s, i + 1)
+        var kind = ""
+        if _htmlIsAlpha(c1) {
+            kind = "start"
+        } else if c1 == 47 && _htmlIsAlpha(_htmlCode(s, i + 2)) {
+            kind = "end"
+        } else if c1 == 33 || c1 == 63 || (c1 == 47 && _htmlCode(s, i + 2) != -1) {
+            kind = "markup"
+        }
+        if kind == "" {
+            i = i + 1
+            continue
+        }
+        if c1 == 47 && _htmlCode(s, i + 2) == 62 {
+            // «</>» WHATWG пропускає повністю
+            append(textParts, _htmlSub(s, textSt, i - textSt))
+            i = i + 3
+            textSt = i
+            continue
+        }
+        // текст до тегу
+        append(textParts, _htmlSub(s, textSt, i - textSt))
+        var txt = join(textParts, "")
+        textParts = []
+        if txt != "" {
+            var tt = _htmlTok("text")
+            mapSet(tt, "data", txt)
+            append(toks, tt)
+        }
+        if kind == "markup" {
+            var tok = null
+            if c1 == 33 && _htmlSub(s, i + 2, 2) == "--" {
+                // коментар: до «-->» або «--!>»; «<!-->» і «<!--->» - порожній
+                var j = i + 4
+                var endAt = -1
+                var stop = n
+                if _htmlSub(s, j, 1) == ">" {
+                    endAt = j
+                    stop = j + 1
+                } else if _htmlSub(s, j, 2) == "->" {
+                    endAt = j
+                    stop = j + 2
+                } else {
+                    while j < n {
+                        if _htmlSub(s, j, 3) == "-->" {
+                            endAt = j
+                            stop = j + 3
+                            break
+                        }
+                        if _htmlSub(s, j, 4) == "--!>" {
+                            endAt = j
+                            stop = j + 4
+                            break
+                        }
+                        j = j + 1
+                    }
+                }
+                if endAt < 0 {
+                    endAt = n
+                    if _htmlSub(s, n - 3, 3) == "--!" && n - 3 >= i + 4 {
+                        endAt = n - 3
+                    } else if _htmlSub(s, n - 2, 2) == "--" && n - 2 >= i + 4 {
+                        endAt = n - 2
+                    } else if _htmlSub(s, n - 1, 1) == "-" && n - 1 >= i + 4 {
+                        endAt = n - 1
+                    }
+                }
+                tok = _htmlTok("comment")
+                mapSet(tok, "data", _htmlSub(s, i + 4, endAt - (i + 4)))
+                i = stop
+            } else if c1 == 33 && _htmlLowerAscii(_htmlSub(s, i + 2, 7)) == "doctype" {
+                var k = i + 9
+                while k < n && _htmlIsSpace(_htmlCode(s, k)) {
+                    k = k + 1
+                }
+                var ns = k
+                while k < n && !_htmlIsSpace(_htmlCode(s, k)) && _htmlCode(s, k) != 62 {
+                    k = k + 1
+                }
+                tok = _htmlTok("doctype")
+                mapSet(tok, "name", _htmlLowerAscii(_htmlSub(s, ns, k - ns)))
+                while k < n && _htmlCode(s, k) != 62 {
+                    k = k + 1
+                }
+                i = k + 1
+            } else {
+                // інше (<!..., <?..., </ не-літера) - «зіпсований коментар» до «>»
+                var k2 = i + 2
+                while k2 < n && _htmlCode(s, k2) != 62 {
+                    k2 = k2 + 1
+                }
+                tok = _htmlTok("comment")
+                var cs = i + 2
+                if c1 == 63 {
+                    cs = i + 1
+                }
+                mapSet(tok, "data", _htmlSub(s, cs, k2 - cs))
+                i = k2 + 1
+            }
+            append(toks, tok)
+            textSt = i
+            continue
+        }
+        // тег
+        var p = i + 1
+        if kind == "end" {
+            p = i + 2
+        }
+        var ns2 = p
+        while p < n {
+            var ch = _htmlCode(s, p)
+            if _htmlIsSpace(ch) || ch == 47 || ch == 62 {
+                break
+            }
+            p = p + 1
+        }
+        var name = _htmlLowerAscii(_htmlSub(s, ns2, p - ns2))
+        var attrs = newMap()
+        var selfClosing = false
+        var closed = false
+        while p < n {
+            var ch2 = _htmlCode(s, p)
+            if _htmlIsSpace(ch2) {
+                p = p + 1
+                continue
+            }
+            if ch2 == 62 {
+                p = p + 1
+                closed = true
+                break
+            }
+            if ch2 == 47 {
+                if _htmlCode(s, p + 1) == 62 {
+                    selfClosing = true
+                    closed = true
+                    p = p + 2
+                    break
+                }
+                p = p + 1
+                continue
+            }
+            // ім'я атрибута (перший символ може бути «=»)
+            var as = p
+            p = p + 1
+            while p < n {
+                var ch3 = _htmlCode(s, p)
+                if _htmlIsSpace(ch3) || ch3 == 47 || ch3 == 62 || ch3 == 61 {
+                    break
+                }
+                p = p + 1
+            }
+            var an = _htmlLowerAscii(_htmlSub(s, as, p - as))
+            while p < n && _htmlIsSpace(_htmlCode(s, p)) {
+                p = p + 1
+            }
+            var val = ""
+            if _htmlCode(s, p) == 61 {
+                p = p + 1
+                while p < n && _htmlIsSpace(_htmlCode(s, p)) {
+                    p = p + 1
+                }
+                var q = _htmlCode(s, p)
+                var vparts = []
+                if q == 34 || q == 39 {
+                    p = p + 1
+                    var vs = p
+                    while p < n && _htmlCode(s, p) != q {
+                        if _htmlCode(s, p) == 38 {
+                            append(vparts, _htmlSub(s, vs, p - vs))
+                            var r2 = _htmlCharRef(s, p, true)
+                            append(vparts, r2[0])
+                            p = r2[1]
+                            vs = p
+                        } else {
+                            p = p + 1
+                        }
+                    }
+                    append(vparts, _htmlSub(s, vs, p - vs))
+                    if p < n {
+                        p = p + 1
+                    }
+                } else {
+                    var vs2 = p
+                    while p < n {
+                        var ch4 = _htmlCode(s, p)
+                        if _htmlIsSpace(ch4) || ch4 == 62 {
+                            break
+                        }
+                        if ch4 == 38 {
+                            append(vparts, _htmlSub(s, vs2, p - vs2))
+                            var r3 = _htmlCharRef(s, p, true)
+                            append(vparts, r3[0])
+                            p = r3[1]
+                            vs2 = p
+                        } else {
+                            p = p + 1
+                        }
+                    }
+                    append(vparts, _htmlSub(s, vs2, p - vs2))
+                }
+                val = join(vparts, "")
+            }
+            if kind == "start" && !mapHas(attrs, an) {
+                mapSet(attrs, an, val)
+            }
+        }
+        if !closed {
+            // кінець файла всередині тегу (eof-in-tag): тег відкидається
+            i = n
+            textSt = n
+            break
+        }
+        var tg = _htmlTok(kind)
+        mapSet(tg, "name", name)
+        if kind == "start" {
+            mapSet(tg, "attrs", attrs)
+            mapSet(tg, "selfClosing", selfClosing)
+        }
+        append(toks, tg)
+        i = p
+        textSt = i
+        // сирий текст і RCDATA після початкового тегу
+        if kind == "start" && (indexOf(_HTML_RAW, name) >= 0 || indexOf(_HTML_RCDATA, name) >= 0) {
+            var e = n
+            if name != "plaintext" {
+                e = _htmlFindEnd(s, i, name)
+                if e < 0 {
+                    e = n
+                }
+            }
+            var raw = _htmlSub(s, i, e - i)
+            if indexOf(_HTML_RCDATA, name) >= 0 {
+                raw = htmlDecode(raw)
+            }
+            if raw != "" {
+                var rt = _htmlTok("text")
+                mapSet(rt, "data", raw)
+                append(toks, rt)
+            }
+            i = e
+            textSt = i
+        }
+    }
+    append(textParts, _htmlSub(s, textSt, n - textSt))
+    var last = join(textParts, "")
+    if last != "" {
+        var lt = _htmlTok("text")
+        mapSet(lt, "data", last)
+        append(toks, lt)
+    }
+    return toks
+}
+
+// \r\n і \r -> \n, NUL -> U+FFFD (як препроцесор вхідного потоку WHATWG)
+func _htmlPre(s) {
+    var r = s
+    if indexOf(r, "\r") >= 0 {
+        r = replace(replace(r, "\r\n", "\n"), "\r", "\n")
+    }
+    if indexOf(r, fromCharCode(0)) >= 0 {
+        r = replace(r, fromCharCode(0), fromCharCode(65533))
+    }
+    return r
+}
+
+var _HTML_VOID = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr", "param", "keygen", "basefont", "bgsound", "frame"]
+var _HTML_HEAD = ["title", "meta", "link", "style", "script", "base", "noscript", "template"]
+// початкові теги, що неявно закривають відкритий <p>
+var _HTML_CLOSE_P = ["address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div",
+    "dl", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+    "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "summary", "table", "ul", "li", "dd",
+    "dt", "listing", "plaintext", "xmp"]
+// межі пошуку відкритого p/li (не закривати крізь них)
+var _HTML_SCOPE = ["html", "table", "td", "th", "caption", "marquee", "object", "applet", "template", "button",
+    "ul", "ol", "body"]
+var _HTML_HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"]
+
+func _htmlEl(tag, attrs) {
+    var e = newMap()
+    mapSet(e, "type", "element")
+    mapSet(e, "tag", tag)
+    mapSet(e, "attrs", attrs)
+    mapSet(e, "children", [])
+    return e
+}
+
+func _htmlTop(st) {
+    return st[len(st) - 1]
+}
+
+func _htmlAppend(st, node) {
+    var kids = mapGet(_htmlTop(st), "children")
+    if mapGet(node, "type") == "text" && len(kids) > 0 && mapGet(kids[len(kids) - 1], "type") == "text" {
+        var prev = kids[len(kids) - 1]
+        mapSet(prev, "text", mapGet(prev, "text") + mapGet(node, "text"))
+        return
+    }
+    append(kids, node)
+}
+
+// «особливі» елементи WHATWG (на стеку бувають лише не порожні)
+var _HTML_SPECIAL = ["address", "applet", "article", "aside", "blockquote", "body", "button", "caption", "center",
+    "colgroup", "dd", "details", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "html", "iframe", "li", "listing",
+    "main", "marquee", "menu", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "plaintext", "pre",
+    "script", "search", "section", "select", "style", "summary", "table", "tbody", "td", "template", "textarea",
+    "tfoot", "th", "thead", "title", "tr", "ul", "xmp"]
+// набори меж пошуку: ім'я -> теги, крізь які не шукати; членство тегу в наборах
+var _HTML_SETS = null
+var _HTML_MEMBER = null
+
+func _htmlSets() {
+    if _HTML_SETS != null {
+        return _HTML_SETS
+    }
+    var sets = newMap()
+    mapSet(sets, "p", _HTML_SCOPE)
+    mapSet(sets, "def", ["applet", "caption", "html", "table", "td", "th", "marquee", "object", "template"])
+    var li = []
+    for t in _HTML_SPECIAL {
+        if t != "address" && t != "div" && t != "p" {
+            append(li, t)
+        }
+    }
+    mapSet(sets, "li", li)
+    mapSet(sets, "sp", _HTML_SPECIAL)
+    mapSet(sets, "tr", ["table", "html", "body", "template"])
+    mapSet(sets, "td", ["tr", "table", "html", "body", "template"])
+    mapSet(sets, "tbl", ["html", "table", "template"])
+    var mem = newMap()
+    for nm in mapKeys(sets) {
+        for t in mapGet(sets, nm) {
+            if !mapHas(mem, t) {
+                mapSet(mem, t, [])
+            }
+            append(mapGet(mem, t), nm)
+        }
+    }
+    _HTML_MEMBER = mem
+    _HTML_SETS = sets
+    return sets
+}
+
+// стан будівника: стек + позиції відкритих за тегом + позиції меж за набором (пошук без обходу стеку)
+func _htmlState(doc) {
+    _htmlSets()
+    var S = newMap()
+    mapSet(S, "st", [doc])
+    mapSet(S, "pos", newMap())
+    var bnd = newMap()
+    for nm in mapKeys(_HTML_SETS) {
+        mapSet(bnd, nm, [])
+    }
+    mapSet(S, "bnd", bnd)
+    return S
+}
+
+func _htmlPush(S, el) {
+    var stk = mapGet(S, "st")
+    var k = len(stk)
+    append(stk, el)
+    var t = mapGet(el, "tag")
+    var pos = mapGet(S, "pos")
+    if !mapHas(pos, t) {
+        mapSet(pos, t, [])
+    }
+    append(mapGet(pos, t), k)
+    if mapHas(_HTML_MEMBER, t) {
+        for nm in mapGet(_HTML_MEMBER, t) {
+            append(mapGet(mapGet(S, "bnd"), nm), k)
+        }
+    }
+}
+
+func _htmlPopTo(S, k) {
+    var stk = mapGet(S, "st")
+    while len(stk) > k {
+        var el = pop(stk)
+        var t = mapGet(el, "tag")
+        pop(mapGet(mapGet(S, "pos"), t))
+        if mapHas(_HTML_MEMBER, t) {
+            for nm in mapGet(_HTML_MEMBER, t) {
+                pop(mapGet(mapGet(S, "bnd"), nm))
+            }
+        }
+    }
+}
+
+// позиція найближчого відкритого з tags, якщо між ним і верхом стеку нема межі з набору setName
+// (сам знайдений може бути межею); -1 - нема
+func _htmlFindOpen(S, tags, setName) {
+    var best = -1
+    var pos = mapGet(S, "pos")
+    for t in tags {
+        if mapHas(pos, t) {
+            var a = mapGet(pos, t)
+            if len(a) > 0 && a[len(a) - 1] > best {
+                best = a[len(a) - 1]
+            }
+        }
+    }
+    if best < 1 || setName == null {
+        return best
+    }
+    var b = mapGet(mapGet(S, "bnd"), setName)
+    if len(b) > 0 && b[len(b) - 1] > best {
+        return -1
+    }
+    return best
+}
+
+func _htmlIsWs(s) {
+    for i in 0..len(s) {
+        if !_htmlIsSpace(charCode(_htmlSub(s, i, 1))) {
+            return false
+        }
+    }
+    return true
+}
+
+func htmlParse(src) {
+    var doc = newMap()
+    mapSet(doc, "type", "document")
+    mapSet(doc, "children", [])
+    var html = _htmlEl("html", newMap())
+    var head = _htmlEl("head", newMap())
+    var body = _htmlEl("body", newMap())
+    append(mapGet(doc, "children"), html)
+    append(mapGet(html, "children"), head)
+    var inBody = false
+    var S = _htmlState(doc)
+    var st = mapGet(S, "st")
+    _htmlPush(S, html)
+    _htmlPush(S, head)
+    for t in htmlTokenize(src) {
+        var ty = mapGet(t, "type")
+        if ty == "doctype" {
+            continue
+        }
+        if ty == "comment" {
+            var cm = newMap()
+            mapSet(cm, "type", "comment")
+            mapSet(cm, "text", mapGet(t, "data"))
+            _htmlAppend(st, cm)
+            continue
+        }
+        if ty == "text" {
+            var data = mapGet(t, "data")
+            if !inBody {
+                var top = mapGet(_htmlTop(st), "tag")
+                if indexOf(_HTML_HEAD, top) >= 0 && top != "head" {
+                    // текст усередині title/style/script у head
+                } else if _htmlIsWs(data) {
+                    continue
+                } else {
+                    _htmlPopTo(S, 2)
+                    append(mapGet(html, "children"), body)
+                    _htmlPush(S, body)
+                    inBody = true
+                }
+            }
+            var tn = newMap()
+            mapSet(tn, "type", "text")
+            mapSet(tn, "text", data)
+            _htmlAppend(st, tn)
+            continue
+        }
+        var name = mapGet(t, "name")
+        if ty == "start" {
+            var attrs = mapGet(t, "attrs")
+            if name == "html" {
+                for k in mapKeys(attrs) {
+                    if !mapHas(mapGet(html, "attrs"), k) {
+                        mapSet(mapGet(html, "attrs"), k, mapGet(attrs, k))
+                    }
+                }
+                continue
+            }
+            if name == "head" {
+                continue
+            }
+            if name == "body" {
+                if !inBody {
+                    _htmlPopTo(S, 2)
+                    mapSet(body, "attrs", attrs)
+                    append(mapGet(html, "children"), body)
+                    _htmlPush(S, body)
+                    inBody = true
+                }
+                continue
+            }
+            if !inBody {
+                if indexOf(_HTML_HEAD, name) < 0 {
+                    _htmlPopTo(S, 2)
+                    append(mapGet(html, "children"), body)
+                    _htmlPush(S, body)
+                    inBody = true
+                } else if len(st) == 2 {
+                    // після </head>: head-елементи - знову в head
+                    _htmlPush(S, head)
+                } else if mapGet(_htmlTop(st), "tag") != "head" {
+                    _htmlPopTo(S, 3)
+                }
+            }
+            // неявні закриття
+            if indexOf(_HTML_CLOSE_P, name) >= 0 {
+                var kp = _htmlFindOpen(S, ["p"], "p")
+                if kp > 0 {
+                    _htmlPopTo(S, kp)
+                }
+            }
+            if name == "li" {
+                var kl = _htmlFindOpen(S, ["li"], "li")
+                if kl > 0 {
+                    _htmlPopTo(S, kl)
+                }
+            } else if name == "dt" || name == "dd" {
+                var kd = _htmlFindOpen(S, ["dt", "dd"], "li")
+                if kd > 0 {
+                    _htmlPopTo(S, kd)
+                }
+            } else if name == "option" || name == "optgroup" {
+                if mapGet(_htmlTop(st), "tag") == "option" {
+                    _htmlPopTo(S, len(st) - 1)
+                }
+            } else if name == "tr" {
+                var kt = _htmlFindOpen(S, ["tr"], "tr")
+                if kt > 0 {
+                    _htmlPopTo(S, kt)
+                }
+            } else if name == "td" || name == "th" {
+                var kc = _htmlFindOpen(S, ["td", "th"], "td")
+                if kc > 0 {
+                    _htmlPopTo(S, kc)
+                }
+            } else if name == "thead" || name == "tbody" || name == "tfoot" {
+                var kb = _htmlFindOpen(S, ["thead", "tbody", "tfoot"], "tr")
+                if kb > 0 {
+                    _htmlPopTo(S, kb)
+                }
+            } else if indexOf(_HTML_HEADINGS, name) >= 0 {
+                if indexOf(_HTML_HEADINGS, mapGet(_htmlTop(st), "tag")) >= 0 {
+                    _htmlPopTo(S, len(st) - 1)
+                }
+            }
+            var el = _htmlEl(name, attrs)
+            _htmlAppend(st, el)
+            if indexOf(_HTML_VOID, name) < 0 && len(st) < HTML_MAX_DEPTH {
+                _htmlPush(S, el)
+            }
+            continue
+        }
+        // кінцевий тег
+        if name == "html" || name == "body" || name == "head" {
+            if name == "head" && !inBody {
+                _htmlPopTo(S, 2)
+            }
+            continue
+        }
+        if name == "br" {
+            _htmlAppend(st, _htmlEl("br", newMap()))
+            continue
+        }
+        // p, li - до межі списку/кнопки; «особливі» (div, ul, td...) - до меж таблиці/об'єкта, закриваючи
+        // відкрите над ними; інші (span, b, a...) - не крізь «особливий» елемент (WHATWG: any other end tag)
+        var scope = "sp"
+        if name == "p" || name == "li" {
+            scope = "p"
+        } else if indexOf(["table", "tr", "tbody", "thead", "tfoot", "caption", "colgroup", "td", "th"], name) >= 0 {
+            // таблиця закриває крізь незакриті комірки (WHATWG: table scope)
+            scope = "tbl"
+        } else if indexOf(_HTML_SPECIAL, name) >= 0 {
+            scope = "def"
+        }
+        var tags = [name]
+        if indexOf(_HTML_HEADINGS, name) >= 0 {
+            tags = _HTML_HEADINGS
+        }
+        var ke = _htmlFindOpen(S, tags, scope)
+        if ke > 0 {
+            _htmlPopTo(S, ke)
+        }
+    }
+    if !inBody {
+        append(mapGet(html, "children"), body)
+    }
+    return doc
+}
+
+func htmlAttr(el, name) {
+    if el == null || mapGet(el, "type") != "element" {
+        return null
+    }
+    return mapGet(mapGet(el, "attrs"), name)
+}
+
+// текст вузла (обхід без рекурсії; script, style, template, head пропускаються)
+func htmlText(node) {
+    var parts = []
+    var stack = [node]
+    while len(stack) > 0 {
+        var x = stack[len(stack) - 1]
+        pop(stack)
+        var ty = mapGet(x, "type")
+        if ty == "text" {
+            append(parts, mapGet(x, "text"))
+        } else if ty == "element" || ty == "document" {
+            var tg = mapGet(x, "tag")
+            if tg == "script" || tg == "style" || tg == "template" || tg == "head" {
+                continue
+            }
+            if tg == "br" {
+                append(parts, "\n")
+            }
+            var kids = mapGet(x, "children")
+            var k = len(kids) - 1
+            while k >= 0 {
+                append(stack, kids[k])
+                k = k - 1
+            }
+        }
+    }
+    return join(parts, "")
+}
+
+// одна частина селектора: {tag, id, classes, attrs}
+func _htmlSel(part) {
+    var r = newMap()
+    mapSet(r, "tag", "")
+    mapSet(r, "id", "")
+    mapSet(r, "classes", [])
+    mapSet(r, "attrs", [])
+    var i = 0
+    var n = len(part)
+    var mode = "tag"
+    var st = 0
+    while i <= n {
+        var c = ""
+        if i < n {
+            c = _htmlSub(part, i, 1)
+        }
+        if i == n || c == "#" || c == "." || c == "[" {
+            var tok = _htmlSub(part, st, i - st)
+            if tok == "" && (mode == "id" || mode == "class") {
+                mapSet(r, "bad", true)
+            }
+            if tok != "" {
+                if mode == "tag" {
+                    mapSet(r, "tag", _htmlLowerAscii(tok))
+                } else if mode == "id" {
+                    mapSet(r, "id", tok)
+                } else if mode == "class" {
+                    append(mapGet(r, "classes"), tok)
+                }
+            }
+            if c == "[" {
+                var e = i + 1
+                while e < n && _htmlSub(part, e, 1) != "]" {
+                    e = e + 1
+                }
+                append(mapGet(r, "attrs"), _htmlLowerAscii(_htmlSub(part, i + 1, e - i - 1)))
+                i = e + 1
+                st = i
+                mode = "none"
+                continue
+            }
+            if c == "#" {
+                mode = "id"
+            } else if c == "." {
+                mode = "class"
+            }
+            st = i + 1
+        }
+        i = i + 1
+    }
+    return r
+}
+
+func _htmlMatch(el, sel) {
+    if mapGet(el, "type") != "element" {
+        return false
+    }
+    var tg = mapGet(sel, "tag")
+    if tg != "" && tg != "*" && mapGet(el, "tag") != tg {
+        return false
+    }
+    var attrs = mapGet(el, "attrs")
+    var id = mapGet(sel, "id")
+    if id != "" && mapGet(attrs, "id") != id {
+        return false
+    }
+    var classes = mapGet(sel, "classes")
+    if len(classes) > 0 {
+        var cl = mapGet(attrs, "class")
+        if cl == null {
+            return false
+        }
+        var have = split(replace(replace(cl, "\t", " "), "\n", " "), " ")
+        for want in classes {
+            if indexOf(have, want) < 0 {
+                return false
+            }
+        }
+    }
+    for a in mapGet(sel, "attrs") {
+        if !mapHas(attrs, a) {
+            return false
+        }
+    }
+    return true
+}
+
+func _htmlFindImpl(node, selector, firstOnly) {
+    var parts = []
+    var out = []
+    // не підтримані комбінатори й умови (>, +, ~, [a=b], :псевдо, кома) - нічого не знаходить
+    for bad in [">", "+", "~", "=", ":", ",", "(", "\t", "\n"] {
+        if indexOf(selector, bad) >= 0 {
+            return out
+        }
+    }
+    for p in split(trim(selector), " ") {
+        if p != "" {
+            var sp = _htmlSel(p)
+            if mapGet(sp, "bad") == true || indexOf(mapGet(sp, "attrs"), "") >= 0 {
+                return out
+            }
+            append(parts, sp)
+        }
+    }
+    if len(parts) == 0 {
+        return out
+    }
+    // обхід у порядку документа; для кожного елемента - ланцюжок предків (стек шляху)
+    var stack = [[node, 0]]
+    var path = []
+    while len(stack) > 0 {
+        var top = stack[len(stack) - 1]
+        pop(stack)
+        var x = top[0]
+        var depth = top[1]
+        while len(path) > depth {
+            pop(path)
+        }
+        if mapGet(x, "type") == "element" {
+            if _htmlMatch(x, parts[len(parts) - 1]) {
+                // решта частин - серед предків, справа наліво
+                var pi = len(parts) - 2
+                var ai = len(path) - 1
+                while pi >= 0 && ai >= 0 {
+                    if _htmlMatch(path[ai], parts[pi]) {
+                        pi = pi - 1
+                    }
+                    ai = ai - 1
+                }
+                if pi < 0 {
+                    append(out, x)
+                    if firstOnly {
+                        return out
+                    }
+                }
+            }
+        }
+        var kids = mapGet(x, "children")
+        if kids != null {
+            if mapGet(x, "type") == "element" {
+                append(path, x)
+            }
+            var nd = len(path)
+            var k = len(kids) - 1
+            while k >= 0 {
+                append(stack, [kids[k], nd])
+                k = k - 1
+            }
+        }
+    }
+    return out
+}
+
+func htmlFind(node, selector) {
+    var r = _htmlFindImpl(node, selector, true)
+    if len(r) == 0 {
+        return null
+    }
+    return r[0]
+}
+
+func htmlFindAll(node, selector) {
+    return _htmlFindImpl(node, selector, false)
+}
+
+// substring без винятків за межами рядка (початок понад довжину - порожньо)
+func _htmlSub(s, st, l) {
+    var n = len(s)
+    if st >= n || l <= 0 {
+        return ""
+    }
+    if st < 0 {
+        l = l + st
+        st = 0
+    }
+    if st + l > n {
+        l = n - st
+    }
+    return substring(s, st, l)
+}

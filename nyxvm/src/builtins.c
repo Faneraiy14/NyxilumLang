@@ -291,6 +291,14 @@ NATIVE(n_fromCharCode)
     int32_t c = 0;
     NEED(1);
     if (!convert_to_int32(vm, args[0], &c)) return false;
+    if (c >= 0x10000 && c <= 0x10FFFF) {
+        /* поза BMP - сурогатна пара (раніше обрізалось до 16 біт) */
+        uint16_t pr[2];
+        pr[0] = (uint16_t)(0xD800 + ((c - 0x10000) >> 10));
+        pr[1] = (uint16_t)(0xDC00 + ((c - 0x10000) & 0x3FF));
+        *out = strv(str_from_utf16(pr, 2));
+        return true;
+    }
     uint16_t ch = (uint16_t)c;
     *out = strv(str_from_utf16(&ch, 1));
     return true;

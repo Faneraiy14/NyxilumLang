@@ -1,0 +1,585 @@
+// lib/html_render.nx — HTML-дерево (lib/html.nx) -> текст для термінала (текстовий браузер Засліну, листи, звіти).
+//
+//   htmlRender(doc, width) -> {text, links, title}
+//     text  - рядки з переносами по словах на width символів (UTF-16; мінімум 20);
+//     links - масив href у порядку появи; у тексті посилання позначене [N] (N від 1);
+//     title - текст <title> або "".
+//
+// Що як виводиться: абзаци й блоки - через порожній рядок; h1/h2 - підкреслені «=»/«-», h3-h6 - окремим абзацом;
+// ul/ol - «• » / «N. » з відступом вкладення; blockquote - відступ «│ »; pre - як є (без переносів);
+// таблиця - рядок на <tr>, комірки через « | »; hr - лінія; img - [зображення: alt]; поля форм - [поле], [кнопка];
+// script/style/head/template/noscript - пропускаються. Обхід без рекурсії.
+// htmlRenderCss(doc, width, cssStyle(doc, ...)) - те саме з CSS сторінки (display, visibility, list-style-type,
+// white-space: pre, text-transform).
+// Відступ - не ширший за width/2 (глибше вкладення - без нового рівня), тож рядки поза pre не ширші за width
+// (крім мінімуму 10 символів тексту при width 20). У pre посилання/зображення - на своєму місці в тексті.
+
+import "html"
+import "css"
+
+var _HR_BLOCK = ["p", "div", "section", "article", "header", "footer", "nav", "main", "aside", "figure", "figcaption",
+    "form", "fieldset", "details", "summary", "address", "dl", "dt", "dd", "center", "body", "li", "tr", "caption",
+    "legend", "menu", "dir", "hgroup", "search", "dialog", "option", "select", "textarea"]
+// блоки з порожнім рядком до й після
+var _HR_SPACED = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "table", "blockquote", "ul", "ol", "dl", "figure",
+    "form", "fieldset", "details", "hr"]
+var _HR_SKIP = ["script", "style", "head", "template", "noscript", "title", "datalist"]
+
+func _hrDigits(s) {
+    if len(s) == 0 || len(s) > 6 {
+        return false
+    }
+    for i in 0..len(s) {
+        var c = charCode(substring(s, i, 1))
+        if c < 48 || c > 57 {
+            return false
+        }
+    }
+    return true
+}
+
+// відступ не ширший за половину ширини: глибше - без нового рівня
+func _hrIndent(R, cur, add) {
+    if len(cur) + len(add) > floor(mapGet(R, "w") / 2) {
+        return cur
+    }
+    return cur + add
+}
+
+func _hrNew(width) {
+    var R = newMap()
+    var w = width
+    if w < 20 {
+        w = 20
+    }
+    mapSet(R, "w", w)
+    mapSet(R, "lines", [])
+    mapSet(R, "inl", [])
+    mapSet(R, "space", false)
+    mapSet(R, "indent", "")
+    mapSet(R, "prefix", "")
+    mapSet(R, "blank", false)
+    mapSet(R, "links", [])
+    mapSet(R, "pre", 0)
+    mapSet(R, "preCss", 0)
+    mapSet(R, "preBuf", [])
+    mapSet(R, "lists", [])
+    return R
+}
+
+// порожній рядок перед наступним виводом (не на початку й не двічі)
+func _hrEmitLine(R, line) {
+    var lines = mapGet(R, "lines")
+    if mapGet(R, "blank") {
+        if len(lines) > 0 && lines[len(lines) - 1] != "" {
+            append(lines, "")
+        }
+        mapSet(R, "blank", false)
+    }
+    append(lines, line)
+}
+
+// переносить накопичений рядковий текст на ширину
+func _hrFlush(R) {
+    var inl = mapGet(R, "inl")
+    mapSet(R, "space", false)
+    if len(inl) == 0 {
+        return
+    }
+    mapSet(R, "inl", [])
+    var text = join(inl, "")
+    var ind = mapGet(R, "indent")
+    var pfx = mapGet(R, "prefix")
+    mapSet(R, "prefix", "")
+    var first = ind + pfx
+    var rest = ind + repeat(" ", len(pfx))
+    var avail = mapGet(R, "w") - len(rest)
+    if avail < 10 {
+        avail = 10
+    }
+    var cur = ""
+    var lead = first
+    for word0 in split(text, " ") {
+        var word = word0
+        if word == "" {
+            continue
+        }
+        if len(word) > avail {
+            // задовге слово (адреса тощо) - різати шматками по avail (зсув, без копіювання залишку;
+            // не розрізати сурогатну пару)
+            if cur != "" {
+                _hrEmitLine(R, lead + cur)
+                lead = rest
+                cur = ""
+            }
+            var wl = len(word)
+            var pos = 0
+            while wl - pos > avail {
+                var cut = avail
+                var hc = charCode(substring(word, pos + cut - 1, 1))
+                if hc >= 55296 && hc <= 56319 && cut > 1 {
+                    cut = cut - 1
+                }
+                // не розрізати мітку [N] / [зображення: ...]: різати перед незакритою «[»
+                var q = cut - 1
+                while q > 0 {
+                    var qc = substring(word, pos + q, 1)
+                    if qc == "]" {
+                        break
+                    }
+                    if qc == "[" {
+                        cut = q
+                        break
+                    }
+                    q = q - 1
+                }
+                _hrEmitLine(R, lead + substring(word, pos, cut))
+                lead = rest
+                pos = pos + cut
+            }
+            word = substring(word, pos, wl - pos)
+        }
+        if word == "" {
+            continue
+        }
+        if cur == "" {
+            cur = word
+        } else if len(cur) + 1 + len(word) <= avail {
+            cur = cur + " " + word
+        } else {
+            _hrEmitLine(R, lead + cur)
+            lead = rest
+            cur = word
+        }
+    }
+    if cur != "" {
+        _hrEmitLine(R, lead + cur)
+    }
+}
+
+func _hrAddWords(R, s) {
+    if s == "" {
+        return
+    }
+    if mapGet(R, "pre") > 0 {
+        append(mapGet(R, "preBuf"), s)
+        return
+    }
+    var inl = mapGet(R, "inl")
+    if mapGet(R, "space") && len(inl) > 0 {
+        append(inl, " ")
+    }
+    mapSet(R, "space", false)
+    append(inl, s)
+}
+
+// звичайний текст: пробіли й переноси згортаються в один пробіл
+func _hrText(R, t) {
+    if mapGet(R, "pre") > 0 {
+        append(mapGet(R, "preBuf"), t)
+        return
+    }
+    var s = replace(replace(replace(replace(t, "\n", " "), "\t", " "), "\r", " "), fromCharCode(12), " ")
+    if s == "" {
+        return
+    }
+    if startsWith(s, " ") {
+        mapSet(R, "space", true)
+    }
+    var words = []
+    for w in split(s, " ") {
+        if w != "" {
+            append(words, w)
+        }
+    }
+    _hrAddWords(R, join(words, " "))
+    if endsWith(s, " ") && len(words) > 0 {
+        mapSet(R, "space", true)
+    }
+}
+
+// кінець режиму pre: вкладений - лише зменшити лічильник; зовнішній - вивести накопичене рядками як є
+func _hrPreEnd(R, blk, fromCss) {
+    var raw = join(mapGet(R, "preBuf"), "")
+    mapSet(R, "preBuf", [])
+    mapSet(R, "pre", mapGet(R, "pre") - 1)
+    if mapGet(R, "pre") > 0 {
+        append(mapGet(R, "preBuf"), raw)
+        return
+    }
+    if startsWith(raw, "\n") {
+        raw = substring(raw, 1, len(raw) - 1)
+    }
+    if endsWith(raw, "\n") {
+        raw = substring(raw, 0, len(raw) - 1)
+    }
+    if raw == "" && fromCss {
+        if blk {
+            mapSet(R, "blank", true)
+        }
+        return
+    }
+    var ind = mapGet(R, "indent")
+    for ln in split(replace(raw, "\t", "    "), "\n") {
+        _hrEmitLine(R, ind + ln)
+    }
+    if blk {
+        mapSet(R, "blank", true)
+    }
+}
+
+// у режимі pre блок і <br> - перенос рядка в буфері (не подвійний)
+func _hrPreNl(R) {
+    if mapGet(R, "preCss") == 0 {
+        // справжній <pre> без CSS - як і раніше (блоки всередині без переносів)
+        return
+    }
+    var pb = mapGet(R, "preBuf")
+    if len(pb) > 0 && !endsWith(pb[len(pb) - 1], "\n") {
+        append(pb, "\n")
+    }
+}
+
+func _hrBlockStart(R, tag) {
+    if mapGet(R, "pre") > 0 {
+        _hrPreNl(R)
+        return
+    }
+    _hrFlush(R)
+    if indexOf(_HR_SPACED, tag) >= 0 {
+        mapSet(R, "blank", true)
+    }
+}
+
+func _hrBlockEnd(R, tag) {
+    if mapGet(R, "pre") > 0 {
+        _hrPreNl(R)
+        return
+    }
+    _hrFlush(R)
+    if indexOf(_HR_SPACED, tag) >= 0 {
+        mapSet(R, "blank", true)
+    }
+}
+
+func _hrIsBlock(tag) {
+    return indexOf(_HR_BLOCK, tag) >= 0 || indexOf(_HR_SPACED, tag) >= 0
+}
+
+var _HR_BLOCK_DISP = ["block", "list-item", "table", "table-row", "table-caption", "flex", "grid", "flow-root",
+    "table-row-group", "table-header-group", "table-footer-group"]
+
+// блок чи ні: з CSS - за display, без - за тегом
+func _hrBlk(R, x, tag) {
+    var res = mapGet(R, "css")
+    if res != null {
+        var d = cssGet(res, x, "display")
+        if d != null {
+            return indexOf(_HR_BLOCK_DISP, d) >= 0
+        }
+    }
+    return _hrIsBlock(tag)
+}
+
+func htmlRender(doc, width) {
+    return _hrRender(doc, width, null)
+}
+
+// те саме з урахуванням CSS (res - cssStyle(doc, ...)): display: none і visibility: hidden - не показувати;
+// блок/рядок - за display; list-style-type (none, decimal, disc, circle, square); white-space: pre / pre-wrap;
+// text-transform: uppercase / lowercase
+func htmlRenderCss(doc, width, res) {
+    return _hrRender(doc, width, res)
+}
+
+func _hrRender(doc, width, res) {
+    var R = _hrNew(width)
+    mapSet(R, "css", res)
+    var title = ""
+    var tnode = htmlFind(doc, "title")
+    if tnode != null {
+        var tw = []
+        for w in split(replace(replace(replace(htmlText(tnode), "\n", " "), "\t", " "), "\r", " "), " ") {
+            if w != "" {
+                append(tw, w)
+            }
+        }
+        title = join(tw, " ")
+    }
+    // кадри: [вузол, 0 - вхід / 1 - вихід, збережене, ознака: на виході "pre" (white-space з CSS) / у тексті -
+    // text-transform батька]
+    var stack = [[doc, 0, null, null]]
+    while len(stack) > 0 {
+        var fr = pop(stack)
+        var x = fr[0]
+        var ty = mapGet(x, "type")
+        if ty == "text" {
+            var tx = mapGet(x, "text")
+            if fr[3] == "uppercase" {
+                tx = toUpper(tx)
+            } else if fr[3] == "lowercase" {
+                tx = toLower(tx)
+            }
+            _hrText(R, tx)
+            continue
+        }
+        if ty != "element" && ty != "document" {
+            continue
+        }
+        var tag = ""
+        if ty == "element" {
+            tag = mapGet(x, "tag")
+        }
+        if fr[1] == 1 {
+            // вихід з елемента
+            var saved = fr[2]
+            if fr[3] == "pre" && tag != "pre" {
+                // white-space: pre з CSS на будь-якому елементі (і на <a>) - спершу закрити режим pre
+                mapSet(R, "preCss", mapGet(R, "preCss") - 1)
+                _hrPreEnd(R, _hrBlk(R, x, tag), true)
+                if tag == "a" {
+                    var hrefP = htmlAttr(x, "href")
+                    if hrefP != null && trim(hrefP) != "" {
+                        var linksP = mapGet(R, "links")
+                        append(linksP, trim(hrefP))
+                        _hrAddWords(R, "[" + toString(len(linksP)) + "]")
+                    }
+                }
+                if _hrBlk(R, x, tag) {
+                    _hrBlockEnd(R, tag)
+                }
+                continue
+            }
+            if tag == "a" {
+                var href = htmlAttr(x, "href")
+                if href != null && trim(href) != "" {
+                    var links = mapGet(R, "links")
+                    append(links, trim(href))
+                    _hrAddWords(R, "[" + toString(len(links)) + "]")
+                }
+            } else if tag == "pre" {
+                _hrPreEnd(R, true, false)
+                continue
+            } else if tag == "h1" || tag == "h2" {
+                var inl = mapGet(R, "inl")
+                var htxt = join(inl, "")
+                _hrFlush(R)
+                var lines = mapGet(R, "lines")
+                if len(htxt) > 0 && len(lines) > 0 {
+                    var last = lines[len(lines) - 1]
+                    var ch = "="
+                    if tag == "h2" {
+                        ch = "-"
+                    }
+                    var ul = len(last) - len(mapGet(R, "indent"))
+                    if ul < 1 {
+                        ul = 1
+                    }
+                    append(lines, mapGet(R, "indent") + repeat(ch, ul))
+                }
+                mapSet(R, "blank", true)
+                continue
+            } else if tag == "ul" || tag == "ol" {
+                pop(mapGet(R, "lists"))
+                mapSet(R, "indent", saved)
+                if len(mapGet(R, "lists")) > 0 {
+                    // вкладений список - без порожніх рядків
+                    _hrFlush(R)
+                    continue
+                }
+            } else if tag == "blockquote" || tag == "dd" {
+                _hrFlush(R)
+                mapSet(R, "indent", saved)
+            } else if tag == "td" || tag == "th" {
+                mapSet(R, "space", true)
+                continue
+            }
+            if _hrBlk(R, x, tag) {
+                _hrBlockEnd(R, tag)
+            }
+            if tag == "li" {
+                // порожній пункт - маркер не переходить на наступний вивід
+                mapSet(R, "prefix", "")
+            }
+            continue
+        }
+        // вхід
+        if indexOf(_HR_SKIP, tag) >= 0 {
+            continue
+        }
+        var save = null
+        var flag = null
+        var tt = fr[3]
+        var disp = null
+        if res != null && ty == "element" {
+            disp = cssGet(res, x, "display")
+            var vis = cssGet(res, x, "visibility")
+            if disp == "none" || vis == "hidden" || vis == "collapse" {
+                continue
+            }
+            tt = cssGet(res, x, "text-transform")
+            var wsv = cssGet(res, x, "white-space")
+            // елементи з власною обробкою (списки, таблиці, заголовки, відступи) - без режиму pre з CSS
+            if tag != "pre" && (wsv == "pre" || wsv == "pre-wrap") && mapGet(R, "pre") == 0 &&
+                indexOf(["li", "ul", "ol", "td", "th", "tr", "table", "h1", "h2", "blockquote", "dd", "hr", "br", "img", "input"], tag) < 0 {
+                flag = "pre"
+            }
+        }
+        if tag == "br" {
+            if mapGet(R, "pre") > 0 && mapGet(R, "preCss") > 0 {
+                append(mapGet(R, "preBuf"), "\n")
+            } else if mapGet(R, "pre") > 0 {
+                // справжній <pre> без CSS: як раніше
+            } else {
+                _hrFlush(R)
+            }
+            continue
+        }
+        if tag == "hr" {
+            _hrBlockStart(R, tag)
+            var hw = mapGet(R, "w") - len(mapGet(R, "indent"))
+            if hw > 40 {
+                hw = 40
+            }
+            if hw < 1 {
+                hw = 1
+            }
+            _hrEmitLine(R, mapGet(R, "indent") + repeat("─", hw))
+            mapSet(R, "blank", true)
+            continue
+        }
+        if tag == "img" {
+            var alt = htmlAttr(x, "alt")
+            if alt != null && trim(alt) != "" {
+                _hrAddWords(R, "[зображення: " + trim(alt) + "]")
+            }
+            continue
+        }
+        if tag == "input" {
+            var it = htmlAttr(x, "type")
+            if it == null {
+                it = "text"
+            }
+            it = toLower(it)
+            if it == "hidden" {
+                continue
+            }
+            if it == "submit" || it == "button" || it == "reset" {
+                var v = htmlAttr(x, "value")
+                if v == null || v == "" {
+                    v = "кнопка"
+                }
+                _hrAddWords(R, "[" + v + "]")
+            } else if it == "checkbox" || it == "radio" {
+                if htmlAttr(x, "checked") != null {
+                    _hrAddWords(R, "[x]")
+                } else {
+                    _hrAddWords(R, "[ ]")
+                }
+            } else {
+                _hrAddWords(R, "[поле]")
+            }
+            continue
+        }
+        if tag == "pre" || flag == "pre" {
+            if tag == "pre" || _hrBlk(R, x, tag) {
+                _hrBlockStart(R, "pre")
+            } else {
+                // рядковий елемент з white-space: pre - текст до нього вивести раніше, ніж його вміст
+                _hrFlush(R)
+            }
+            if mapGet(R, "prefix") != "" {
+                // <li><pre>: маркер пункту - окремим рядком
+                _hrEmitLine(R, mapGet(R, "indent") + trim(mapGet(R, "prefix")))
+                mapSet(R, "prefix", "")
+            }
+            mapSet(R, "pre", mapGet(R, "pre") + 1)
+            if flag == "pre" {
+                mapSet(R, "preCss", mapGet(R, "preCss") + 1)
+            }
+        } else if tag == "ul" || tag == "ol" {
+            var lists = mapGet(R, "lists")
+            if len(lists) > 0 {
+                _hrFlush(R)
+            } else {
+                _hrBlockStart(R, tag)
+            }
+            save = mapGet(R, "indent")
+            if len(lists) > 0 {
+                mapSet(R, "indent", _hrIndent(R, save, "  "))
+            }
+            var lst = newMap()
+            mapSet(lst, "ol", tag == "ol")
+            var startN = 1
+            var sa = htmlAttr(x, "start")
+            if tag == "ol" && sa != null && _hrDigits(trim(sa)) {
+                startN = toInt(trim(sa))
+            }
+            mapSet(lst, "n", startN)
+            append(lists, lst)
+        } else if tag == "li" && (disp == null || disp == "list-item" || disp == "block") {
+            _hrBlockStart(R, tag)
+            var ls = mapGet(R, "lists")
+            var lsty = null
+            if res != null {
+                lsty = cssGet(res, x, "list-style-type")
+                if disp == "block" {
+                    lsty = "none"
+                }
+            }
+            var numbered = len(ls) > 0 && mapGet(ls[len(ls) - 1], "ol")
+            if lsty != null {
+                numbered = indexOf(["decimal", "decimal-leading-zero", "lower-roman", "upper-roman", "lower-alpha", "upper-alpha",
+                    "lower-latin", "upper-latin", "lower-greek", "armenian", "georgian", "cjk-decimal"], lsty) >= 0
+            }
+            if len(ls) > 0 && numbered {
+                var cur = ls[len(ls) - 1]
+                mapSet(R, "prefix", toString(mapGet(cur, "n")) + ". ")
+                mapSet(cur, "n", mapGet(cur, "n") + 1)
+            } else if lsty == "none" {
+                mapSet(R, "prefix", "")
+            } else if lsty == "circle" {
+                mapSet(R, "prefix", "◦ ")
+            } else if lsty == "square" {
+                mapSet(R, "prefix", "▪ ")
+            } else {
+                mapSet(R, "prefix", "• ")
+            }
+        } else if tag == "blockquote" {
+            _hrBlockStart(R, tag)
+            save = mapGet(R, "indent")
+            mapSet(R, "indent", _hrIndent(R, save, "│ "))
+        } else if tag == "dd" {
+            _hrBlockStart(R, tag)
+            save = mapGet(R, "indent")
+            mapSet(R, "indent", _hrIndent(R, save, "    "))
+        } else if tag == "td" || tag == "th" {
+            if len(mapGet(R, "inl")) > 0 {
+                mapSet(R, "space", false)
+                _hrAddWords(R, " |")
+                mapSet(R, "space", true)
+            }
+        } else if _hrBlk(R, x, tag) {
+            _hrBlockStart(R, tag)
+        }
+        append(stack, [x, 1, save, flag])
+        var kids = mapGet(x, "children")
+        var k = len(kids) - 1
+        while k >= 0 {
+            append(stack, [kids[k], 0, null, tt])
+            k = k - 1
+        }
+    }
+    _hrFlush(R)
+    var lines = mapGet(R, "lines")
+    while len(lines) > 0 && trim(lines[len(lines) - 1]) == "" {
+        pop(lines)
+    }
+    var out = newMap()
+    mapSet(out, "text", join(lines, "\n"))
+    mapSet(out, "links", mapGet(R, "links"))
+    mapSet(out, "title", title)
+    return out
+}
+
+[код 0]
