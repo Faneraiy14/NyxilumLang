@@ -1,7 +1,8 @@
-// lib/notify.nx - системні сповіщення робочого столу (крок 5.6). Linux: свій клієнт D-Bus (протокол з нуля поверх
+// lib/notify.nx - системні сповіщення робочого столу (крок 5.6). Linux: D-Bus (lib/dbus.nx, протокол з нуля поверх
 // unixConnect): org.freedesktop.Notifications.Notify на сесійній шині - так роблять notify-send і браузери; працює в
-// GNOME, KDE, XFCE, sway з mako/dunst. Windows і macOS - поки не підтримано (notify повертає null, notifyLastError
-// пояснює); трей теж пізніше (SELFHOST_ROADMAP 5.6).
+// GNOME, KDE, XFCE, sway з mako/dunst. Windows: повідомлення Shell_NotifyIcon біля значка програми в треї (на
+// Windows 10+ воно стає сповіщенням; значок живе до виходу програми; replaces, urgency, icon, timeoutMs там не діють).
+// macOS - поки не підтримано (notify повертає null, notifyLastError пояснює). Значок у треї - lib/tray.nx.
 //
 //   import "notify"
 //   var id = notify("Обрій", "Нікіта: привіт!", null)          // id сповіщення або null
@@ -9,9 +10,11 @@
 //
 // opts (мапа, усе необов'язкове): app (ім'я програми), icon (ім'я теми чи шлях), replaces (id - замінити старе),
 // urgency 0/1/2 (низька/звичайна/критична), timeoutMs (-1 - як вирішить система, 0 - не зникає).
-import "bytes"
+import "dbus"
 
-extern func unixConnect(path)
+// Windows (nxhost-nx/hosttray.nx): повідомлення біля прихованого значка в треї (на Windows 10+ - сповіщення)
+extern func __wtrayAdd(tip, px, w, h)
+extern func __wtrayBalloon(id, title, body)
 
 var _ntErr = null
 
@@ -20,55 +23,33 @@ func notifyLastError() { return _ntErr }
 func notify(title, body, opts) {
     _ntErr = null
     if (opts == null) { opts = newMap() }
-    if ((osEnv("SystemRoot") != null && osEnv("SystemRoot") != "") || fileExists("/System/Library/CoreServices")) {   // Windows / macOS
-        _ntErr = "сповіщення поки лише на Linux"
+    if (osEnv("SystemRoot") != null && osEnv("SystemRoot") != "") { return _ntWin(title, body, opts) }
+    if (fileExists("/System/Library/CoreServices")) {
+        _ntErr = "сповіщення на macOS поки не підтримано"
         return null
     }
-    var conn = null
+    var bus = null
     try {
-        conn = _ntOpen()
-        var w = _ntMsg()
-        // тіло: susssasa{sv}i
-        _ntStr(w, _ntOpt(opts, "app", "NyxilumLang"))
         var rep = _ntInt(opts, "replaces", 0, 0, 4294967295)
         var urg = mapGet(opts, "urgency")
         if (urg != null) { urg = _ntInt(opts, "urgency", 1, 0, 2) }
         var tmoMs = _ntInt(opts, "timeoutMs", -1, -1, 2147483647)
-        _ntU32(w, rep)
-        _ntStr(w, _ntOpt(opts, "icon", ""))
-        _ntStr(w, toString(title))
-        _ntStr(w, toString(body))
-        _ntAlign(w, 4)
-        _ntU32(w, 0)                    // actions: порожній масив рядків
-        _ntAlign(w, 4)
-        var lenAt = len(mapGet(w, "b"))
-        _ntU32(w, 0)                    // hints a{sv}: довжина - потім
-        _ntAlign(w, 8)
-        var start = len(mapGet(w, "b"))
-        if (urg != null) {
-            _ntAlign(w, 8)
-            _ntStr(w, "urgency")
-            _ntSig(w, "y")
-            append(mapGet(w, "b"), urg)
-        }
-        _ntPut32(w, lenAt, len(mapGet(w, "b")) - start)
-        _ntAlign(w, 4)
-        _ntU32(w, tmoMs)
-        var r = _ntCall(conn, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications", "Notify", "susssasa{sv}i", mapGet(w, "b"))
-        tcpClose(conn)
-        conn = null   // далі виняток не має закрити дескриптор удруге
-        var rb = mapGet(r, "body")
-        if (len(rb) < 4) {
+        var hints = newMap()
+        if (urg != null) { mapSet(hints, "urgency", ["y", urg]) }
+        bus = dbusSession()
+        var r = dbusCall(bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
+            [toString(_ntOpt(opts, "app", "NyxilumLang")), rep, toString(_ntOpt(opts, "icon", "")), toString(title),
+             toString(body), [], hints, tmoMs])
+        dbusClose(bus)
+        if (len(r) < 1 || !isNumber(r[0])) {
             _ntErr = "сервер сповіщень дав відповідь без id"
             return null
         }
-        return readU32le(rb, 0)
+        return r[0]
     } catch (e) {
         _ntErr = toString(e)
-        if (conn != null) {
-            try { tcpClose(conn) } catch (e2) { }
-        }
+        if (bus != null) { dbusClose(bus) }
         return null
     }
 }
@@ -89,237 +70,22 @@ func _ntOpt(m, k, d) {
     return v
 }
 
-// ---------- шина ----------
+var _ntWinIcon = null
+var _ntWinCount = 0
 
-// адреса сесійної шини: DBUS_SESSION_BUS_ADDRESS (unix:path=… / unix:abstract=…, кілька через ';') або
-// $XDG_RUNTIME_DIR/bus
-func _ntOpen() {
-    var addr = osEnv("DBUS_SESSION_BUS_ADDRESS")
-    var paths = []
-    if (addr != null && addr != "") {
-        for one in split(addr, ";") {
-            if (!startsWith(one, "unix:")) { continue }
-            for kv in split(substring(one, 5, len(one) - 5), ",") {
-                var eq = indexOf(kv, "=")
-                if (eq < 0) { continue }
-                var k = substring(kv, 0, eq)
-                var v = _ntUnesc(substring(kv, eq + 1, len(kv) - eq - 1))
-                if (k == "path") { append(paths, v) }
-                if (k == "abstract") { append(paths, "@" + v) }
-            }
+func _ntWin(title, body, opts) {
+    try {
+        if (_ntWinIcon == null) { _ntWinIcon = __wtrayAdd(toString(_ntOpt(opts, "app", "NyxilumLang")), null, 0, 0) }
+        if (!__wtrayBalloon(_ntWinIcon, toString(title), toString(body))) {
+            _ntErr = "Shell_NotifyIcon не показав повідомлення"
+            return null
         }
+        _ntWinCount = _ntWinCount + 1
+        return _ntWinCount
+    } catch (e) {
+        _ntErr = toString(e)
+        return null
     }
-    // запасний шлях - лише коли адресу не задано: явна адреса, що не спрацювала, не веде мовчки на іншу шину
-    var rt = osEnv("XDG_RUNTIME_DIR")
-    if ((addr == null || addr == "") && rt != null && rt != "") { append(paths, rt + "/bus") }
-    if (len(paths) == 0) { throw "сесійної шини D-Bus не знайдено (нема DBUS_SESSION_BUS_ADDRESS)" }
-    var errs = []
-    for p in paths {
-        var c = null
-        try {
-            c = unixConnect(p)
-            _ntAuth(c)
-            _ntCall(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
-            return c
-        } catch (e) {
-            append(errs, toString(e))
-            if (c != null) {
-                try { tcpClose(c) } catch (e2) { }   // не губити дескриптор (аудит 5.6)
-            }
-        }
-    }
-    throw "D-Bus: " + join(errs, "; ")
-}
-
-// %xx у значеннях адреси
-func _ntUnesc(v) {
-    if (!contains(v, "%")) { return v }
-    var out = []
-    var b = utf8Encode(v)
-    var i = 0
-    while (i < len(b)) {
-        if (b[i] == 37 && i + 2 < len(b)) {
-            var h = hexToBytes(utf8Decode([b[i + 1], b[i + 2]]))
-            if (h != null && len(h) == 1) {
-                append(out, h[0])
-                i = i + 3
-                continue
-            }
-        }
-        append(out, b[i])
-        i = i + 1
-    }
-    return utf8Decode(out)
-}
-
-// SASL EXTERNAL з порожньою ідентичністю: сервер бере uid з облікових даних сокета (як sd-bus)
-func _ntAuth(c) {
-    tcpSend(c, [0])
-    tcpSend(c, asciiBytes("AUTH EXTERNAL\r\n"))
-    var l = _ntLine(c)
-    if (startsWith(l, "DATA")) {
-        tcpSend(c, asciiBytes("DATA\r\n"))
-        l = _ntLine(c)
-    }
-    if (!startsWith(l, "OK")) { throw "D-Bus відмовив в автентифікації: " + l }
-    tcpSend(c, asciiBytes("BEGIN\r\n"))
-}
-
-func _ntLine(c) {
-    var out = []
-    while (len(out) < 512) {
-        var b = tcpReceive(c, 1)
-        if (b[0] == 10) { break }
-        if (b[0] != 13) { append(out, b[0]) }
-    }
-    return utf8Decode(out)
-}
-
-var _ntSerial = 0
-
-// виклик методу; повертає мапу відповіді (body, sig) або кидає помилку D-Bus
-func _ntCall(c, dest, path, iface, member, sig, body) {
-    _ntSerial = _ntSerial + 1
-    var serial = _ntSerial
-    var w = _ntMsg()
-    var b = mapGet(w, "b")
-    append(b, 108)      // 'l' - little-endian
-    append(b, 1)        // METHOD_CALL
-    append(b, 0)
-    append(b, 1)        // версія протоколу
-    _ntU32(w, len(body))
-    _ntU32(w, serial)
-    var lenAt = len(b)
-    _ntU32(w, 0)
-    var start = len(b)
-    _ntField(w, 1, "o", path)
-    _ntField(w, 2, "s", iface)
-    _ntField(w, 3, "s", member)
-    _ntField(w, 6, "s", dest)
-    if (sig != "") { _ntField(w, 8, "g", sig) }
-    _ntPut32(w, lenAt, len(b) - start)
-    _ntAlign(w, 8)
-    tcpSend(c, bytesConcat(b, body))
-    // відповіді: пропускати сигнали (NameAcquired тощо), поки не прийде наша
-    for guard in 0..64 {
-        var m = _ntRead(c)
-        if (mapGet(m, "replyTo") != serial) { continue }
-        if (mapGet(m, "type") == 3) {
-            var msg = mapGet(m, "error")
-            var rb = mapGet(m, "body")
-            if (len(rb) >= 4) {
-                var n = readU32le(rb, 0)
-                if (n + 4 <= len(rb)) { msg = msg + ": " + utf8Decode(_ntSlice(rb, 4, n)) }
-            }
-            throw msg
-        }
-        return m
-    }
-    throw "D-Bus не відповів на " + member
-}
-
-func _ntSlice(b, s, n) {
-    var out = []
-    for i in s..(s + n) { append(out, b[i]) }
-    return out
-}
-
-// прочитати одне повідомлення: type, replyTo, error, body
-func _ntRead(c) {
-    var h = tcpReceive(c, 16)
-    if (h[0] != 108) { throw "D-Bus: відповідь не little-endian" }
-    var bodyLen = readU32le(h, 4)
-    var fl = readU32le(h, 12)
-    if (bodyLen > 16777216 || fl > 65536) { throw "D-Bus: завелике повідомлення" }
-    var hl = 16 + fl
-    var pad = (8 - hl % 8) % 8
-    var f = tcpReceive(c, fl + pad)
-    var body = []
-    if (bodyLen > 0) { body = tcpReceive(c, bodyLen) }
-    var m = newMap()
-    mapSet(m, "type", h[1])
-    mapSet(m, "replyTo", -1)
-    mapSet(m, "error", "помилка D-Bus")
-    mapSet(m, "body", body)
-    // поля заголовка: (yv), кожне з межі 8 (відносно початку повідомлення: 16 вже кратне 8)
-    var p = 0
-    while (p < fl) {
-        p = p + (8 - p % 8) % 8
-        if (p + 4 > fl) { break }
-        var code = f[p]
-        var sl = f[p + 1]
-        var sg = utf8Decode(_ntSlice(f, p + 2, sl))
-        p = p + 3 + sl
-        if (sg == "u") {
-            p = p + (4 - (16 + p) % 4) % 4
-            if (code == 5) { mapSet(m, "replyTo", readU32le(f, p)) }
-            p = p + 4
-        } else if (sg == "s" || sg == "o") {
-            p = p + (4 - (16 + p) % 4) % 4
-            var n = readU32le(f, p)
-            if (code == 4) { mapSet(m, "error", utf8Decode(_ntSlice(f, p + 4, n))) }
-            p = p + 4 + n + 1
-        } else if (sg == "g") {
-            var gl = f[p]
-            p = p + 1 + gl + 1
-        } else {
-            break   // невідомий тип поля - далі не розбираємо (потрібні поля йдуть раніше або вже прочитані)
-        }
-    }
-    return m
-}
-
-// ---------- запис ----------
-
-func _ntMsg() {
-    var w = newMap()
-    mapSet(w, "b", [])
-    return w
-}
-
-func _ntAlign(w, n) {
-    var b = mapGet(w, "b")
-    while (len(b) % n != 0) { append(b, 0) }
-}
-
-func _ntU32(w, v) {
-    _ntAlign(w, 4)
-    if (v < 0) { v = v + 4294967296 }
-    var b = mapGet(w, "b")
-    append(b, v % 256)
-    append(b, floor(v / 256) % 256)
-    append(b, floor(v / 65536) % 256)
-    append(b, floor(v / 16777216) % 256)
-}
-
-func _ntPut32(w, at, v) {
-    var b = mapGet(w, "b")
-    b[at] = v % 256
-    b[at + 1] = floor(v / 256) % 256
-    b[at + 2] = floor(v / 65536) % 256
-    b[at + 3] = floor(v / 16777216) % 256
-}
-
-func _ntStr(w, s) {
-    var u = utf8Encode(s)
-    _ntU32(w, len(u))
-    var b = mapGet(w, "b")
-    for x in u { append(b, x) }
-    append(b, 0)
-}
-
-func _ntSig(w, s) {
-    var b = mapGet(w, "b")
-    append(b, len(s))
-    for x in asciiBytes(s) { append(b, x) }
-    append(b, 0)
-}
-
-func _ntField(w, code, sig, v) {
-    _ntAlign(w, 8)
-    append(mapGet(w, "b"), code)
-    _ntSig(w, sig)
-    if (sig == "g") { _ntSig(w, v) } else { _ntStr(w, v) }
 }
 
 [код 0]

@@ -1,8 +1,8 @@
 // sys/image - розбір картинок PNG і JPEG у пікселі ARGB (крок 5.6: аватарки й фото в чаті, браузер Засліну).
 // Свій код за специфікаціями: PNG (RFC 2083 / ISO 15948: усі типи кольору й глибини, tRNS, черезрядковість Adam7),
-// JPEG (ITU T.81: базовий і розширений послідовний Хаффман, 8 біт, 1 чи 3 компоненти, будь-яке проріджування до
-// 4x4, інтервали перезапуску; EXIF-орієнтація - повертаємо, як показує телефон). Прогресивний JPEG і
-// арифметичне кодування - поки ні (помилка IMG_UNSUPPORTED).
+// JPEG (ITU T.81: базовий і розширений послідовний Хаффман, прогресивний - додаток G, 8 біт, 1 чи 3 компоненти,
+// будь-яке проріджування до 4x4, інтервали перезапуску; EXIF-орієнтація - повертаємо, як показує телефон).
+// Арифметичне кодування, без втрат та ієрархічний - ні (помилка IMG_UNSUPPORTED).
 //
 //   var im = imageDecode(data, n)      // ptr<Img>: w, h, px (ARGB, 0xAARRGGBB), err (0 - гаразд)
 //   if im.err != 0 { ... }             // IMG_BAD / IMG_UNSUPPORTED / IMG_TOOBIG / IMG_MEM
@@ -502,6 +502,9 @@ struct _JComp {
     plane: ptr<uint8>     // bw*8 x bh*8
     dc: int64
     scanned: bool         // уже був скан цієї компоненти (повторний - відкинути: інакше DoS)
+    coefs: ptr<int16>     // прогресивний: bw*bh блоків по 64 коефіцієнти (порядок зигзагу), до кінця всіх сканів
+    nz: ptr<int64>        // прогресивний: на блок - біти ненульових коефіцієнтів (уточнення порожніх блоків - O(1))
+    qtab: ptr<int32>      // прогресивний: таблиця квантування на момент першого скану компоненти (як libjpeg)
 }
 
 struct _Jpg {
@@ -524,6 +527,11 @@ struct _Jpg {
     orient: int64
     bad: bool
     pad: int64            // скільки нульових байтів підставлено після кінця даних скану
+    prog: bool            // прогресивний (SOF2): коефіцієнти накопичуються сканами, IDCT - у кінці
+    eobrun: int64         // прогресивний AC: скільки ще блоків до кінця смуги без даних
+    nscans: int64
+    work: int64           // блоків оброблено всіма сканами (межа - проти DoS з EOB-серіями)
+    workMax: int64
 }
 
 func _jHuffBuild(hf: ptr<_JHuff>, counts: ptr<uint8>, vals: ptr<uint8>, nv: int64) {
@@ -773,6 +781,11 @@ func _jBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, out: ptr<uint8>, stride: int64, coef
         coef[int64(_J_ZZ[k])] = float64(_jExtend(_jBits(j, s), s) * int64(q[k]))
         k = k + 1
     }
+    _jIdct(coef, out, stride, tmp)
+}
+
+// зворотне ДКП блока коефіцієнтів (природний порядок, уже з квантуванням) -> 8x8 байтів
+func _jIdct(coef: ptr<float64>, out: ptr<uint8>, stride: int64, tmp: ptr<float64>) {
     var c = _J_COS
     // рядки: tmp[v*8+x] = sum_u c[x][u] F[v][u]
     for v in 0..8 {
@@ -819,6 +832,7 @@ func _jRestart(j: ptr<_Jpg>) {
         var cq: ptr<_JComp> = j.comps + i
         cq.dc = 0
     }
+    j.eobrun = 0
 }
 
 func _jScan(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
@@ -938,6 +952,344 @@ func _jScan(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
     return 0
 }
 
+// ---------- прогресивний JPEG (ITU T.81, додаток G) ----------
+// Скани несуть частини коефіцієнтів: DC (Ss = 0, можна кілька компонент) або смугу AC Ss..Se (одна компонента),
+// перший прохід (Ah = 0) - старші біти з Al, уточнення (Ah > 0) - по одному біту. Коефіцієнти кожного блока
+// накопичуються в coefs (порядок зигзагу), IDCT - один раз у _jProgFinish.
+
+// значення коефіцієнта поза int16 - зіпсований файл (інакше мовчки обернулося б у сміття)
+func _jPut(j: ptr<_Jpg>, blk: ptr<int16>, k: int64, v: int64) {
+    if v > 32767 || v < -32767 {   // -32768 не пускати: уточнення додає ще -(1 << Al) і обернулося б
+        j.bad = true
+        return
+    }
+    blk[k] = int16(v)
+}
+
+// біти позицій ss..se
+func _jRange(ss: int64, se: int64) -> int64 {
+    var hi: int64 = -1
+    if se < 63 {
+        hi = (1 << (se + 1)) - 1
+    }
+    return hi & (-1 << ss)
+}
+
+func _jProgBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, blk: ptr<int16>, nz: ptr<int64>, ss: int64, se: int64, ah: int64, al: int64) {
+    if ss == 0 {
+        if ah == 0 {
+            var t = _jDecode(j, j.dch + cp.td)
+            if t > 11 {
+                j.bad = true
+                return
+            }
+            cp.dc = cp.dc + _jExtend(_jBits(j, t), t)
+            _jPut(j, blk, 0, cp.dc * (1 << al))
+        } else if _jBits(j, 1) != 0 {
+            blk[0] = int16(int64(blk[0]) | (1 << al))
+        }
+        return
+    }
+    var ac: ptr<_JHuff> = j.ach + cp.ta
+    if ah == 0 {
+        if j.eobrun > 0 {
+            j.eobrun = j.eobrun - 1
+            return
+        }
+        var k = ss
+        while k <= se {
+            var rs = _jDecode(j, ac)
+            var r = rs >> 4
+            var sz = rs & 15
+            if sz == 0 {
+                if r < 15 {
+                    j.eobrun = (1 << r) - 1
+                    if r > 0 {
+                        j.eobrun = j.eobrun + _jBits(j, r)
+                    }
+                    break
+                }
+                k = k + 16
+                continue
+            }
+            k = k + r
+            if k > se {
+                j.bad = true
+                return
+            }
+            _jPut(j, blk, k, _jExtend(_jBits(j, sz), sz) * (1 << al))
+            nz[0] = nz[0] | (1 << k)
+            k = k + 1
+        }
+        return
+    }
+    // уточнення AC: біт для кожного вже ненульового коефіцієнта, нові (+-1 << Al) - за серіями нулів
+    var p1: int64 = 1 << al
+    var m1: int64 = 0 - p1
+    var k2 = ss
+    if j.eobrun == 0 {
+        while k2 <= se {
+            var rs2 = _jDecode(j, ac)
+            var r2 = rs2 >> 4
+            var s2 = rs2 & 15
+            var nv: int64 = 0
+            if s2 != 0 {
+                if s2 != 1 {
+                    j.bad = true
+                    return
+                }
+                if _jBits(j, 1) != 0 {
+                    nv = p1
+                } else {
+                    nv = m1
+                }
+            } else if r2 != 15 {
+                j.eobrun = 1 << r2
+                if r2 > 0 {
+                    j.eobrun = j.eobrun + _jBits(j, r2)
+                }
+                break
+            }
+            while k2 <= se {
+                var cv = int64(blk[k2])
+                if cv != 0 {
+                    if _jBits(j, 1) != 0 && (cv & p1) == 0 {
+                        if cv >= 0 {
+                            blk[k2] = int16(cv + p1)
+                        } else {
+                            blk[k2] = int16(cv + m1)
+                        }
+                    }
+                } else {
+                    if r2 == 0 {
+                        break        // ціль - цей нульовий коефіцієнт
+                    }
+                    r2 = r2 - 1
+                }
+                k2 = k2 + 1
+            }
+            if nv != 0 {
+                if k2 > se {
+                    j.bad = true
+                    return
+                }
+                blk[k2] = int16(nv)
+                nz[0] = nz[0] | (1 << k2)
+            }
+            k2 = k2 + 1
+        }
+    }
+    if j.eobrun > 0 {
+        // решта смуги - лише біти поправки ненульових; порожній блок (частий випадок EOB-серій) - одразу
+        if (nz[0] & _jRange(k2, se)) == 0 {
+            k2 = se + 1
+        }
+        while k2 <= se {
+            var cv2 = int64(blk[k2])
+            if cv2 != 0 && _jBits(j, 1) != 0 && (cv2 & p1) == 0 {
+                if cv2 >= 0 {
+                    blk[k2] = int16(cv2 + p1)
+                } else {
+                    blk[k2] = int16(cv2 + m1)
+                }
+            }
+            k2 = k2 + 1
+        }
+        j.eobrun = j.eobrun - 1
+    }
+}
+
+func _jScanProg(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
+    var d = j.d + p0
+    var ns = int64(d[0])
+    if ns < 1 || ns > 4 || len < 4 + 2 * ns {
+        return IMG_BAD
+    }
+    var ss = int64(d[1 + ns * 2])
+    var se = int64(d[2 + ns * 2])
+    var ah = int64(d[3 + ns * 2]) >> 4
+    var al = int64(d[3 + ns * 2]) & 15
+    if ss == 0 {
+        if se != 0 {
+            return IMG_BAD
+        }
+    } else if ns != 1 || se < ss || se > 63 {
+        return IMG_BAD   // смуга AC - лише в скані однієї компоненти
+    }
+    if al > 13 || ah > 13 || (ah != 0 && ah != al + 1) {
+        return IMG_BAD   // уточнення - рівно на один біт (T.81 G.1.1.1.2)
+    }
+    j.nscans = j.nscans + 1
+    if j.nscans > 1000 {
+        return IMG_BAD
+    }
+    var sc: ptr<int64> = asptr(stackbuf(32))
+    for i in 0..ns {
+        var cid = int64(d[1 + i * 2])
+        var tt = int64(d[2 + i * 2])
+        var found: int64 = -1
+        for c in 0..j.nc {
+            var ck: ptr<_JComp> = j.comps + c
+            if ck.id == cid {
+                found = c
+            }
+        }
+        if found < 0 || (tt >> 4) > 3 || (tt & 15) > 3 {
+            return IMG_BAD
+        }
+        var cf: ptr<_JComp> = j.comps + found
+        cf.td = tt >> 4
+        cf.ta = tt & 15
+        if cf.qtab == null {
+            cf.qtab = asptr(alloc(64 * 4))
+            if cf.qtab == null {
+                return IMG_MEM
+            }
+            memcpy(cf.qtab, j.qt + cf.tq * 64, 64 * 4)
+        }
+        // потрібні лише ті таблиці, які скан справді читає (уточнення DC - без Хаффмана)
+        if ss == 0 && ah == 0 {
+            var hd: ptr<_JHuff> = j.dch + cf.td
+            if hd.look == null || !hd.ok {
+                return IMG_BAD
+            }
+        }
+        if ss > 0 {
+            var ha: ptr<_JHuff> = j.ach + cf.ta
+            if ha.look == null || !ha.ok {
+                return IMG_BAD
+            }
+        }
+        sc[i] = found
+    }
+    j.pos = p0 + len
+    j.bits = 0
+    j.nbits = 0
+    j.marker = false
+    j.pad = 0
+    j.eobrun = 0
+    for i2 in 0..j.nc {
+        var cz: ptr<_JComp> = j.comps + i2
+        cz.dc = 0
+    }
+    var done: int64 = 0
+    if ns == 1 {
+        var cp: ptr<_JComp> = j.comps + sc[0]
+        var bw = (j.w * cp.hs / j.hmax + 7) / 8
+        var bh = (j.h * cp.vs / j.vmax + 7) / 8
+        if (j.w * cp.hs) % j.hmax != 0 {
+            bw = ((j.w * cp.hs + j.hmax - 1) / j.hmax + 7) / 8
+        }
+        if (j.h * cp.vs) % j.vmax != 0 {
+            bh = ((j.h * cp.vs + j.vmax - 1) / j.vmax + 7) / 8
+        }
+        j.work = j.work + bw * bh
+        if j.work > j.workMax {
+            return IMG_BAD   // забагато сканів на розмір картинки (DoS)
+        }
+        for by in 0..bh {
+            for bx in 0..bw {
+                if j.restart > 0 && done > 0 && done % j.restart == 0 {
+                    _jRestart(j)
+                }
+                _jProgBlock(j, cp, cp.coefs + (by * cp.bw + bx) * 64, cp.nz + (by * cp.bw + bx), ss, se, ah, al)
+                done = done + 1
+                if j.bad {
+                    break
+                }
+            }
+            if j.bad {
+                break
+            }
+        }
+    } else {
+        var mcux = (j.w + 8 * j.hmax - 1) / (8 * j.hmax)
+        var mcuy = (j.h + 8 * j.vmax - 1) / (8 * j.vmax)
+        for i4 in 0..ns {
+            var cw: ptr<_JComp> = j.comps + sc[i4]
+            j.work = j.work + mcux * mcuy * cw.hs * cw.vs
+        }
+        if j.work > j.workMax {
+            return IMG_BAD
+        }
+        for my in 0..mcuy {
+            for mx in 0..mcux {
+                if j.restart > 0 && done > 0 && done % j.restart == 0 {
+                    _jRestart(j)
+                }
+                for i3 in 0..ns {
+                    var cp2: ptr<_JComp> = j.comps + sc[i3]
+                    for v in 0..cp2.vs {
+                        for h in 0..cp2.hs {
+                            var bx2 = mx * cp2.hs + h
+                            var by2 = my * cp2.vs + v
+                            _jProgBlock(j, cp2, cp2.coefs + (by2 * cp2.bw + bx2) * 64, cp2.nz + (by2 * cp2.bw + bx2), ss, se, ah, al)
+                        }
+                    }
+                }
+                done = done + 1
+                if j.bad {
+                    break
+                }
+            }
+            if j.bad {
+                break
+            }
+        }
+    }
+    while j.pos + 1 < j.n && !(j.d[j.pos] == 255 && j.d[j.pos + 1] != 0 && (int64(j.d[j.pos + 1]) < 208 || int64(j.d[j.pos + 1]) > 215)) {
+        j.pos = j.pos + 1
+    }
+    if j.bad {
+        return IMG_BAD
+    }
+    return 0
+}
+
+// усі скани прочитано: квантування і IDCT кожного блока в площину компоненти
+func _jProgFinish(j: ptr<_Jpg>) {
+    var coef: ptr<float64> = asptr(alloc(64 * 8))
+    var tmp: ptr<float64> = asptr(alloc(64 * 8))
+    for c in 0..j.nc {
+        var cp: ptr<_JComp> = j.comps + c
+        var q = j.qt + cp.tq * 64
+        if cp.qtab != null {
+            q = cp.qtab
+        }
+        for by in 0..cp.bh {
+            for bx in 0..cp.bw {
+                var blk = cp.coefs + (by * cp.bw + bx) * 64
+                if cp.nz[by * cp.bw + bx] == 0 {
+                    // лише DC: IDCT дає сталу c0 * (c0 * DC) - ті самі дробові дії, що й повне IDCT (піксель у
+                    // піксель), але без 1024 множень; порожні блоки величезної «картинки» без даних - миттєво
+                    var c0 = _J_COS[0]
+                    var dsum = c0 * (c0 * float64(int64(blk[0]) * int64(q[0])))
+                    var dpx = int64(dsum + 128.5)
+                    if dsum + 128.5 < 0.0 {
+                        dpx = 0
+                    }
+                    if dpx > 255 {
+                        dpx = 255
+                    }
+                    if dpx != 128 {
+                        var o = cp.plane + by * 8 * cp.bw * 8 + bx * 8
+                        for yy in 0..8 {
+                            memset(o + yy * cp.bw * 8, dpx, 8)
+                        }
+                    }
+                    continue
+                }
+                for k in 0..64 {
+                    coef[int64(_J_ZZ[k])] = float64(int64(blk[k]) * int64(q[k]))
+                }
+                _jIdct(coef, cp.plane + by * 8 * cp.bw * 8 + bx * 8, cp.bw * 8, tmp)
+            }
+        }
+    }
+    free(coef)
+    free(tmp)
+}
+
 // EXIF (APP1): тег 0x0112 Orientation у IFD0
 func _jExif(j: ptr<_Jpg>, p: ptr<uint8>, len: int64) {
     if len < 14 || p[0] != 69 || p[1] != 120 || p[2] != 105 || p[3] != 102 || p[4] != 0 {
@@ -1004,6 +1356,15 @@ func _jFree(j: ptr<_Jpg>) {
         var cc: ptr<_JComp> = j.comps + i
         if cc.plane != null {
             free(cc.plane)
+        }
+        if cc.coefs != null {
+            free(cc.coefs)
+        }
+        if cc.nz != null {
+            free(cc.nz)
+        }
+        if cc.qtab != null {
+            free(cc.qtab)
         }
     }
     free(j.dch)
@@ -1119,7 +1480,7 @@ func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
                 _jHuffBuild(hf, seg + q2 + 1, seg + q2 + 17, nv)
                 q2 = q2 + 17 + nv
             }
-        } else if m == 192 || m == 193 {   // SOF0/SOF1
+        } else if m == 192 || m == 193 || m == 194 {   // SOF0/SOF1, SOF2 - прогресивний
             if haveFrame || sl < 6 {
                 err = IMG_BAD
                 break
@@ -1180,10 +1541,26 @@ func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
                     break
                 }
                 memset(cp2.plane, 128, cp2.bw * 8 * cp2.bh * 8)
+                if m == 194 {
+                    cp2.coefs = asptr(alloc(cp2.bw * cp2.bh * 64 * 2))
+                    if cp2.coefs == null {
+                        err = IMG_MEM
+                        break
+                    }
+                    memset(cp2.coefs, 0, cp2.bw * cp2.bh * 64 * 2)
+                    cp2.nz = asptr(alloc(cp2.bw * cp2.bh * 8))
+                    if cp2.nz == null {
+                        err = IMG_MEM
+                        break
+                    }
+                    memset(cp2.nz, 0, cp2.bw * cp2.bh * 8)
+                    j.workMax = j.workMax + cp2.bw * cp2.bh * 64
+                }
             }
+            j.prog = m == 194
             haveFrame = true
-        } else if m == 194 || m == 195 || (m >= 197 && m <= 207 && m != 200 && m != 204) {
-            err = IMG_UNSUPPORTED   // прогресивний, без втрат, арифметичний
+        } else if m == 195 || (m >= 197 && m <= 207 && m != 200 && m != 204) {
+            err = IMG_UNSUPPORTED   // без втрат, ієрархічний, арифметичний
         } else if m == 221 {   // DRI
             if sl < 2 {
                 err = IMG_BAD
@@ -1196,7 +1573,11 @@ func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
                 break
             }
             j.pos = p - 2
-            err = _jScan(j, p, sl)
+            if j.prog {
+                err = _jScanProg(j, p, sl)
+            } else {
+                err = _jScan(j, p, sl)
+            }
             scanned = true
         } else if m == 225 {   // APP1 (EXIF)
             _jExif(j, seg, sl)
@@ -1204,6 +1585,9 @@ func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
     }
     if err == 0 && !scanned {
         err = IMG_BAD
+    }
+    if err == 0 && j.prog {
+        _jProgFinish(j)
     }
     if err != 0 {
         _jFree(j)
