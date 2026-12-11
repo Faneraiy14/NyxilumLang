@@ -229,7 +229,10 @@ def scen3():
             res3[mode + "title"] = call(dest, "/StatusNotifierItem", "org.freedesktop.DBus.Properties", "Get", "(ss)", ("org.kde.StatusNotifierItem", "Title"), "(v)")[0]
             if mode == "nul":
                 t1 = time.time()
-                res3["group"] = call(dest, "/MenuBar", M, "GetGroupProperties", "(aias)", ([1] * 200000, []), "(a(ia{sv}))")[0]
+                res3["group"] = call(dest, "/MenuBar", M, "GetGroupProperties", "(aias)", ([1] * 4000, []), "(a(ia{sv}))")[0]
+                try:
+                    call(dest, "/MenuBar", M, "GetGroupProperties", "(aias)", ([1] * 200000, []), "(a(ia{sv}))"); res3["big"] = "без помилки"
+                except GLib.Error as e: res3["big"] = str(e)
                 res3["groupT"] = time.time() - t1
                 call(dest, "/MenuBar", M, "Event", "(isvu)", (7, "clicked", GLib.Variant("s", ""), 0))
             else:
@@ -247,7 +250,8 @@ try:
     ok("нульовий байт у підписі і назві прибрано, трей живий", k0.get("label") == "Відкрити" and res3.get("nultitle") == "Обрій" and "BYE" in res3.get("nulout", ""), (k0, res3.get("nultitle"), res3.get("nulout")))
 except Exception as e:
     ok("нульовий байт у підписі і назві прибрано, трей живий", False, (e, res3))
-ok("GetGroupProperties з 200 000 однакових id - один запис, швидко (%.1f с)" % res3.get("groupT", 99), len(res3.get("group", [])) == 1 and res3.get("groupT", 99) < 5, res3.get("groupT"))
+ok("GetGroupProperties: 4000 однакових id - один запис; 200 000 - LimitsExceeded, швидко (%.1f с)" % res3.get("groupT", 99),
+   len(res3.get("group", [])) == 1 and "LimitsExceeded" in res3.get("big", "") and res3.get("groupT", 99) < 5, (res3.get("groupT"), res3.get("big")))
 try:
     L = res3["nomenulayout"][1]
     ok("трей без меню: GetLayout(0) - порожній корінь", L[0] == 0 and L[2] == [] and "BYE" in res3.get("nomenuout", ""), (L, res3.get("nomenuout")))

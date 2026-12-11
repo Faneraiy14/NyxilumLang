@@ -503,6 +503,8 @@ struct _JComp {
     dc: int64
     scanned: bool         // уже був скан цієї компоненти (повторний - відкинути: інакше DoS)
     coefs: ptr<int16>     // прогресивний: bw*bh блоків по 64 коефіцієнти (порядок зигзагу), до кінця всіх сканів
+    nz: ptr<int64>        // прогресивний: на блок - біти ненульових коефіцієнтів (уточнення порожніх блоків - O(1))
+    qtab: ptr<int32>      // прогресивний: таблиця квантування на момент першого скану компоненти (як libjpeg)
 }
 
 struct _Jpg {
@@ -955,7 +957,25 @@ func _jScan(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
 // перший прохід (Ah = 0) - старші біти з Al, уточнення (Ah > 0) - по одному біту. Коефіцієнти кожного блока
 // накопичуються в coefs (порядок зигзагу), IDCT - один раз у _jProgFinish.
 
-func _jProgBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, blk: ptr<int16>, ss: int64, se: int64, ah: int64, al: int64) {
+// значення коефіцієнта поза int16 - зіпсований файл (інакше мовчки обернулося б у сміття)
+func _jPut(j: ptr<_Jpg>, blk: ptr<int16>, k: int64, v: int64) {
+    if v > 32767 || v < -32768 {
+        j.bad = true
+        return
+    }
+    blk[k] = int16(v)
+}
+
+// біти позицій ss..se
+func _jRange(ss: int64, se: int64) -> int64 {
+    var hi: int64 = -1
+    if se < 63 {
+        hi = (1 << (se + 1)) - 1
+    }
+    return hi & (-1 << ss)
+}
+
+func _jProgBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, blk: ptr<int16>, nz: ptr<int64>, ss: int64, se: int64, ah: int64, al: int64) {
     if ss == 0 {
         if ah == 0 {
             var t = _jDecode(j, j.dch + cp.td)
@@ -964,7 +984,7 @@ func _jProgBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, blk: ptr<int16>, ss: int64, se: 
                 return
             }
             cp.dc = cp.dc + _jExtend(_jBits(j, t), t)
-            blk[0] = int16(cp.dc * (1 << al))
+            _jPut(j, blk, 0, cp.dc * (1 << al))
         } else if _jBits(j, 1) != 0 {
             blk[0] = int16(int64(blk[0]) | (1 << al))
         }
@@ -997,7 +1017,8 @@ func _jProgBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, blk: ptr<int16>, ss: int64, se: 
                 j.bad = true
                 return
             }
-            blk[k] = int16(_jExtend(_jBits(j, sz), sz) * (1 << al))
+            _jPut(j, blk, k, _jExtend(_jBits(j, sz), sz) * (1 << al))
+            nz[0] = nz[0] | (1 << k)
             k = k + 1
         }
         return
@@ -1053,11 +1074,16 @@ func _jProgBlock(j: ptr<_Jpg>, cp: ptr<_JComp>, blk: ptr<int16>, ss: int64, se: 
                     return
                 }
                 blk[k2] = int16(nv)
+                nz[0] = nz[0] | (1 << k2)
             }
             k2 = k2 + 1
         }
     }
     if j.eobrun > 0 {
+        // решта смуги - лише біти поправки ненульових; порожній блок (частий випадок EOB-серій) - одразу
+        if (nz[0] & _jRange(k2, se)) == 0 {
+            k2 = se + 1
+        }
         while k2 <= se {
             var cv2 = int64(blk[k2])
             if cv2 != 0 && _jBits(j, 1) != 0 && (cv2 & p1) == 0 {
@@ -1090,8 +1116,8 @@ func _jScanProg(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
     } else if ns != 1 || se < ss || se > 63 {
         return IMG_BAD   // смуга AC - лише в скані однієї компоненти
     }
-    if al > 13 || ah > 13 {
-        return IMG_BAD
+    if al > 13 || ah > 13 || (ah != 0 && ah != al + 1) {
+        return IMG_BAD   // уточнення - рівно на один біт (T.81 G.1.1.1.2)
     }
     j.nscans = j.nscans + 1
     if j.nscans > 1000 {
@@ -1114,6 +1140,13 @@ func _jScanProg(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
         var cf: ptr<_JComp> = j.comps + found
         cf.td = tt >> 4
         cf.ta = tt & 15
+        if cf.qtab == null {
+            cf.qtab = asptr(alloc(64 * 4))
+            if cf.qtab == null {
+                return IMG_MEM
+            }
+            memcpy(cf.qtab, j.qt + cf.tq * 64, 64 * 4)
+        }
         // потрібні лише ті таблиці, які скан справді читає (уточнення DC - без Хаффмана)
         if ss == 0 && ah == 0 {
             var hd: ptr<_JHuff> = j.dch + cf.td
@@ -1159,7 +1192,7 @@ func _jScanProg(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
                 if j.restart > 0 && done > 0 && done % j.restart == 0 {
                     _jRestart(j)
                 }
-                _jProgBlock(j, cp, cp.coefs + (by * cp.bw + bx) * 64, ss, se, ah, al)
+                _jProgBlock(j, cp, cp.coefs + (by * cp.bw + bx) * 64, cp.nz + (by * cp.bw + bx), ss, se, ah, al)
                 done = done + 1
                 if j.bad {
                     break
@@ -1190,7 +1223,7 @@ func _jScanProg(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
                         for h in 0..cp2.hs {
                             var bx2 = mx * cp2.hs + h
                             var by2 = my * cp2.vs + v
-                            _jProgBlock(j, cp2, cp2.coefs + (by2 * cp2.bw + bx2) * 64, ss, se, ah, al)
+                            _jProgBlock(j, cp2, cp2.coefs + (by2 * cp2.bw + bx2) * 64, cp2.nz + (by2 * cp2.bw + bx2), ss, se, ah, al)
                         }
                     }
                 }
@@ -1220,9 +1253,32 @@ func _jProgFinish(j: ptr<_Jpg>) {
     for c in 0..j.nc {
         var cp: ptr<_JComp> = j.comps + c
         var q = j.qt + cp.tq * 64
+        if cp.qtab != null {
+            q = cp.qtab
+        }
         for by in 0..cp.bh {
             for bx in 0..cp.bw {
                 var blk = cp.coefs + (by * cp.bw + bx) * 64
+                if cp.nz[by * cp.bw + bx] == 0 {
+                    // лише DC: IDCT дає сталу c0 * (c0 * DC) - ті самі дробові дії, що й повне IDCT (піксель у
+                    // піксель), але без 1024 множень; порожні блоки величезної «картинки» без даних - миттєво
+                    var c0 = _J_COS[0]
+                    var dsum = c0 * (c0 * float64(int64(blk[0]) * int64(q[0])))
+                    var dpx = int64(dsum + 128.5)
+                    if dsum + 128.5 < 0.0 {
+                        dpx = 0
+                    }
+                    if dpx > 255 {
+                        dpx = 255
+                    }
+                    if dpx != 128 {
+                        var o = cp.plane + by * 8 * cp.bw * 8 + bx * 8
+                        for yy in 0..8 {
+                            memset(o + yy * cp.bw * 8, dpx, 8)
+                        }
+                    }
+                    continue
+                }
                 for k in 0..64 {
                     coef[int64(_J_ZZ[k])] = float64(int64(blk[k]) * int64(q[k]))
                 }
@@ -1303,6 +1359,12 @@ func _jFree(j: ptr<_Jpg>) {
         }
         if cc.coefs != null {
             free(cc.coefs)
+        }
+        if cc.nz != null {
+            free(cc.nz)
+        }
+        if cc.qtab != null {
+            free(cc.qtab)
         }
     }
     free(j.dch)
@@ -1486,6 +1548,12 @@ func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
                         break
                     }
                     memset(cp2.coefs, 0, cp2.bw * cp2.bh * 64 * 2)
+                    cp2.nz = asptr(alloc(cp2.bw * cp2.bh * 8))
+                    if cp2.nz == null {
+                        err = IMG_MEM
+                        break
+                    }
+                    memset(cp2.nz, 0, cp2.bw * cp2.bh * 8)
                     j.workMax = j.workMax + cp2.bw * cp2.bh * 64
                 }
             }

@@ -190,6 +190,17 @@ def jprog(nscan):
     o += jseg(0xc2, b"\x08" + struct.pack(">HH", 2441, 16384) + b"\x01\x01\x11\x00")
     # скан AC 1..63: символ 0xE0 - EOB-серія 2^14 блоків; дані - одиниці (кожен символ - 1 біт + 14 біт)
     return o + (jseg(0xda, b"\x01\x01\x00\x01\x3f\x00") + b"\x00" * 64) * nscan + b"\xff\xd9"
+def jprogref(nscan):
+    # аудит 12.12: уточнення AC (Ah=1, Al=0) з EOB-серіями на 3 компонентах - кожен порожній блок має бути O(1)
+    cnt = bytes([0, 1] + [0] * 14)
+    o = b"\xff\xd8" + jseg(0xdb, b"\x00" + bytes([1] * 64)) + jseg(0xc4, b"\x00" + cnt + b"\x00") + jseg(0xc4, b"\x10" + cnt + b"\xe0")
+    o += jseg(0xc2, b"\x08" + struct.pack(">HH", 2441, 16384) + b"\x03\x01\x11\x00\x02\x11\x00\x03\x11\x00")
+    for i in range(nscan):
+        o += jseg(0xda, b"\x01" + bytes([1 + i % 3]) + b"\x00\x01\x3f\x10") + b"\x00" * 200
+    return o + b"\xff\xd9"
+t0 = time.time()
+r, _ = dump(jprogref(192), True)
+ok("прогресивний JPEG: 192 скани уточнення AC з EOB-серіями на 16384x2441x3 -> швидко (%.1f с)" % (time.time() - t0), time.time() - t0 < 3, r)
 t0 = time.time()
 r, _ = dump(jprog(2000), True)
 ok("прогресивний JPEG: 16384x2441 і 2000 сканів з EOB-серіями -> зіпсовано швидко (%.1f с)" % (time.time() - t0),
