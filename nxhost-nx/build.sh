@@ -22,5 +22,7 @@ else RID=linux-x64; EXE="$OUT/nx"; PRE="$PRELUDE"; fi
 printf '// згенеровано nxhost-nx/build.sh\nvar NX_VERSION_NUM: ptr<uint8> = "%s"\nvar NX_RID: ptr<uint8> = "%s"\nvar NX_VERSION: ptr<uint8> = "Nx v%s (nyxvm)"\n' "$VER" "$RID" "$VER" > "$D/version.nx"
 if [ "$FMT" = --pe ]; then TGT="--target windows-x64"; elif [ "$FMT" = --elf-arm64 ]; then FMT=--elf; TGT="--arch arm64"; elif [ "$FMT" = --so-arm64 ]; then FMT=--so; TGT=""; elif [ "$FMT" = --macho-x64 ]; then FMT=--macho; TGT="--arch x64"; else TGT=""; fi
 JNI=""; [ -n "${NX_JNI:-}" ] && JNI="--jni $NX_JNI"
-"$NXC" "$D/main.nx" -o "$EXE" "$FMT" $TGT $JNI --prelude "$PRE" --lib "$ROOT/lib"
+# -O (Q2, 11.12): регістри для дробових і peephole; NX_NO_OPT=1 - без нього (для порівняння)
+OPT="-O"; [ -n "${NX_NO_OPT:-}" ] && OPT=""
+"$NXC" "$D/main.nx" -o "$EXE" "$FMT" $TGT $JNI $OPT --prelude "$PRE" --lib "$ROOT/lib"
 echo "$EXE"
