@@ -1,0 +1,496 @@
+// hosttray.nx - значок у треї Windows і сповіщення-повідомлення (крок 5.6): Shell_NotifyIconW з shell32 через wincall.
+// Функції господаря для lib/tray.nx і lib/notify.nx (вони обирають їх, коли програма на Windows):
+//   __wtrayAdd(підказка, пікселі|null, w, h) -> id        пікселі - список 0xAARRGGBB (рядок за рядком), null - типовий
+//   __wtrayModify(id, підказка, пікселі|null, w, h)
+//   __wtrayPoll(id, мс) -> [[вид, x, y], ...]             вид: 1 ліва, 2 права, 3 середня, 4 клік по повідомленню
+//   __wtrayMenu(id, пункти) -> номер вибраного або 0       пункт: [вид 0|1 роздільник, текст, увімкнено, прапорець
+//                                                           -1/0/1, номер, підпункти|null]
+//   __wtrayBalloon(id, заголовок, текст) -> true/false    повідомлення біля значка (на Windows 10+ - сповіщення)
+//   __wtrayDel(id)
+// Одне приховане вікно "NyxilumTray" на всі значки: Windows шле йому WM_APP+1 (wParam - id значка, lParam - подія
+// миші) і "TaskbarCreated" після перезапуску провідника (значки додаються знову). Віконна процедура лише складає
+// події в чергу; меню (TrackPopupMenu з TPM_RETURNCMD) - у __wtrayMenu, поза нею.
+// Увесь код Win32 - під isWindows(): у збірці для інших систем гілки не компілюються (функції кидають виняток).
+
+import "../nyxvm-nx/api.nx"
+import "hostutil.nx"
+import "hostwin32.nx"
+
+struct WTray {
+    id: int64
+    icon: int64         // HICON (власний - знищується; 0 - типовий значок системи)
+    own: bool
+    tip: ptr<uint8>     // підказка (UTF-8, alloc)
+    added: bool         // NIM_ADD вдався
+    alive: bool
+}
+
+var WT_LIST: ptr<Vec> = null      // усі WTray
+var WT_NEXT: int64 = 0
+
+func wtFind(id: int64) -> ptr<WTray> {
+    if WT_LIST == null {
+        return asptr(0)
+    }
+    for i in 0..WT_LIST.len {
+        var t: ptr<WTray> = asptr(WT_LIST.data[i])
+        if t.id == id && t.alive {
+            return t
+        }
+    }
+    return asptr(0)
+}
+
+func wtWindow(vm: ptr<VM>) -> bool {
+    if WT_HWND != 0 {
+        return true
+    }
+    if isWindows() {
+        var hinst = wincall("GetModuleHandleW", 0)
+        var wc: ptr<uint8> = asptr(stackbuf(80))
+        memset(wc, 0, 80)
+        var u32: ptr<uint32> = asptr(wc)
+        u32[0] = 80
+        var p64: ptr<int64> = asptr(wc)
+        p64[1] = int64(__nx_wndproc())
+        p64[3] = hinst
+        var cls = __nx_wide("NyxilumTray")
+        p64[8] = int64(cls)
+        wincall("user32.dll!RegisterClassExW", wc)     // повторна реєстрація (вже є) - не помилка
+        var tbc = __nx_wide("TaskbarCreated")
+        WT_TBC = wincall("user32.dll!RegisterWindowMessageW", tbc) & 4294967295
+        free(tbc)
+        // звичайне приховане вікно (не HWND_MESSAGE): лише такі отримують розсилку TaskbarCreated
+        var hwnd = wincall("user32.dll!CreateWindowExW", 0, cls, cls, 0, 0, 0, 0, 0, 0, 0, hinst, 0)
+        free(cls)
+        if hwnd == 0 {
+            nyx_raise(vm, "трей: не вдалося створити приховане вікно (CreateWindowExW)")
+            return false
+        }
+        WT_HWND = hwnd
+        WT_LIST = vecNew()
+        WT_EVQ = vecNew()
+        return true
+    }
+    nyx_raise(vm, "трей Win32 - лише на Windows")
+    return false
+}
+
+// рядок UTF-8 -> UTF-16 у буфер з max знаків (разом з нулем; довший - обрізається)
+func wtCopyW(dst: ptr<uint16>, s: ptr<uint8>, maxc: int64) {
+    memset(dst, 0, maxc * 2)
+    if isWindows() {
+        var w = __nx_wide(s)
+        var i: int64 = 0
+        while i < maxc - 1 && w[i] != 0 {
+            dst[i] = w[i]
+            i = i + 1
+        }
+        // не залишати половину сурогатної пари
+        if i > 0 && dst[i - 1] >= 55296 && dst[i - 1] <= 56319 {
+            dst[i - 1] = 0
+        }
+        free(w)
+    }
+}
+
+// NOTIFYICONDATAW (976 байт, x64): cbSize 0, hWnd 8, uID 16, uFlags 20, uCallbackMessage 24, hIcon 32, szTip 40 (128),
+// dwState 296, dwStateMask 300, szInfo 304 (256), uTimeout 816, szInfoTitle 820 (64), dwInfoFlags 948
+func wtNid(t: ptr<WTray>, flags: int64) -> ptr<uint8> {
+    var nid: ptr<uint8> = asptr(alloc(976))
+    memset(nid, 0, 976)
+    var u32: ptr<uint32> = asptr(nid)
+    u32[0] = 976
+    var p64: ptr<int64> = asptr(nid)
+    p64[1] = WT_HWND
+    u32[4] = uint32(t.id)
+    u32[5] = uint32(flags)
+    u32[6] = 32769
+    var icon = t.icon
+    if isWindows() {
+        if icon == 0 {
+            icon = wincall("user32.dll!LoadIconW", 0, 32512)     // IDI_APPLICATION
+        }
+    }
+    p64[4] = icon
+    var tip: ptr<uint16> = asptr(nid + 40)
+    if t.tip != null {
+        wtCopyW(tip, t.tip, 128)
+    }
+    return nid
+}
+
+func wtShell(op: int64, nid: ptr<uint8>) -> bool {
+    var ok = false
+    if isWindows() {
+        ok = (wincall("shell32.dll!Shell_NotifyIconW", op, nid) & 4294967295) != 0
+    }
+    free(nid)
+    return ok
+}
+
+// значок з пікселів 0xAARRGGBB (масив мови) або 0 (помилка - типовий значок)
+func wtIcon(vm: ptr<VM>, arr: int64, w: int64, h: int64) -> int64 {
+    if nyx_type(arr) != 4 || w <= 0 || h <= 0 || w > 256 || h > 256 || int64(nyx_array_len(arr)) != w * h {
+        return 0
+    }
+    if isWindows() {
+        // BITMAPINFOHEADER 40 байт: 32 біти, згори донизу (висота від'ємна)
+        var bmi: ptr<uint8> = asptr(stackbuf(48))
+        memset(bmi, 0, 48)
+        var b32: ptr<int32> = asptr(bmi)
+        b32[0] = 40
+        b32[1] = int32(w)
+        b32[2] = int32(0 - h)
+        var b16: ptr<uint16> = asptr(bmi)
+        b16[6] = 1
+        b16[7] = 32
+        var bits: ptr<int64> = asptr(stackbuf(8))
+        bits[0] = 0
+        var color = wincall("gdi32.dll!CreateDIBSection", 0, bmi, 0, bits, 0, 0)
+        if color == 0 || bits[0] == 0 {
+            return 0
+        }
+        var px: ptr<uint32> = asptr(bits[0])
+        for i in 0..(w * h) {
+            px[i] = uint32(int64(nyx_to_number(nyx_array_get(arr, int32(i)))) & 4294967295)
+        }
+        // маска 1 біт - нулі (прозорість - з альфа-каналу 32-бітного кольору)
+        var mrow = ((w + 15) / 16) * 2
+        var mbits: ptr<uint8> = asptr(alloc(mrow * h + 1))
+        memset(mbits, 0, mrow * h + 1)
+        var mask = wincall("gdi32.dll!CreateBitmap", w, h, 1, 1, mbits)
+        free(mbits)
+        var ii: ptr<uint8> = asptr(stackbuf(32))
+        memset(ii, 0, 32)
+        var ii32: ptr<uint32> = asptr(ii)
+        ii32[0] = 1                     // fIcon
+        var ii64: ptr<int64> = asptr(ii)
+        ii64[2] = mask
+        ii64[3] = color
+        var icon = wincall("user32.dll!CreateIconIndirect", ii)
+        wincall("gdi32.dll!DeleteObject", color)
+        if mask != 0 {
+            wincall("gdi32.dll!DeleteObject", mask)
+        }
+        return icon
+    }
+    return 0
+}
+
+func wtSetIcon(vm: ptr<VM>, t: ptr<WTray>, arr: int64, w: int64, h: int64) {
+    var icon: int64 = 0
+    if nyx_type(arr) == 4 {
+        icon = wtIcon(vm, arr, w, h)
+    }
+    if isWindows() {
+        if t.own && t.icon != 0 {
+            wincall("user32.dll!DestroyIcon", t.icon)
+        }
+    }
+    t.icon = icon
+    t.own = icon != 0
+}
+
+func wtArgs(vm: ptr<VM>, argc: int32, argv: ptr<int64>, from: int32, tip: ptr<ptr<uint8>>, w: ptr<int64>, h: ptr<int64>) -> bool {
+    if !hNeed(vm, argc, from + 4) {
+        return false
+    }
+    if nyx_type(argv[from]) == 0 {
+        tip[0] = hDup("")
+    } else {
+        tip[0] = hStr(vm, argv[from])
+    }
+    w[0] = 0
+    h[0] = 0
+    if nyx_type(argv[from + 1]) == 4 {
+        if !hInt32(vm, argv[from + 2], w) || !hInt32(vm, argv[from + 3], h) {
+            free(tip[0])
+            return false
+        }
+    }
+    return true
+}
+
+func n_wtrayAdd(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var tip: ptr<uint8> = asptr(0)
+    var w: int64 = 0
+    var h: int64 = 0
+    if !wtArgs(vm, argc, argv, 0, addr(tip), addr(w), addr(h)) {
+        return 2
+    }
+    if !wtWindow(vm) {
+        free(tip)
+        return 2
+    }
+    var t: ptr<WTray> = asptr(alloc(sizeof(WTray)))
+    memset(t, 0, sizeof(WTray))
+    WT_NEXT = WT_NEXT + 1
+    t.id = WT_NEXT
+    t.tip = tip
+    t.alive = true
+    wtSetIcon(vm, t, argv[1], w, h)
+    t.added = wtShell(0, wtNid(t, 7))          // NIM_ADD: NIF_MESSAGE | NIF_ICON | NIF_TIP
+    if !t.added {
+        if isWindows() {
+            if t.own {
+                wincall("user32.dll!DestroyIcon", t.icon)
+            }
+        }
+        free(t.tip)
+        free(t)
+        return nyx_raise(vm, "трей: Shell_NotifyIcon не додав значок (нема панелі завдань?)")
+    }
+    WT_LIST.push(int64(t))
+    ret[0] = nyx_number(float64(t.id))
+    return 0
+}
+
+func wtGet(vm: ptr<VM>, v: int64) -> ptr<WTray> {
+    var id: int64 = 0
+    if !hInt32(vm, v, addr(id)) {
+        return asptr(0)
+    }
+    var t = wtFind(id)
+    if t == null {
+        nyx_raise(vm, "трей: значок уже закрито")
+    }
+    return t
+}
+
+func n_wtrayModify(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 5) {
+        return 2
+    }
+    var t = wtGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    var tip: ptr<uint8> = asptr(0)
+    var w: int64 = 0
+    var h: int64 = 0
+    if !wtArgs(vm, argc, argv, 1, addr(tip), addr(w), addr(h)) {
+        return 2
+    }
+    free(t.tip)
+    t.tip = tip
+    wtSetIcon(vm, t, argv[2], w, h)
+    wtShell(1, wtNid(t, 7))                    // NIM_MODIFY
+    return 0
+}
+
+// провідник перезапустився - додати всі значки знову
+func wtReadd() {
+    if !WT_READD || WT_LIST == null {
+        return
+    }
+    WT_READD = false
+    for i in 0..WT_LIST.len {
+        var t: ptr<WTray> = asptr(WT_LIST.data[i])
+        if t.alive {
+            t.added = wtShell(0, wtNid(t, 7))
+        }
+    }
+}
+
+func n_wtrayPoll(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var t = wtGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    var ms: int64 = 0
+    if !hInt32(vm, argv[1], addr(ms)) {
+        return 2
+    }
+    if ms < 0 {
+        ms = 0
+    }
+    var arr = nyx_array_new(vm)
+    ret[0] = arr
+    var has = false
+    for i in 0..(WT_EVQ.len / 4) {
+        if WT_EVQ.data[i * 4] == t.id {
+            has = true
+        }
+    }
+    if !has {
+        wwDispatch(ms)
+    } else {
+        wwDispatch(0)
+    }
+    wtReadd()
+    // забрати події цього значка, решту лишити
+    var keep = vecNew()
+    var n = WT_EVQ.len / 4
+    for i in 0..n {
+        var b = i * 4
+        if WT_EVQ.data[b] == t.id {
+            var e = nyx_array_new(vm)
+            nyx_array_push(vm, e, nyx_number(float64(WT_EVQ.data[b + 1])))
+            nyx_array_push(vm, e, nyx_number(float64(WT_EVQ.data[b + 2])))
+            nyx_array_push(vm, e, nyx_number(float64(WT_EVQ.data[b + 3])))
+            nyx_array_push(vm, arr, e)
+        } else {
+            for k in 0..4 {
+                keep.push(WT_EVQ.data[b + k])
+            }
+        }
+    }
+    WT_EVQ.release()          // звільняє і дані, і сам вектор
+    WT_EVQ = keep
+    return 0
+}
+
+// меню з масиву пунктів; 0 - помилка
+func wtBuildMenu(vm: ptr<VM>, items: int64, depth: int64) -> int64 {
+    if nyx_type(items) != 4 || depth > 8 {
+        return 0
+    }
+    if isWindows() {
+        var hm = wincall("user32.dll!CreatePopupMenu")
+        if hm == 0 {
+            return 0
+        }
+        var n = int64(nyx_array_len(items))
+        for i in 0..n {
+            var it = nyx_array_get(items, int32(i))
+            if nyx_type(it) != 4 || nyx_array_len(it) < 6 {
+                continue
+            }
+            var kind = int64(nyx_to_number(nyx_array_get(it, 0)))
+            if kind == 1 {
+                wincall("user32.dll!AppendMenuW", hm, 2048, 0, 0)          // MF_SEPARATOR
+                continue
+            }
+            var flags: int64 = 0
+            if nyx_to_bool(nyx_array_get(it, 2)) == 0 {
+                flags = flags | 1                                          // MF_GRAYED
+            }
+            if int64(nyx_to_number(nyx_array_get(it, 3))) == 1 {
+                flags = flags | 8                                          // MF_CHECKED
+            }
+            var cmd = int64(nyx_to_number(nyx_array_get(it, 4))) & 65535
+            var lbl = hStr(vm, nyx_array_get(it, 1))
+            var wl = __nx_wide(lbl)
+            free(lbl)
+            var kids = nyx_array_get(it, 5)
+            if nyx_type(kids) == 4 && nyx_array_len(kids) > 0 {
+                var sub = wtBuildMenu(vm, kids, depth + 1)
+                if sub != 0 {
+                    wincall("user32.dll!AppendMenuW", hm, flags | 16, sub, wl)  // MF_POPUP
+                }
+            } else {
+                wincall("user32.dll!AppendMenuW", hm, flags, cmd, wl)
+            }
+            free(wl)
+        }
+        return hm
+    }
+    return 0
+}
+
+func n_wtrayMenu(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var t = wtGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    ret[0] = nyx_number(0.0)
+    if isWindows() {
+        var hm = wtBuildMenu(vm, argv[1], 0)
+        if hm == 0 {
+            return 0
+        }
+        var pt: ptr<int32> = asptr(stackbuf(8))
+        pt[0] = 0
+        pt[1] = 0
+        wincall("user32.dll!GetCursorPos", pt)
+        // без SetForegroundWindow меню не закривається кліком повз (відомий звичай Shell_NotifyIcon)
+        wincall("user32.dll!SetForegroundWindow", WT_HWND)
+        // TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+        var cmd = wincall("user32.dll!TrackPopupMenu", hm, 386, int64(pt[0]), int64(pt[1]), 0, WT_HWND, 0) & 4294967295
+        wincall("user32.dll!PostMessageW", WT_HWND, 0, 0, 0)               // WM_NULL
+        wincall("user32.dll!DestroyMenu", hm)
+        ret[0] = nyx_number(float64(cmd))
+    }
+    return 0
+}
+
+func n_wtrayBalloon(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var t = wtGet(vm, argv[0])
+    if t == null {
+        return 2
+    }
+    var title = hStr(vm, argv[1])
+    var body = hStr(vm, argv[2])
+    var nid = wtNid(t, 16)                         // NIF_INFO
+    var info: ptr<uint16> = asptr(nid + 304)
+    wtCopyW(info, body, 256)
+    if info[0] == 0 {
+        info[0] = 32                               // порожній текст ховає повідомлення - пробіл
+    }
+    wtCopyW(asptr(nid + 820), title, 64)
+    var u32: ptr<uint32> = asptr(nid)
+    u32[237] = 1                                   // dwInfoFlags (948/4) = NIIF_INFO
+    free(title)
+    free(body)
+    ret[0] = nyx_bool(int32(wtShell(1, nid)))
+    return 0
+}
+
+func n_wtrayDel(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var id: int64 = 0
+    if !hInt32(vm, argv[0], addr(id)) {
+        return 2
+    }
+    var t = wtFind(id)
+    if t == null {
+        return 0
+    }
+    if t.added {
+        wtShell(2, wtNid(t, 0))                    // NIM_DELETE
+    }
+    if isWindows() {
+        if t.own && t.icon != 0 {
+            wincall("user32.dll!DestroyIcon", t.icon)
+        }
+    }
+    t.alive = false
+    free(t.tip)
+    t.tip = asptr(0)
+    return 0
+}
+
+// при виході процесу - прибрати значки (інакше «привид» у треї до наведення миші)
+func wtCleanup() {
+    if WT_LIST == null {
+        return
+    }
+    for i in 0..WT_LIST.len {
+        var t: ptr<WTray> = asptr(WT_LIST.data[i])
+        if t.alive && t.added {
+            wtShell(2, wtNid(t, 0))
+            t.alive = false
+        }
+    }
+}
+
+func registerTray(vm: ptr<VM>) {
+    hReg(vm, "__wtrayAdd", -1, funcaddr(n_wtrayAdd))
+    hReg(vm, "__wtrayModify", -1, funcaddr(n_wtrayModify))
+    hReg(vm, "__wtrayPoll", -1, funcaddr(n_wtrayPoll))
+    hReg(vm, "__wtrayMenu", -1, funcaddr(n_wtrayMenu))
+    hReg(vm, "__wtrayBalloon", -1, funcaddr(n_wtrayBalloon))
+    hReg(vm, "__wtrayDel", -1, funcaddr(n_wtrayDel))
+}

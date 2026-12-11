@@ -1,7 +1,8 @@
 // lib/tray.nx - значок у треї (крок 5.6). Linux: StatusNotifierItem + меню com.canonical.dbusmenu через lib/dbus.nx -
 // так роблять Telegram, Discord, Steam; показують KDE Plasma, XFCE, Cinnamon, MATE, sway (waybar), Budgie, а GNOME -
 // з розширенням AppIndicator (без нього трея в GNOME нема: trayOpen повертає null, trayLastError пояснює).
-// Windows і macOS - поки не підтримано (null).
+// Windows: Shell_NotifyIcon (значок з картинки або типовий; ім'я з теми значків там не діє, status "passive" - не
+// ховає); меню - по правому кліку. macOS - поки не підтримано (null).
 //
 //   import "tray"
 //   var o = newMap()
@@ -25,9 +26,17 @@
 // сховати | "attention" - привернути увагу), menu (список пунктів: {id, label, enabled, checked, sep, items - підменю}),
 // itemIsMenu (true - клік лівою відкриває меню, а не подію activate).
 // Події trayPoll: {type: "activate", x, y} - клік лівою; "secondary" - середньою; "context" - правою, якщо меню нема;
-// {type: "scroll", delta, orientation}; {type: "menu", id} - вибрано пункт меню; {type: "closed"} - шина зникла.
+// {type: "scroll", delta, orientation}; {type: "menu", id} - вибрано пункт меню; {type: "closed"} - шина зникла;
+// Windows: {type: "notification"} - клік по повідомленню notify біля цього значка.
 import "dbus"
 import "image"
+
+// Windows (nxhost-nx/hosttray.nx: Shell_NotifyIconW)
+extern func __wtrayAdd(tip, px, w, h)
+extern func __wtrayModify(id, tip, px, w, h)
+extern func __wtrayPoll(id, ms)
+extern func __wtrayMenu(id, items)
+extern func __wtrayDel(id)
 
 var _trErr = null
 var _trCount = 0
@@ -37,8 +46,9 @@ func trayLastError() { return _trErr }
 func trayOpen(opts) {
     _trErr = null
     if (opts == null) { opts = newMap() }
-    if ((osEnv("SystemRoot") != null && osEnv("SystemRoot") != "") || fileExists("/System/Library/CoreServices")) {
-        _trErr = "трей поки лише на Linux"
+    if (_trWindows()) { return _trWinOpen(opts) }
+    if (fileExists("/System/Library/CoreServices")) {
+        _trErr = "трей на macOS поки не підтримано"
         return null
     }
     var bus = null
@@ -82,12 +92,21 @@ func _trRegister(t) {
 func trayClose(t) {
     if (t == null || !mapGet(t, "open")) { return }
     mapSet(t, "open", false)
+    if (mapGet(t, "win") != null) {
+        __wtrayDel(mapGet(t, "win"))
+        return
+    }
     dbusClose(mapGet(t, "bus"))      // ім'я звільняється разом зі з'єднанням - панель прибирає значок
 }
 
 // змінити властивості (ті самі ключі, що в trayOpen) і повідомити панель
 func traySet(t, opts) {
     if (t == null || !mapGet(t, "open")) { return }
+    if (mapGet(t, "win") != null) {
+        _trApply(t, opts)
+        _trWinUpdate(t, false)
+        return
+    }
     var bus = mapGet(t, "bus")
     var ch = _trApply(t, opts)
     try {
@@ -107,6 +126,7 @@ func traySet(t, opts) {
     } catch (e) {
         _trErr = toString(e)
         trayClose(t)
+        mapSet(t, "closedPending", true)     // наступний trayPoll віддасть {type: "closed"}
     }
 }
 
@@ -142,6 +162,13 @@ func _trOpt(t, k, d) {
     return v
 }
 
+// розібраний значок-картинка (лежить у самій мапі трея, не в opts)
+func _trPx(t, key) {
+    var v = mapGet(t, key)
+    if (v == null) { return [] }
+    return v
+}
+
 func _trStatus(t) {
     var s = _trOpt(t, "status", "active")
     if (s == "passive") { return "Passive" }
@@ -163,16 +190,18 @@ func _trPixmap(img) {
         h = nh
     }
     var px = []
+    var raw = []
     for y in 0..h {
         for x in 0..w {
             var p = imageGetPixel(img, x, y)
+            append(raw, p)
             append(px, floor(p / 16777216) % 256)
             append(px, floor(p / 65536) % 256)
             append(px, floor(p / 256) % 256)
             append(px, p % 256)
         }
     }
-    return [[w, h, px]]
+    return [[w, h, px, raw]]
 }
 
 // пункти меню -> плаский список вузлів {num, parent, item, kids}; num 0 - корінь
@@ -210,7 +239,13 @@ func _trAdd(out, parent, items, depth) {
 // події (список), чекаючи першу до ms мс; далі забирає все, що вже прийшло
 func trayPoll(t, ms) {
     var ev = []
+    if (t != null && mapGet(t, "closedPending") == true) {
+        mapSet(t, "closedPending", false)
+        _trEv(ev, "closed")
+        return ev
+    }
     if (t == null || !mapGet(t, "open")) { return ev }
+    if (mapGet(t, "win") != null) { return _trWinPoll(t, ms) }
     var bus = mapGet(t, "bus")
     var wait = ms
     try {
@@ -251,6 +286,9 @@ func _trHandle(t, m, ev) {
         return
     }
     if (type != 1) { return }
+    if (mapGet(m, "parseError") != null) {
+        return dbusError(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", mapGet(m, "parseError"))
+    }
     var path = mapGet(m, "path")
     var iface = mapGet(m, "iface")
     var args = mapGet(m, "args")
@@ -259,7 +297,7 @@ func _trHandle(t, m, ev) {
         if (member == "Ping") { return dbusReply(bus, m, "", []) }
         if (member == "GetMachineId") { return dbusError(bus, m, "org.freedesktop.DBus.Error.NotSupported", "нема") }
     }
-    if (iface == "org.freedesktop.DBus.Introspectable" && member == "Introspect") {
+    if (iface == "org.freedesktop.DBus.Introspectable" && member == "Introspect" && (path == "/" || path == "/StatusNotifierItem" || path == "/MenuBar")) {
         return dbusReply(bus, m, "s", [_trIntrospect(path)])
     }
     if (path == "/StatusNotifierItem") {
@@ -326,7 +364,6 @@ func _trProps(t, m, props, myIface) {
 
 func _trItemProps(t) {
     var p = newMap()
-    var hasMenu = len(mapGet(t, "items")) > 1
     mapSet(p, "Category", ["s", "ApplicationStatus"])
     mapSet(p, "Id", ["s", _trOpt(t, "id", "nyxilumlang")])
     mapSet(p, "Title", ["s", _trOpt(t, "title", "")])
@@ -335,20 +372,20 @@ func _trItemProps(t) {
     var icon = _trOpt(t, "icon", "")
     if (!isString(icon)) { icon = "" }
     mapSet(p, "IconName", ["s", icon])
-    mapSet(p, "IconPixmap", ["a(iiay)", _trOpt(t, "iconPx", [])])
+    mapSet(p, "IconPixmap", ["a(iiay)", _trSni(_trPx(t, "iconPx"))])
     mapSet(p, "OverlayIconName", ["s", ""])
     mapSet(p, "OverlayIconPixmap", ["a(iiay)", []])
     var ai = _trOpt(t, "attentionIcon", "")
     if (!isString(ai)) { ai = "" }
     mapSet(p, "AttentionIconName", ["s", ai])
-    mapSet(p, "AttentionIconPixmap", ["a(iiay)", _trOpt(t, "attentionIconPx", [])])
+    mapSet(p, "AttentionIconPixmap", ["a(iiay)", _trSni(_trPx(t, "attentionIconPx"))])
     mapSet(p, "AttentionMovieName", ["s", ""])
     mapSet(p, "IconThemePath", ["s", ""])
     mapSet(p, "ToolTip", ["(sa(iiay)ss)", [icon, [], _trOpt(t, "tooltipTitle", _trOpt(t, "title", "")), _trOpt(t, "tooltip", "")]])
     mapSet(p, "ItemIsMenu", ["b", _trOpt(t, "itemIsMenu", false)])
-    var mp = "/NO_DBUSMENU"
-    if (hasMenu) { mp = "/MenuBar" }
-    mapSet(p, "Menu", ["o", mp])
+    // завжди /MenuBar (корінь може бути порожнім): панелі читають Menu раз при реєстрації, а меню може
+    // з'явитися пізніше через traySet
+    mapSet(p, "Menu", ["o", "/MenuBar"])
     return p
 }
 
@@ -364,7 +401,8 @@ func _trNodeProps(n) {
         mapSet(p, "type", ["s", "separator"])
         return p
     }
-    mapSet(p, "label", ["s", toString(_trGet(it, "label", ""))])
+    // dbusmenu: одинарне _ - мнемоніка (зникає з підпису), тому подвоюємо - підпис показується як є
+    mapSet(p, "label", ["s", replace(toString(_trGet(it, "label", "")), "_", "__")])
     if (_trGet(it, "enabled", true) == false) { mapSet(p, "enabled", ["b", false]) }
     if (_trGet(it, "visible", true) == false) { mapSet(p, "visible", ["b", false]) }
     var ch = mapGet(it, "checked")
@@ -467,4 +505,104 @@ func _trIntrospect(path) {
         x = x + "<interface name=\"com.canonical.dbusmenu\"><method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia{sv}av)\" direction=\"out\"/></method><method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method><method name=\"GetProperty\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method><method name=\"EventGroup\"><arg type=\"a(isvu)\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/></method><method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method><method name=\"AboutToShowGroup\"><arg type=\"ai\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/><arg type=\"ai\" direction=\"out\"/></method><signal name=\"LayoutUpdated\"><arg type=\"u\"/><arg type=\"i\"/></signal><signal name=\"ItemsPropertiesUpdated\"><arg type=\"a(ia{sv})\"/><arg type=\"a(ias)\"/></signal></interface>"
     }
     return x + "</node>"
+}
+
+// a(iiay) без сирих пікселів (їх тримаємо для Windows)
+func _trSni(pxs) {
+    var out = []
+    for p in pxs { append(out, [p[0], p[1], p[2]]) }
+    return out
+}
+
+// ---------- Windows ----------
+
+func _trWindows() { return osEnv("SystemRoot") != null && osEnv("SystemRoot") != "" }
+
+func _trWinTip(t) {
+    var tip = _trOpt(t, "tooltip", "")
+    var title = _trOpt(t, "tooltipTitle", _trOpt(t, "title", ""))
+    if (title != "" && tip != "") { return title + "\n" + tip }
+    if (tip != "") { return tip }
+    return title
+}
+
+// значок: [пікселі, w, h] або [null, 0, 0] - типовий (ім'я з теми значків на Windows не діє)
+func _trWinIcon(t) {
+    var key = "iconPx"
+    if (_trOpt(t, "status", "active") == "attention" && len(_trPx(t, "attentionIconPx")) > 0) { key = "attentionIconPx" }
+    var px = _trPx(t, key)
+    if (len(px) == 0) { return [null, 0, 0] }
+    return [px[0][3], px[0][0], px[0][1]]
+}
+
+func _trWinOpen(opts) {
+    try {
+        var t = newMap()
+        mapSet(t, "rev", 1)
+        mapSet(t, "open", true)
+        mapSet(t, "opts", newMap())
+        _trApply(t, opts)
+        if (mapGet(t, "items") == null) { mapSet(t, "items", _trFlatten(null)) }
+        _trWinUpdate(t, true)
+        return t
+    } catch (e) {
+        _trErr = toString(e)
+        return null
+    }
+}
+
+func _trWinUpdate(t, first) {
+    var ic = _trWinIcon(t)
+    if (first) {
+        mapSet(t, "win", __wtrayAdd(_trWinTip(t), ic[0], ic[1], ic[2]))
+    } else {
+        __wtrayModify(mapGet(t, "win"), _trWinTip(t), ic[0], ic[1], ic[2])
+    }
+}
+
+// пункти меню для __wtrayMenu: [вид, текст, увімкнено, прапорець, номер, підпункти]
+func _trWinItems(t, n) {
+    var out = []
+    for k in mapGet(n, "kids") {
+        var c = _trNode(t, k)
+        var it = mapGet(c, "item")
+        if (mapGet(it, "sep") == true) {
+            append(out, [1, "", true, -1, 0, null])
+            continue
+        }
+        if (_trGet(it, "visible", true) == false) { continue }
+        var ch = -1
+        if (mapGet(it, "checked") == true) { ch = 1 } else if (mapGet(it, "checked") == false) { ch = 0 }
+        var kids = null
+        if (len(mapGet(c, "kids")) > 0) { kids = _trWinItems(t, c) }
+        // Win32: & - мнемоніка, && - сам знак
+        append(out, [0, replace(toString(_trGet(it, "label", "")), "&", "&&"), _trGet(it, "enabled", true) != false, ch, mapGet(c, "num"), kids])
+    }
+    return out
+}
+
+func _trWinPoll(t, ms) {
+    var ev = []
+    var hasMenu = len(mapGet(t, "items")) > 1
+    for r in __wtrayPoll(mapGet(t, "win"), ms) {
+        var kind = r[0]
+        if (kind == 2 || (kind == 1 && hasMenu && _trOpt(t, "itemIsMenu", false) == true)) {
+            if (!hasMenu) {
+                var c = _trEv(ev, "context")
+                mapSet(c, "x", r[1])
+                mapSet(c, "y", r[2])
+                continue
+            }
+            var num = __wtrayMenu(mapGet(t, "win"), _trWinItems(t, _trNode(t, 0)))
+            if (num > 0) { _trClick(t, num, "clicked", ev) }
+            continue
+        }
+        var name = "activate"
+        if (kind == 3) { name = "secondary" }
+        if (kind == 4) { name = "notification" }
+        var e = _trEv(ev, name)
+        mapSet(e, "x", r[1])
+        mapSet(e, "y", r[2])
+    }
+    return ev
 }

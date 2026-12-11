@@ -71,6 +71,14 @@ call("test.Echo", "/", "test.Echo", "Quit")
 out = p.communicate(timeout=30)[0]
 ok("сервер луни: ім'я зайняте і вихід", "NAME 1" in out and "BYE" in out, out)
 
+import struct, zlib, tempfile
+def png2x2():
+    raw = b"\x00" + bytes([255, 0, 0, 255, 0, 255, 0, 128]) + b"\x00" + bytes([0, 0, 255, 255, 1, 2, 3, 0])
+    def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+PNG = os.path.join(tempfile.mkdtemp(), "i.png")
+open(PNG, "wb").write(png2x2())
+
 # ---- 3. трей: фальшива панель ----
 WXML = """<node><interface name="org.kde.StatusNotifierWatcher">
 <method name="RegisterStatusNotifierItem"><arg type="s" direction="in"/></method>
@@ -120,6 +128,12 @@ def scenario():
         # клік по вимкненому (3), роздільнику (2), підменю (5) - без подій; потім "Про програму" (6) і "Відкрити" (1)
         for num in (3, 2, 5, 6, 1):
             call(dest, "/MenuBar", M, "Event", "(isvu)", (num, "clicked", GLib.Variant("s", ""), 0))
+        try:
+            call(dest, "/MenuBar", M, "Event", "(isvu)", (1, "clicked", GLib.Variant("d", 1.5), 0)); res["dbl"] = "без помилки"
+        except GLib.Error as e: res["dbl"] = str(e)
+        try:
+            call(dest, "/nope", "org.freedesktop.DBus.Introspectable", "Introspect", rtype="(s)"); res["intro2"] = "без помилки"
+        except GLib.Error as e: res["intro2"] = str(e)
         res["eg"] = call(dest, "/MenuBar", M, "EventGroup", "(a(isvu))", ([(99, "clicked", GLib.Variant("i", 0), 0)],), "(ai)")[0]
         t0 = time.time()
         while time.time() - t0 < 10 and not any(s[2] == "NewStatus" for s in sigs): time.sleep(0.05)
@@ -150,6 +164,7 @@ L = res.get("layout")
 try:
     rev, (rid, rprops, kids) = L
     labels = [k[1].get("label") for k in kids]
+    ok("підпис з _ подвоєно (dbusmenu: _ - мнемоніка)", labels[5] == "my__file & co", labels[5])
     types = [k[1].get("type") for k in kids]
     ok("GetLayout: корінь 0 з 6 дітьми", rid == 0 and rprops.get("children-display") == "submenu" and len(kids) == 6, L)
     ok("GetLayout: підписи, роздільник, вимкнений, прапорець", labels[0] == "Відкрити" and types[1] == "separator" and kids[2][1].get("enabled") is False
@@ -161,6 +176,8 @@ ok("dbusmenu Version 3", res.get("mver") == 3, res.get("mver"))
 g = res.get("group", [])
 ok("GetGroupProperties [1, 3]", len(g) == 2 and g[0][0] == 1 and g[0][1].get("label") == "Відкрити" and g[1][1].get("enabled") is False, g)
 ok("AboutToShow -> false", res.get("ats") is False, res.get("ats"))
+ok("тип d у виклику - InvalidArgs, трей живий", "InvalidArgs" in res.get("dbl", ""), res.get("dbl"))
+ok("Introspect невідомого шляху - помилка", "UnknownMethod" in res.get("intro2", ""), res.get("intro2"))
 ok("EventGroup: невідомий id у списку помилок", res.get("eg") == [99], res.get("eg"))
 evs = [l[3:] for l in out.splitlines() if l.startswith("EV ")]
 ok("події: activate(10,20), scroll, secondary, about, open, quit", len(evs) == 6 and "activate" in evs[0] and "x: 10" in evs[0] and "y: 20" in evs[0]
@@ -171,5 +188,29 @@ ok("traySet: сигнали NewToolTip і NewStatus(NeedsAttention)", any(s[2] =
 a2 = res.get("all2", {})
 ok("traySet: нові ToolTip і Status", a2.get("Status") == "NeedsAttention" and a2.get("ToolTip", (0, 0, 0, ""))[3] == "3 нові", a2)
 ok("trayClose: вихід і ім'я звільнено", "BYE" in out and res.get("gone") is True, (out, res.get("gone")))
+# ---- 4. значок-картинка: IconPixmap ARGB у мережевому порядку ----
+res2 = {}
+def scen2():
+    try:
+        reg.clear()
+        p = subprocess.Popen([NX, os.path.join(HERE, "item.nx")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(ENV, TRAY_PNG=PNG))
+        t0 = time.time()
+        while not reg and time.time() - t0 < 30: time.sleep(0.05)
+        if reg:
+            dest = reg[0][1]
+            res2["all"] = call(dest, "/StatusNotifierItem", "org.freedesktop.DBus.Properties", "GetAll", "(s)", ("org.kde.StatusNotifierItem",), "(a{sv})")[0]
+            call(dest, "/MenuBar", "com.canonical.dbusmenu", "Event", "(isvu)", (7, "clicked", GLib.Variant("s", ""), 0))
+        res2["out"] = p.communicate(timeout=30)[0]
+    except Exception as e:
+        res2["exc"] = repr(e)
+    finally:
+        GLib.idle_add(loop.quit)
+threading.Thread(target=scen2).start()
+loop.run()
+a3 = res2.get("all", {})
+pm = a3.get("IconPixmap")
+ok("IconPixmap з картинки: 2x2, ARGB", a3.get("IconName") == "" and pm is not None and len(pm) == 1 and pm[0][0] == 2 and pm[0][1] == 2
+   and bytes(pm[0][2]) == bytes([255, 255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 0, 1, 2, 3]), (a3, res2))
+
 print("трей і D-Bus: %d OK, %d провалів" % (passes, fails))
 sys.exit(1 if fails else 0)
