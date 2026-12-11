@@ -27,7 +27,7 @@ def dump(data, nopix=False):
 
 def argb(im):
     im = im.convert("RGBA")
-    return [(a << 24) | (r << 16) | (g << 8) | b for (r, g, b, a) in im.get_flattened_data()]
+    return [(a << 24) | (r << 16) | (g << 8) | b for (r, g, b, a) in (im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata())]
 
 def pngbytes(im, **kw):
     b = io.BytesIO(); im.save(b, "PNG", **kw); return b.getvalue()
