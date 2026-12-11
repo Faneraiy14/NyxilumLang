@@ -1,0 +1,221 @@
+// Гонки в статичному режимі під навантаженням (Q2, «сітка проти гонок» перед прискоренням):
+// 1) обмежена черга на Mutex + двох Cond: 4 виробники x 20000, 4 споживачі - кожне число рівно раз
+//    (загублене пробудження - зависання, тест падає з тайм-аутом);
+// 2) 400 потоків пачками по 16 (стеки й TLS звільняються, не накопичуються);
+// 3) ПЕРШИЙ виклик ліниво збудованих таблиць lib/sys (sha3, ML-KEM, CRC, regex) - одночасно з 8 потоків,
+//    еталон рахує головний потік уже після;
+// 4) alloc/realloc/free з 8 потоків, великі блоки (mmap) теж, вміст перевіряється.
+import "sys/sha3"
+import "sys/mlkem"
+import "sys/deflate"
+import "sys/regex"
+
+struct Q {
+    lock: Mutex
+    notEmpty: Cond
+    notFull: Cond
+    buf: ptr<int64>
+    cap: int64
+    head: int64
+    n: int64
+    sum: int64
+    cnt: int64
+}
+
+var q: ptr<Q> = null
+
+func qPut(v: int64) {
+    q.lock.lock()
+    while q.n == q.cap {
+        q.notFull.wait(addr(q.lock))
+    }
+    q.buf[(q.head + q.n) % q.cap] = v
+    q.n = q.n + 1
+    q.notEmpty.signal()
+    q.lock.unlock()
+}
+
+func qGet() -> int64 {
+    q.lock.lock()
+    while q.n == 0 {
+        q.notEmpty.wait(addr(q.lock))
+    }
+    var v = q.buf[q.head]
+    q.head = (q.head + 1) % q.cap
+    q.n = q.n - 1
+    q.notFull.signal()
+    q.lock.unlock()
+    return v
+}
+
+func producer(arg: ptr<void>) -> int64 {
+    var p = int64(arg)
+    for i in 0..20000 {
+        qPut(p * 1000000 + i)
+    }
+    return 0
+}
+
+func consumer(arg: ptr<void>) -> int64 {
+    var mySum: int64 = 0
+    var myCnt: int64 = 0
+    while true {
+        var v = qGet()
+        if v < 0 {
+            break
+        }
+        mySum = mySum + v
+        myCnt = myCnt + 1
+    }
+    q.lock.lock()
+    q.sum = q.sum + mySum
+    q.cnt = q.cnt + myCnt
+    q.lock.unlock()
+    return myCnt
+}
+
+func tiny(arg: ptr<void>) -> int64 {
+    return int64(arg) * 3
+}
+
+// відбиток першого виклику таблиць: sha3, ML-KEM (k=2), CRC, regex - одне число
+func firstUse(arg: ptr<void>) -> int64 {
+    var data = stackbuf(64)
+    for i in 0..64 {
+        data[i] = uint8(i * 7 + 1)
+    }
+    var h = stackbuf(32)
+    sha3_256(data, 64, h)
+    var acc: int64 = 0
+    for i in 0..32 {
+        acc = acc * 31 + int64(h[i])
+    }
+    var ek: ptr<uint8> = asptr(alloc(2000))
+    var dk: ptr<uint8> = asptr(alloc(4000))
+    if mlkemKeygenSeed(2, data, data + 32, ek, dk) {
+        for i in 0..mlkemEkLen(2) {
+            acc = acc * 31 + int64(ek[i])
+        }
+    } else {
+        acc = acc + 1
+    }
+    free(ek)
+    free(dk)
+    acc = acc * 31 + int64(crc32(0, data, 64))
+    var err = new(RegexError)
+    var re = regexCompile("\\p{Lu}\\p{Ll}+ \\d+", err)
+    if re != null {
+        acc = acc * 31 + regexTestN(re, "Привіт 42", strLen("Привіт 42"), err)
+        regexFree(re)
+    } else {
+        acc = acc + 2
+    }
+    free(err)
+    return acc
+}
+
+func allocWorker(arg: ptr<void>) -> int64 {
+    var seed = int64(arg)
+    var bad: int64 = 0
+    for r in 0..300 {
+        var n = 8 + ((r * 977 + seed * 31) % 9000)
+        if r % 50 == 0 {
+            n = 70000 + r * 10   // більше 64 КБ - окремий mmap
+        }
+        var p: ptr<uint8> = asptr(alloc(n))
+        for i in 0..n {
+            p[i] = uint8((i + seed) & 255)
+        }
+        var m = n * 2
+        var p2: ptr<uint8> = asptr(realloc(p, m))
+        for i in 0..n {
+            if p2[i] != uint8((i + seed) & 255) {
+                bad = bad + 1
+            }
+        }
+        free(p2)
+    }
+    return bad
+}
+
+func main() {
+    // 1: черга
+    q = new(Q)
+    q.cap = 64
+    q.buf = asptr(alloc(q.cap * 8))
+    var ps: [ptr<Thread>; 4]
+    var cs: [ptr<Thread>; 4]
+    for i in 0..4 {
+        cs[i] = spawn(funcaddr(consumer), asptr(0))
+    }
+    for i in 0..4 {
+        ps[i] = spawn(funcaddr(producer), asptr(i))
+    }
+    for i in 0..4 {
+        join(ps[i])
+    }
+    for i in 0..4 {
+        qPut(-1)
+    }
+    var got: int64 = 0
+    for i in 0..4 {
+        got = got + join(cs[i])
+    }
+    var want: int64 = 0
+    for p in 0..4 {
+        want = want + p * 1000000 * 20000 + 20000 * 19999 / 2
+    }
+    put("черга: ")
+    print(q.cnt == 80000 && got == 80000 && q.sum == want && q.n == 0)
+
+    // 2: 400 потоків
+    var ts: [ptr<Thread>; 16]
+    var tsum: int64 = 0
+    var failed: int64 = 0
+    for b in 0..25 {
+        for i in 0..16 {
+            ts[i] = spawn(funcaddr(tiny), asptr(b * 16 + i))
+            if ts[i] == null {
+                failed = failed + 1
+            }
+        }
+        for i in 0..16 {
+            if ts[i] != null {
+                tsum = tsum + join(ts[i])
+            }
+        }
+    }
+    put("400 потоків: ")
+    print(failed == 0 && tsum == 3 * 399 * 400 / 2)
+
+    // 3: перший виклик таблиць - у потоках
+    var fs: [ptr<Thread>; 8]
+    for i in 0..8 {
+        fs[i] = spawn(funcaddr(firstUse), asptr(i))
+    }
+    var fr: [int64; 8]
+    for i in 0..8 {
+        fr[i] = join(fs[i])
+    }
+    var ref = firstUse(asptr(0))
+    var same = true
+    for i in 0..8 {
+        if fr[i] != ref {
+            same = false
+        }
+    }
+    put("перший виклик таблиць з 8 потоків: ")
+    print(same)
+
+    // 4: виділення
+    var aw: [ptr<Thread>; 8]
+    for i in 0..8 {
+        aw[i] = spawn(funcaddr(allocWorker), asptr(i + 1))
+    }
+    var abad: int64 = 0
+    for i in 0..8 {
+        abad = abad + join(aw[i])
+    }
+    put("alloc/realloc з 8 потоків: ")
+    print(abad == 0)
+}

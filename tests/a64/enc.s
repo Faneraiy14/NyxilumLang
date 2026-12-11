@@ -139,6 +139,10 @@ _start:
     stxr w2, x0, [x1]
     stlxr w3, w0, [x1]
     ldaxr x0, [x2]
+    ldaxrb w16, [x2]
+    stlxrb w15, w1, [x2]
+    ldaxrh w4, [x9]
+    stlxrh w15, w7, [sp]
     ldar x0, [x1]
     stlr w0, [x1]
     dmb ish

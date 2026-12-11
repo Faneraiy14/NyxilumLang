@@ -1,0 +1,219 @@
+// race_stress.nx - пошук гонок у паралельності господаря (spawn, workerJoin, канали) і в спільних
+// таблицях lib/sys, що будуються ліниво при ПЕРШОМУ виклику. Сам себе перевіряє: кожна частина друкує
+// «OK назва» або «ПРОВАЛ назва: ...»; наприкінці - «кінець». Запуск багато разів у свіжих процесах -
+// tests/nxhost/race_stress.sh (гонка першого виклику буває лише раз за життя процесу).
+// scriptArgs(): [тека для файлів, шлях до JPEG або ""].
+// Усе в main(): var у блоці на верхньому рівні файлу - вада мови.
+extern func cryptoEcGenerate(curve)
+extern func imageDecode(bytes)
+extern func imageWidth(img)
+extern func imageHeight(img)
+extern func imageGetPixel(img, x, y)
+extern func cryptoEcPublic(curve, priv)
+extern func cryptoEcdsaSign(curve, alg, priv, data)
+extern func cryptoEcdsaVerify(curve, alg, pub, data, sig)
+
+// ---- 1. перший виклик ліниво збудованих таблиць - одночасно з багатьох воркерів ----
+func firstUse(i, d, jpg) {
+    var out = []
+    // regex: таблиці Юнікоду (_reInit)
+    append(out, regexTest("Привіт Ünï " + toString(i), "\\p{Lu}\\p{Ll}+ \\d+"))
+    append(out, toJson(regexFindAll("a1 б22 C333", "[\\p{L}]\\d+", "i")))
+    // zip: таблиця CRC (_crcTable) і пояс для дат у zip (_tzGet)
+    var src = d + "/f" + toString(i)
+    makeDir(src)
+    writeFile(src + "/a.txt", "дані " + toString(i))
+    var z = d + "/z" + toString(i) + ".zip"
+    zipCreate(z, src)
+    append(out, len(zipEntries(z)))
+    // ECDSA: крива P-256 (_ecCurve під замком)
+    var priv = cryptoEcGenerate("P-256")
+    var msg = [1, 2, 3, i % 256]
+    var sig = cryptoEcdsaSign("P-256", "SHA-256", priv, msg)
+    append(out, cryptoEcdsaVerify("P-256", "SHA-256", cryptoEcPublic("P-256", priv), msg, sig))
+    // JPEG: зигзаг і косинуси (_jTables без замка, атомарна публікація)
+    if jpg != "" {
+        var img = imageDecode(readFileBytes(jpg))
+        append(out, toString(imageWidth(img)) + "x" + toString(imageHeight(img)) + " " + toJson(imageGetPixel(img, 3, 5)))
+    }
+    // час: кеш поясу (TM_LOCK)
+    append(out, formatDate(1700000000 + i * 86400, "yyyy-MM-dd HH:mm zzz"))
+    return toJson(out)
+}
+
+// ---- 2. канал: багато виробників і споживачів, частина - з тайм-аутом ----
+func producer(ch, p, n) {
+    for i in 0..n {
+        channelSend(ch, p * 1000000 + i)
+    }
+    return n
+}
+
+func consumer(ch, done, useTimeout) {
+    var cnt = 0
+    var sum = 0
+    var timeouts = 0
+    while true {
+        var v = null
+        if useTimeout {
+            v = channelReceive(ch, 1)
+            if v == null {
+                timeouts = timeouts + 1
+                continue
+            }
+        } else {
+            v = channelReceive(ch)
+        }
+        if v < 0 {
+            break
+        }
+        cnt = cnt + 1
+        sum = sum + v
+    }
+    channelSend(done, [cnt, sum])
+    return timeouts
+}
+
+// ---- 3. один воркер - одночасний workerJoin з кількох воркерів і головного ----
+func slow(x) {
+    sleep(30)
+    return [x, x * 2, "готово"]
+}
+
+func joiner(w) {
+    return toJson(workerJoin(w))
+}
+
+// ---- 4. вкладений spawn: воркери самі запускають і чекають воркерів ----
+func leaf(a, b) {
+    var s = 0
+    for i in 0..200 {
+        s = s + (a * i + b) % 7
+    }
+    return s
+}
+
+func branch(j) {
+    var ws = []
+    for t in 0..5 {
+        append(ws, spawn(leaf, j, t))
+    }
+    var s = 0
+    for w in ws {
+        s = s + workerJoin(w)
+    }
+    return s
+}
+
+func check(name, ok, detail) {
+    if ok {
+        print("OK " + name)
+    } else {
+        print("ПРОВАЛ " + name + ": " + toString(detail))
+    }
+}
+
+func main() {
+    var args = scriptArgs()
+    var d = args[0]
+    var jpg = ""
+    if len(args) > 1 {
+        jpg = args[1]
+    }
+
+    // 1: спершу воркери (перший виклик - у них), еталон - у головній VM уже після
+    var n1 = 24
+    makeDir(d + "/w")
+    var ws = []
+    for i in 0..n1 {
+        append(ws, spawn(firstUse, i, d + "/w", jpg))
+    }
+    var got = []
+    for w in ws {
+        append(got, workerJoin(w))
+    }
+    makeDir(d + "/m")
+    var bad1 = []
+    for i in 0..n1 {
+        var want = firstUse(i, d + "/m", jpg)
+        if got[i] != want {
+            append(bad1, [i, got[i], want])
+        }
+    }
+    check("перший виклик таблиць з " + toString(n1) + " воркерів", len(bad1) == 0, bad1)
+
+    // 2: канал
+    var ch = newChannel()
+    var done = newChannel()
+    var np = 6
+    var nc = 6
+    var per = 1500
+    var cs = []
+    for c in 0..nc {
+        append(cs, spawn(consumer, ch, done, c % 2 == 1))
+    }
+    var ps = []
+    for p in 0..np {
+        append(ps, spawn(producer, ch, p, per))
+    }
+    for w in ps {
+        workerJoin(w)
+    }
+    for c in 0..nc {
+        channelSend(ch, -1)
+    }
+    var tc = 0
+    var ts = 0
+    for c in 0..nc {
+        var r = channelReceive(done, 20000)
+        if r == null {
+            print("ПРОВАЛ канал: споживач не відповів за 20 с")
+            break
+        }
+        tc = tc + r[0]
+        ts = ts + r[1]
+    }
+    for w in cs {
+        workerJoin(w)
+    }
+    var want2 = 0
+    for p in 0..np {
+        want2 = want2 + p * 1000000 * per + per * (per - 1) / 2
+    }
+    check("канал " + toString(np) + "x" + toString(nc), tc == np * per && ts == want2, [tc, ts, np * per, want2])
+    check("канал порожній після всього", channelReceive(ch, 0) == null, "лишились повідомлення")
+
+    // 3: спільний workerJoin
+    var target = spawn(slow, 21)
+    var js = []
+    for t in 0..6 {
+        append(js, spawn(joiner, target))
+    }
+    var mine = toJson(workerJoin(target))
+    var same = true
+    for w in js {
+        if workerJoin(w) != mine {
+            same = false
+        }
+    }
+    check("спільний workerJoin", same && mine == toJson([21, 42, "готово"]), mine)
+
+    // 4: вкладений spawn
+    var bs = []
+    for j in 0..30 {
+        append(bs, spawn(branch, j))
+    }
+    var tot = 0
+    for w in bs {
+        tot = tot + workerJoin(w)
+    }
+    var want4 = 0
+    for j in 0..30 {
+        want4 = want4 + branch(j)
+    }
+    check("вкладений spawn 30x5", tot == want4, [tot, want4])
+
+    print("кінець")
+}
+
+[код 0]
