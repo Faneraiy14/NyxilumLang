@@ -1,0 +1,160 @@
+// lib/html.nx: токенізатор, дерево, посилання на символи, селектори, стійкість до сміття
+import "html"
+
+var OK = 0
+var BAD = 0
+
+func check(name, got, want) {
+    if got == want {
+        OK = OK + 1
+    } else {
+        BAD = BAD + 1
+        print("ПРОВАЛ " + name + ": отримали «" + toString(got) + "», чекали «" + toString(want) + "»")
+    }
+}
+
+// компактний запис дерева: тег(діти) і "текст"
+func dump(node) {
+    var ty = mapGet(node, "type")
+    if ty == "text" {
+        return "\"" + mapGet(node, "text") + "\""
+    }
+    if ty == "comment" {
+        return "<!" + mapGet(node, "text") + ">"
+    }
+    var parts = []
+    for k in mapGet(node, "children") {
+        append(parts, dump(k))
+    }
+    var name = "#doc"
+    if ty == "element" {
+        name = mapGet(node, "tag")
+    }
+    if len(parts) == 0 {
+        return name
+    }
+    return name + "(" + join(parts, " ") + ")"
+}
+
+func body(src) {
+    return dump(htmlFind(htmlParse(src), "body"))
+}
+
+func main() {
+    // посилання на символи
+    check("amp", htmlDecode("a &amp; b"), "a & b")
+    check("num", htmlDecode("&#169;&#xA9;&#Xa9;"), "©©©")
+    check("emoji", htmlDecode("&#x1F600;"), "😀")
+    check("emoji len", len(htmlDecode("&#x1F600;")), 2)
+    check("nul", htmlDecode("&#0;"), fromCharCode(65533))
+    check("surrogate", htmlDecode("&#xD800;"), fromCharCode(65533))
+    check("big", htmlDecode("&#x110000;&#99999999999;"), fromCharCode(65533) + fromCharCode(65533))
+    check("c1", htmlDecode("&#128;&#150;"), "€–")
+    check("legacy", htmlDecode("&copy2026 &ampx"), "©2026 &x")
+    check("unknown", htmlDecode("&nosuch; & &; &#; &#x;"), "&nosuch; & &; &#; &#x;")
+    check("no semi num", htmlDecode("&#65B"), "AB")
+    check("escape", htmlEscape("<a href=\"x\">'&'</a>"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;")
+
+    // токенізатор
+    var t = htmlTokenize("<A HREF=x Data-Q='1 &amp; 2' disabled class=\"a b\">hi</A>")
+    check("tok n", len(t), 3)
+    check("tok tag", mapGet(t[0], "name"), "a")
+    check("tok attr", mapGet(mapGet(t[0], "attrs"), "href"), "x")
+    check("tok attr2", mapGet(mapGet(t[0], "attrs"), "data-q"), "1 & 2")
+    check("tok bool", mapGet(mapGet(t[0], "attrs"), "disabled"), "")
+    check("tok order", join(mapKeys(mapGet(t[0], "attrs")), ","), "href,data-q,disabled,class")
+    check("tok end", mapGet(t[2], "type") + mapGet(t[2], "name"), "enda")
+    var t2 = htmlTokenize("<p id=a id=b>")
+    check("dup attr", mapGet(mapGet(t2[0], "attrs"), "id"), "a")
+    var t3 = htmlTokenize("<br/><img src=a.png />")
+    check("self", mapGet(t3[0], "selfClosing"), true)
+    check("unquoted slash", mapGet(mapGet(t3[1], "attrs"), "src"), "a.png")
+    var t4 = htmlTokenize("<a href='?a=1&copy=2'>")
+    check("attr legacy", mapGet(mapGet(t4[0], "attrs"), "href"), "?a=1&copy=2")
+    var t5 = htmlTokenize("a < b <3 </ x")
+    check("lt text", mapGet(t5[0], "data"), "a < b <3 ")
+    // «</» не перед літерою - «зіпсований коментар» (WHATWG: invalid-first-character-of-tag-name)
+    check("lt bogus", mapGet(t5[1], "type") + mapGet(t5[1], "data"), "comment x")
+    check("comment", mapGet(htmlTokenize("<!-- x -- y -->")[0], "data"), " x -- y ")
+    check("comment short", mapGet(htmlTokenize("<!-->a")[0], "data"), "")
+    check("comment eof", mapGet(htmlTokenize("<!-- без кінця")[0], "data"), " без кінця")
+    check("doctype", mapGet(htmlTokenize("<!DOCTYPE html>")[0], "name"), "html")
+    check("bogus", mapGet(htmlTokenize("<?xml version='1.0'?>")[0], "type"), "comment")
+    var t6 = htmlTokenize("<script>if (a<b && c</d) x='</scripty>'</SCRIPT >z")
+    check("script raw", mapGet(t6[1], "data"), "if (a<b && c</d) x='</scripty>'")
+    check("script end", mapGet(t6[2], "type"), "end")
+    check("script after", mapGet(t6[3], "data"), "z")
+    var t7 = htmlTokenize("<title>a &amp; <b></title>")
+    check("rcdata", mapGet(t7[1], "data"), "a & <b>")
+    var t8 = htmlTokenize("<style>p{}")
+    check("raw eof", mapGet(t8[1], "data"), "p{}")
+    check("crlf", mapGet(htmlTokenize("a\r\nb\rc")[0], "data"), "a\nb\nc")
+
+    // дерево
+    check("implied", dump(htmlParse("hi")), "#doc(html(head body(\"hi\")))")
+    check("head", dump(htmlParse("<title>Т</title><p>x")), "#doc(html(head(title(\"Т\")) body(p(\"x\"))))")
+    check("p auto", body("<p>a<p>b<div>c</div>"), "body(p(\"a\") p(\"b\") div(\"c\"))")
+    check("li auto", body("<ul><li>a<li>b</ul>"), "body(ul(li(\"a\") li(\"b\")))")
+    check("li nested", body("<ul><li>a<ul><li>b</ul><li>c</ul>"), "body(ul(li(\"a\" ul(li(\"b\"))) li(\"c\")))")
+    check("void", body("a<br>b<img src=x>c<hr>d"), "body(\"a\" br \"b\" img \"c\" hr \"d\")")
+    check("end br", body("a</br>b"), "body(\"a\" br \"b\")")
+    check("stray end", body("a</div></span>b"), "body(\"ab\")")
+    check("table", body("<table><tr><td>1<td>2<tr><td>3</table>"), "body(table(tr(td(\"1\") td(\"2\")) tr(td(\"3\"))))")
+    check("dl", body("<dl><dt>a<dd>b<dt>c</dl>"), "body(dl(dt(\"a\") dd(\"b\") dt(\"c\")))")
+    check("h", body("<h1>a<h2>b</h1>c"), "body(h1(\"a\") h2(\"b\") \"c\")")
+    check("option", body("<select><option>a<option>b</select>"), "body(select(option(\"a\") option(\"b\")))")
+    check("comment node", body("a<!--к-->b"), "body(\"a\" <!к> \"b\")")
+    check("ws head", dump(htmlParse("<html>\n <head>\n</head>\n<body>x</body></html>")), "#doc(html(head body(\"x\")))")
+    check("body attrs", htmlAttr(htmlFind(htmlParse("<body class=k>x"), "body"), "class"), "k")
+    check("text", htmlText(htmlParse("<p>Привіт,<b> світ</b><script>no()</script><br>2")), "Привіт, світ\n2")
+    check("ua", htmlText(htmlParse("<p>Ґанок &mdash; її</p>")), "Ґанок — її")
+
+    // селектори
+    var d = htmlParse("<div id=m class='post big'><a href=1>x</a><p class=post><a>y</a><a href=3 class=z>w</a></p></div><a href=4>q</a>")
+    check("sel tag", len(htmlFindAll(d, "a")), 4)
+    check("sel id", mapGet(htmlFind(d, "#m"), "tag"), "div")
+    check("sel class", len(htmlFindAll(d, ".post")), 2)
+    check("sel tag.class", len(htmlFindAll(d, "p.post")), 1)
+    check("sel attr", len(htmlFindAll(d, "a[href]")), 3)
+    check("sel desc", len(htmlFindAll(d, "div.big a")), 3)
+    check("sel desc2", len(htmlFindAll(d, "#m p a[href]")), 1)
+    check("sel order", htmlAttr(htmlFindAll(d, "a[href]")[2], "href"), "4")
+    check("sel none", htmlFind(d, "span"), null)
+    check("sel multi", htmlText(htmlFind(d, "a.z")), "w")
+
+    // стійкість: глибина, сміття, великий документ
+    var deep = []
+    for i in 0..2000 {
+        append(deep, "<div>")
+    }
+    var dd = htmlParse(join(deep, "") + "дно")
+    check("deep text", htmlText(dd), "дно")
+    var depth = 0
+    var x = htmlFind(dd, "body")
+    while len(mapGet(x, "children")) > 0 && mapGet(mapGet(x, "children")[0], "type") == "element" {
+        x = mapGet(x, "children")[0]
+        depth = depth + 1
+    }
+    check("deep cap", depth <= HTML_MAX_DEPTH, true)
+    var junk = ["<", "<<>>", "</", "<a", "<a b", "<a b=", "<a b='", "<!", "<!-", "<!--", "&", "&#", "&#x", "&am", "<a =x>", "<a/b/c>", "</>", "<//a>", "<a\"b>", fromCharCode(0)]
+    for j in junk {
+        htmlParse(j)
+        htmlParse(j + "x" + j + j)
+    }
+    check("junk", true, true)
+    var big = []
+    for i in 0..3000 {
+        append(big, "<li class=i" + toString(i) + "><a href=/" + toString(i) + ">пункт &amp; " + toString(i) + "</a>")
+    }
+    var t0 = timeMs()
+    var bd = htmlParse("<ul>" + join(big, "") + "</ul>")
+    var ms = timeMs() - t0
+    check("big n", len(htmlFindAll(bd, "li a[href]")), 3000)
+    check("big last", htmlText(htmlFind(bd, ".i2999")), "пункт & 2999")
+    print("html: 3000 пунктів (" + toString(len(join(big, ""))) + " символів) за " + toString(ms) + " мс")
+    print("html: " + toString(OK) + " OK, " + toString(BAD) + " провалів")
+    if BAD > 0 {
+        exit(1)
+    }
+}
+main()
