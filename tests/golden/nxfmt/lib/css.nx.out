@@ -836,8 +836,17 @@ func _cssSimpleFrom(toks, i, b) {
     }
     if ty == "colon" {
         if i + 1 < b && mapGet(toks[i + 1], "type") == "colon" {
-            // псевдоелемент - не підтримано: відкидається лише цей селектор зі списку
-            _CSS_PE = true
+            // псевдоелемент - не підтримано: відкидається лише цей селектор зі списку (якщо це справді «::ім'я»
+            // або «::ім'я(...)» і він останній у селекторі)
+            if i + 2 < b && (mapGet(toks[i + 2], "type") == "ident" || mapGet(toks[i + 2], "type") == "function") {
+                var pe = i + 3
+                if mapGet(toks[i + 2], "type") == "function" {
+                    pe = _cssSkipBlock(toks, i + 2)
+                }
+                if pe >= b {
+                    _CSS_PE = true
+                }
+            }
             return [null, i, true]
         }
         if i + 1 < b && mapGet(toks[i + 1], "type") == "ident" {
@@ -850,7 +859,7 @@ func _cssSimpleFrom(toks, i, b) {
                 return [s, i + 2, false]
             }
             // :before/:after/:first-line/:first-letter старим записом - псевдоелементи
-            if indexOf(["before", "after", "first-line", "first-letter"], pn) >= 0 {
+            if indexOf(["before", "after", "first-line", "first-letter"], pn) >= 0 && i + 2 >= b {
                 _CSS_PE = true
             }
             return [null, i, true]
@@ -1073,6 +1082,7 @@ func _cssIndex(doc) {
     mapSet(ix, "parent", parent)
     mapSet(ix, "kids", kids)
     mapSet(ix, "pos", pos)
+    mapSet(ix, "nth", newMap())
     return ix
 }
 
@@ -1194,17 +1204,28 @@ func _cssSimpleMatch(ix, id, sm) {
         }
         var ofType = endsWith(pv, "of-type")
         var fromEnd = startsWith(pv, "nth-last-")
-        var elsN = mapGet(ix, "els")
-        var cnt = 0
-        var mine = 0
-        for sid in sibs {
-            if !ofType || mapGet(elsN[sid], "tag") == etag {
-                cnt = cnt + 1
-                if sid == id {
-                    mine = cnt
+        // позиції - один раз на (батько, тег або «*»), далі з пам'яті ix (без неї - квадратично на тисячах братів)
+        var nkey = toString(par) + "|*"
+        if ofType {
+            nkey = toString(par) + "|" + etag
+        }
+        var nc = mapGet(ix, "nth")
+        if !mapHas(nc, nkey) {
+            var elsN = mapGet(ix, "els")
+            var posm = newMap()
+            var c0 = 0
+            for sid in sibs {
+                if !ofType || mapGet(elsN[sid], "tag") == etag {
+                    c0 = c0 + 1
+                    mapSet(posm, toString(sid), c0)
                 }
             }
+            mapSet(posm, "#", c0)
+            mapSet(nc, nkey, posm)
         }
+        var pm = mapGet(nc, nkey)
+        var cnt = mapGet(pm, "#")
+        var mine = mapGet(pm, toString(id))
         if fromEnd {
             mine = cnt - mine + 1
         }
@@ -1392,7 +1413,9 @@ func _cssMediaOne(q, width) {
                 continue
             }
             var px = -1
-            if endsWith(val, "px") {
+            if val == "0" {
+                px = 0
+            } else if endsWith(val, "px") {
                 px = _cssNumVal(substring(val, 0, len(val) - 2))
             } else if endsWith(val, "em") || endsWith(val, "rem") {
                 var e = 2
@@ -1863,9 +1886,10 @@ func _cssExpand(d) {
             var w2 = toLower(ws[i])
             if w2 == "italic" || w2 == "oblique" {
                 style = w2
-            } else if w2 == "bold" || w2 == "bolder" || w2 == "lighter" || (len(w2) == 3 && endsWith(w2, "00")) {
+            } else if w2 == "bold" || w2 == "bolder" || w2 == "lighter" || (_cssInt(w2) != null && _cssInt(w2) >= 1 && _cssInt(w2) <= 1000) {
                 weight = w2
-            } else if w2 == "normal" || w2 == "small-caps" {
+            } else if w2 == "normal" || w2 == "small-caps" || indexOf(["ultra-condensed", "extra-condensed", "condensed",
+                "semi-condensed", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"], w2) >= 0 {
             } else {
                 break
             }
@@ -1882,6 +1906,11 @@ func _cssExpand(d) {
             size = substring(size, 0, sl)
         }
         i = i + 1
+        if sl > 0 && lh == "" && i < len(ws) {
+            // «12px/ 1.5»
+            lh = ws[i]
+            i = i + 1
+        }
         if i < len(ws) && startsWith(ws[i], "/") {
             lh = substring(ws[i], 1, len(ws[i]) - 1)
             if lh == "" && i + 1 < len(ws) {
@@ -1913,7 +1942,28 @@ var _CSS_COLORS = ["transparent", "currentcolor", "black", "white", "red", "gree
 
 // an+b з тексту «2n+1», «odd», «-n+3», «5»: [a, b] або null
 func _cssNth(text) {
-    var t = toLower(replace(text, " ", ""))
+    var raw = trim(_cssLowerAscii(text))
+    // пробіли дозволені лише навколо «+»/«-» між an і b («2n + 1»), не всередині чисел чи «2 n»
+    var parts = split(raw, " ")
+    var kept = []
+    for pp in parts {
+        if pp != "" {
+            append(kept, pp)
+        }
+    }
+    if len(kept) == 3 {
+        if (kept[1] != "+" && kept[1] != "-") || indexOf(kept[0], "n") < 0 || startsWith(kept[2], "+") || startsWith(kept[2], "-") {
+            return null
+        }
+    } else if len(kept) == 2 {
+        // «2n +1» / «2n -1»
+        if indexOf(kept[0], "n") < 0 || (!startsWith(kept[1], "+") && !startsWith(kept[1], "-")) || len(kept[1]) < 2 {
+            return null
+        }
+    } else if len(kept) != 1 {
+        return null
+    }
+    var t = join(kept, "")
     if t == "odd" {
         return [2, 1]
     }
