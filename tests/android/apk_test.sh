@@ -43,7 +43,7 @@ done
 adb shell am force-stop com.nyxilum.nxtest
 adb uninstall com.nyxilum.nxtest > /dev/null
 echo "$line"
-exp='code=3 out={"привіт":"Ґанок","сума":42,"потік":42,"echo":"J[Ґанок 👋<0>x]10","up":"ҐАНОК","boom":"null | виняток у Java: java.lang.IllegalStateException: бум x","nocls":true,"nometh":true,"again":"-16","worker":"null True","nullret":"null null"} again=-16'
+exp='code=3 out={"привіт":"Ґанок","сума":42,"потік":42,"echo":"J[Ґанок 👋<0>x]10","up":"ҐАНОК","boom":"null | виняток у Java: java.lang.IllegalStateException: бум x","nocls":true,"nometh":true,"again":"-16","worker":"null True","nullret":"null null","dot":"null True"} again=-16'
 case "$line" in *"$exp"*) echo "APK з nx через JNI: OK"; exit 0 ;; esac
 echo "ПРОВАЛ: чекали «$exp»"
 adb logcat -d | grep -iE "nxtest|FATAL|libnx|DEBUG" | tail -30

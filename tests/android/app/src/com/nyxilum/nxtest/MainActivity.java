@@ -44,6 +44,7 @@ public class MainActivity extends Activity {
                 + "    var w2 = spawn(func(x) { var r = javaCall(null, \"echo\", \"w\"); return toString(r) + \" \" + toString(contains(javaLastError(), \"головного потоку\")) }, 0)\n"
                 + "    mapSet(m, \"worker\", workerJoin(w2, 5000))\n"
                 + "    mapSet(m, \"nullret\", toString(javaCall(null, \"nul\", \"\")) + \" \" + toString(javaLastError()))\n"
+                + "    mapSet(m, \"dot\", toString(javaCall(\"com.nyxilum.nxtest.Helper\", \"up\", \"x\")) + \" \" + toString(contains(javaLastError(), \"через /\")))\n"
                 + "    writeFile(a[0], toJson(m))\n"
                 + "    exit(3)\n"
                 + "}\n"
