@@ -1,0 +1,472 @@
+// lib/tray.nx - значок у треї (крок 5.6). Linux: StatusNotifierItem + меню com.canonical.dbusmenu через lib/dbus.nx -
+// так роблять Telegram, Discord, Steam; показують KDE Plasma, XFCE, Cinnamon, MATE, sway (waybar), Budgie, а GNOME -
+// з розширенням AppIndicator (без нього трея в GNOME нема: trayOpen повертає null, trayLastError пояснює).
+// Windows і macOS - поки не підтримано (null).
+//
+//   import "tray"
+//   var o = newMap()
+//   mapSet(o, "id", "obriy")
+//   mapSet(o, "title", "Обрій")
+//   mapSet(o, "icon", "mail-unread")
+//   var quit = newMap()
+//   mapSet(quit, "id", "quit")
+//   mapSet(quit, "label", "Вийти")
+//   mapSet(o, "menu", [quit])
+//   var t = trayOpen(o)                       // null - трея нема (trayLastError() пояснює)
+//   while (true) {
+//       for e in trayPoll(t, 100) {           // чекає до 100 мс; список подій (часто порожній)
+//           if (mapGet(e, "type") == "menu" && mapGet(e, "id") == "quit") { trayClose(t) }
+//       }
+//   }
+//   traySet(t, змінені)                      // мапа з тими самими ключами: tooltip, status, icon, menu...
+//
+// opts (усе необов'язкове): id (стале ім'я програми, латиниця), title, icon (ім'я з теми значків або картинка з
+// imageDecode - зменшується до 64 px), attentionIcon, tooltip (рядок), tooltipTitle, status ("active" | "passive" -
+// сховати | "attention" - привернути увагу), menu (список пунктів: {id, label, enabled, checked, sep, items - підменю}),
+// itemIsMenu (true - клік лівою відкриває меню, а не подію activate).
+// Події trayPoll: {type: "activate", x, y} - клік лівою; "secondary" - середньою; "context" - правою, якщо меню нема;
+// {type: "scroll", delta, orientation}; {type: "menu", id} - вибрано пункт меню; {type: "closed"} - шина зникла.
+import "dbus"
+import "image"
+
+var _trErr = null
+var _trCount = 0
+
+func trayLastError() { return _trErr }
+
+func trayOpen(opts) {
+    _trErr = null
+    if (opts == null) { opts = newMap() }
+    if ((osEnv("SystemRoot") != null && osEnv("SystemRoot") != "") || fileExists("/System/Library/CoreServices")) {
+        _trErr = "трей поки лише на Linux"
+        return null
+    }
+    var bus = null
+    try {
+        bus = dbusSession()
+        var t = newMap()
+        mapSet(t, "bus", bus)
+        mapSet(t, "rev", 1)
+        mapSet(t, "open", true)
+        mapSet(t, "opts", newMap())
+        _trApply(t, opts)
+        // ім'я за специфікацією: org.kde.StatusNotifierItem-PID-N; замість PID - унікальне ім'я з'єднання
+        _trCount = _trCount + 1
+        var u = replace(replace(dbusName(bus), ":", ""), ".", "_")
+        var name = "org.kde.StatusNotifierItem-" + u + "-" + toString(_trCount)
+        mapSet(t, "name", name)
+        var r = dbusCall(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "RequestName", "su", [name, 4])
+        if (r[0] != 1) { throw "не вдалося зайняти ім'я " + name }
+        // стежити за перезапуском панелі (новий власник StatusNotifierWatcher - зареєструватись знову)
+        dbusCall(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s",
+            ["type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'"])
+        _trRegister(t)
+        return t
+    } catch (e) {
+        var msg = toString(e)
+        if (contains(msg, "ServiceUnknown") || contains(msg, "NameHasNoOwner")) {
+            msg = "трея нема: на шині немає org.kde.StatusNotifierWatcher (у GNOME потрібне розширення AppIndicator)"
+        }
+        _trErr = msg
+        if (bus != null) { dbusClose(bus) }
+        return null
+    }
+}
+
+func _trRegister(t) {
+    dbusCall(mapGet(t, "bus"), "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+        "RegisterStatusNotifierItem", "s", [mapGet(t, "name")])
+}
+
+func trayClose(t) {
+    if (t == null || !mapGet(t, "open")) { return }
+    mapSet(t, "open", false)
+    dbusClose(mapGet(t, "bus"))      // ім'я звільняється разом зі з'єднанням - панель прибирає значок
+}
+
+// змінити властивості (ті самі ключі, що в trayOpen) і повідомити панель
+func traySet(t, opts) {
+    if (t == null || !mapGet(t, "open")) { return }
+    var bus = mapGet(t, "bus")
+    var ch = _trApply(t, opts)
+    try {
+        for k in ch {
+            if (k == "title") { dbusSignal(bus, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewTitle", "", []) }
+            if (k == "icon") { dbusSignal(bus, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewIcon", "", []) }
+            if (k == "attentionIcon") { dbusSignal(bus, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewAttentionIcon", "", []) }
+            if (k == "tooltip" || k == "tooltipTitle") { dbusSignal(bus, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewToolTip", "", []) }
+            if (k == "status") {
+                dbusSignal(bus, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewStatus", "s", [_trStatus(t)])
+            }
+            if (k == "menu") {
+                mapSet(t, "rev", mapGet(t, "rev") + 1)
+                dbusSignal(bus, "/MenuBar", "com.canonical.dbusmenu", "LayoutUpdated", "ui", [mapGet(t, "rev"), 0])
+            }
+        }
+    } catch (e) {
+        _trErr = toString(e)
+        trayClose(t)
+    }
+}
+
+// перевірити й запам'ятати opts; список змінених ключів
+func _trApply(t, opts) {
+    var cur = mapGet(t, "opts")
+    var ch = []
+    for k in mapKeys(opts) {
+        var v = mapGet(opts, k)
+        if (k == "status") {
+            if (v != "active" && v != "passive" && v != "attention") { throw "tray: status - active, passive чи attention" }
+        } else if (k == "menu") {
+            if (v != null && !isArray(v)) { throw "tray: menu - список пунктів" }
+            mapSet(t, "items", _trFlatten(v))
+        } else if (k == "icon" || k == "attentionIcon") {
+            if (v != null && !isString(v)) { mapSet(t, k + "Px", _trPixmap(v)) } else { mapSet(t, k + "Px", []) }
+        } else if (k == "itemIsMenu") {
+            if (!isBool(v)) { throw "tray: itemIsMenu - true/false" }
+        } else if (k == "id" || k == "title" || k == "tooltip" || k == "tooltipTitle") {
+            if (v != null && !isString(v)) { throw "tray: " + k + " - рядок" }
+        } else {
+            throw "tray: невідомий параметр " + k
+        }
+        mapSet(cur, k, v)
+        append(ch, k)
+    }
+    return ch
+}
+
+func _trOpt(t, k, d) {
+    var v = mapGet(mapGet(t, "opts"), k)
+    if (v == null) { return d }
+    return v
+}
+
+func _trStatus(t) {
+    var s = _trOpt(t, "status", "active")
+    if (s == "passive") { return "Passive" }
+    if (s == "attention") { return "NeedsAttention" }
+    return "Active"
+}
+
+// картинка -> a(iiay): ARGB32 у мережевому порядку байтів, найбільша сторона до 64 px
+func _trPixmap(img) {
+    var w = imageWidth(img)
+    var h = imageHeight(img)
+    if (w == null || h == null) { throw "tray: icon - ім'я значка або картинка з imageDecode" }
+    if (w > 64 || h > 64) {
+        var nw = 64
+        var nh = 64
+        if (w > h) { nh = max(1, round(h * 64 / w)) } else { nw = max(1, round(w * 64 / h)) }
+        img = imageResize(img, nw, nh)
+        w = nw
+        h = nh
+    }
+    var px = []
+    for y in 0..h {
+        for x in 0..w {
+            var p = imageGetPixel(img, x, y)
+            append(px, floor(p / 16777216) % 256)
+            append(px, floor(p / 65536) % 256)
+            append(px, floor(p / 256) % 256)
+            append(px, p % 256)
+        }
+    }
+    return [[w, h, px]]
+}
+
+// пункти меню -> плаский список вузлів {num, parent, item, kids}; num 0 - корінь
+func _trFlatten(menu) {
+    var out = []
+    var root = newMap()
+    mapSet(root, "num", 0)
+    mapSet(root, "item", newMap())
+    mapSet(root, "kids", [])
+    append(out, root)
+    if (menu != null) { _trAdd(out, root, menu, 0) }
+    return out
+}
+
+func _trAdd(out, parent, items, depth) {
+    if (depth > 8) { throw "tray: забагато рівнів підменю" }
+    for it in items {
+        if (typeOf(it) != "map") { throw "tray: пункт меню - мапа" }
+        var n = newMap()
+        mapSet(n, "num", len(out))
+        mapSet(n, "item", it)
+        mapSet(n, "kids", [])
+        append(out, n)
+        append(mapGet(parent, "kids"), mapGet(n, "num"))
+        var sub = mapGet(it, "items")
+        if (sub != null) {
+            if (!isArray(sub)) { throw "tray: items - список" }
+            _trAdd(out, n, sub, depth + 1)
+        }
+    }
+}
+
+// ---------- обробка викликів панелі ----------
+
+// події (список), чекаючи першу до ms мс; далі забирає все, що вже прийшло
+func trayPoll(t, ms) {
+    var ev = []
+    if (t == null || !mapGet(t, "open")) { return ev }
+    var bus = mapGet(t, "bus")
+    var wait = ms
+    try {
+        for guard in 0..256 {
+            var m = dbusNext(bus, wait)
+            if (m == null) { break }
+            wait = 0
+            _trHandle(t, m, ev)
+        }
+    } catch (e) {
+        _trErr = toString(e)
+        trayClose(t)
+        var c = newMap()
+        mapSet(c, "type", "closed")
+        append(ev, c)
+    }
+    return ev
+}
+
+func _trEv(ev, type) {
+    var e = newMap()
+    mapSet(e, "type", type)
+    append(ev, e)
+    return e
+}
+
+func _trHandle(t, m, ev) {
+    var bus = mapGet(t, "bus")
+    var type = mapGet(m, "type")
+    var member = mapGet(m, "member")
+    if (type == 4) {
+        if (member == "NameOwnerChanged") {
+            var a = mapGet(m, "args")
+            if (len(a) == 3 && a[0] == "org.kde.StatusNotifierWatcher" && a[2] != "") {
+                try { _trRegister(t) } catch (e) { }
+            }
+        }
+        return
+    }
+    if (type != 1) { return }
+    var path = mapGet(m, "path")
+    var iface = mapGet(m, "iface")
+    var args = mapGet(m, "args")
+    var sig = mapGet(m, "sig")
+    if (iface == "org.freedesktop.DBus.Peer") {
+        if (member == "Ping") { return dbusReply(bus, m, "", []) }
+        if (member == "GetMachineId") { return dbusError(bus, m, "org.freedesktop.DBus.Error.NotSupported", "нема") }
+    }
+    if (iface == "org.freedesktop.DBus.Introspectable" && member == "Introspect") {
+        return dbusReply(bus, m, "s", [_trIntrospect(path)])
+    }
+    if (path == "/StatusNotifierItem") {
+        if (iface == "org.freedesktop.DBus.Properties" || (iface == null && (member == "Get" || member == "GetAll"))) {
+            return _trProps(t, m, _trItemProps(t), "org.kde.StatusNotifierItem")
+        }
+        if (iface == "org.kde.StatusNotifierItem" || iface == null) {
+            if ((member == "Activate" || member == "SecondaryActivate" || member == "ContextMenu") && sig == "ii") {
+                var name = "activate"
+                if (member == "SecondaryActivate") { name = "secondary" }
+                if (member == "ContextMenu") { name = "context" }
+                var e = _trEv(ev, name)
+                mapSet(e, "x", args[0])
+                mapSet(e, "y", args[1])
+                return dbusReply(bus, m, "", [])
+            }
+            if (member == "Scroll" && sig == "is") {
+                var e = _trEv(ev, "scroll")
+                mapSet(e, "delta", args[0])
+                mapSet(e, "orientation", toLower(args[1]))
+                return dbusReply(bus, m, "", [])
+            }
+            if (member == "ProvideXdgActivationToken" && sig == "s") { return dbusReply(bus, m, "", []) }
+        }
+    }
+    if (path == "/MenuBar") {
+        if (iface == "org.freedesktop.DBus.Properties") {
+            var p = newMap()
+            mapSet(p, "Version", ["u", 3])
+            mapSet(p, "TextDirection", ["s", "ltr"])
+            mapSet(p, "Status", ["s", "normal"])
+            mapSet(p, "IconThemePath", ["as", []])
+            return _trProps(t, m, p, "com.canonical.dbusmenu")
+        }
+        if (iface == "com.canonical.dbusmenu" || iface == null) {
+            return _trMenu(t, m, ev)
+        }
+    }
+    dbusError(bus, m, "org.freedesktop.DBus.Error.UnknownMethod",
+        "нема методу " + toString(iface) + "." + toString(member) + " на " + toString(path))
+}
+
+func _trProps(t, m, props, myIface) {
+    var bus = mapGet(t, "bus")
+    var member = mapGet(m, "member")
+    var args = mapGet(m, "args")
+    var sig = mapGet(m, "sig")
+    if (member == "GetAll" && sig == "s") {
+        if (args[0] != myIface && args[0] != "") { return dbusReply(bus, m, "a{sv}", [newMap()]) }
+        return dbusReply(bus, m, "a{sv}", [props])
+    }
+    if (member == "Get" && sig == "ss") {
+        var v = mapGet(props, args[1])
+        if ((args[0] != myIface && args[0] != "") || v == null) {
+            return dbusError(bus, m, "org.freedesktop.DBus.Error.UnknownProperty", "нема властивості " + args[1])
+        }
+        return dbusReply(bus, m, "v", [v])
+    }
+    if (member == "Set") {
+        return dbusError(bus, m, "org.freedesktop.DBus.Error.PropertyReadOnly", "властивості лише для читання")
+    }
+    dbusError(bus, m, "org.freedesktop.DBus.Error.UnknownMethod", "нема методу " + toString(member))
+}
+
+func _trItemProps(t) {
+    var p = newMap()
+    var hasMenu = len(mapGet(t, "items")) > 1
+    mapSet(p, "Category", ["s", "ApplicationStatus"])
+    mapSet(p, "Id", ["s", _trOpt(t, "id", "nyxilumlang")])
+    mapSet(p, "Title", ["s", _trOpt(t, "title", "")])
+    mapSet(p, "Status", ["s", _trStatus(t)])
+    mapSet(p, "WindowId", ["i", 0])
+    var icon = _trOpt(t, "icon", "")
+    if (!isString(icon)) { icon = "" }
+    mapSet(p, "IconName", ["s", icon])
+    mapSet(p, "IconPixmap", ["a(iiay)", _trOpt(t, "iconPx", [])])
+    mapSet(p, "OverlayIconName", ["s", ""])
+    mapSet(p, "OverlayIconPixmap", ["a(iiay)", []])
+    var ai = _trOpt(t, "attentionIcon", "")
+    if (!isString(ai)) { ai = "" }
+    mapSet(p, "AttentionIconName", ["s", ai])
+    mapSet(p, "AttentionIconPixmap", ["a(iiay)", _trOpt(t, "attentionIconPx", [])])
+    mapSet(p, "AttentionMovieName", ["s", ""])
+    mapSet(p, "IconThemePath", ["s", ""])
+    mapSet(p, "ToolTip", ["(sa(iiay)ss)", [icon, [], _trOpt(t, "tooltipTitle", _trOpt(t, "title", "")), _trOpt(t, "tooltip", "")]])
+    mapSet(p, "ItemIsMenu", ["b", _trOpt(t, "itemIsMenu", false)])
+    var mp = "/NO_DBUSMENU"
+    if (hasMenu) { mp = "/MenuBar" }
+    mapSet(p, "Menu", ["o", mp])
+    return p
+}
+
+// властивості пункту меню в dbusmenu (лише відмінні від типових - так вимагає специфікація)
+func _trNodeProps(n) {
+    var it = mapGet(n, "item")
+    var p = newMap()
+    if (mapGet(n, "num") == 0) {
+        mapSet(p, "children-display", ["s", "submenu"])
+        return p
+    }
+    if (mapGet(it, "sep") == true) {
+        mapSet(p, "type", ["s", "separator"])
+        return p
+    }
+    mapSet(p, "label", ["s", toString(_trGet(it, "label", ""))])
+    if (_trGet(it, "enabled", true) == false) { mapSet(p, "enabled", ["b", false]) }
+    if (_trGet(it, "visible", true) == false) { mapSet(p, "visible", ["b", false]) }
+    var ch = mapGet(it, "checked")
+    if (ch != null) {
+        mapSet(p, "toggle-type", ["s", "checkmark"])
+        var st = 0
+        if (ch == true) { st = 1 }
+        mapSet(p, "toggle-state", ["i", st])
+    }
+    if (len(mapGet(n, "kids")) > 0) { mapSet(p, "children-display", ["s", "submenu"]) }
+    return p
+}
+
+func _trGet(m, k, d) {
+    var v = mapGet(m, k)
+    if (v == null) { return d }
+    return v
+}
+
+func _trNode(t, num) {
+    var items = mapGet(t, "items")
+    if (!isNumber(num) || num < 0 || num >= len(items) || num != floor(num)) { return null }
+    return items[num]
+}
+
+// (ia{sv}av) для вузла з дітьми до глибини depth (-1 - усі)
+func _trLayout(t, n, depth, guard) {
+    var kids = []
+    if (depth != 0 && guard < 16) {
+        for k in mapGet(n, "kids") {
+            append(kids, ["(ia{sv}av)", _trLayout(t, _trNode(t, k), depth - 1, guard + 1)])
+        }
+    }
+    return [mapGet(n, "num"), _trNodeProps(n), kids]
+}
+
+func _trMenu(t, m, ev) {
+    var bus = mapGet(t, "bus")
+    var member = mapGet(m, "member")
+    var args = mapGet(m, "args")
+    var sig = mapGet(m, "sig")
+    if (member == "GetLayout" && sig == "iias") {
+        var n = _trNode(t, args[0])
+        if (n == null) { return dbusError(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", "нема пункту меню") }
+        return dbusReply(bus, m, "u(ia{sv}av)", [mapGet(t, "rev"), _trLayout(t, n, args[1], 0)])
+    }
+    if (member == "GetGroupProperties" && sig == "aias") {
+        var out = []
+        var ids = args[0]
+        if (len(ids) == 0) {
+            for n in mapGet(t, "items") { append(ids, mapGet(n, "num")) }
+        }
+        for id in ids {
+            var n = _trNode(t, id)
+            if (n != null) { append(out, [id, _trNodeProps(n)]) }
+        }
+        return dbusReply(bus, m, "a(ia{sv})", [out])
+    }
+    if (member == "GetProperty" && sig == "is") {
+        var n = _trNode(t, args[0])
+        var v = null
+        if (n != null) { v = mapGet(_trNodeProps(n), args[1]) }
+        if (v == null) { return dbusError(bus, m, "org.freedesktop.DBus.Error.InvalidArgs", "нема властивості") }
+        return dbusReply(bus, m, "v", [v])
+    }
+    if (member == "Event" && sig == "isvu") {
+        _trClick(t, args[0], args[1], ev)
+        return dbusReply(bus, m, "", [])
+    }
+    if (member == "EventGroup" && sig == "a(isvu)") {
+        var bad = []
+        for e in args[0] {
+            if (_trNode(t, e[0]) == null) { append(bad, e[0]) } else { _trClick(t, e[0], e[1], ev) }
+        }
+        return dbusReply(bus, m, "ai", [bad])
+    }
+    if (member == "AboutToShow" && sig == "i") { return dbusReply(bus, m, "b", [false]) }
+    if (member == "AboutToShowGroup" && sig == "ai") { return dbusReply(bus, m, "aiai", [[], []]) }
+    dbusError(bus, m, "org.freedesktop.DBus.Error.UnknownMethod", "нема методу dbusmenu " + toString(member))
+}
+
+func _trClick(t, num, what, ev) {
+    if (what != "clicked") { return }
+    var n = _trNode(t, num)
+    if (n == null || num == 0) { return }
+    var it = mapGet(n, "item")
+    if (mapGet(it, "sep") == true || _trGet(it, "enabled", true) == false || len(mapGet(n, "kids")) > 0) { return }
+    var e = _trEv(ev, "menu")
+    mapSet(e, "id", _trGet(it, "id", null))
+}
+
+func _trIntrospect(path) {
+    var x = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>"
+    if (path == "/") { return x + "<node name=\"StatusNotifierItem\"/><node name=\"MenuBar\"/></node>" }
+    x = x + "<interface name=\"org.freedesktop.DBus.Properties\"><method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method></interface>"
+    if (path == "/StatusNotifierItem") {
+        x = x + "<interface name=\"org.kde.StatusNotifierItem\"><method name=\"Activate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"SecondaryActivate\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"ContextMenu\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/></method><method name=\"Scroll\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method><signal name=\"NewTitle\"/><signal name=\"NewIcon\"/><signal name=\"NewAttentionIcon\"/><signal name=\"NewToolTip\"/><signal name=\"NewStatus\"><arg type=\"s\"/></signal></interface>"
+    }
+    if (path == "/MenuBar") {
+        x = x + "<interface name=\"com.canonical.dbusmenu\"><method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia{sv}av)\" direction=\"out\"/></method><method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method><method name=\"GetProperty\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method><method name=\"EventGroup\"><arg type=\"a(isvu)\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/></method><method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method><method name=\"AboutToShowGroup\"><arg type=\"ai\" direction=\"in\"/><arg type=\"ai\" direction=\"out\"/><arg type=\"ai\" direction=\"out\"/></method><signal name=\"LayoutUpdated\"><arg type=\"u\"/><arg type=\"i\"/></signal><signal name=\"ItemsPropertiesUpdated\"><arg type=\"a(ia{sv})\"/><arg type=\"a(ias)\"/></signal></interface>"
+    }
+    return x + "</node>"
+}
+
+[код 0]

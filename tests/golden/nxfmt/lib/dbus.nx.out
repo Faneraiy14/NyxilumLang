@@ -1,0 +1,606 @@
+// lib/dbus.nx - D-Bus з нуля поверх unixConnect (крок 5.6): сесійна шина, виклик методів, сигнали і свої об'єкти
+// (відповіді на виклики від інших програм). Протокол - специфікація D-Bus 0.43: SASL EXTERNAL, повідомлення з
+// заголовком (yyyyuua(yv)), вирівнювання від початку повідомлення. На ньому - lib/tray.nx (StatusNotifierItem).
+// Лише nx (unixConnect, tcpReadable - функції господаря nxhost-nx).
+//
+//   import "dbus"
+//   var bus = dbusSession()                                   // кидає виняток, якщо шини нема
+//   var r = dbusCall(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+//                    "GetId", "", [])                         // r - список значень відповіді
+//   var m = dbusNext(bus, 100)                                // вхідне повідомлення (виклик, сигнал) або null
+//   if (m != null && mapGet(m, "type") == 1) { dbusReply(bus, m, "s", ["привіт"]) }
+//   dbusSignal(bus, "/шлях", "інтерфейс", "Член", "s", ["дані"])
+//   dbusClose(bus)
+//
+// Значення: y n q i u x t - числа; b - bool; s o g - рядки; ay - список байтів; a{..} - мапа; інші a.. - список;
+// (..) - список полів; v - при записі пара [сигнатура, значення], при читанні - саме значення. d і h не підтримано.
+// Повідомлення з dbusNext: type (1 виклик, 2 відповідь, 3 помилка, 4 сигнал), serial, replyTo, path, iface, member,
+// error, dest, sender, sig, args, flags.
+import "bytes"
+
+extern func unixConnect(path)
+extern func tcpReadable(conn, ms)
+
+// ---------- з'єднання ----------
+
+// сесійна шина: DBUS_SESSION_BUS_ADDRESS (unix:path=… / unix:abstract=…, кілька через ';') або $XDG_RUNTIME_DIR/bus
+func dbusSession() {
+    var addr = osEnv("DBUS_SESSION_BUS_ADDRESS")
+    var paths = []
+    if (addr != null && addr != "") {
+        for one in split(addr, ";") {
+            if (!startsWith(one, "unix:")) { continue }
+            for kv in split(substring(one, 5, len(one) - 5), ",") {
+                var eq = indexOf(kv, "=")
+                if (eq < 0) { continue }
+                var k = substring(kv, 0, eq)
+                var v = _dbUnesc(substring(kv, eq + 1, len(kv) - eq - 1))
+                if (k == "path") { append(paths, v) }
+                if (k == "abstract") { append(paths, "@" + v) }
+            }
+        }
+    }
+    // запасний шлях - лише коли адресу не задано: явна адреса, що не спрацювала, не веде мовчки на іншу шину
+    var rt = osEnv("XDG_RUNTIME_DIR")
+    if ((addr == null || addr == "") && rt != null && rt != "") { append(paths, rt + "/bus") }
+    if (len(paths) == 0) { throw "сесійної шини D-Bus не знайдено (нема DBUS_SESSION_BUS_ADDRESS)" }
+    var errs = []
+    for p in paths {
+        var c = null
+        try {
+            c = unixConnect(p)
+            _dbAuth(c)
+            var bus = newMap()
+            mapSet(bus, "c", c)
+            mapSet(bus, "serial", 0)
+            mapSet(bus, "queue", [])
+            mapSet(bus, "closed", false)
+            var r = dbusCall(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+            mapSet(bus, "name", r[0])
+            return bus
+        } catch (e) {
+            append(errs, toString(e))
+            if (c != null) {
+                try { tcpClose(c) } catch (e2) { }
+            }
+        }
+    }
+    throw "D-Bus: " + join(errs, "; ")
+}
+
+// унікальне ім'я з'єднання на шині (":1.42")
+func dbusName(bus) { return mapGet(bus, "name") }
+
+func dbusClose(bus) {
+    if (mapGet(bus, "closed")) { return }
+    mapSet(bus, "closed", true)
+    try { tcpClose(mapGet(bus, "c")) } catch (e) { }
+}
+
+// %xx у значеннях адреси
+func _dbUnesc(v) {
+    if (!contains(v, "%")) { return v }
+    var out = []
+    var b = utf8Encode(v)
+    var i = 0
+    while (i < len(b)) {
+        if (b[i] == 37 && i + 2 < len(b)) {
+            var h = hexToBytes(utf8Decode([b[i + 1], b[i + 2]]))
+            if (h != null && len(h) == 1) {
+                append(out, h[0])
+                i = i + 3
+                continue
+            }
+        }
+        append(out, b[i])
+        i = i + 1
+    }
+    return utf8Decode(out)
+}
+
+// SASL EXTERNAL з порожньою ідентичністю: сервер бере uid з облікових даних сокета (як sd-bus)
+func _dbAuth(c) {
+    tcpSend(c, [0])
+    tcpSend(c, asciiBytes("AUTH EXTERNAL\r\n"))
+    var l = _dbLine(c)
+    if (startsWith(l, "DATA")) {
+        tcpSend(c, asciiBytes("DATA\r\n"))
+        l = _dbLine(c)
+    }
+    if (!startsWith(l, "OK")) { throw "D-Bus відмовив в автентифікації: " + l }
+    tcpSend(c, asciiBytes("BEGIN\r\n"))
+}
+
+func _dbLine(c) {
+    var out = []
+    while (len(out) < 512) {
+        var b = tcpReceive(c, 1)
+        if (b[0] == 10) { break }
+        if (b[0] != 13) { append(out, b[0]) }
+    }
+    return utf8Decode(out)
+}
+
+// ---------- виклики й відповіді ----------
+
+// виклик методу і очікування відповіді (до 64 чужих повідомлень між - у чергу для dbusNext); список значень
+// відповіді або виняток з іменем помилки D-Bus і текстом
+func dbusCall(bus, dest, path, iface, member, sig, args) {
+    var serial = _dbSend(bus, 1, 0, -1, dest, path, iface, member, null, sig, args)
+    var guard = 0
+    while (true) {
+        var m = _dbRead(bus)
+        if (mapGet(m, "replyTo") == serial && (mapGet(m, "type") == 2 || mapGet(m, "type") == 3)) {
+            if (mapGet(m, "type") == 3) {
+                var msg = mapGet(m, "error")
+                var a = mapGet(m, "args")
+                if (len(a) > 0 && isString(a[0])) { msg = msg + ": " + a[0] }
+                throw msg
+            }
+            return mapGet(m, "args")
+        }
+        var q = mapGet(bus, "queue")
+        if (len(q) >= 1024) { throw "D-Bus: забагато повідомлень у черзі, поки чекали відповідь на " + member }
+        append(q, m)
+        guard = guard + 1
+        if (guard > 4096) { throw "D-Bus не відповів на " + member }
+    }
+}
+
+// виклик без очікування відповіді (прапорець NO_REPLY_EXPECTED)
+func dbusCallNoReply(bus, dest, path, iface, member, sig, args) {
+    _dbSend(bus, 1, 1, -1, dest, path, iface, member, null, sig, args)
+}
+
+func dbusSignal(bus, path, iface, member, sig, args) {
+    _dbSend(bus, 4, 1, -1, null, path, iface, member, null, sig, args)
+}
+
+// відповідь на вхідний виклик m (якщо той не просив без відповіді)
+func dbusReply(bus, m, sig, args) {
+    if (mapGet(m, "flags") % 2 == 1) { return }
+    _dbSend(bus, 2, 1, mapGet(m, "serial"), mapGet(m, "sender"), null, null, null, null, sig, args)
+}
+
+func dbusError(bus, m, name, text) {
+    if (mapGet(m, "flags") % 2 == 1) { return }
+    _dbSend(bus, 3, 1, mapGet(m, "serial"), mapGet(m, "sender"), null, null, null, name, "s", [text])
+}
+
+// наступне вхідне повідомлення (спершу з черги), чекаючи до ms мс; null - нічого не прийшло
+func dbusNext(bus, ms) {
+    var q = mapGet(bus, "queue")
+    if (len(q) > 0) {
+        var m = q[0]
+        mapSet(bus, "queue", slice(q, 1, len(q)))
+        return m
+    }
+    if (!tcpReadable(mapGet(bus, "c"), ms)) { return null }
+    return _dbRead(bus)
+}
+
+// type: 1 METHOD_CALL, 2 METHOD_RETURN, 3 ERROR, 4 SIGNAL; flags: 1 NO_REPLY_EXPECTED
+func _dbSend(bus, type, flags, replyTo, dest, path, iface, member, errName, sig, args) {
+    if (mapGet(bus, "closed")) { throw "D-Bus: з'єднання закрито" }
+    var serial = mapGet(bus, "serial") + 1
+    mapSet(bus, "serial", serial)
+    var body = _dbW()
+    if (sig != "") { _dbWriteAll(body, sig, args) }
+    var bb = mapGet(body, "b")
+    var fields = []
+    if (path != null) { append(fields, [1, ["o", path]]) }
+    if (iface != null) { append(fields, [2, ["s", iface]]) }
+    if (member != null) { append(fields, [3, ["s", member]]) }
+    if (errName != null) { append(fields, [4, ["s", errName]]) }
+    if (replyTo >= 0) { append(fields, [5, ["u", replyTo]]) }
+    if (dest != null) { append(fields, [6, ["s", dest]]) }
+    if (sig != "") { append(fields, [8, ["g", sig]]) }
+    var w = _dbW()
+    var b = mapGet(w, "b")
+    append(b, 108)      // 'l' - little-endian
+    append(b, type)
+    append(b, flags)
+    append(b, 1)        // версія протоколу
+    _dbPutU(w, 4, len(bb))
+    _dbPutU(w, 4, serial)
+    _dbWrite(w, "a(yv)", 0, fields)
+    _dbAlign(w, 8)
+    tcpSend(mapGet(bus, "c"), bytesConcat(b, bb))
+    return serial
+}
+
+// прочитати одне повідомлення з сокета
+func _dbRead(bus) {
+    var c = mapGet(bus, "c")
+    var h = tcpReceive(c, 16)
+    var be = false
+    if (h[0] == 66) { be = true } else if (h[0] != 108) { throw "D-Bus: невідомий порядок байтів" }
+    if (h[3] != 1) { throw "D-Bus: невідома версія протоколу" }
+    var bodyLen = _dbU32(h, 4, be)
+    var fl = _dbU32(h, 12, be)
+    if (bodyLen > 134217728 || fl > 65536) { throw "D-Bus: завелике повідомлення" }
+    var pad = (8 - (16 + fl) % 8) % 8
+    var rest = tcpReceive(c, fl + pad)
+    var hdr = bytesConcat(h, rest)
+    var r = _dbR(hdr, be)
+    mapSet(r, "p", 12)
+    var fields = _dbRead1(r, "a(yv)", 0)[0]
+    var m = newMap()
+    mapSet(m, "type", h[1])
+    mapSet(m, "flags", h[2])
+    mapSet(m, "serial", _dbU32(h, 8, be))
+    mapSet(m, "replyTo", -1)
+    mapSet(m, "path", null)
+    mapSet(m, "iface", null)
+    mapSet(m, "member", null)
+    mapSet(m, "error", "помилка D-Bus")
+    mapSet(m, "dest", null)
+    mapSet(m, "sender", null)
+    mapSet(m, "sig", "")
+    var names = ["", "path", "iface", "member", "error", "replyTo", "dest", "sender", "sig"]
+    for f in fields {
+        if (f[0] >= 1 && f[0] <= 8) { mapSet(m, names[f[0]], f[1]) }
+    }
+    var body = []
+    if (bodyLen > 0) { body = tcpReceive(c, bodyLen) }
+    var args = []
+    if (mapGet(m, "sig") != "") {
+        var br = _dbR(body, be)
+        args = _dbReadAll(br, mapGet(m, "sig"))
+    }
+    mapSet(m, "args", args)
+    return m
+}
+
+// ---------- запис ----------
+
+func _dbW() {
+    var w = newMap()
+    mapSet(w, "b", [])
+    return w
+}
+
+func _dbAlign(w, n) {
+    var b = mapGet(w, "b")
+    while (len(b) % n != 0) { append(b, 0) }
+}
+
+// беззнакове ціле n байт, little-endian (з вирівнюванням)
+func _dbPutU(w, n, v) {
+    _dbAlign(w, n)
+    var b = mapGet(w, "b")
+    var x = v
+    for i in 0..n {
+        append(b, x % 256)
+        x = floor(x / 256)
+    }
+}
+
+func _dbPatchU32(w, at, v) {
+    var b = mapGet(w, "b")
+    b[at] = v % 256
+    b[at + 1] = floor(v / 256) % 256
+    b[at + 2] = floor(v / 65536) % 256
+    b[at + 3] = floor(v / 16777216) % 256
+}
+
+func _dbWriteAll(w, sig, args) {
+    if (!isArray(args)) { throw "D-Bus: аргументи - список" }
+    var i = 0
+    var k = 0
+    while (i < len(sig)) {
+        if (k >= len(args)) { throw "D-Bus: замало аргументів для сигнатури " + sig }
+        i = _dbWrite(w, sig, i, args[k])
+        k = k + 1
+    }
+    if (k != len(args)) { throw "D-Bus: забагато аргументів для сигнатури " + sig }
+}
+
+// кінець одного повного типу в сигнатурі, що починається з i
+func _dbEnd(sig, i) {
+    if (i >= len(sig)) { throw "D-Bus: обірвана сигнатура " + sig }
+    var c = substring(sig, i, 1)
+    if (c == "a") { return _dbEnd(sig, i + 1) }
+    if (c == "(" || c == "{") {
+        var close = ")"
+        if (c == "{") { close = "}" }
+        var j = i + 1
+        while (j < len(sig) && substring(sig, j, 1) != close) { j = _dbEnd(sig, j) }
+        if (j >= len(sig)) { throw "D-Bus: незакрита дужка в сигнатурі " + sig }
+        return j + 1
+    }
+    if (contains("ybnqiuxtsogv", c)) { return i + 1 }
+    throw "D-Bus: непідтримуваний тип '" + c + "' у сигнатурі " + sig
+}
+
+func _dbAlignOf(c) {
+    if (c == "y" || c == "g" || c == "v") { return 1 }
+    if (c == "n" || c == "q") { return 2 }
+    if (c == "x" || c == "t" || c == "(" || c == "{") { return 8 }
+    return 4
+}
+
+func _dbInt(v, lo, hi) {
+    if (isBool(v)) { if (v) { v = 1 } else { v = 0 } }
+    if (!isNumber(v) || v != floor(v) || v < lo || v > hi) {
+        throw "D-Bus: ціле від " + toString(lo) + " до " + toString(hi) + ", а не " + toString(v)
+    }
+    return v
+}
+
+// записати одне значення типу, що починається з sig[i]; повертає індекс за ним
+func _dbWrite(w, sig, i, v) {
+    var c = substring(sig, i, 1)
+    var b = mapGet(w, "b")
+    if (c == "y") {
+        append(b, _dbInt(v, 0, 255))
+        return i + 1
+    }
+    if (c == "b") {
+        var x = 0
+        if (v == true) { x = 1 } else if (v != false) { throw "D-Bus: b - true/false" }
+        _dbPutU(w, 4, x)
+        return i + 1
+    }
+    if (c == "n") {
+        _dbPutU(w, 2, (_dbInt(v, -32768, 32767) + 65536) % 65536)
+        return i + 1
+    }
+    if (c == "q") {
+        _dbPutU(w, 2, _dbInt(v, 0, 65535))
+        return i + 1
+    }
+    if (c == "i") {
+        _dbPutU(w, 4, (_dbInt(v, -2147483648, 2147483647) + 4294967296) % 4294967296)
+        return i + 1
+    }
+    if (c == "u") {
+        _dbPutU(w, 4, _dbInt(v, 0, 4294967295))
+        return i + 1
+    }
+    if (c == "x" || c == "t") {
+        var lo = -9007199254740991
+        if (c == "t") { lo = 0 }
+        var x = _dbInt(v, lo, 9007199254740991)
+        _dbAlign(w, 8)
+        var neg = x < 0
+        if (neg) { x = -x - 1 }       // доповнення до двох: байти ~(|x|-1)
+        for k in 0..8 {
+            var byte = x % 256
+            if (neg) { byte = 255 - byte }
+            append(b, byte)
+            x = floor(x / 256)
+        }
+        return i + 1
+    }
+    if (c == "s" || c == "o") {
+        if (!isString(v)) { throw "D-Bus: " + c + " - рядок" }
+        var u = utf8Encode(v)
+        for x in u {
+            if (x == 0) { throw "D-Bus: нульовий байт у рядку" }
+        }
+        _dbPutU(w, 4, len(u))
+        b = mapGet(w, "b")
+        for x in u { append(b, x) }
+        append(b, 0)
+        return i + 1
+    }
+    if (c == "g") {
+        if (!isString(v) || len(v) > 255) { throw "D-Bus: g - сигнатура до 255 знаків" }
+        append(b, len(v))
+        for x in asciiBytes(v) { append(b, x) }
+        append(b, 0)
+        return i + 1
+    }
+    if (c == "v") {
+        if (!isArray(v) || len(v) != 2 || !isString(v[0])) { throw "D-Bus: v - пара [сигнатура, значення]" }
+        if (_dbEnd(v[0], 0) != len(v[0])) { throw "D-Bus: у варіанті має бути один повний тип: " + v[0] }
+        append(b, len(v[0]))
+        for x in asciiBytes(v[0]) { append(b, x) }
+        append(b, 0)
+        _dbWrite(w, v[0], 0, v[1])
+        return i + 1
+    }
+    if (c == "(") {
+        if (!isArray(v)) { throw "D-Bus: структура - список полів" }
+        _dbAlign(w, 8)
+        var j = i + 1
+        var k = 0
+        while (substring(sig, j, 1) != ")") {
+            if (k >= len(v)) { throw "D-Bus: замало полів структури" }
+            j = _dbWrite(w, sig, j, v[k])
+            k = k + 1
+        }
+        if (k != len(v)) { throw "D-Bus: забагато полів структури" }
+        return j + 1
+    }
+    if (c == "a") {
+        var e = _dbEnd(sig, i + 1)
+        var ec = substring(sig, i + 1, 1)
+        _dbAlign(w, 4)
+        var lenAt = len(mapGet(w, "b"))
+        _dbPutU(w, 4, 0)
+        _dbAlign(w, _dbAlignOf(ec))     // вирівнювання першого елемента - і в порожньому масиві
+        var start = len(mapGet(w, "b"))
+        if (ec == "{") {
+            if (typeOf(v) != "map") { throw "D-Bus: a{..} - мапа" }
+            var kt = substring(sig, i + 2, 1)
+            for key in mapKeys(v) {
+                _dbAlign(w, 8)
+                var kv = key
+                if (kt != "s" && kt != "o" && kt != "g" && isString(key)) { kv = toDouble(key) }
+                var j = _dbWrite(w, sig, i + 2, kv)
+                _dbWrite(w, sig, j, mapGet(v, key))
+            }
+        } else {
+            if (!isArray(v)) { throw "D-Bus: a.. - список" }
+            for x in v { _dbWrite(w, sig, i + 1, x) }
+        }
+        var n = len(mapGet(w, "b")) - start
+        if (n > 67108864) { throw "D-Bus: завеликий масив" }
+        _dbPatchU32(w, lenAt, n)
+        return e
+    }
+    throw "D-Bus: непідтримуваний тип '" + c + "'"
+}
+
+// ---------- читання ----------
+
+func _dbR(b, be) {
+    var r = newMap()
+    mapSet(r, "b", b)
+    mapSet(r, "p", 0)
+    mapSet(r, "be", be)
+    mapSet(r, "depth", 0)
+    return r
+}
+
+func _dbU32(b, o, be) {
+    if (be) { return readU32be(b, o) }
+    return readU32le(b, o)
+}
+
+func _dbNeed(r, n) {
+    if (mapGet(r, "p") + n > len(mapGet(r, "b"))) { throw "D-Bus: обрізане повідомлення" }
+}
+
+func _dbRAlign(r, n) {
+    var p = mapGet(r, "p")
+    var q = p + (n - p % n) % n
+    if (q > len(mapGet(r, "b"))) { throw "D-Bus: обрізане повідомлення" }
+    mapSet(r, "p", q)
+}
+
+func _dbRU(r, n) {
+    _dbRAlign(r, n)
+    _dbNeed(r, n)
+    var b = mapGet(r, "b")
+    var p = mapGet(r, "p")
+    var v = 0
+    var mul = 1
+    for k in 0..n {
+        var idx = p + k
+        if (mapGet(r, "be")) { idx = p + n - 1 - k }
+        v = v + b[idx] * mul
+        mul = mul * 256
+    }
+    mapSet(r, "p", p + n)
+    return v
+}
+
+func _dbRStr(r, n) {
+    _dbNeed(r, n + 1)
+    var p = mapGet(r, "p")
+    var b = mapGet(r, "b")
+    if (b[p + n] != 0) { throw "D-Bus: рядок без нуля в кінці" }
+    mapSet(r, "p", p + n + 1)
+    return utf8Decode(slice(b, p, p + n))
+}
+
+func _dbReadAll(r, sig) {
+    var out = []
+    var i = 0
+    while (i < len(sig)) {
+        var x = _dbRead1(r, sig, i)
+        append(out, x[0])
+        i = x[1]
+    }
+    return out
+}
+
+// прочитати одне значення типу sig[i]; [значення, індекс за типом]
+func _dbRead1(r, sig, i) {
+    var c = substring(sig, i, 1)
+    if (c == "y") {
+        _dbNeed(r, 1)
+        var p = mapGet(r, "p")
+        mapSet(r, "p", p + 1)
+        return [mapGet(r, "b")[p], i + 1]
+    }
+    if (c == "b") { return [_dbRU(r, 4) != 0, i + 1] }
+    if (c == "n") {
+        var v = _dbRU(r, 2)
+        if (v >= 32768) { v = v - 65536 }
+        return [v, i + 1]
+    }
+    if (c == "q") { return [_dbRU(r, 2), i + 1] }
+    if (c == "i") {
+        var v = _dbRU(r, 4)
+        if (v >= 2147483648) { v = v - 4294967296 }
+        return [v, i + 1]
+    }
+    if (c == "u") { return [_dbRU(r, 4), i + 1] }
+    if (c == "x" || c == "t") {
+        // дві половини по 32 біти - точно до 2^53 (числа мови - double), від'ємні без втрати молодших бітів
+        _dbRAlign(r, 8)
+        var lo = _dbRU(r, 4)
+        var hi = _dbRU(r, 4)
+        if (mapGet(r, "be")) {
+            var tmp = lo
+            lo = hi
+            hi = tmp
+        }
+        if (c == "x" && hi >= 2147483648) { return [0 - ((4294967295 - hi) * 4294967296 + (4294967296 - lo)), i + 1] }
+        return [hi * 4294967296 + lo, i + 1]
+    }
+    if (c == "s" || c == "o") {
+        var n = _dbRU(r, 4)
+        return [_dbRStr(r, n), i + 1]
+    }
+    if (c == "g") {
+        _dbNeed(r, 1)
+        var p = mapGet(r, "p")
+        var n = mapGet(r, "b")[p]
+        mapSet(r, "p", p + 1)
+        return [_dbRStr(r, n), i + 1]
+    }
+    if (c == "v") {
+        var vs = _dbRead1(r, "g", 0)[0]
+        if (vs == "" || _dbEnd(vs, 0) != len(vs)) { throw "D-Bus: поганий варіант" }
+        var d = mapGet(r, "depth")
+        if (d > 32) { throw "D-Bus: завелика вкладеність" }
+        mapSet(r, "depth", d + 1)
+        var x = _dbRead1(r, vs, 0)[0]
+        mapSet(r, "depth", d)
+        return [x, i + 1]
+    }
+    if (c == "(" || c == "{") {
+        _dbRAlign(r, 8)
+        var close = ")"
+        if (c == "{") { close = "}" }
+        var out = []
+        var j = i + 1
+        while (substring(sig, j, 1) != close) {
+            var x = _dbRead1(r, sig, j)
+            append(out, x[0])
+            j = x[1]
+        }
+        return [out, j + 1]
+    }
+    if (c == "a") {
+        var e = _dbEnd(sig, i + 1)
+        var ec = substring(sig, i + 1, 1)
+        var n = _dbRU(r, 4)
+        if (n > 67108864) { throw "D-Bus: завеликий масив" }
+        _dbRAlign(r, _dbAlignOf(ec))
+        var stop = mapGet(r, "p") + n
+        if (stop > len(mapGet(r, "b"))) { throw "D-Bus: обрізане повідомлення" }
+        if (sig == "ay" || (ec == "y" && e == i + 2)) {
+            var p = mapGet(r, "p")
+            mapSet(r, "p", stop)
+            return [slice(mapGet(r, "b"), p, stop), e]
+        }
+        var isDict = ec == "{"
+        var out = []
+        if (isDict) { out = newMap() }
+        while (mapGet(r, "p") < stop) {
+            var x = _dbRead1(r, sig, i + 1)
+            if (isDict) { mapSet(out, x[0][0], x[0][1]) } else { append(out, x[0]) }
+        }
+        if (mapGet(r, "p") != stop) { throw "D-Bus: довжина масиву не збігається з елементами" }
+        return [out, e]
+    }
+    throw "D-Bus: непідтримуваний тип '" + c + "'"
+}
+
+[код 0]
