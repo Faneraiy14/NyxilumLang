@@ -9,10 +9,13 @@
 // ul/ol - «• » / «N. » з відступом вкладення; blockquote - відступ «│ »; pre - як є (без переносів);
 // таблиця - рядок на <tr>, комірки через « | »; hr - лінія; img - [зображення: alt]; поля форм - [поле], [кнопка];
 // script/style/head/template/noscript - пропускаються. Обхід без рекурсії.
+// htmlRenderCss(doc, width, cssStyle(doc, ...)) - те саме з CSS сторінки (display, visibility, list-style-type,
+// white-space: pre, text-transform).
 // Відступ - не ширший за width/2 (глибше вкладення - без нового рівня), тож рядки поза pre не ширші за width
 // (крім мінімуму 10 символів тексту при width 20). У pre посилання/зображення - на своєму місці в тексті.
 
 import "html"
+import "css"
 
 var _HR_BLOCK = ["p", "div", "section", "article", "header", "footer", "nav", "main", "aside", "figure", "figcaption",
     "form", "fieldset", "details", "summary", "address", "dl", "dt", "dd", "center", "body", "li", "tr", "caption",
@@ -212,8 +215,35 @@ func _hrIsBlock(tag) {
     return indexOf(_HR_BLOCK, tag) >= 0 || indexOf(_HR_SPACED, tag) >= 0
 }
 
+var _HR_BLOCK_DISP = ["block", "list-item", "table", "table-row", "table-caption", "flex", "grid", "flow-root",
+    "table-row-group", "table-header-group", "table-footer-group"]
+
+// блок чи ні: з CSS - за display, без - за тегом
+func _hrBlk(R, x, tag) {
+    var res = mapGet(R, "css")
+    if res != null {
+        var d = cssGet(res, x, "display")
+        if d != null {
+            return indexOf(_HR_BLOCK_DISP, d) >= 0
+        }
+    }
+    return _hrIsBlock(tag)
+}
+
 func htmlRender(doc, width) {
+    return _hrRender(doc, width, null)
+}
+
+// те саме з урахуванням CSS (res - cssStyle(doc, ...)): display: none і visibility: hidden - не показувати;
+// блок/рядок - за display; list-style-type (none, decimal, disc, circle, square); white-space: pre / pre-wrap;
+// text-transform: uppercase / lowercase
+func htmlRenderCss(doc, width, res) {
+    return _hrRender(doc, width, res)
+}
+
+func _hrRender(doc, width, res) {
     var R = _hrNew(width)
+    mapSet(R, "css", res)
     var title = ""
     var tnode = htmlFind(doc, "title")
     if tnode != null {
@@ -225,14 +255,21 @@ func htmlRender(doc, width) {
         }
         title = join(tw, " ")
     }
-    // кадри: [вузол, 0 - вхід / 1 - вихід, збережене]
-    var stack = [[doc, 0, null]]
+    // кадри: [вузол, 0 - вхід / 1 - вихід, збережене, ознака: на виході "pre" (white-space з CSS) / у тексті -
+    // text-transform батька]
+    var stack = [[doc, 0, null, null]]
     while len(stack) > 0 {
         var fr = pop(stack)
         var x = fr[0]
         var ty = mapGet(x, "type")
         if ty == "text" {
-            _hrText(R, mapGet(x, "text"))
+            var tx = mapGet(x, "text")
+            if fr[3] == "uppercase" {
+                tx = toUpper(tx)
+            } else if fr[3] == "lowercase" {
+                tx = toLower(tx)
+            }
+            _hrText(R, tx)
             continue
         }
         if ty != "element" && ty != "document" {
@@ -252,7 +289,7 @@ func htmlRender(doc, width) {
                     append(links, trim(href))
                     _hrAddWords(R, "[" + toString(len(links)) + "]")
                 }
-            } else if tag == "pre" {
+            } else if tag == "pre" || fr[3] == "pre" {
                 var raw = join(mapGet(R, "preBuf"), "")
                 mapSet(R, "preBuf", [])
                 mapSet(R, "pre", mapGet(R, "pre") - 1)
@@ -306,7 +343,7 @@ func htmlRender(doc, width) {
                 mapSet(R, "space", true)
                 continue
             }
-            if _hrIsBlock(tag) {
+            if _hrBlk(R, x, tag) {
                 _hrBlockEnd(R, tag)
             }
             if tag == "li" {
@@ -320,6 +357,21 @@ func htmlRender(doc, width) {
             continue
         }
         var save = null
+        var flag = null
+        var tt = fr[3]
+        var disp = null
+        if res != null && ty == "element" {
+            disp = cssGet(res, x, "display")
+            var vis = cssGet(res, x, "visibility")
+            if disp == "none" || vis == "hidden" || vis == "collapse" {
+                continue
+            }
+            tt = cssGet(res, x, "text-transform")
+            var wsv = cssGet(res, x, "white-space")
+            if tag != "pre" && (wsv == "pre" || wsv == "pre-wrap") && mapGet(R, "pre") == 0 {
+                flag = "pre"
+            }
+        }
         if tag == "br" {
             _hrFlush(R)
             continue
@@ -370,8 +422,10 @@ func htmlRender(doc, width) {
             }
             continue
         }
-        if tag == "pre" {
-            _hrBlockStart(R, tag)
+        if tag == "pre" || flag == "pre" {
+            if tag == "pre" || _hrBlk(R, x, tag) {
+                _hrBlockStart(R, "pre")
+            }
             if mapGet(R, "prefix") != "" {
                 // <li><pre>: маркер пункту - окремим рядком
                 _hrEmitLine(R, mapGet(R, "indent") + trim(mapGet(R, "prefix")))
@@ -398,13 +452,30 @@ func htmlRender(doc, width) {
             }
             mapSet(lst, "n", startN)
             append(lists, lst)
-        } else if tag == "li" {
+        } else if tag == "li" && (disp == null || disp == "list-item" || disp == "block") {
             _hrBlockStart(R, tag)
             var ls = mapGet(R, "lists")
-            if len(ls) > 0 && mapGet(ls[len(ls) - 1], "ol") {
+            var lsty = null
+            if res != null {
+                lsty = cssGet(res, x, "list-style-type")
+                if disp == "block" {
+                    lsty = "none"
+                }
+            }
+            var numbered = len(ls) > 0 && mapGet(ls[len(ls) - 1], "ol")
+            if lsty != null {
+                numbered = lsty == "decimal" || lsty == "decimal-leading-zero"
+            }
+            if len(ls) > 0 && numbered {
                 var cur = ls[len(ls) - 1]
                 mapSet(R, "prefix", toString(mapGet(cur, "n")) + ". ")
                 mapSet(cur, "n", mapGet(cur, "n") + 1)
+            } else if lsty == "none" {
+                mapSet(R, "prefix", "")
+            } else if lsty == "circle" {
+                mapSet(R, "prefix", "◦ ")
+            } else if lsty == "square" {
+                mapSet(R, "prefix", "▪ ")
             } else {
                 mapSet(R, "prefix", "• ")
             }
@@ -422,14 +493,14 @@ func htmlRender(doc, width) {
                 _hrAddWords(R, " |")
                 mapSet(R, "space", true)
             }
-        } else if _hrIsBlock(tag) {
+        } else if _hrBlk(R, x, tag) {
             _hrBlockStart(R, tag)
         }
-        append(stack, [x, 1, save])
+        append(stack, [x, 1, save, flag])
         var kids = mapGet(x, "children")
         var k = len(kids) - 1
         while k >= 0 {
-            append(stack, [kids[k], 0, null])
+            append(stack, [kids[k], 0, null, tt])
             k = k - 1
         }
     }
