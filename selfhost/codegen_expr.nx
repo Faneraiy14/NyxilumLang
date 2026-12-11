@@ -1477,7 +1477,8 @@ func inlExprOk(e: ptr<Node>, f: ptr<Func>, budget: ptr<int64>) -> bool {
         return inlExprOk(e.a, f, budget)
     }
     if k == N_CALL {
-        if strEq(e.s1, "asm") || strEq(e.s1, f.name) || tryLocal(e.s1) != null {
+        // stackbuf у тілі - буфер у кадрі викликача, який після вбудовування звільняється
+        if strEq(e.s1, "asm") || strEq(e.s1, "stackbuf") || strEq(e.s1, f.name) || tryLocal(e.s1) != null {
             return false
         }
         var i: int64 = 0
@@ -1494,6 +1495,7 @@ func inlExprOk(e: ptr<Node>, f: ptr<Func>, budget: ptr<int64>) -> bool {
 
 func inlEmit(f: ptr<Func>, args: ptr<Vec>) -> ptr<Ty> {
     var frame0 = cg_frame
+    var grown = false          // аргумент сам виділив місце в кадрі (stackbuf): тоді кадр не повертаємо
     var offs = vecNew()
     var i: int64 = 0
     while i < args.len {
@@ -1503,7 +1505,11 @@ func inlEmit(f: ptr<Func>, args: ptr<Vec>) -> ptr<Ty> {
         if isPtr(hint) {
             hint = asptr(0)
         }
+        var fb = cg_frame
         var t = gen(arg, hint)
+        if cg_frame != fb {
+            grown = true
+        }
         convert(t, p.type, cat("аргумент ", its(i + 1)))
         if t.kind == K_VOID || t.kind == K_STRUCT {
             cgErr(cat4("аргумент ", its(i + 1), ": ", cat(tyStr(t), " не можна передати")))
@@ -1513,23 +1519,38 @@ func inlEmit(f: ptr<Func>, args: ptr<Vec>) -> ptr<Ty> {
         storeLocal(0 - cg_frame, p.type)
         i = i + 1
     }
-    cg_scopes.pushPtr(mapNew())
+    // нова область без збільшення cg_tyEp: типи в тілі від області не залежать (параметри - ті самі типи,
+    // а вільні назви inlCan перевірив на неперекритість), а скидання кешу typeOf на кожному вбудовуванні
+    // робило вкладені вирази експоненційно дорогими
+    var sc = mapNew()
     i = 0
     while i < args.len {
         var p2: ptr<Param> = asptr(f.params.get(i))
-        addLocal(p2.name, p2.type, offs.get(i))
+        var l = new(Local)
+        l.type = p2.type
+        l.off = offs.get(i)
+        l.cst = false
+        sc.put(p2.name, int64(l))
         i = i + 1
     }
+    cg_scopes.pushPtr(sc)
     var st = nodeAt(f.decl.b.list, 0)
+    var line0 = cg_line
+    var file0 = cg_file
+    cg_line = f.decl.line      // помилка в тілі - з рядком функції, як без -O
+    cg_file = f.decl.file
     cg_inlDepth = cg_inlDepth + 1
     convert(gen(st.a, f.ret), f.ret, "return")
     cg_inlDepth = cg_inlDepth - 1
+    cg_line = line0
+    cg_file = file0
     cg_scopes.pop()
-    cg_tyEp = cg_tyEp + 1
     if cg_frame > cg_inlPeak {
         cg_inlPeak = cg_frame
     }
-    cg_frame = frame0
+    if !grown {
+        cg_frame = frame0
+    }
     var ret = f.ret
     if isInt(ret) {
         canonReg(ret)
