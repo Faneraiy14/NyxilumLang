@@ -16,16 +16,18 @@ trap 'rm -rf "$W"' EXIT
 PRE="$ROOT/selfhost/prelude/X64Prelude.nx"
 fail=0
 cd "$ROOT/tests/systems"
+# двічі: без -O і з -O (вбудовування, peephole - ARM64 перекладає вже оптимізований x86-текст)
+for OPT in "" "-O"; do
 pass=0; bad=""
 for f in [0-9]*.nx; do
     b=${f%.nx}
     [ -f "$b.expected" ] || continue
     want=$(grep -oP '^// expect-exit: \K[0-9]+' "$f"); want=${want:-0}
-    if ! "$NXC" "$f" --prelude "$PRE" --lib "$ROOT/lib" -o "$W/$b" --elf --arch arm64 > "$W/$b.cerr" 2>&1; then
+    if ! "$NXC" "$f" --prelude "$PRE" --lib "$ROOT/lib" -o "$W/$b" --elf --arch arm64 $OPT > "$W/$b.cerr" 2>&1; then
         bad="$bad $b(компіляція: $(head -c 200 "$W/$b.cerr"))"; continue
     fi
-    mkdir -p "$W/run_$b"
-    (cd "$W/run_$b" && NX_TEST_VAR=значення timeout 120 qemu-aarch64 "$W/$b" "перший аргумент" two) > "$W/$b.out" 2>&1 < /dev/null; c=$?
+    mkdir -p "$W/run_$b$OPT"
+    (cd "$W/run_$b$OPT" && NX_TEST_VAR=значення timeout 120 qemu-aarch64 "$W/$b" "перший аргумент" two) > "$W/$b.out" 2>&1 < /dev/null; c=$?
     if [ "$c" = "$want" ] && cmp -s "$b.expected" "$W/$b.out"; then
         pass=$((pass + 1))
     else
@@ -33,10 +35,11 @@ for f in [0-9]*.nx; do
     fi
 done
 if [ -z "$bad" ]; then
-    echo "✅ системні тести на ARM64 (qemu-aarch64): $pass - вивід і код як .expected"
+    echo "✅ системні тести на ARM64 (qemu-aarch64) ${OPT:-без -O}: $pass - вивід і код як .expected"
 else
-    echo "❌ системні тести на ARM64:$bad"; fail=1
+    echo "❌ системні тести на ARM64 ${OPT:-без -O}:$bad"; fail=1
 fi
+done
 cd "$ROOT/selfhost"
 if "$NXC" nxc.nx -o "$W/nxc_a" --elf --arch arm64 --prelude prelude/X64Prelude.nx &&
    timeout 600 qemu-aarch64 "$W/nxc_a" nxc.nx -o "$W/a.s" --prelude prelude/X64Prelude.nx &&
