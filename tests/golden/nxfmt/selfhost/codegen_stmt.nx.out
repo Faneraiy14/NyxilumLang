@@ -199,6 +199,287 @@ func planRegisters(f: ptr<Func>) {
         cg_usedRegs[r] = 0
         r = r + 1
     }
+    ra_on = false
+    if cg_opt {
+        raPlan(f)
+    }
+}
+
+// ---------- -O: план регістрів за оголошеннями (ra_) ----------
+// Без -O план - за іменами, як у C# (ім'я -> один регістр на всю функцію, лише 5 імен). З -O кожне
+// оголошення (параметр, var, змінна for і її межа) - окрема змінна з лексичним проміжком [оголошення,
+// кінець блоку]; змінні, чиї проміжки не перетинаються (напр. різні гілки if чи таблиці переходів),
+// ділять той самий збережений регістр. Безпечно: після кінця блоку змінна недосяжна, а нова змінна
+// завжди отримує значення при оголошенні. Порядок обходу - той самий, що в генераторі (ініціалізатор
+// до оголошення; у for: змінна, межа, потім вираз межі). Змінні в тілі defer регістрів не отримують:
+// тіло defer генерується в кількох місцях виходу, де живі інші змінні.
+var ra_w: ptr<Vec> = null       // вага
+var ra_start: ptr<Vec> = null
+var ra_end: ptr<Vec> = null
+var ra_no: ptr<Vec> = null      // 1 - без регістра (addr, defer)
+var ra_reg: ptr<Vec> = null     // номер регістра + 1 або 0
+var ra_scopes: ptr<Vec> = null  // ptr<Map>: ім'я -> id + 1
+var ra_scIds: ptr<Vec> = null   // ptr<Vec>: id, оголошені в області
+var ra_keyId: ptr<Map> = null   // ключ оголошення -> id + 1
+var ra_pos: int64 = 0
+var ra_defer: int64 = 0
+var ra_on = false
+
+func raKey(p: int64, sfx: int64) -> ptr<uint8> {
+    return cat3(its(p), ":", its(sfx))
+}
+
+func raPush() {
+    ra_scopes.pushPtr(mapNew())
+    ra_scIds.pushPtr(vecNew())
+    ra_pos = ra_pos + 1
+}
+
+func raPop() {
+    var ids: ptr<Vec> = asptr(ra_scIds.last())
+    for i in 0..ids.len {
+        ra_end.set(ids.get(i), ra_pos)
+    }
+    ra_scIds.pop()
+    ra_scopes.pop()
+    ra_pos = ra_pos + 1
+}
+
+func raWeight(id: int64, d: int64) {
+    var sh = 3 * d
+    if sh > 30 {
+        sh = 30
+    }
+    ra_w.set(id, ra_w.get(id) + (1 << sh))
+}
+
+func raFind(n: ptr<uint8>) -> int64 {
+    var i = ra_scopes.len - 1
+    while i >= 0 {
+        var m: ptr<Map> = asptr(ra_scopes.get(i))
+        var v = m.get(n, 0)
+        if v != 0 {
+            return v - 1
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+func raUse(n: ptr<uint8>, d: int64) {
+    ra_pos = ra_pos + 1
+    var id = raFind(n)
+    if id >= 0 {
+        raWeight(id, d)
+    }
+}
+
+// оголошення в поточній області (повторне «var x» у тому ж блоці - та сама змінна, як у slot)
+func raDecl(n: ptr<uint8>, key: ptr<uint8>, d: int64) {
+    ra_pos = ra_pos + 1
+    var top: ptr<Map> = asptr(ra_scopes.last())
+    var id = top.get(n, 0) - 1
+    if id < 0 {
+        id = ra_w.len
+        ra_w.push(0)
+        ra_start.push(ra_pos)
+        ra_end.push(ra_pos)
+        ra_no.push(0)
+        ra_reg.push(0)
+        top.put(n, id + 1)
+        var ids: ptr<Vec> = asptr(ra_scIds.last())
+        ids.push(id)
+    }
+    if ra_defer > 0 {
+        ra_no.set(id, 1)
+    }
+    ra_keyId.put(key, id + 1)
+    raWeight(id, d)
+}
+
+func raEx(e: ptr<Node>, d: int64) {
+    if e == null {
+        return
+    }
+    var k = e.kind
+    if k == N_NAME {
+        raUse(e.s1, d)
+    } else if k == N_BIN {
+        raEx(e.a, d)
+        raEx(e.b, d)
+    } else if k == N_UNARY {
+        raEx(e.a, d)
+    } else if k == N_CALL {
+        if strEq(e.s1, "addr") && e.list.len == 1 && nodeAt(e.list, 0).kind == N_NAME {
+            var aid = raFind(nodeAt(e.list, 0).s1)
+            if aid >= 0 {
+                ra_no.set(aid, 1)
+            }
+        }
+        raList(e.list, d)
+    } else if k == N_MCALL {
+        raEx(e.a, d)
+        raList(e.list, d)
+    } else if k == N_INDEX {
+        raEx(e.a, d)
+        raEx(e.b, d)
+    } else if k == N_MEMBER {
+        raEx(e.a, d)
+    } else if k == N_NEW {
+        for i in 0..e.list.len {
+            raEx(nodeAt(e.list, i).a, d)
+        }
+    } else if k == N_CALLV {
+        raEx(e.a, d)
+        raList(e.list, d)
+    }
+}
+
+func raList(l: ptr<Vec>, d: int64) {
+    for i in 0..l.len {
+        raEx(nodeAt(l, i), d)
+    }
+}
+
+func raSt(s: ptr<Node>, d: int64) {
+    var k = s.kind
+    if k == N_EXPR || k == N_RETURN || k == N_PRINT {
+        raEx(s.a, d)
+    } else if k == N_VAR {
+        raEx(s.a, d)
+        raDecl(s.s1, raKey(int64(s), 0), d)
+    } else if k == N_IF {
+        raEx(s.a, d)
+        raBl(s.b, d)
+        if s.c != null {
+            raBl(s.c, d)
+        }
+    } else if k == N_WHILE {
+        raEx(s.a, d + 1)
+        raBl(s.b, d + 1)
+    } else if k == N_FOR {
+        raEx(s.a, d)
+        raPush()
+        raDecl(s.s1, raKey(int64(s), 0), d + 1)
+        raDecl("$for_end", raKey(int64(s), 1), d + 1)
+        // межа лише порівнюється (cmp з пам'яттю майже безкоштовний), а регістр коштує збереження
+        ra_no.set(ra_keyId.get(raKey(int64(s), 1), 0) - 1, 1)
+        raEx(s.b, d)
+        // кожен оберт: mov i / cmp межа / mov i / mov i
+        var iid = ra_keyId.get(raKey(int64(s), 0), 0) - 1
+        raWeight(iid, d + 1)
+        raWeight(iid, d + 1)
+        raBl(s.c, d + 1)
+        raPop()
+    } else if k == N_BLOCK {
+        raBl(s, d)
+    } else if k == N_DEFER {
+        ra_defer = ra_defer + 1
+        raBl(s.b, d)
+        ra_defer = ra_defer - 1
+    }
+}
+
+func raBl(b: ptr<Node>, d: int64) {
+    raPush()
+    raStmts(b, d)
+    raPop()
+}
+
+func raStmts(b: ptr<Node>, d: int64) {
+    for i in 0..b.list.len {
+        raSt(nodeAt(b.list, i), d)
+    }
+}
+
+func raPlan(f: ptr<Func>) {
+    ra_w = vecNew()
+    ra_start = vecNew()
+    ra_end = vecNew()
+    ra_no = vecNew()
+    ra_reg = vecNew()
+    ra_scopes = vecNew()
+    ra_scIds = vecNew()
+    ra_keyId = mapNew()
+    ra_pos = 0
+    ra_defer = 0
+    // параметри й верхній рівень тіла - одна область (як cg_scopes[0] у compileFuncBody)
+    raPush()
+    for i in 0..f.params.len {
+        var p: ptr<Param> = asptr(f.params.get(i))
+        raDecl(p.name, raKey(int64(f), i), 0)
+    }
+    raStmts(f.decl.b, 0)
+    raPop()
+    // за спаданням ваги (при рівній - у порядку оголошення); жадібно: перший регістр, не зайнятий
+    // змінною з проміжком, що перетинається
+    var cand = vecNew()
+    for i in 0..ra_w.len {
+        if ra_no.get(i) == 0 && ra_w.get(i) >= 2 {
+            cand.push(i)
+        }
+    }
+    raSort(cand, vecNew(), 0, cand.len)
+    // не більше 1024 кандидатів: перевірка перетинів - квадратична, а у звичайних функціях їх десятки
+    // (згенерована функція на десятки тисяч змінних інакше компілювалася б хвилинами); решта - у кадрі
+    var nc = cand.len
+    if nc > 1024 {
+        nc = 1024
+    }
+    var done = vecNew()
+    for q in 0..nc {
+        var id = cand.get(q)
+        var busy: int64 = 0
+        for t in 0..done.len {
+            var o = done.get(t)
+            if ra_start.get(o) <= ra_end.get(id) && ra_start.get(id) <= ra_end.get(o) {
+                busy = busy | (1 << (ra_reg.get(o) - 1))
+            }
+        }
+        var r: int64 = 0
+        while r < 5 && (busy & (1 << r)) != 0 {
+            r = r + 1
+        }
+        if r < 5 {
+            ra_reg.set(id, r + 1)
+            done.push(id)
+        }
+    }
+    ra_on = true
+}
+
+// стабільне сортування злиттям v[lo..hi) за спаданням ваги ra_w (при рівній - порядок не змінюється)
+func raSort(v: ptr<Vec>, tmp: ptr<Vec>, lo: int64, hi: int64) {
+    if hi - lo < 2 {
+        return
+    }
+    var mid = (lo + hi) / 2
+    raSort(v, tmp, lo, mid)
+    raSort(v, tmp, mid, hi)
+    tmp.len = 0
+    var i = lo
+    var j = mid
+    while i < mid || j < hi {
+        if j >= hi || (i < mid && ra_w.get(v.get(i)) >= ra_w.get(v.get(j))) {
+            tmp.push(v.get(i))
+            i = i + 1
+        } else {
+            tmp.push(v.get(j))
+            j = j + 1
+        }
+    }
+    for k in 0..tmp.len {
+        v.set(lo + k, tmp.get(k))
+    }
+}
+
+// регістр для оголошення з ключем (-O): номер + 1 або 0
+func raRegOf(key: ptr<uint8>) -> int64 {
+    var id = ra_keyId.get(key, 0) - 1
+    if id < 0 {
+        return 0
+    }
+    return ra_reg.get(id)
 }
 
 // ---------- LEARN A3: функція з результатом мусить дійти до return ----------
@@ -427,7 +708,7 @@ func compileFuncBody(f: ptr<Func>) {
             cgErr(cat5("параметр ", p.name, ": структуру передавай як ptr<", tyStr(type), ">"))
         }
         enumNameCheck(p.name, "параметр")
-        var off = slot(p.name, type)
+        var off = slotK(p.name, type, raKey(int64(f), i))
         if isFloat(type) {
             if nf < 8 {
                 E(cat4("movsd %xmm", its(nf), ", ", loc(off)))
@@ -818,6 +1099,39 @@ func phLoadOp(l: ptr<uint8>) -> int64 {
     return 0
 }
 
+// ціле зі знаком, яке пропускає phImm32
+func phImmVal(s: ptr<uint8>) -> int64 {
+    if s[0] == 45 {
+        return 0 - parseIntText(s + 1)
+    }
+    return parseIntText(s)
+}
+
+// інструкція лише пише %rax (усі 64 біти), не читаючи його: mov/movabs/movzbq/movzwq/movsbq/movswq/movslq/lea
+// ДЖЕРЕЛО, %rax, де ДЖЕРЕЛО не згадує жодної частини %rax
+func phRaxOverwrite(l: ptr<uint8>) -> bool {
+    if contains2(l, "#") || !endsWith(l, ", %rax") {
+        return false
+    }
+    var p: int64 = 0
+    if strStarts(l, "    mov ") {
+        p = 8
+    } else if strStarts(l, "    lea ") {
+        p = 8
+    } else if strStarts(l, "    movabs ") {
+        p = 11
+    } else if strStarts(l, "    movzbq ") || strStarts(l, "    movzwq ") || strStarts(l, "    movsbq ") || strStarts(l, "    movswq ") || strStarts(l, "    movslq ") {
+        p = 11
+    } else {
+        return false
+    }
+    var src = strNDup(l + p, strLen(l) - p - 6)
+    if strLen(src) == 0 || (contains2(src, ",") && !contains2(src, "(")) {
+        return false
+    }
+    return !contains2(src, "ax") && !contains2(src, "%al") && !contains2(src, "%ah")
+}
+
 func phImm32(s: ptr<uint8>) -> bool {
     var k: int64 = 0
     if s[0] == 45 {
@@ -953,8 +1267,9 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
     if st < b.len {
         ls.pushPtr(strNDup(b.data + st, b.len - st))
     }
-    // два проходи: заміна першого (напр. завантаження одразу в %rcx) відкриває заміну другому (op $N, %rax)
-    var out = phPass(phPass(ls))
+    // три проходи: заміна одного (напр. адреса поля -> завантаження -> одразу в %rcx) відкриває заміну наступному
+    // (op M, %rax)
+    var out = phPass(phPass(phPass(ls)))
     if !cg_win && !cg_arm {
         out = phXmmPairs(out)
     }
@@ -1048,6 +1363,54 @@ func phPass(ls: ptr<Vec>) -> ptr<Vec> {
             i = i + 2
             continue
         }
+        // запис і одразу читання того самого: mov %rax, M ; mov M, %rax -> лише запис (%rax і так = M)
+        if nl != null && strStarts(l, "    mov %rax, ") && !contains2(l, "#") && phLine(nl, cat3("    mov ", l + 14, ", %rax")) {
+            out.pushPtr(l)
+            i = i + 2
+            continue
+        }
+        // мертве mov у %rax: mov РЕГІСТР|$N, %rax, а наступна інструкція перезаписує %rax, не читаючи його
+        // (джерело - не пам'ять: прибране читання пам'яті могло б сховати падіння)
+        if nl != null && (strStarts(l, "    mov ") || strStarts(l, "    movabs ")) && endsWith(l, ", %rax") && !contains2(l, "(") && !contains2(l, "#") && phRaxOverwrite(nl) {
+            i = i + 1
+            continue
+        }
+        // mov $N, %rcx ; lea (%rax,%rcx,S), %rax -> lea N*S(%rax), %rax (N = 0 - нічого); mov %rX, %rcx ; lea
+        // (%rax,%rcx,S), %rax -> lea (%rax,%rX,S), %rax; %rcx після цього ніхто не читає
+        if nl != null && strStarts(l, "    mov ") && endsWith(l, ", %rcx") && strStarts(nl, "    lea (%rax,%rcx,") && strLen(nl) == 27 && endsWith(nl, "), %rax") && phRcxDead(ls, i + 2) {
+            var sc = int64(nl[19]) - 48
+            var src = strNDup(l + 8, strLen(l) - 8 - 6)
+            if (sc == 1 || sc == 2 || sc == 4 || sc == 8) && src[0] == 36 && phImm32(src + 1) {
+                var dsp = phImmVal(src + 1) * sc
+                if dsp == 0 {
+                    i = i + 2
+                    continue
+                }
+                if dsp >= 0 - 2147483648 && dsp <= 2147483647 {
+                    out.pushPtr(cat3("    lea ", its(dsp), "(%rax), %rax"))
+                    i = i + 2
+                    continue
+                }
+            }
+            if (sc == 1 || sc == 2 || sc == 4 || sc == 8) && phReg64(src, strLen(src)) && !strEq(src, "%rsp") && !strEq(src, "%rcx") {
+                out.pushPtr(cat5("    lea (%rax,", src, ",", its(sc), "), %rax"))
+                i = i + 2
+                continue
+            }
+        }
+        // mov ДЖЕРЕЛО, %rcx ; OP %rcx, %rax -> OP ДЖЕРЕЛО, %rax (OP: mov add sub and or xor cmp imul; ДЖЕРЕЛО - 64-бітний
+        // регістр, крім %rcx/%rsp, або пам'ять, 8 байтів); %rcx після цього ніхто не читає
+        if nl != null && strStarts(l, "    mov ") && endsWith(l, ", %rcx") && !contains2(l, "#") && endsWith(nl, " %rcx, %rax") && phRcxDead(ls, i + 2) {
+            var op5 = strNDup(nl + 4, strLen(nl) - 4 - strLen(" %rcx, %rax"))
+            var src5 = strNDup(l + 8, strLen(l) - 8 - 6)
+            var okOp = strEq(op5, "mov") || strEq(op5, "add") || strEq(op5, "sub") || strEq(op5, "cmp") || strEq(op5, "and") || strEq(op5, "or") || strEq(op5, "xor") || strEq(op5, "imul")
+            var okSrc = (phReg64(src5, strLen(src5)) && !strEq(src5, "%rcx") && !strEq(src5, "%rsp")) || (contains2(src5, "(") && src5[0] != 36)
+            if okOp && okSrc {
+                out.pushPtr(cat5("    ", op5, " ", src5, ", %rax"))
+                i = i + 2
+                continue
+            }
+        }
         if nl != null && strStarts(l, "    mov $") && endsWith(l, ", %rcx") && endsWith(nl, " %rcx, %rax") {
             var op = nl + 4
             var opn = strLen(op) - strLen(" %rcx, %rax")
@@ -1098,6 +1461,11 @@ func addLocal(name: ptr<uint8>, t: ptr<Ty>, off: int64) {
 }
 
 func slot(name: ptr<uint8>, type: ptr<Ty>) -> int64 {
+    return slotK(name, type, asptr(0))
+}
+
+// key - ключ оголошення для плану -O (raKey); без -O не потрібен
+func slotK(name: ptr<uint8>, type: ptr<Ty>, key: ptr<uint8>) -> int64 {
     var exv = topScope().get(name, 0)
     if exv != 0 {
         var ex: ptr<Local> = asptr(exv)
@@ -1107,7 +1475,13 @@ func slot(name: ptr<uint8>, type: ptr<Ty>) -> int64 {
         return ex.off
     }
     var reg = cg_regPlan.get(name, 0)
-    if reg != 0 && inReg(type) && tryLocal(name) == null {
+    if ra_on {
+        reg = 0
+        if key != null && inReg(type) {
+            reg = raRegOf(key)
+        }
+    }
+    if reg != 0 && inReg(type) && (ra_on || tryLocal(name) == null) {
         cg_usedRegs[reg - 1] = 1
         addLocal(name, type, 1000 + reg - 1)
         return 1000 + reg - 1
@@ -1346,7 +1720,7 @@ func stmtVar(vd: ptr<Node>) {
             if t.kind == K_ARRAY {
                 pt = tyPtr(t.elem)
             }
-            storeLocal(slot(vd.s1, pt), pt)
+            storeLocal(slotK(vd.s1, pt, raKey(int64(vd), 0)), pt)
             return
         }
         if vd.a != null {
@@ -1364,7 +1738,7 @@ func stmtVar(vd: ptr<Node>) {
             cgErr(cat3("змінна ", vd.s1, ": вираз нічого не повертає"))
         }
     }
-    storeLocal(slot(vd.s1, t), t)
+    storeLocal(slotK(vd.s1, t, raKey(int64(vd), 0)), t)
     // завжди: «var k» після «const k» у тому ж блоці може дістати той самий слот
     tryLocal(vd.s1).cst = vd.flag == 3
 }
@@ -1390,11 +1764,11 @@ func stmtFor(fs: ptr<Node>) {
     cg_scopes.pushPtr(mapNew())
     cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
     enumNameCheck(fs.s1, "змінна циклу")
-    var iv = slot(fs.s1, t)
+    var iv = slotK(fs.s1, t, raKey(int64(fs), 0))
     storeLocal(iv, t)
     var endName = cat("$for_end", its(cg_label))
     cg_label = cg_label + 1
-    var endSlot = slot(endName, t)
+    var endSlot = slotK(endName, t, raKey(int64(fs), 1))
     convert(gen(fs.b, t), t, "for")
     storeLocal(endSlot, t)
     var top = newLabel("for")

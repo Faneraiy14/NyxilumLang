@@ -1493,14 +1493,66 @@ func inlExprOk(e: ptr<Node>, f: ptr<Func>, budget: ptr<int64>) -> bool {
     return false
 }
 
+// вираз щось присвоює (=, op=, ++/--) чи бере addr - тоді параметр не можна підмінити змінною викликача
+func inlMut(e: ptr<Node>) -> bool {
+    if e == null {
+        return false
+    }
+    var k = e.kind
+    if !(k == N_NUM || k == N_BOOL || k == N_NULL || k == N_STR || k == N_NAME || k == N_BIN || k == N_UNARY || k == N_INDEX || k == N_MEMBER || k == N_CALL || k == N_MCALL) {
+        return true        // інші вирази (new, масиви...) не розбираємо - вважаємо, що можуть
+    }
+    if e.kind == N_BIN {
+        var o = e.s1
+        var n = strLen(o)
+        if n > 0 && o[n - 1] == 61 && !strEq(o, "==") && !strEq(o, "!=") && !strEq(o, "<=") && !strEq(o, ">=") {
+            return true
+        }
+    }
+    if e.kind == N_UNARY && (strEq(e.s1, "++") || strEq(e.s1, "--")) {
+        return true
+    }
+    if e.kind == N_CALL && strEq(e.s1, "addr") {
+        return true
+    }
+    if inlMut(e.a) || inlMut(e.b) {
+        return true
+    }
+    if e.list != null && (k == N_CALL || k == N_MCALL) {
+        for i in 0..e.list.len {
+            if inlMut(nodeAt(e.list, i)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 func inlEmit(f: ptr<Func>, args: ptr<Vec>) -> ptr<Ty> {
     var frame0 = cg_frame
     var grown = false          // аргумент сам виділив місце в кадрі (stackbuf): тоді кадр не повертаємо
     var offs = vecNew()
+    // аргумент - змінна викликача в збереженому регістрі того самого типу: параметр - її псевдонім, без копії.
+    // Безпечно, бо ні аргументи, ні тіло нічого не присвоюють і не беруть addr, тіло не бачить змінних
+    // викликача (inlCan), а виклики всередині збережених регістрів не псують
+    var alias = !inlMut(nodeAt(f.decl.b.list, 0).a)
+    for q in 0..args.len {
+        if inlMut(nodeAt(args, q)) {
+            alias = false
+        }
+    }
     var i: int64 = 0
     while i < args.len {
         var p: ptr<Param> = asptr(f.params.get(i))
         var arg = nodeAt(args, i)
+        if alias && arg.kind == N_NAME {
+            var al = tryLocal(arg.s1)
+            if al != null && al.off >= 1000 && al.off < 1100 && tySame(al.type, p.type) {
+                offs.push(al.off)
+                i = i + 1
+                continue
+            }
+        }
         var hint: ptr<Ty> = p.type
         if isPtr(hint) {
             hint = asptr(0)
