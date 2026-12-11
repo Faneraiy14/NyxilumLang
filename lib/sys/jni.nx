@@ -58,7 +58,12 @@ func _jniSetErr(s: ptr<uint8>, own: bool) {
 }
 
 // текст останньої помилки (null - не було); рядок належить бібліотеці
+// Помилку пише лише головний потік nx (той, що має JNIEnv); з інших потоків - сталий рядок, глобальну не чіпаємо
+// (аудит 12.12: інакше воркер міг звільнити рядок, який саме читає головний потік)
 func jniLastError() -> ptr<uint8> {
+    if jniEnv() == 0 {
+        return "Java недоступна: лише в застосунку Android (libnx.so з --jni), з головного потоку nx під час Клас.run"
+    }
     return __jni_err
 }
 
@@ -91,8 +96,24 @@ func jniClass() -> int64 {
 }
 
 // UTF-16 -> UTF-8 (пари сурогатів - один символ; самотній сурогат - U+FFFD); alloc, кінцевий 0
+// назви для JNI - модифікований UTF-8: 4-байтних послідовностей (>= 0xF0) і керівних символів не буває;
+// під CheckJNI така назва - аварійне завершення застосунку замість винятку (аудит 12.12)
+func _jniBadName(s: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while s[i] != 0 {
+        if s[i] >= 0xF0 || s[i] < 32 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 func _jni16to8(p: ptr<uint16>, n: int64) -> ptr<uint8> {
     var o: ptr<uint8> = asptr(alloc(n * 3 + 1))
+    if o == null {
+        return o
+    }
     var j: int64 = 0
     var i: int64 = 0
     while i < n {
@@ -193,8 +214,10 @@ func _jniTakeException(env: int64, what: ptr<uint8>) -> bool {
                 if t16 != null {
                     var t8 = _jni16to8(t16, tn)
                     free(t16)
-                    msg = strCat(what, t8)
-                    free(t8)
+                    if t8 != null {
+                        msg = strCat(what, t8)
+                        free(t8)
+                    }
                 }
                 _jniDel(env, ts)
             }
@@ -215,11 +238,15 @@ func _jniTakeException(env: int64, what: ptr<uint8>) -> bool {
 // Відповідь - UTF-16 (alloc, довжина в *outLen); null - помилка (jniLastError) або Java повернула null
 // (тоді jniLastError() == null).
 func jniCallString(cls: ptr<uint8>, method: ptr<uint8>, arg: ptr<uint16>, n: int64, outLen: ptr<int64>) -> ptr<uint16> {
-    _jniSetErr(asptr(0), false)
     outLen[0] = 0
     var env = jniEnv()
     if env == 0 {
-        _jniSetErr("Java недоступна: лише в застосунку Android (libnx.so з --jni), з головного потоку nx під час Клас.run", false)
+        return asptr(0)
+    }
+    _jniSetErr(asptr(0), false)
+    if method == null || method[0] == 0 || (cls != null && cls[0] == 0) || n < 0 || n > 0x7fffffff ||
+        _jniBadName(method) || (cls != null && _jniBadName(cls)) {
+        _jniSetErr("javaCall: неприпустима назва класу чи методу або завеликий рядок", false)
         return asptr(0)
     }
     var c: int64 = 0
