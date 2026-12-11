@@ -570,6 +570,9 @@ func phRcxDead(ls: ptr<Vec>, k0: int64) -> bool {
         if l[0] != 32 || strStarts(l, "    j") || strStarts(l, "    call") || strStarts(l, "    ret") || strStarts(l, "    leave") {
             return true
         }
+        if phLine(l, "    pop %rcx") {
+            return true
+        }
         if phUsesRcx(l) {
             if strStarts(l, "    mov ") && endsWith(l, ", %rcx") {
                 var src = strNDup(l + 8, strLen(l) - 8 - 6)
@@ -611,6 +614,204 @@ func phLoadRax(l: ptr<uint8>) -> ptr<uint8> {
         }
     }
     return asptr(0)
+}
+
+func phSavedReg(r: ptr<uint8>) -> bool {
+    return strEq(r, "%rbx") || strEq(r, "%r12") || strEq(r, "%r13") || strEq(r, "%r14") || strEq(r, "%r15")
+}
+
+// чи кожне входження reg у рядку - база адреси «(reg»
+func phOnlyBase(l: ptr<uint8>, reg: ptr<uint8>) -> bool {
+    var n = strLen(reg)
+    var k: int64 = 0
+    while l[k] != 0 {
+        if l[k] == reg[0] && strNEqual(l + k, reg, n) {
+            if k == 0 || l[k - 1] != 40 {
+                return false
+            }
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// див. виклик у phPass; повертає номер рядка після заміни або 0
+func phFieldStore(ls: ptr<Vec>, i: int64, out: ptr<Vec>) -> int64 {
+    var l: ptr<uint8> = asptr(ls.get(i))
+    var base: ptr<uint8> = asptr(0)
+    var mem: ptr<uint8> = asptr(0)
+    if strStarts(l, "    lea ") && endsWith(l, "), %rax") {
+        var body = strNDup(l + 8, strLen(l) - 8 - 7)       // «N(%rX»
+        var lp: int64 = 0 - 1
+        for q in 0..strLen(body) {
+            if body[q] == 40 {
+                lp = q
+            }
+        }
+        if lp <= 0 || !phImm32(strNDup(body, lp)) {
+            return 0
+        }
+        base = strNDup(body + lp + 1, strLen(body) - lp - 1)
+        mem = cat(body, ")")
+    } else if strStarts(l, "    mov %r") && endsWith(l, ", %rax") && !contains2(l, "(") {
+        base = strNDup(l + 8, strLen(l) - 8 - 6)
+        mem = cat3("(", base, ")")
+    } else {
+        return 0
+    }
+    if !phSavedReg(base) {
+        return 0
+    }
+    var depth: int64 = 0
+    var k = i + 2
+    while k < ls.len {
+        var m: ptr<uint8> = asptr(ls.get(k))
+        if strLen(m) < 5 || contains2(m, "#nxasm") || contains2(m, "call") || contains2(m, "ret") || contains2(m, "leave") || contains2(m, "jmp *") || contains2(m, "syscall") {
+            return 0
+        }
+        if strStarts(m, "    push ") {
+            depth = depth + 1
+        } else if strStarts(m, "    pop ") {
+            if depth == 0 {
+                break
+            }
+            depth = depth - 1
+        } else if contains2(m, "%rsp") {
+            return 0
+        }
+        if !phOnlyBase(m, base) {
+            return 0
+        }
+        k = k + 1
+    }
+    if k + 1 >= ls.len || !phLine(asptr(ls.get(k)), "    pop %rcx") {
+        return 0
+    }
+    var st: ptr<uint8> = asptr(ls.get(k + 1))
+    if !endsWith(st, ", (%rcx)") || !(strStarts(st, "    mov %rax") || strStarts(st, "    movl %eax") || strStarts(st, "    movw %ax") || strStarts(st, "    movb %al") || strStarts(st, "    movsd %xmm0") || strStarts(st, "    movss %xmm0")) {
+        return 0
+    }
+    if !phRcxDead(ls, k + 2) {
+        return 0
+    }
+    var j = i + 2
+    while j < k {
+        out.pushPtr(asptr(ls.get(j)))
+        j = j + 1
+    }
+    out.pushPtr(cat(strNDup(st, strLen(st) - 6), mem))
+    return k + 2
+}
+
+// назви частин регістра (для перевірки «КОД його не згадує»); null - регістр не підходить
+func phRegParts(r: ptr<uint8>) -> ptr<Vec> {
+    var v = vecNew()
+    if strEq(r, "%rdi") {
+        v.pushPtr("%rdi")
+        v.pushPtr("%edi")
+        v.pushPtr("%di")
+    } else if strEq(r, "%rsi") {
+        v.pushPtr("%rsi")
+        v.pushPtr("%esi")
+        v.pushPtr("%si")
+    } else if strEq(r, "%rdx") {
+        v.pushPtr("%rdx")
+        v.pushPtr("%edx")
+        v.pushPtr("%dx")
+        v.pushPtr("%dl")
+        v.pushPtr("%dh")
+    } else if strEq(r, "%rcx") {
+        v.pushPtr("%rcx")
+        v.pushPtr("%ecx")
+        v.pushPtr("%cx")
+        v.pushPtr("%cl")
+        v.pushPtr("%ch")
+    } else if strEq(r, "%r8") || strEq(r, "%r9") || strEq(r, "%r10") || strEq(r, "%r11") {
+        v.pushPtr(r)
+    } else {
+        return asptr(0)
+    }
+    return v
+}
+
+// див. виклик у phPass; повертає номер рядка після заміни або 0
+func phPushToReg(ls: ptr<Vec>, i: int64, out: ptr<Vec>) -> int64 {
+    var depth: int64 = 0
+    var k = i + 1
+    while k < ls.len && k < i + 400 {
+        var m: ptr<uint8> = asptr(ls.get(k))
+        if strLen(m) < 5 || contains2(m, "#nxasm") || contains2(m, "call") || contains2(m, "ret") || contains2(m, "leave") || contains2(m, "jmp *") || contains2(m, "syscall") || contains2(m, "rep") {
+            return 0
+        }
+        if strStarts(m, "    push ") {
+            depth = depth + 1
+        } else if strStarts(m, "    pop ") {
+            if depth == 0 {
+                break
+            }
+            depth = depth - 1
+        } else if contains2(m, "%rsp") {
+            return 0
+        }
+        k = k + 1
+    }
+    if k >= ls.len || k >= i + 400 {
+        return 0
+    }
+    var pl: ptr<uint8> = asptr(ls.get(k))
+    if contains2(pl, ",") || strLen(pl) < 10 {
+        return 0
+    }
+    var reg = strNDup(pl + 8, strLen(pl) - 8)
+    var parts = phRegParts(reg)
+    if parts == null {
+        return 0
+    }
+    var j = i + 1
+    while j < k {
+        var m2: ptr<uint8> = asptr(ls.get(j))
+        for q in 0..parts.len {
+            if contains2(m2, asptr(parts.get(q))) {
+                return 0
+            }
+        }
+        // неявні записи: div/idiv/mul/cqo - %rdx; movs/stos/cmps/scas - %rdi/%rsi/%rcx (rep уже відкинуто)
+        if strEq(reg, "%rdx") && (contains2(m2, "div") || contains2(m2, "cq") || contains2(m2, "cdq") || contains2(m2, "cltd") || contains2(m2, "cwd") || contains2(m2, "mul")) {
+            return 0
+        }
+        if contains2(m2, "movs") && !contains2(m2, "movsd") && !contains2(m2, "movss") && !contains2(m2, "movsb") && !contains2(m2, "movsw") && !contains2(m2, "movsl") && !contains2(m2, "movsx") {
+            return 0
+        }
+        if contains2(m2, "stos") || contains2(m2, "cmps") || contains2(m2, "scas") || contains2(m2, "lods") || contains2(m2, "xchg") || contains2(m2, "cmpxchg") || contains2(m2, "cpuid") || contains2(m2, "rdtsc") {
+            return 0
+        }
+        j = j + 1
+    }
+    out.pushPtr(cat("    mov %rax, ", reg))
+    j = i + 1
+    while j < k {
+        out.pushPtr(asptr(ls.get(j)))
+        j = j + 1
+    }
+    return k + 1
+}
+
+// довжина мнемоніки завантаження «    OP джерело, ...» (mov/movabs/movzbq/movzwq/movsbq/movswq/movslq), інакше 0
+func phLoadOp(l: ptr<uint8>) -> int64 {
+    var ms: [ptr<uint8>; 7]
+    ms[0] = "    mov "
+    ms[1] = "    movabs "
+    ms[2] = "    movzbq "
+    ms[3] = "    movzwq "
+    ms[4] = "    movsbq "
+    ms[5] = "    movswq "
+    ms[6] = "    movslq "
+    for k in 0..7 {
+        if strStarts(l, ms[k]) {
+            return strLen(ms[k])
+        }
+    }
+    return 0
 }
 
 func phImm32(s: ptr<uint8>) -> bool {
@@ -748,6 +949,23 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
     if st < b.len {
         ls.pushPtr(strNDup(b.data + st, b.len - st))
     }
+    // два проходи: заміна першого (напр. завантаження одразу в %rcx) відкриває заміну другому (op $N, %rax)
+    var out = phPass(phPass(ls))
+    if !cg_win && !cg_arm {
+        out = phXmmPairs(out)
+    }
+    var r = strBufNew()
+    for j in 0..out.len {
+        var lj: ptr<uint8> = asptr(out.get(j))
+        if !phLine(lj, "    #nxasm{") && !phLine(lj, "    #nxasm}") {
+            r.add(lj)
+            r.byte(10)
+        }
+    }
+    return r
+}
+
+func phPass(ls: ptr<Vec>) -> ptr<Vec> {
     var out = vecNew()
     var i: int64 = 0
     while i < ls.len {
@@ -788,6 +1006,36 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
                 }
             }
         }
+        // запис у поле через регістр-змінну: lea N(%rX), %rax | mov %rX, %rax ; push %rax ; ЗНАЧЕННЯ ; pop %rcx ;
+        // ST %rax.., (%rcx) -> ЗНАЧЕННЯ ; ST %rax.., N(%rX). Лише %rX - збережений регістр змінної (rbx, r12-15:
+        // жодна інструкція не пише його неявно), у ЗНАЧЕННІ немає call (вирівнювання стеку для виклику рахувалось
+        // з цим push), %rsp, asm, а %rX - лише база адреси «(%rX»; %rcx після запису ніхто не читає
+        if nl != null && phLine(nl, "    push %rax") {
+            var stk = phFieldStore(ls, i, out)
+            if stk > 0 {
+                i = stk
+                continue
+            }
+        }
+        // push %rax ; КОД ; pop %rR (аргумент виклику, що чекає, поки рахуються наступні) -> mov %rax, %rR ; КОД,
+        // якщо КОД не згадує %rR (і його частини), не пише його неявно, без call/%rsp/asm (див. phPushToReg)
+        if phLine(l, "    push %rax") {
+            var ptr2 = phPushToReg(ls, i, out)
+            if ptr2 > 0 {
+                i = ptr2
+                continue
+            }
+        }
+        // правий операнд - одне завантаження: push %rax ; LOAD M, %rax ; mov %rax, %rcx ; pop %rax -> LOAD M, %rcx
+        // (%rax між ними не змінюється, тож M з %rax означає те саме; M з %rsp - ні: push зсунув стек)
+        if nl != null && i + 3 < ls.len && phLine(l, "    push %rax") && phLine(asptr(ls.get(i + 2)), "    mov %rax, %rcx") && phLine(asptr(ls.get(i + 3)), "    pop %rax") {
+            var ldOp = phLoadOp(nl)
+            if ldOp > 0 && endsWith(nl, ", %rax") && !contains2(nl, "%rsp") && !contains2(nl, "#") {
+                out.pushPtr(cat(strNDup(nl, strLen(nl) - 4), "%rcx"))
+                i = i + 4
+                continue
+            }
+        }
         if nl != null && phLine(l, "    push %rax") && strStarts(nl, "    pop %r") && !contains2(nl, ",") {
             var dst = nl + 8
             if !strEq(dst, "%rax") {
@@ -801,9 +1049,9 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
             var opn = strLen(op) - strLen(" %rcx, %rax")
             var opName = strNDup(op, opn)
             var ok = strEq(opName, "add") || strEq(opName, "sub") || strEq(opName, "cmp") || strEq(opName, "and") || strEq(opName, "or") || strEq(opName, "xor")
-            var imm = strNDup(l + 8, strLen(l) - 8 - 6)
+            var imm = strNDup(l + 9, strLen(l) - 9 - 6)   // без «$»
             if ok && phImm32(imm) && phRcxDead(ls, i + 2) {
-                out.pushPtr(cat5("    ", opName, " ", imm, ", %rax"))
+                out.pushPtr(cat5("    ", opName, " $", imm, ", %rax"))
                 i = i + 2
                 continue
             }
@@ -833,18 +1081,7 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
         out.pushPtr(l)
         i = i + 1
     }
-    if !cg_win && !cg_arm {
-        out = phXmmPairs(out)
-    }
-    var r = strBufNew()
-    for j in 0..out.len {
-        var lj: ptr<uint8> = asptr(out.get(j))
-        if !phLine(lj, "    #nxasm{") && !phLine(lj, "    #nxasm}") {
-            r.add(lj)
-            r.byte(10)
-        }
-    }
-    return r
+    return out
 }
 
 func addLocal(name: ptr<uint8>, t: ptr<Ty>, off: int64) {
