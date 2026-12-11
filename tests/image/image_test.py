@@ -118,8 +118,32 @@ for o in [3, 6, 8, 2, 5, 7]:
     ref = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
     e = mae(px, argb(ref)) if px else 999
     ok("JPEG EXIF Orientation=%d -> як exif_transpose (похибка %.2f)" % (o, e), sz == ref.size and e < 1.5, sz)
-data = jpg(photo, quality=90, progressive=True); sz, px = dump(data, True)
-ok("прогресивний JPEG -> null «не підтримано»", isinstance(sz, str) and "не підтримано" in sz, sz)
+# прогресивний (ITU T.81, додаток G): DC/AC, перший прохід і уточнення, різне проріджування, свої таблиці
+for sub, name, lim in [(0, "4:4:4", 1.5), (1, "4:2:2", 4.0), (2, "4:2:0", 4.0)]:
+    for opt in (False, True):
+        data = jpg(photo, quality=90, subsampling=sub, progressive=True, optimize=opt)
+        sz, px = dump(data)
+        e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
+        ok("прогресивний JPEG %s%s (похибка %.2f)" % (name, " optimize" if opt else "", e), b"\xff\xc2" in data and sz == (131, 77) and e < lim, sz)
+data = jpg(photo.convert("L"), quality=85, progressive=True); sz, px = dump(data)
+e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
+ok("прогресивний JPEG сірий (похибка %.2f)" % e, sz == (131, 77) and e < 1.5, sz)
+# прогресивний і базовий файл з тими самими таблицями несуть ті самі коефіцієнти - пікселі мають збігтися точно
+# (з PIL на шумі 4:2:0 похибка велика в обох: PIL відновлює колір «гладко», ми - найближчим сусідом)
+big = noise("RGB", 403, 297)
+cases = [("шум 403x297 q=%d" % q, big, dict(quality=q, subsampling=2)) for q in (30, 75, 97)]
+cases += [("%dx%d" % (w, h), photo.resize((w, h)), dict(quality=90)) for w, h in ((1, 1), (9, 17), (16, 8))]
+for name, im, kw in cases:
+    szp, pxp = dump(jpg(im, progressive=True, **kw))
+    szb, pxb = dump(jpg(im, **kw))
+    ok("прогресивний JPEG %s = базовий (піксель у піксель)" % name, szp == im.size and szp == szb and pxp == pxb, (szp, szb))
+try:
+    b = io.BytesIO(); photo.save(b, "JPEG", quality=90, progressive=True, restart_marker_blocks=2); data = b.getvalue()
+    sz, px = dump(data)
+    e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
+    ok("прогресивний JPEG з інтервалами перезапуску (похибка %.2f)" % e, b"\xff\xdd" in data and sz == (131, 77) and e < 4.0, sz)
+except TypeError:
+    print("  (Pillow без restart_marker_blocks - прогресивний з DRI пропущено)")
 
 # --- зіпсовані, бомби ---
 good = pngbytes(noise("RGBA", 50, 50))
@@ -159,6 +183,17 @@ r1, _ = dump(jbig(1), True)
 r10, _ = dump(jbig(10), True)
 ok("JPEG: SOF 16384x2441 без даних і 10 повторних SOS -> зіпсовано швидко (%.1f с)" % (time.time() - t0),
    isinstance(r1, str) and isinstance(r10, str) and r1.startswith("ERR") and r10.startswith("ERR") and time.time() - t0 < 10, (r1, r10))
+
+def jprog(nscan):
+    cnt = bytes([0, 1] + [0] * 14)
+    o = b"\xff\xd8" + jseg(0xdb, b"\x00" + bytes([1] * 64)) + jseg(0xc4, b"\x00" + cnt + b"\x00") + jseg(0xc4, b"\x10" + cnt + b"\xe0")
+    o += jseg(0xc2, b"\x08" + struct.pack(">HH", 2441, 16384) + b"\x01\x01\x11\x00")
+    # скан AC 1..63: символ 0xE0 - EOB-серія 2^14 блоків; дані - одиниці (кожен символ - 1 біт + 14 біт)
+    return o + (jseg(0xda, b"\x01\x01\x00\x01\x3f\x00") + b"\x00" * 64) * nscan + b"\xff\xd9"
+t0 = time.time()
+r, _ = dump(jprog(2000), True)
+ok("прогресивний JPEG: 16384x2441 і 2000 сканів з EOB-серіями -> зіпсовано швидко (%.1f с)" % (time.time() - t0),
+   isinstance(r, str) and r.startswith("ERR") and time.time() - t0 < 10, r)
 
 # --- surfaceImage / imageResize ---
 src = Image.new("RGBA", (40, 20), (255, 0, 0, 255))

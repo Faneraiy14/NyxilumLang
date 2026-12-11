@@ -518,7 +518,14 @@ pty, сигнали; швидкість перекладу; релізи linux-a
     JPEG з EXIF-орієнтацією; imageDecode/imageResize/surfaceImage; tests/image 36, фазинг аудиторами — 2 діри JPEG
     виправлено), системні сповіщення lib/notify.nx (Linux, власний клієнт D-Bus; tests/notify 7). Для Обрію ще:
     cryptoPbkdf2/pbkdf2, nowMs, wsId, bytea двійково в postgres.nx.
-    Лишилось: трей; сповіщення на Windows і macOS; прогресивний JPEG; часткове декодування обрізаних JPEG.
+    12.12 (гілка krok-5.6-tray): трей - lib/tray.nx: Linux - StatusNotifierItem + меню dbusmenu на власному D-Bus
+    lib/dbus.nx (клієнт і свої об'єкти; notify тепер на ньому), Windows - Shell_NotifyIconW (nxhost-nx/hosttray.nx:
+    значок з картинки, меню з підменю, TaskbarCreated); сповіщення на Windows - повідомлення біля значка (Win10+ -
+    сповіщення); tcpReadable(conn, ms) - цикли подій без потоків. Перевірка: tests/tray (Linux - фальшива панель на
+    приватній шині, 40; Windows - win_tray_check.sh під wine і в CI). Прогресивний JPEG (ITU T.81 G: DC/AC, уточнення,
+    EOB-серії, межа роботи проти DoS) - піксель у піксель як базовий з тими самими коефіцієнтами.
+    Лишилось: трей і сповіщення на macOS (потрібен трамплін nxc для методів Objective-C - target/action меню
+    NSStatusItem; без нього кліків не отримати); часткове декодування обрізаних JPEG.
   - Коли все готово — сказати сесії «План Обрій по черзі».
   - **5.7 Ціль Android** (для застосунку «Карта друзів», ~/Projects/karta-druziv; С 10.12: «перед Обрієм»): nxc
     видає ARM64 `.so` для Android (bionic: без статичного TLS через fs/tpidr, системні виклики Linux ARM64 ті самі),
