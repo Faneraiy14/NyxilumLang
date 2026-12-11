@@ -19,7 +19,11 @@
 //   htmlEscape(s)            -> & < > " ' як посилання
 //   htmlDecode(s)            -> розгорнути посилання на символи
 //
-// Імена тегів і атрибутів - малими літерами; атрибути - мапа у порядку появи (повтор імені - лишається перший).
+//                               Непідтримане (>, +, ~, [a=b], :псевдо, кома, порожні «.»/«#») - нічого не знаходить.
+//                               Пошук - лише в піддереві node (предки поза ним не враховуються; сам node теж може збігтися).
+// Пам'ять: ~420 байтів на байт входу (1,2 МБ -> ~0,5 ГБ) - браузеру обмежувати розмір сторінки (2-4 МБ).
+// На межі глибини елемент не відкривається: його діти й кінцевий тег стосуються батька.
+// // Імена тегів і атрибутів - малими літерами; атрибути - мапа у порядку появи (повтор імені - лишається перший).
 
 var HTML_MAX_DEPTH = 256
 
@@ -290,6 +294,13 @@ func htmlTokenize(src) {
             i = i + 1
             continue
         }
+        if c1 == 47 && _htmlCode(s, i + 2) == 62 {
+            // «</>» WHATWG пропускає повністю
+            append(textParts, _htmlSub(s, textSt, i - textSt))
+            i = i + 3
+            textSt = i
+            continue
+        }
         // текст до тегу
         append(textParts, _htmlSub(s, textSt, i - textSt))
         var txt = join(textParts, "")
@@ -329,6 +340,11 @@ func htmlTokenize(src) {
                 }
                 if endAt < 0 {
                     endAt = n
+                    if _htmlSub(s, n - 2, 2) == "--" && n - 2 >= i + 4 {
+                        endAt = n - 2
+                    } else if _htmlSub(s, n - 1, 1) == "-" && n - 1 >= i + 4 {
+                        endAt = n - 1
+                    }
                 }
                 tok = _htmlTok("comment")
                 mapSet(tok, "data", _htmlSub(s, i + 4, endAt - (i + 4)))
@@ -382,6 +398,7 @@ func htmlTokenize(src) {
         var name = _htmlLowerAscii(_htmlSub(s, ns2, p - ns2))
         var attrs = newMap()
         var selfClosing = false
+        var closed = false
         while p < n {
             var ch2 = _htmlCode(s, p)
             if _htmlIsSpace(ch2) {
@@ -390,11 +407,13 @@ func htmlTokenize(src) {
             }
             if ch2 == 62 {
                 p = p + 1
+                closed = true
                 break
             }
             if ch2 == 47 {
                 if _htmlCode(s, p + 1) == 62 {
                     selfClosing = true
+                    closed = true
                     p = p + 2
                     break
                 }
@@ -465,6 +484,12 @@ func htmlTokenize(src) {
             if kind == "start" && !mapHas(attrs, an) {
                 mapSet(attrs, an, val)
             }
+        }
+        if !closed {
+            // кінець файла всередині тегу (eof-in-tag): тег відкидається
+            i = n
+            textSt = n
+            break
         }
         var tg = _htmlTok(kind)
         mapSet(tg, "name", name)
@@ -555,26 +580,114 @@ func _htmlAppend(st, node) {
     append(kids, node)
 }
 
-// позиція найближчого відкритого tag у стеку (не глибше за межі scope); -1 - нема
-func _htmlFindOpen(st, tags, scope) {
-    var k = len(st) - 1
-    while k >= 1 {
-        var t = mapGet(st[k], "tag")
-        if indexOf(tags, t) >= 0 {
-            return k
-        }
-        if scope != null && indexOf(scope, t) >= 0 {
-            return -1
-        }
-        k = k - 1
+// «особливі» елементи WHATWG (на стеку бувають лише не порожні)
+var _HTML_SPECIAL = ["address", "applet", "article", "aside", "blockquote", "body", "button", "caption", "center",
+    "colgroup", "dd", "details", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+    "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "html", "iframe", "li", "listing",
+    "main", "marquee", "menu", "nav", "noembed", "noframes", "noscript", "object", "ol", "p", "plaintext", "pre",
+    "script", "search", "section", "select", "style", "summary", "table", "tbody", "td", "template", "textarea",
+    "tfoot", "th", "thead", "title", "tr", "ul", "xmp"]
+// набори меж пошуку: ім'я -> теги, крізь які не шукати; членство тегу в наборах
+var _HTML_SETS = null
+var _HTML_MEMBER = null
+
+func _htmlSets() {
+    if _HTML_SETS != null {
+        return _HTML_SETS
     }
-    return -1
+    var sets = newMap()
+    mapSet(sets, "p", _HTML_SCOPE)
+    mapSet(sets, "def", ["applet", "caption", "html", "table", "td", "th", "marquee", "object", "template"])
+    var li = []
+    for t in _HTML_SPECIAL {
+        if t != "address" && t != "div" && t != "p" {
+            append(li, t)
+        }
+    }
+    mapSet(sets, "li", li)
+    mapSet(sets, "sp", _HTML_SPECIAL)
+    mapSet(sets, "tr", ["table", "html", "body", "template"])
+    mapSet(sets, "td", ["tr", "table", "html", "body", "template"])
+    var mem = newMap()
+    for nm in mapKeys(sets) {
+        for t in mapGet(sets, nm) {
+            if !mapHas(mem, t) {
+                mapSet(mem, t, [])
+            }
+            append(mapGet(mem, t), nm)
+        }
+    }
+    _HTML_MEMBER = mem
+    _HTML_SETS = sets
+    return sets
 }
 
-func _htmlPopTo(st, k) {
-    while len(st) > k {
-        pop(st)
+// стан будівника: стек + позиції відкритих за тегом + позиції меж за набором (пошук без обходу стеку)
+func _htmlState(doc) {
+    _htmlSets()
+    var S = newMap()
+    mapSet(S, "st", [doc])
+    mapSet(S, "pos", newMap())
+    var bnd = newMap()
+    for nm in mapKeys(_HTML_SETS) {
+        mapSet(bnd, nm, [])
     }
+    mapSet(S, "bnd", bnd)
+    return S
+}
+
+func _htmlPush(S, el) {
+    var stk = mapGet(S, "st")
+    var k = len(stk)
+    append(stk, el)
+    var t = mapGet(el, "tag")
+    var pos = mapGet(S, "pos")
+    if !mapHas(pos, t) {
+        mapSet(pos, t, [])
+    }
+    append(mapGet(pos, t), k)
+    if mapHas(_HTML_MEMBER, t) {
+        for nm in mapGet(_HTML_MEMBER, t) {
+            append(mapGet(mapGet(S, "bnd"), nm), k)
+        }
+    }
+}
+
+func _htmlPopTo(S, k) {
+    var stk = mapGet(S, "st")
+    while len(stk) > k {
+        var el = pop(stk)
+        var t = mapGet(el, "tag")
+        pop(mapGet(mapGet(S, "pos"), t))
+        if mapHas(_HTML_MEMBER, t) {
+            for nm in mapGet(_HTML_MEMBER, t) {
+                pop(mapGet(mapGet(S, "bnd"), nm))
+            }
+        }
+    }
+}
+
+// позиція найближчого відкритого з tags, якщо між ним і верхом стеку нема межі з набору setName
+// (сам знайдений може бути межею); -1 - нема
+func _htmlFindOpen(S, tags, setName) {
+    var best = -1
+    var pos = mapGet(S, "pos")
+    for t in tags {
+        if mapHas(pos, t) {
+            var a = mapGet(pos, t)
+            if len(a) > 0 && a[len(a) - 1] > best {
+                best = a[len(a) - 1]
+            }
+        }
+    }
+    if best < 1 || setName == null {
+        return best
+    }
+    var b = mapGet(mapGet(S, "bnd"), setName)
+    if len(b) > 0 && b[len(b) - 1] > best {
+        return -1
+    }
+    return best
 }
 
 func _htmlIsWs(s) {
@@ -596,7 +709,10 @@ func htmlParse(src) {
     append(mapGet(doc, "children"), html)
     append(mapGet(html, "children"), head)
     var inBody = false
-    var st = [doc, html, head]
+    var S = _htmlState(doc)
+    var st = mapGet(S, "st")
+    _htmlPush(S, html)
+    _htmlPush(S, head)
     for t in htmlTokenize(src) {
         var ty = mapGet(t, "type")
         if ty == "doctype" {
@@ -618,9 +734,9 @@ func htmlParse(src) {
                 } else if _htmlIsWs(data) {
                     continue
                 } else {
-                    _htmlPopTo(st, 2)
+                    _htmlPopTo(S, 2)
                     append(mapGet(html, "children"), body)
-                    append(st, body)
+                    _htmlPush(S, body)
                     inBody = true
                 }
             }
@@ -646,76 +762,79 @@ func htmlParse(src) {
             }
             if name == "body" {
                 if !inBody {
-                    _htmlPopTo(st, 2)
+                    _htmlPopTo(S, 2)
                     mapSet(body, "attrs", attrs)
                     append(mapGet(html, "children"), body)
-                    append(st, body)
+                    _htmlPush(S, body)
                     inBody = true
                 }
                 continue
             }
             if !inBody {
                 if indexOf(_HTML_HEAD, name) < 0 {
-                    _htmlPopTo(st, 2)
+                    _htmlPopTo(S, 2)
                     append(mapGet(html, "children"), body)
-                    append(st, body)
+                    _htmlPush(S, body)
                     inBody = true
+                } else if len(st) == 2 {
+                    // після </head>: head-елементи - знову в head
+                    _htmlPush(S, head)
                 } else if mapGet(_htmlTop(st), "tag") != "head" {
-                    _htmlPopTo(st, 3)
+                    _htmlPopTo(S, 3)
                 }
             }
             // неявні закриття
             if indexOf(_HTML_CLOSE_P, name) >= 0 {
-                var kp = _htmlFindOpen(st, ["p"], _HTML_SCOPE)
+                var kp = _htmlFindOpen(S, ["p"], "p")
                 if kp > 0 {
-                    _htmlPopTo(st, kp)
+                    _htmlPopTo(S, kp)
                 }
             }
             if name == "li" {
-                var kl = _htmlFindOpen(st, ["li"], _HTML_SCOPE)
+                var kl = _htmlFindOpen(S, ["li"], "li")
                 if kl > 0 {
-                    _htmlPopTo(st, kl)
+                    _htmlPopTo(S, kl)
                 }
             } else if name == "dt" || name == "dd" {
-                var kd = _htmlFindOpen(st, ["dt", "dd"], ["dl", "html", "body", "table"])
+                var kd = _htmlFindOpen(S, ["dt", "dd"], "li")
                 if kd > 0 {
-                    _htmlPopTo(st, kd)
+                    _htmlPopTo(S, kd)
                 }
             } else if name == "option" || name == "optgroup" {
                 if mapGet(_htmlTop(st), "tag") == "option" {
-                    _htmlPopTo(st, len(st) - 1)
+                    _htmlPopTo(S, len(st) - 1)
                 }
             } else if name == "tr" {
-                var kt = _htmlFindOpen(st, ["tr"], ["table", "html", "body"])
+                var kt = _htmlFindOpen(S, ["tr"], "tr")
                 if kt > 0 {
-                    _htmlPopTo(st, kt)
+                    _htmlPopTo(S, kt)
                 }
             } else if name == "td" || name == "th" {
-                var kc = _htmlFindOpen(st, ["td", "th"], ["tr", "table", "html", "body"])
+                var kc = _htmlFindOpen(S, ["td", "th"], "td")
                 if kc > 0 {
-                    _htmlPopTo(st, kc)
+                    _htmlPopTo(S, kc)
                 }
             } else if name == "thead" || name == "tbody" || name == "tfoot" {
-                var kb = _htmlFindOpen(st, ["thead", "tbody", "tfoot"], ["table", "html", "body"])
+                var kb = _htmlFindOpen(S, ["thead", "tbody", "tfoot"], "tr")
                 if kb > 0 {
-                    _htmlPopTo(st, kb)
+                    _htmlPopTo(S, kb)
                 }
             } else if indexOf(_HTML_HEADINGS, name) >= 0 {
                 if indexOf(_HTML_HEADINGS, mapGet(_htmlTop(st), "tag")) >= 0 {
-                    _htmlPopTo(st, len(st) - 1)
+                    _htmlPopTo(S, len(st) - 1)
                 }
             }
             var el = _htmlEl(name, attrs)
             _htmlAppend(st, el)
             if indexOf(_HTML_VOID, name) < 0 && len(st) < HTML_MAX_DEPTH {
-                append(st, el)
+                _htmlPush(S, el)
             }
             continue
         }
         // кінцевий тег
         if name == "html" || name == "body" || name == "head" {
             if name == "head" && !inBody {
-                _htmlPopTo(st, 2)
+                _htmlPopTo(S, 2)
             }
             continue
         }
@@ -723,17 +842,21 @@ func htmlParse(src) {
             _htmlAppend(st, _htmlEl("br", newMap()))
             continue
         }
-        var scope = null
+        // p, li - до межі списку/кнопки; «особливі» (div, ul, td...) - до меж таблиці/об'єкта, закриваючи
+        // відкрите над ними; інші (span, b, a...) - не крізь «особливий» елемент (WHATWG: any other end tag)
+        var scope = "sp"
         if name == "p" || name == "li" {
-            scope = _HTML_SCOPE
+            scope = "p"
+        } else if indexOf(_HTML_SPECIAL, name) >= 0 {
+            scope = "def"
         }
         var tags = [name]
         if indexOf(_HTML_HEADINGS, name) >= 0 {
             tags = _HTML_HEADINGS
         }
-        var ke = _htmlFindOpen(st, tags, scope)
+        var ke = _htmlFindOpen(S, tags, scope)
         if ke > 0 {
-            _htmlPopTo(st, ke)
+            _htmlPopTo(S, ke)
         }
     }
     if !inBody {
@@ -796,6 +919,9 @@ func _htmlSel(part) {
         }
         if i == n || c == "#" || c == "." || c == "[" {
             var tok = _htmlSub(part, st, i - st)
+            if tok == "" && (mode == "id" || mode == "class") {
+                mapSet(r, "bad", true)
+            }
             if tok != "" {
                 if mode == "tag" {
                     mapSet(r, "tag", _htmlLowerAscii(tok))
@@ -864,12 +990,22 @@ func _htmlMatch(el, sel) {
 
 func _htmlFindImpl(node, selector, firstOnly) {
     var parts = []
-    for p in split(trim(selector), " ") {
-        if p != "" {
-            append(parts, _htmlSel(p))
+    var out = []
+    // не підтримані комбінатори й умови (>, +, ~, [a=b], :псевдо, кома) - нічого не знаходить
+    for bad in [">", "+", "~", "=", ":", ",", "(", "\t", "\n"] {
+        if indexOf(selector, bad) >= 0 {
+            return out
         }
     }
-    var out = []
+    for p in split(trim(selector), " ") {
+        if p != "" {
+            var sp = _htmlSel(p)
+            if mapGet(sp, "bad") == true || indexOf(mapGet(sp, "attrs"), "") >= 0 {
+                return out
+            }
+            append(parts, sp)
+        }
+    }
     if len(parts) == 0 {
         return out
     }
