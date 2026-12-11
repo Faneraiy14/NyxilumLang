@@ -9,6 +9,10 @@ NX = sys.argv[1]
 HERE = os.path.dirname(os.path.abspath(__file__))
 T = tempfile.mkdtemp(prefix="nximg-", dir=os.environ.get("TMPDIR"))
 passes = fails = 0
+def _pix(im):
+    # Pillow 11+: get_flattened_data; Pillow 10 (apt Ubuntu 24.04): getdata
+    return im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
+
 def ok(name, cond, info=""):
     global passes, fails
     if cond: passes += 1; print("  OK    " + name)
@@ -27,7 +31,7 @@ def dump(data, nopix=False):
 
 def argb(im):
     im = im.convert("RGBA")
-    return [(a << 24) | (r << 16) | (g << 8) | b for (r, g, b, a) in (im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata())]
+    return [(a << 24) | (r << 16) | (g << 8) | b for (r, g, b, a) in _pix(im)]
 
 def pngbytes(im, **kw):
     b = io.BytesIO(); im.save(b, "PNG", **kw); return b.getvalue()
@@ -56,7 +60,7 @@ for mode in ["RGBA", "RGB", "L", "LA", "P", "1", "I;16"]:
         exp = argb(Image.open(io.BytesIO(data)))
         if mode == "I;16":
             # 16 біт -> старший байт; PIL неправильно читає 16-бітний Adam7 - еталон з неінтерльованого
-            vals = list(im.get_flattened_data())
+            vals = list(_pix(im))
             exp = [0xff000000 | ((v >> 8) * 0x10101) for v in vals]
         ok("PNG %s%s 37x23" % (mode, " Adam7" if inter else ""), sz == (37, 23) and px == exp, (sz, (px or [])[:3], exp[:3]))
 # палітра з tRNS, 1/2/4 біти
