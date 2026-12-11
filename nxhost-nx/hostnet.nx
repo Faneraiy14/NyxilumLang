@@ -871,6 +871,7 @@ struct HnReq {
     timeoutS: int64
     noRedirect: bool       // httpFetch: переадресацію віддати як є (ACME: Location - адреса створеного)
     blen: int64            // > 0: довжина body (двійкове тіло httpFetch, може містити нулі); 0 - strLen
+    maxBody: int64         // > 0: межа тіла відповіді в байтах (httpFetch, 7-й аргумент); більше - помилка, не OOM
 }
 
 struct HnResp {
@@ -973,7 +974,11 @@ func hnReadHead(a: ptr<HnAcc>, deadline: int64) -> int64 {
 }
 
 // тіло: точно clen байт / chunked / до кінця. 0 - гаразд, -1 - помилка, -2 - тайм-аут
-func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out: ptr<StrBuf>) -> int64 {
+// maxB > 0: тіло більше за maxB байт - -3 (читання обривається одразу, не після завантаження всього)
+func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out: ptr<StrBuf>, maxB: int64) -> int64 {
+    if maxB > 0 && clen > maxB {
+        return -3
+    }
     if chunked {
         while true {
             // рядок розміру
@@ -1039,6 +1044,9 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                             }
                         }
                     }
+                    if maxB > 0 && out.len + sz > maxB {
+                        return -3
+                    }
                     // дані + CRLF
                     while a.avail() < sz + 2 {
                         var lm2 = hnLeft(deadline)
@@ -1079,6 +1087,9 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
             out.addN(a.at(), k)
             a.pos = a.pos + k
             return 0
+        }
+        if maxB > 0 && out.len + have > maxB {
+            return -3
         }
         out.addN(a.at(), have)
         a.pos = a.pos + have
@@ -1273,13 +1284,16 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
         if !chunked && cl != null {
             clen = hAtoll(cl)
         }
-        brc = hnReadBody(a, deadline, chunked, clen, body)
+        brc = hnReadBody(a, deadline, chunked, clen, body, rq.maxBody)
     }
     c.close()
     if brc != 0 {
         body.release()
         if brc == -2 {
             return hnTimeoutMsg(rq.timeoutS)
+        }
+        if brc == -3 {
+            return hCat3("Response body is larger than the limit of ", hInt(rq.maxBody), " bytes.")
         }
         return "Error while copying content to a stream."
     }
@@ -1773,6 +1787,12 @@ func hnRequestImpl(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     }
     var rs = new(HnResp)
     rq.noRedirect = full
+    if full && argc > 6 && nyx_type(argv[6]) == T_NUMBER {
+        var mb = nyx_to_number(argv[6])
+        if mb >= 1.0 && mb < 9.0e15 {
+            rq.maxBody = int64(mb)
+        }
+    }
     if full {
         rs.head = hDup("")   // не null - збирати заголовки
     }
