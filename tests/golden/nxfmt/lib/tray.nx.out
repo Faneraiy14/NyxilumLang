@@ -59,6 +59,7 @@ func trayOpen(opts) {
         mapSet(t, "rev", 1)
         mapSet(t, "open", true)
         mapSet(t, "opts", newMap())
+        mapSet(t, "items", _trFlatten(null))     // без опції menu - порожній корінь (GetLayout(0) не помилка)
         _trApply(t, opts)
         // ім'я за специфікацією: org.kde.StatusNotifierItem-PID-N; замість PID - унікальне ім'я з'єднання
         _trCount = _trCount + 1
@@ -253,7 +254,14 @@ func trayPoll(t, ms) {
             var m = dbusNext(bus, wait)
             if (m == null) { break }
             wait = 0
-            _trHandle(t, m, ev)
+            try {
+                _trHandle(t, m, ev)
+            } catch (e) {
+                // помилка в обробці одного виклику (не зв'язку) - відповісти помилкою, трей живе; якщо й
+                // відповідь не пішла - зв'язок зламано, закрити (зовнішній catch)
+                if (mapGet(m, "type") != 1) { throw e }
+                dbusError(bus, m, "org.freedesktop.DBus.Error.Failed", toString(e))
+            }
         }
     } catch (e) {
         _trErr = toString(e)
@@ -277,7 +285,7 @@ func _trHandle(t, m, ev) {
     var type = mapGet(m, "type")
     var member = mapGet(m, "member")
     if (type == 4) {
-        if (member == "NameOwnerChanged") {
+        if (member == "NameOwnerChanged" && mapGet(m, "sender") == "org.freedesktop.DBus") {
             var a = mapGet(m, "args")
             if (len(a) == 3 && a[0] == "org.kde.StatusNotifierWatcher" && a[2] != "") {
                 try { _trRegister(t) } catch (e) { }
@@ -365,23 +373,24 @@ func _trProps(t, m, props, myIface) {
 func _trItemProps(t) {
     var p = newMap()
     mapSet(p, "Category", ["s", "ApplicationStatus"])
-    mapSet(p, "Id", ["s", _trOpt(t, "id", "nyxilumlang")])
-    mapSet(p, "Title", ["s", _trOpt(t, "title", "")])
+    mapSet(p, "Id", ["s", _trS(_trOpt(t, "id", "nyxilumlang"))])
+    mapSet(p, "Title", ["s", _trS(_trOpt(t, "title", ""))])
     mapSet(p, "Status", ["s", _trStatus(t)])
     mapSet(p, "WindowId", ["i", 0])
     var icon = _trOpt(t, "icon", "")
     if (!isString(icon)) { icon = "" }
+    icon = _trS(icon)
     mapSet(p, "IconName", ["s", icon])
     mapSet(p, "IconPixmap", ["a(iiay)", _trSni(_trPx(t, "iconPx"))])
     mapSet(p, "OverlayIconName", ["s", ""])
     mapSet(p, "OverlayIconPixmap", ["a(iiay)", []])
     var ai = _trOpt(t, "attentionIcon", "")
     if (!isString(ai)) { ai = "" }
-    mapSet(p, "AttentionIconName", ["s", ai])
+    mapSet(p, "AttentionIconName", ["s", _trS(ai)])
     mapSet(p, "AttentionIconPixmap", ["a(iiay)", _trSni(_trPx(t, "attentionIconPx"))])
     mapSet(p, "AttentionMovieName", ["s", ""])
     mapSet(p, "IconThemePath", ["s", ""])
-    mapSet(p, "ToolTip", ["(sa(iiay)ss)", [icon, [], _trOpt(t, "tooltipTitle", _trOpt(t, "title", "")), _trOpt(t, "tooltip", "")]])
+    mapSet(p, "ToolTip", ["(sa(iiay)ss)", [icon, [], _trS(_trOpt(t, "tooltipTitle", _trOpt(t, "title", ""))), _trS(_trOpt(t, "tooltip", ""))]])
     mapSet(p, "ItemIsMenu", ["b", _trOpt(t, "itemIsMenu", false)])
     // завжди /MenuBar (корінь може бути порожнім): панелі читають Menu раз при реєстрації, а меню може
     // з'явитися пізніше через traySet
@@ -402,7 +411,7 @@ func _trNodeProps(n) {
         return p
     }
     // dbusmenu: одинарне _ - мнемоніка (зникає з підпису), тому подвоюємо - підпис показується як є
-    mapSet(p, "label", ["s", replace(toString(_trGet(it, "label", "")), "_", "__")])
+    mapSet(p, "label", ["s", replace(_trS(_trGet(it, "label", "")), "_", "__")])
     if (_trGet(it, "enabled", true) == false) { mapSet(p, "enabled", ["b", false]) }
     if (_trGet(it, "visible", true) == false) { mapSet(p, "visible", ["b", false]) }
     var ch = mapGet(it, "checked")
@@ -414,6 +423,11 @@ func _trNodeProps(n) {
     }
     if (len(mapGet(n, "kids")) > 0) { mapSet(p, "children-display", ["s", "submenu"]) }
     return p
+}
+
+// рядок для D-Bus: нульовий байт D-Bus заборонено (запис відповіді падав і закривав увесь трей) - прибрати
+func _trS(v) {
+    return replace(toString(v), fromCharCode(0), "")
 }
 
 func _trGet(m, k, d) {
@@ -455,9 +469,14 @@ func _trMenu(t, m, ev) {
         if (len(ids) == 0) {
             for n in mapGet(t, "items") { append(ids, mapGet(n, "num")) }
         }
+        // кожен пункт - не більше разу: чужий виклик з сотнями тисяч id тримав трей десятки секунд
+        var seen = newMap()
         for id in ids {
             var n = _trNode(t, id)
-            if (n != null) { append(out, [id, _trNodeProps(n)]) }
+            if (n != null && mapGet(seen, toString(id)) == null) {
+                mapSet(seen, toString(id), true)
+                append(out, [id, _trNodeProps(n)])
+            }
         }
         return dbusReply(bus, m, "a(ia{sv})", [out])
     }
@@ -474,6 +493,7 @@ func _trMenu(t, m, ev) {
     }
     if (member == "EventGroup" && sig == "a(isvu)") {
         var bad = []
+        if (len(args[0]) > 4096) { return dbusError(bus, m, "org.freedesktop.DBus.Error.LimitsExceeded", "забагато подій") }
         for e in args[0] {
             if (_trNode(t, e[0]) == null) { append(bad, e[0]) } else { _trClick(t, e[0], e[1], ev) }
         }

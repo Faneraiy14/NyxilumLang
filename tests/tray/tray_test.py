@@ -212,5 +212,47 @@ pm = a3.get("IconPixmap")
 ok("IconPixmap з картинки: 2x2, ARGB", a3.get("IconName") == "" and pm is not None and len(pm) == 1 and pm[0][0] == 2 and pm[0][1] == 2
    and bytes(pm[0][2]) == bytes([255, 255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 0, 1, 2, 3]), (a3, res2))
 
+# аудит 5.6: нульовий байт у підписі/назві, GetGroupProperties з 200 000 id, трей без меню
+res3 = {}
+def scen3():
+    try:
+        M = "com.canonical.dbusmenu"
+        for mode in ("nul", "nomenu"):
+            reg.clear()
+            p = subprocess.Popen([NX, os.path.join(HERE, "item.nx")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(ENV, TRAY_MODE=mode))
+            t0 = time.time()
+            while not reg and time.time() - t0 < 30: time.sleep(0.05)
+            if not reg:
+                p.kill(); res3[mode + "out"] = p.communicate()[0]; continue
+            dest = reg[0][1]
+            res3[mode + "layout"] = call(dest, "/MenuBar", M, "GetLayout", "(iias)", (0, -1, []), "(u(ia{sv}av))")
+            res3[mode + "title"] = call(dest, "/StatusNotifierItem", "org.freedesktop.DBus.Properties", "Get", "(ss)", ("org.kde.StatusNotifierItem", "Title"), "(v)")[0]
+            if mode == "nul":
+                t1 = time.time()
+                res3["group"] = call(dest, "/MenuBar", M, "GetGroupProperties", "(aias)", ([1] * 200000, []), "(a(ia{sv}))")[0]
+                res3["groupT"] = time.time() - t1
+                call(dest, "/MenuBar", M, "Event", "(isvu)", (7, "clicked", GLib.Variant("s", ""), 0))
+            else:
+                call(dest, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "SecondaryActivate", "(ii)", (1, 2))
+            res3[mode + "out"] = p.communicate(timeout=30)[0]
+    except Exception as e:
+        res3["exc"] = repr(e)
+    finally:
+        GLib.idle_add(loop.quit)
+threading.Thread(target=scen3).start()
+loop.run()
+ok("аудит: без винятків", "exc" not in res3, res3.get("exc"))
+try:
+    k0 = res3["nullayout"][1][2][0][1]
+    ok("нульовий байт у підписі і назві прибрано, трей живий", k0.get("label") == "Відкрити" and res3.get("nultitle") == "Обрій" and "BYE" in res3.get("nulout", ""), (k0, res3.get("nultitle"), res3.get("nulout")))
+except Exception as e:
+    ok("нульовий байт у підписі і назві прибрано, трей живий", False, (e, res3))
+ok("GetGroupProperties з 200 000 однакових id - один запис, швидко (%.1f с)" % res3.get("groupT", 99), len(res3.get("group", [])) == 1 and res3.get("groupT", 99) < 5, res3.get("groupT"))
+try:
+    L = res3["nomenulayout"][1]
+    ok("трей без меню: GetLayout(0) - порожній корінь", L[0] == 0 and L[2] == [] and "BYE" in res3.get("nomenuout", ""), (L, res3.get("nomenuout")))
+except Exception as e:
+    ok("трей без меню: GetLayout(0) - порожній корінь", False, (e, res3))
+
 print("трей і D-Bus: %d OK, %d провалів" % (passes, fails))
 sys.exit(1 if fails else 0)

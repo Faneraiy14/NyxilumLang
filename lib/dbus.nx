@@ -54,6 +54,7 @@ func dbusSession() {
             mapSet(bus, "c", c)
             mapSet(bus, "serial", 0)
             mapSet(bus, "queue", [])
+            mapSet(bus, "qh", 0)
             mapSet(bus, "closed", false)
             var r = dbusCall(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
             mapSet(bus, "name", r[0])
@@ -130,7 +131,10 @@ func dbusCall(bus, dest, path, iface, member, sig, args) {
     var guard = 0
     while (true) {
         var m = _dbRead(bus)
-        if (mapGet(m, "replyTo") == serial && (mapGet(m, "type") == 2 || mapGet(m, "type") == 3)) {
+        // відповідь самої шини - лише від org.freedesktop.DBus (серійні номери передбачувані - чужа програма
+        // могла б підкинути «відповідь» раніше)
+        var fromOk = dest != "org.freedesktop.DBus" || mapGet(m, "sender") == "org.freedesktop.DBus"
+        if (fromOk && mapGet(m, "replyTo") == serial && (mapGet(m, "type") == 2 || mapGet(m, "type") == 3)) {
             if (mapGet(m, "type") == 3) {
                 var msg = mapGet(m, "error")
                 var a = mapGet(m, "args")
@@ -140,7 +144,7 @@ func dbusCall(bus, dest, path, iface, member, sig, args) {
             return mapGet(m, "args")
         }
         var q = mapGet(bus, "queue")
-        if (len(q) >= 1024) { throw "D-Bus: забагато повідомлень у черзі, поки чекали відповідь на " + member }
+        if (len(q) - mapGet(bus, "qh") >= 1024) { throw "D-Bus: забагато повідомлень у черзі, поки чекали відповідь на " + member }
         append(q, m)
         guard = guard + 1
         if (guard > 4096) { throw "D-Bus не відповів на " + member }
@@ -170,9 +174,17 @@ func dbusError(bus, m, name, text) {
 // наступне вхідне повідомлення (спершу з черги), чекаючи до ms мс; null - нічого не прийшло
 func dbusNext(bus, ms) {
     var q = mapGet(bus, "queue")
-    if (len(q) > 0) {
-        var m = q[0]
-        mapSet(bus, "queue", slice(q, 1, len(q)))
+    var qh = mapGet(bus, "qh")
+    if (qh == null) { qh = 0 }
+    if (qh < len(q)) {
+        var m = q[qh]
+        q[qh] = null
+        qh = qh + 1
+        if (qh == len(q)) {
+            mapSet(bus, "queue", [])
+            qh = 0
+        }
+        mapSet(bus, "qh", qh)
         return m
     }
     if (!tcpReadable(mapGet(bus, "c"), ms)) { return null }
@@ -221,9 +233,19 @@ func _dbRead(bus) {
     if (bodyLen > 134217728 || fl > 65536) { throw "D-Bus: завелике повідомлення" }
     var pad = (8 - (16 + fl) % 8) % 8
     var rest = tcpReceive(c, fl + pad)
-    // тіло - одразу, до розбору: зіпсовані поля чи типи не розсинхронізують потік
+    // тіло - одразу, до розбору: зіпсовані поля чи типи не розсинхронізують потік. Понад 4 МБ - прочитати
+    // шматками й викинути (розбір великого чужого повідомлення займав десятки секунд і гігабайти)
     var body = []
-    if (bodyLen > 0) { body = tcpReceive(c, bodyLen) }
+    var tooBig = bodyLen > 4194304
+    if (tooBig) {
+        var left = bodyLen
+        while (left > 0) {
+            var k = left
+            if (k > 65536) { k = 65536 }
+            tcpReceive(c, k)
+            left = left - k
+        }
+    } else if (bodyLen > 0) { body = tcpReceive(c, bodyLen) }
     var hdr = bytesConcat(h, rest)
     var m = newMap()
     mapSet(m, "type", h[1])
@@ -243,10 +265,15 @@ func _dbRead(bus) {
     var fields = _dbRead1(r, "a(yv)", 0)[0]
     var names = ["", "path", "iface", "member", "error", "replyTo", "dest", "sender", "sig"]
     for f in fields {
-        if (f[0] >= 1 && f[0] <= 8) { mapSet(m, names[f[0]], f[1]) }
+        // тип значення - за специфікацією (path=7 від чужого брокера інакше прийшов би числом)
+        if (f[0] == 5) {
+            if (isNumber(f[1])) { mapSet(m, "replyTo", f[1]) }
+        } else if (f[0] >= 1 && f[0] <= 8 && isString(f[1])) { mapSet(m, names[f[0]], f[1]) }
     }
     var args = []
-    if (mapGet(m, "sig") != "") {
+    if (tooBig) {
+        mapSet(m, "parseError", "D-Bus: тіло повідомлення понад 4 МБ")
+    } else if (mapGet(m, "sig") != "") {
         // непідтримуваний тип (d, h) чи зіпсоване тіло - не виняток для всього з'єднання: повідомлення з
         // parseError (на виклик сервер відповідає помилкою InvalidArgs)
         try {
@@ -316,6 +343,8 @@ func _dbEnd(sig, i) {
         var j = i + 1
         while (j < len(sig) && substring(sig, j, 1) != close) { j = _dbEnd(sig, j) }
         if (j >= len(sig)) { throw "D-Bus: незакрита дужка в сигнатурі " + sig }
+        // порожня структура (без елементів масив з неї крутився б вічно; dbus-daemon таких теж не пускає)
+        if (j == i + 1) { throw "D-Bus: порожня структура в сигнатурі " + sig }
         return j + 1
     }
     if (contains("ybnqiuxtsogv", c)) { return i + 1 }
@@ -603,7 +632,9 @@ func _dbRead1(r, sig, i) {
         var out = []
         if (isDict) { out = newMap() }
         while (mapGet(r, "p") < stop) {
+            var p0 = mapGet(r, "p")
             var x = _dbRead1(r, sig, i + 1)
+            if (mapGet(r, "p") == p0) { throw "D-Bus: елемент масиву без даних" }
             if (isDict) { mapSet(out, x[0][0], x[0][1]) } else { append(out, x[0]) }
         }
         if (mapGet(r, "p") != stop) { throw "D-Bus: довжина масиву не збігається з елементами" }
