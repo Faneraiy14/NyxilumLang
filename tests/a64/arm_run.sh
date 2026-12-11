@@ -12,9 +12,11 @@ fail=0; n=0; ok=0; bad=""
 for e in "$A"/[0-9][0-9]_*; do
     case "$e" in *.expected) continue ;; esac
     b=$(basename "$e"); n=$((n + 1))
-    want=$(grep -E '^// expect-exit: [0-9]+' tests/systems/$b.nx | grep -oE '[0-9]+' || true); want=${want:-0}
+    src=${b%_O}   # *_O - той самий тест, зібраний з -O (arm_build.sh)
+    want=$(grep -E '^// expect-exit: [0-9]+' tests/systems/$src.nx | grep -oE '[0-9]+' || true); want=${want:-0}
     mkdir -p "$W/run_$b"
-    out=$(cd "$W/run_$b" && NX_TEST_VAR=значення "$A/$b" "перший аргумент" two 2>&1 < /dev/null); code=$?
+    # timeout: гонка в потоках (37_threads_stress) на справжньому ARM дає зависання - провал (124), а не 6 годин CI
+    out=$(cd "$W/run_$b" && NX_TEST_VAR=значення timeout 300 "$A/$b" "перший аргумент" two 2>&1 < /dev/null); code=$?
     if [ "$code" = "$want" ] && [ "$out" == "$(cat "$A/$b.expected")" ]; then
         ok=$((ok + 1))
     else

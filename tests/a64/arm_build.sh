@@ -17,6 +17,9 @@ for f in tests/systems/[0-9][0-9]_*.nx; do
     [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
     "$NXC" "$f" -o "$OUT/$b" --elf --arch arm64 --prelude $P --lib lib
     cp tests/systems/$b.expected "$OUT/"
+    # ще й з -O (вбудовування, peephole): на справжньому ARM64 - слабкий порядок пам'яті, якого нема в qemu
+    "$NXC" "$f" -o "$OUT/${b}_O" --elf --arch arm64 -O --prelude $P --lib lib
+    cp tests/systems/$b.expected "$OUT/${b}_O.expected"
 done
 # швидкість (крок 3.24): bench.nx - на машині ARM64 поруч із bench.c від місцевого компілятора
 "$NXC" tests/bench/static/bench.nx -o "$OUT/nx_bench" --elf --arch arm64 --prelude $P
