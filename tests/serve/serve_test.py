@@ -383,9 +383,14 @@ ok("решта кадру дійшла - повідомлення ціле", ws_
 ws_send(a, "crash")
 ws_send(a, "after")
 ok("помилка в wsMessage - з'єднання живе", ws_recv(a) == (1, b"echo after"))
-ws_send(bo, "x" * 70000)
-op, pl = ws_recv(bo)
-ok("повідомлення понад maxWsMessage - close 1009", op == 8 and pl[:2] == b"\x03\xf1", "%r %r" % (op, pl[:4]))
+try:
+    ws_send(bo, "x" * 70000)
+    op, pl = ws_recv(bo)
+    ok("повідомлення понад maxWsMessage - close 1009", op == 8 and pl[:2] == b"\x03\xf1", "%r %r" % (op, pl[:4]))
+except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
+    # Windows: сервер закрив сокет, поки в його буфері лишались непрочитані байти 70 КБ -> TCP RST, і кадр close
+    # 1009 губиться в клієнта. Головне - сервер з'єднання розірвав (а не прийняв повідомлення)
+    ok("повідомлення понад maxWsMessage - з'єднання розірвано (%s)" % type(e).__name__, os.name == "nt", repr(e))
 bo.close()
 ws_send(a, "bye")
 op, pl = ws_recv(a)
