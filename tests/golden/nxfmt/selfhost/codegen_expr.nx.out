@@ -1403,7 +1403,140 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
     if cnt != f.params.len {
         cgErr(cat6(n, " чекає ", its(f.params.len), " аргумент(и), а передано ", its(cnt), ""))
     }
+    if cg_opt && !cg_check && cg_inlDepth < 2 && !(cg_generics != null && cg_generics.has(n)) && inlCan(f) {
+        return inlEmit(f, a)
+    }
     return emitCall(a, paramTypes(f), f.label, f.ret, false)
+}
+
+// ---------- -O: вбудовування коротких функцій ----------
+// Функція з одним оператором «return вираз» (num, dbl, intv, isDouble...) - замість call: аргументи
+// обчислюються зліва направо (як для виклику) у свої комірки кадру, потім вираз - з параметрами в новій
+// області. Виклик коштує більше за сам вираз (push/pop аргументів, пролог, збереження регістрів).
+// Не вбудовується: рекурсія глибше 2, asm(), лямбди/виклики значень/методи, назви, які в місці
+// виклику перекриває локальна змінна (вираз мав би бачити глобальну), --check (номери рядків у помилках).
+var cg_inlDepth: int64 = 0
+var cg_inlPeak: int64 = 0      // найбільший cg_frame з комірками вбудованих параметрів (вони звільняються)
+
+func inlCan(f: ptr<Func>) -> bool {
+    var d = f.decl
+    if d == null || d.kind != N_FUNC || d.flag != 0 || d.b == null || d.b.list.len != 1 {
+        return false
+    }
+    var st = nodeAt(d.b.list, 0)
+    if st.kind != N_RETURN || st.a == null || f.ret == null || f.ret.kind == K_VOID || isAggregate(f.ret) || f.ret.kind == K_STRUCT {
+        return false
+    }
+    var i: int64 = 0
+    while i < f.params.len {
+        var p: ptr<Param> = asptr(f.params.get(i))
+        if p.type == null || p.type.kind == K_VOID || p.type.kind == K_STRUCT || isAggregate(p.type) {
+            return false
+        }
+        i = i + 1
+    }
+    var budget: ptr<int64> = asptr(alloc(8))
+    budget[0] = 16
+    var ok = inlExprOk(st.a, f, budget)
+    free(budget)
+    return ok
+}
+
+func inlIsParam(f: ptr<Func>, name: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while i < f.params.len {
+        var p: ptr<Param> = asptr(f.params.get(i))
+        if strEq(p.name, name) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func inlExprOk(e: ptr<Node>, f: ptr<Func>, budget: ptr<int64>) -> bool {
+    if e == null {
+        return true
+    }
+    budget[0] = budget[0] - 1
+    if budget[0] < 0 {
+        return false
+    }
+    var k = e.kind
+    if k == N_NUM || k == N_BOOL || k == N_NULL || k == N_STR {
+        return true
+    }
+    if k == N_NAME {
+        // назва, що не параметр: у місці виклику її не має перекривати локальна змінна
+        return inlIsParam(f, e.s1) || tryLocal(e.s1) == null
+    }
+    if k == N_BIN || k == N_INDEX {
+        return inlExprOk(e.a, f, budget) && inlExprOk(e.b, f, budget)
+    }
+    if k == N_UNARY || k == N_MEMBER {
+        return inlExprOk(e.a, f, budget)
+    }
+    if k == N_CALL {
+        if strEq(e.s1, "asm") || strEq(e.s1, f.name) || tryLocal(e.s1) != null {
+            return false
+        }
+        var i: int64 = 0
+        while i < e.list.len {
+            if !inlExprOk(nodeAt(e.list, i), f, budget) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    return false
+}
+
+func inlEmit(f: ptr<Func>, args: ptr<Vec>) -> ptr<Ty> {
+    var frame0 = cg_frame
+    var offs = vecNew()
+    var i: int64 = 0
+    while i < args.len {
+        var p: ptr<Param> = asptr(f.params.get(i))
+        var arg = nodeAt(args, i)
+        var hint: ptr<Ty> = p.type
+        if isPtr(hint) {
+            hint = asptr(0)
+        }
+        var t = gen(arg, hint)
+        convert(t, p.type, cat("аргумент ", its(i + 1)))
+        if t.kind == K_VOID || t.kind == K_STRUCT {
+            cgErr(cat4("аргумент ", its(i + 1), ": ", cat(tyStr(t), " не можна передати")))
+        }
+        cg_frame = cg_frame + 8
+        offs.push(0 - cg_frame)
+        storeLocal(0 - cg_frame, p.type)
+        i = i + 1
+    }
+    cg_scopes.pushPtr(mapNew())
+    i = 0
+    while i < args.len {
+        var p2: ptr<Param> = asptr(f.params.get(i))
+        addLocal(p2.name, p2.type, offs.get(i))
+        i = i + 1
+    }
+    var st = nodeAt(f.decl.b.list, 0)
+    cg_inlDepth = cg_inlDepth + 1
+    convert(gen(st.a, f.ret), f.ret, "return")
+    cg_inlDepth = cg_inlDepth - 1
+    cg_scopes.pop()
+    cg_tyEp = cg_tyEp + 1
+    if cg_frame > cg_inlPeak {
+        cg_inlPeak = cg_frame
+    }
+    cg_frame = frame0
+    var ret = f.ret
+    if isInt(ret) {
+        canonReg(ret)
+    } else if ret.kind == K_BOOL {
+        E("movzbq %al, %rax")
+    }
+    return ret
 }
 
 func isSpaceAsm(c: int64) -> bool {
