@@ -2207,8 +2207,7 @@ func hnWsObject(vm: ptr<VM>, w: ptr<WebSocket>, server: bool) -> int64 {
     h.server = server
     h.state = 0
     h.refs = 1
-    HN_WS_NEXT_ID = HN_WS_NEXT_ID + 1
-    h.id = HN_WS_NEXT_ID
+    h.id = atomicAdd(addr(HN_WS_NEXT_ID), 1) + 1   // з'єднання відкривають різні потоки (воркери)
     return nyx_object(vm, nyx_class_find(vm, "NxWebSocket"), asptr(h))
 }
 
@@ -2573,7 +2572,7 @@ struct HnServer {
     lfd: ptr<int64>
     nl: int64
     conns: ptr<Vec>        // HnSConn
-    threads: ptr<Vec>      // потоки wsHandler (звільняємо стеки завершених)
+    threads: ptr<Vec>      // ptr<HnWsTh> - потоки wsHandler (звільняємо стеки завершених)
     maxBody: int64
 }
 
@@ -3089,7 +3088,15 @@ func hnIsWsRequest(r: ptr<HnSReq>) -> bool {
 }
 
 // ---------- wsHandler у потоці ----------
+// fin ставить сам потік наприкінці: по Thread.tid кінця не видно на Windows (tid там пише CreateThread і ніхто
+// не обнуляє), тож потоки не прибирались би ніколи
+struct HnWsTh {
+    th: ptr<Thread>
+    fin: int64
+}
+
 struct HnWsJob {
+    tw: ptr<HnWsTh>
     c: ptr<HttpConn>
     prog: ptr<uint8>
     progLen: int64
@@ -3157,7 +3164,10 @@ func hnWsJobRun(j: ptr<HnWsJob>) {
 }
 
 func hnWsThread(arg: ptr<void>) -> int64 {
-    hnWsJobRun(asptr(arg))
+    var j: ptr<HnWsJob> = asptr(arg)
+    var tw = j.tw   // j звільняє hnWsJobRun
+    hnWsJobRun(j)
+    atomicStore(addr(tw.fin), 1)
     return 0
 }
 
@@ -3181,11 +3191,16 @@ func hnWsSpawn(s: ptr<HnServer>, c: ptr<HttpConn>, req: int64) -> bool {
     }
     j.c = c
     nyx_flush(s.vm)
+    var tw = new(HnWsTh)
+    tw.fin = 0
+    j.tw = tw
     var th = spawn(funcaddr(hnWsThread), asptr(j))
     if th != null {
-        s.threads.pushPtr(th)
+        tw.th = th
+        s.threads.pushPtr(tw)
         return true
     }
+    free(tw)
     j.c = null
     hnWsJobFree(j)
     return false
@@ -3505,9 +3520,10 @@ func hnSrvCloseAll(s: ptr<HnServer>) {
 func hnReapThreads(s: ptr<HnServer>) {
     var i: int64 = 0
     while i < s.threads.len {
-        var th: ptr<Thread> = s.threads.getPtr(i)
-        if atomicLoad(addr(th.tid)) == 0 {
-            join(th)
+        var tw: ptr<HnWsTh> = s.threads.getPtr(i)
+        if atomicLoad(addr(tw.fin)) != 0 {
+            join(tw.th)
+            free(tw)
             var last = s.threads.pop()
             if i < s.threads.len {
                 s.threads.set(i, last)
