@@ -120,7 +120,56 @@ struct GcHdr {
 
 
 func gcNew(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
-    var h: ptr<GcHdr> = asptr(alloc(32 + size))
+    return gcNewAt(vm, t, size, asptr(alloc(32 + size)))
+}
+
+// alloc без обнулення: блок із вільного списку прелюдії береться як є (memset у __nx_alloc_u - найдорожче при
+// склеюванні довгих рядків). Прелюдію не змінюємо (її копія заморожена в C#-еталоні), тож тут - та сама логіка
+// класів розміру, що в __nx_alloc_u (X64Prelude.nx): 16 байтів заголовка, класи 32 << c, понад 64 КБ - mmap.
+// Новий блок (bump чи mmap) - через звичайний alloc (він і так нульовий).
+func vmAllocNz(n: int64) -> ptr<void> {
+    var total = n + 16
+    if n < 0 || total > 65536 {
+        return alloc(n)
+    }
+    var c: int64 = 0
+    var size: int64 = 32
+    while size < total {
+        size = size * 2
+        c = c + 1
+    }
+    if __nx_threaded {
+        __nx_lock(addr(__nx_heaplock))
+    }
+    var b: ptr<int64> = asptr(0)
+    if __nx_freelists != null {
+        b = __nx_freelists[c]
+        if b != null {
+            __nx_freelists[c] = asptr(b[1])
+            b[0] = c
+            b[1] = 0
+        }
+    }
+    if __nx_threaded {
+        __nx_unlock(addr(__nx_heaplock))
+    }
+    if b == null {
+        return alloc(n)
+    }
+    return b + 2
+}
+
+// без обнулення вмісту (заголовок заповнюється тут): лише для того, що викликач одразу перезаписує цілком
+func gcNewRaw(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
+    var h: ptr<GcHdr> = asptr(vmAllocNz(32 + size))
+    if h == null {
+        return asptr(0)
+    }
+    memset(h, 0, 32)
+    return gcNewAt(vm, t, size, h)
+}
+
+func gcNewAt(vm: ptr<VM>, t: int64, size: int64, h: ptr<GcHdr>) -> ptr<void> {
     h.type = t
     h.size = size
     if vm.PERM_MODE {
@@ -206,8 +255,16 @@ func strNew(vm: ptr<VM>, len: int64) -> ptr<Str> {
     return s
 }
 
+// рядок, вміст якого викликач одразу заповнить ЦІЛКОМ (без обнулення пам'яті)
+func strNewRaw(vm: ptr<VM>, len: int64) -> ptr<Str> {
+    var s: ptr<Str> = asptr(gcNewRaw(vm, 1, 16 + len * 2))
+    s.len = len
+    s.hash = 0
+    return s
+}
+
 func strFrom16(vm: ptr<VM>, p: ptr<uint16>, len: int64) -> ptr<Str> {
-    var s = strNew(vm, len)
+    var s = strNewRaw(vm, len)
     if len > 0 {
         memcpy(sdat(s), p, len * 2)
     }
@@ -299,7 +356,7 @@ func strC(vm: ptr<VM>, s: ptr<uint8>) -> ptr<Str> {
 }
 
 func strConcat(vm: ptr<VM>, a: ptr<Str>, b: ptr<Str>) -> ptr<Str> {
-    var r = strNew(vm, a.len + b.len)
+    var r = strNewRaw(vm, a.len + b.len)
     if a.len > 0 {
         memcpy(sdat(r), sdat(a), a.len * 2)
     }

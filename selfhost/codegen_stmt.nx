@@ -408,6 +408,7 @@ func compileFuncBody(f: ptr<Func>) {
     cg_scopes.pushPtr(mapNew())
     cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
     cg_frame = 0
+    cg_inlPeak = 0
     cg_depth = 0
     cg_loops = vecNew()
     cg_defers = vecNew()
@@ -474,6 +475,9 @@ func compileFuncBody(f: ptr<Func>) {
     E("xor %eax, %eax")
     E("pxor %xmm0, %xmm0")
     L(cat(".Lret_", f.label))
+    if cg_inlPeak > cg_frame {
+        cg_frame = cg_inlPeak   // комірки параметрів вбудованих функцій (-O): збережені регістри - нижче
+    }
     var saveReg = vecNew()
     var saveOff = vecNew()
     var r: int64 = 0
@@ -592,6 +596,23 @@ func phIsBarrier(l: ptr<uint8>) -> bool {
 }
 
 // $N у «mov $N, %rcx» - десяткове число, що вміщається в imm32 (op $N, %rax)
+// "    mov (%rax), %rax" і розширювальні завантаження -> мнемоніка, інакше null
+func phLoadRax(l: ptr<uint8>) -> ptr<uint8> {
+    var ms: [ptr<uint8>; 6]
+    ms[0] = "mov"
+    ms[1] = "movzbq"
+    ms[2] = "movzwq"
+    ms[3] = "movsbq"
+    ms[4] = "movswq"
+    ms[5] = "movslq"
+    for k in 0..6 {
+        if phLine(l, cat3("    ", ms[k], " (%rax), %rax")) {
+            return ms[k]
+        }
+    }
+    return asptr(0)
+}
+
 func phImm32(s: ptr<uint8>) -> bool {
     var k: int64 = 0
     if s[0] == 45 {
@@ -746,6 +767,26 @@ func peephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
         var nl: ptr<uint8> = asptr(0)
         if i + 1 < ls.len {
             nl = asptr(ls.get(i + 1))
+        }
+        // адреса поля: mov %rX, %rax ; add $N, %rax ; (завантаження з (%rax) у %rax) -> одне завантаження N(%rX);
+        // перед push %rax чи movsd/movss (%rax) - lea N(%rX), %rax (прапорці add далі ніхто не читає: умови - свої cmp/test)
+        if nl != null && i + 2 < ls.len && strStarts(l, "    mov %r") && endsWith(l, ", %rax") && !contains2(l, "(") && strStarts(nl, "    add $") && endsWith(nl, ", %rax") {
+            var srcR = strNDup(l + 8, strLen(l) - 8 - 6)
+            var immA = strNDup(nl + 9, strLen(nl) - 9 - 6)
+            var l3: ptr<uint8> = asptr(ls.get(i + 2))
+            if phReg64(srcR, strLen(srcR)) && phImm32(immA) {
+                var ld = phLoadRax(l3)
+                if ld != null {
+                    out.pushPtr(cat6("    ", ld, " ", immA, cat3("(", srcR, ")"), ", %rax"))
+                    i = i + 3
+                    continue
+                }
+                if phLine(l3, "    push %rax") || strStarts(l3, "    movsd (%rax), %xmm") || strStarts(l3, "    movss (%rax), %xmm") {
+                    out.pushPtr(cat5("    lea ", immA, "(", srcR, "), %rax"))
+                    i = i + 2
+                    continue
+                }
+            }
         }
         if nl != null && phLine(l, "    push %rax") && strStarts(nl, "    pop %r") && !contains2(nl, ",") {
             var dst = nl + 8
