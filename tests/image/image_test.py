@@ -96,8 +96,18 @@ for sub, name, lim in [(0, "4:4:4", 1.5), (1, "4:2:2", 4.0), (2, "4:2:0", 4.0)]:
 data = jpg(photo.convert("L"), quality=85); sz, px = dump(data)
 e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
 ok("JPEG сірий (похибка %.2f)" % e, sz == (131, 77) and e < 1.5, sz)
-p = os.path.join(T, "r.jpg"); photo.save(p + ".png"); subprocess.run(["convert", p + ".png", "-define", "jpeg:restart-interval=3", "-quality", "92", p], check=True)
-data = open(p, "rb").read(); sz, px = dump(data)
+# маркери перезапуску (DRI): Pillow >= 10.2 сам (restart_marker_blocks); інакше - convert (ImageMagick 6
+# з apt Ubuntu 24.04 ігнорує jpeg:restart-interval, тож він лише запасний)
+b = io.BytesIO()
+try:
+    photo.save(b, "JPEG", quality=92, restart_marker_blocks=3)
+    data = b.getvalue()
+except TypeError:
+    data = b""
+if b"\xff\xdd" not in data:
+    p = os.path.join(T, "r.jpg"); photo.save(p + ".png"); subprocess.run(["convert", p + ".png", "-define", "jpeg:restart-interval=3", "-quality", "92", p], check=True)
+    data = open(p, "rb").read()
+sz, px = dump(data)
 e = mae(px, argb(Image.open(io.BytesIO(data)))) if px else 999
 ok("JPEG з інтервалами перезапуску (похибка %.2f)" % e, b"\xff\xdd" in data and sz == (131, 77) and e < 4.0, sz)
 from PIL import ImageOps
