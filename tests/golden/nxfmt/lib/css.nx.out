@@ -19,9 +19,17 @@
 // text-transform, text-indent. inherit / initial / unset - підтримано. Значення - текст як у CSS (ключові слова
 // малими літерами, без !important), без перетворення одиниць і кольорів.
 // Селектори: * тег #id .клас [a] [a=v] [a~=v] [a|=v] [a^=v] [a$=v] [a*=v] (з i), :first-child :last-child
-// :only-child :first-of-type :last-of-type :root :empty :link :any-link :not(простий), комбінатори пробіл > + ~,
-// список через кому. :hover/:focus/:visited/:active - ніколи не збігаються; псевдоелементи (::before...) -
-// правило пропускається. @media: all/screen/print (print - ні), (min-width/max-width: Npx), and, not, кома.
+// :only-child :first-of-type :last-of-type :nth-child/-last-child/-of-type/-last-of-type(an+b, без «of S») :root
+// :empty :link :any-link :checked :disabled :enabled :not(простий), комбінатори пробіл > + ~, список через кому
+// (не більше 32 складених). :hover/:focus/:visited/:active - ніколи не збігаються; селектор із псевдоелементом
+// (::before...) відкидається сам, решта списку лишається; невідомий псевдоклас (:is, :where, :has, :lang...) -
+// усе правило пропускається. Відповідність - з пам'яттю (лінійно від розміру дерева на правило).
+// @media: all/screen/print (print - ні), (min-width/max-width: N px/em/rem), (prefers-color-scheme: light), and, not,
+// кома; інші медіафункції - хибні; вкладені @media - до 32 рівнів.
+// Скорочення margin, padding, list-style, font, background розгортаються в довгі властивості (поруч зі скороченням);
+// інші (border...) - лише як є. Не підтримано: @layer, @supports, @container (вміст пропускається), CSS Nesting
+// (вкладені правила пропускаються, декларації після них - ні), відновлення екранувань у значеннях (\; -> ;),
+// порожнє значення custom-властивості.
 
 import "html"
 
@@ -55,7 +63,8 @@ func _cssIsWs(c) {
 }
 
 func _cssValidEscape(s, i) {
-    return _cssCode(s, i) == 92 && _cssCode(s, i + 1) != 10 && _cssCode(s, i + 1) != -1
+    // «\\» у кінці вводу - валідне (дає U+FFFD), лише перед переносом - ні
+    return _cssCode(s, i) == 92 && _cssCode(s, i + 1) != 10
 }
 
 // чи починається ідентифікатор з i
@@ -209,11 +218,14 @@ func cssTokenize(src) {
         var c = _cssCode(s, i)
         // коментар
         if c == 47 && _cssCode(s, i + 1) == 42 {
-            var e = indexOf(substring(s, i + 2, n - i - 2), "*/")
-            if e < 0 {
+            // кінець коментаря - циклом (indexOf по хвосту копіював би рядок на кожен коментар)
+            var ce = i + 2
+            while ce < n && !(_cssCode(s, ce) == 42 && _cssCode(s, ce + 1) == 47) {
+                ce = ce + 1
+            }
+            i = ce + 2
+            if i > n {
                 i = n
-            } else {
-                i = i + 2 + e + 2
             }
             continue
         }
@@ -355,6 +367,8 @@ func cssTokenize(src) {
                                     break
                                 }
                                 ubad = true
+                                ue = w
+                                continue
                             }
                             if uc == 34 || uc == 39 || uc == 40 || (uc < 32 && uc != 9 && !_cssIsWs(uc)) {
                                 ubad = true
@@ -410,6 +424,31 @@ func cssTokenize(src) {
         }
         i = i + 1
     }
+    // парні дужки за один прохід: у відкривального - "end" (позиція після закривального або кінець)
+    var stk = []
+    var nt = len(toks)
+    for ti in 0..nt {
+        var tt = mapGet(toks[ti], "type")
+        if tt == "{" || tt == "[" || tt == "(" || tt == "function" {
+            append(stk, ti)
+        } else if (tt == "}" || tt == "]" || tt == ")") && len(stk) > 0 {
+            var top = toks[stk[len(stk) - 1]]
+            var want = ")"
+            var ot = mapGet(top, "type")
+            if ot == "{" {
+                want = "}"
+            } else if ot == "[" {
+                want = "]"
+            }
+            if tt == want {
+                mapSet(top, "end", ti + 1)
+                pop(stk)
+            }
+        }
+    }
+    for oi in stk {
+        mapSet(toks[oi], "end", nt)
+    }
     return toks
 }
 
@@ -427,6 +466,9 @@ func _cssMirror(t) {
 
 // пропустити блок/функцію з позиції i (там відкривальний токен); повертає позицію після закривального
 func _cssSkipBlock(toks, i) {
+    if mapHas(toks[i], "end") {
+        return mapGet(toks[i], "end")
+    }
     var stack = []
     var j = i
     var n = len(toks)
@@ -450,12 +492,20 @@ func _cssSkipBlock(toks, i) {
 }
 
 // текст токенів (для значень і умов @media)
+var _CSS_WORDISH = ["ident", "number", "dimension", "percentage", "hash", "url", "function", "at"]
+
 func _cssSer(toks, a, b) {
     var out = []
+    var prevT = ""
     for k in a..b {
         var t = toks[k]
         var ty = mapGet(t, "type")
         var v = mapGet(t, "value")
+        // два слова підряд (між ними був коментар) - не склеювати: «1px/**/2px» -> «1px 2px»
+        if indexOf(_CSS_WORDISH, ty) >= 0 && indexOf(_CSS_WORDISH, prevT) >= 0 && prevT != "function" {
+            append(out, " ")
+        }
+        prevT = ty
         if ty == "ws" {
             if len(out) > 0 && out[len(out) - 1] != " " {
                 append(out, " ")
@@ -483,12 +533,39 @@ func _cssSer(toks, a, b) {
     return trim(join(out, ""))
 }
 
-func _cssLowerKw(v) {
-    // ключові слова - малими, вміст рядків і url - як є
-    if indexOf(v, "\"") >= 0 || indexOf(v, "url(") >= 0 {
+func _cssLowerAscii(v) {
+    var out = []
+    var ch = false
+    for i in 0..len(v) {
+        var c = charCode(substring(v, i, 1))
+        if c >= 65 && c <= 90 {
+            append(out, fromCharCode(c + 32))
+            ch = true
+        } else {
+            append(out, substring(v, i, 1))
+        }
+    }
+    if !ch {
         return v
     }
-    return toLower(v)
+    return join(out, "")
+}
+
+// значення з одного ідентифікатора (ключове слово: RED, None, INHERIT) - малими ASCII; решта як є (імена шрифтів,
+// анімацій, url, рядки)
+func _cssLowerKw(toks, a, b) {
+    var only = -1
+    for k in a..b {
+        var ty = mapGet(toks[k], "type")
+        if ty == "ws" {
+            continue
+        }
+        if only >= 0 || ty != "ident" {
+            return false
+        }
+        only = k
+    }
+    return only >= 0
 }
 
 // декларації з токенів [a, b)
@@ -501,7 +578,16 @@ func _cssDecls(toks, a, b) {
             i = i + 1
             continue
         }
-        // кінець декларації: «;» поза вкладеними блоками
+        // кінець декларації: «;» поза вкладеними блоками; не «ім'я:» (вкладене правило CSS Nesting, at-правило) -
+        // до кінця першого блоку {} верхнього рівня
+        var isDecl = false
+        if ty == "ident" {
+            var kk = i + 1
+            while kk < b && mapGet(toks[kk], "type") == "ws" {
+                kk = kk + 1
+            }
+            isDecl = kk < b && mapGet(toks[kk], "type") == "colon"
+        }
         var j = i
         while j < b && mapGet(toks[j], "type") != "semicolon" {
             var tj = mapGet(toks[j], "type")
@@ -509,6 +595,10 @@ func _cssDecls(toks, a, b) {
                 j = _cssSkipBlock(toks, j)
                 if j > b {
                     j = b
+                }
+                if tj == "{" && !isDecl {
+                    j = j - 1
+                    break
                 }
             } else {
                 j = j + 1
@@ -543,8 +633,10 @@ func _cssDecls(toks, a, b) {
                     var d = newMap()
                     var nm = mapGet(toks[i], "value")
                     if !startsWith(nm, "--") {
-                        nm = toLower(nm)
-                        val = _cssLowerKw(val)
+                        nm = _cssLowerAscii(nm)
+                        if _cssLowerKw(toks, vs, ve) {
+                            val = _cssLowerAscii(val)
+                        }
                     }
                     mapSet(d, "name", nm)
                     mapSet(d, "value", val)
@@ -563,7 +655,7 @@ func cssParseDecls(text) {
     return _cssDecls(toks, 0, len(toks))
 }
 
-// правила з токенів [a, b); media - умова обгортки або null
+// правила з токенів [a, b); media - масив умов обгорток (усі мають збігтися) або null; глибина @media до 32
 func _cssRules(toks, a, b, media, out, top) {
     var i = a
     while i < b {
@@ -591,16 +683,17 @@ func _cssRules(toks, a, b, media, out, top) {
                 continue
             }
             var be = _cssSkipBlock(toks, j)
-            if name == "media" {
-                var cond = _cssSer(toks, i + 1, j)
+            if name == "media" && (media == null || len(media) < 32) {
+                var conds = [_cssSer(toks, i + 1, j)]
                 if media != null {
-                    cond = media + " and " + cond
+                    conds = slice(media, 0, len(media))
+                    append(conds, _cssSer(toks, i + 1, j))
                 }
                 var close = be - 1
                 if close >= b || mapGet(toks[close], "type") != "}" {
                     close = be
                 }
-                _cssRules(toks, j + 1, close, cond, out, false)
+                _cssRules(toks, j + 1, close, conds, out, false)
             }
             i = be
             continue
@@ -628,7 +721,13 @@ func _cssRules(toks, a, b, media, out, top) {
             var r = newMap()
             mapSet(r, "selectors", sels)
             mapSet(r, "decls", _cssDecls(toks, p + 1, close2))
-            mapSet(r, "media", media)
+            // media - текст умови (вкладені - через « and », лише для показу); mediaAll - масив для перевірки
+            var mtxt = null
+            if media != null {
+                mtxt = join(media, " and ")
+            }
+            mapSet(r, "media", mtxt)
+            mapSet(r, "mediaAll", media)
             append(out, r)
         }
         i = be2
@@ -737,7 +836,8 @@ func _cssSimpleFrom(toks, i, b) {
     }
     if ty == "colon" {
         if i + 1 < b && mapGet(toks[i + 1], "type") == "colon" {
-            // псевдоелемент - не підтримано
+            // псевдоелемент - не підтримано: відкидається лише цей селектор зі списку
+            _CSS_PE = true
             return [null, i, true]
         }
         if i + 1 < b && mapGet(toks[i + 1], "type") == "ident" {
@@ -749,8 +849,23 @@ func _cssSimpleFrom(toks, i, b) {
                 mapSet(s, "v", pn)
                 return [s, i + 2, false]
             }
-            // :before/:after старим записом - псевдоелементи
+            // :before/:after/:first-line/:first-letter старим записом - псевдоелементи
+            if indexOf(["before", "after", "first-line", "first-letter"], pn) >= 0 {
+                _CSS_PE = true
+            }
             return [null, i, true]
+        }
+        if i + 1 < b && mapGet(toks[i + 1], "type") == "function" && indexOf(["nth-child", "nth-last-child",
+            "nth-of-type", "nth-last-of-type"], mapGet(toks[i + 1], "value")) >= 0 {
+            var nclose = _cssSkipBlock(toks, i + 1)
+            var ab = _cssNth(_cssSer(toks, i + 2, nclose - 1))
+            if ab == null || nclose > b {
+                return [null, i, true]
+            }
+            mapSet(s, "k", "pseudo")
+            mapSet(s, "v", mapGet(toks[i + 1], "value"))
+            mapSet(s, "ab", ab)
+            return [s, nclose, false]
         }
         if i + 1 < b && mapGet(toks[i + 1], "type") == "function" && mapGet(toks[i + 1], "value") == "not" {
             var close = _cssSkipBlock(toks, i + 1)
@@ -778,7 +893,9 @@ func _cssSimpleFrom(toks, i, b) {
     return [null, i, true]
 }
 
-// один складний селектор з токенів [a, b) або null
+var _CSS_PE = false
+
+// один складний селектор з токенів [a, b) або null (не більше 32 складених)
 func _cssSel(toks, a, b) {
     var i = a
     while i < b && mapGet(toks[i], "type") == "ws" {
@@ -818,6 +935,9 @@ func _cssSel(toks, a, b) {
             mapSet(cp, "simple", cur)
             mapSet(cp, "comb", comb)
             append(out, cp)
+            if len(out) >= 32 {
+                return null
+            }
             comb = c
             cur = []
             continue
@@ -844,30 +964,37 @@ func _cssSel(toks, a, b) {
     return out
 }
 
-// список селекторів через кому; будь-який зіпсований - весь список null (правило ігнорується)
+// список селекторів через кому; зіпсований - весь список null (правило ігнорується); селектор із псевдоелементом
+// відкидається сам (решта списку лишається); якщо не лишилось жодного - null
 func _cssSelList(toks, a, b) {
     var out = []
     var st = a
     var i = a
+    var dropped = false
     while i <= b {
         if i == b || mapGet(toks[i], "type") == "comma" {
+            _CSS_PE = false
             var sel = _cssSel(toks, st, i)
             if sel == null {
-                return null
+                if !_CSS_PE {
+                    return null
+                }
+                dropped = true
+            } else {
+                append(out, sel)
             }
-            append(out, sel)
             st = i + 1
         } else {
             var ty = mapGet(toks[i], "type")
             if ty == "[" || ty == "(" || ty == "function" {
-                var j = _cssSkipBlock(toks, i)
-                if ty == "function" || ty == "(" {
-                    i = j
-                    continue
-                }
+                i = _cssSkipBlock(toks, i)
+                continue
             }
         }
         i = i + 1
+    }
+    if len(out) == 0 {
+        return null
     }
     return out
 }
@@ -1042,19 +1169,51 @@ func _cssSimpleMatch(ix, id, sm) {
         }
         return true
     }
+    var etag = mapGet(el, "tag")
     if pv == "checked" {
-        return mapHas(mapGet(el, "attrs"), "checked") || mapHas(mapGet(el, "attrs"), "selected")
+        var ity = mapGet(mapGet(el, "attrs"), "type")
+        if ity != null {
+            ity = _cssLowerAscii(ity)
+        }
+        return (etag == "input" && (ity == "checkbox" || ity == "radio") && mapHas(mapGet(el, "attrs"), "checked")) ||
+            (etag == "option" && mapHas(mapGet(el, "attrs"), "selected"))
     }
     if pv == "disabled" {
-        return mapHas(mapGet(el, "attrs"), "disabled")
+        return indexOf(["input", "button", "select", "textarea", "option", "optgroup", "fieldset"], etag) >= 0 &&
+            mapHas(mapGet(el, "attrs"), "disabled")
     }
     if pv == "enabled" {
         var tg2 = mapGet(el, "tag")
         return indexOf(["input", "button", "select", "textarea", "option"], tg2) >= 0 && !mapHas(mapGet(el, "attrs"), "disabled")
     }
+    if startsWith(pv, "nth-") {
+        // позиція з 1 серед братів-елементів (того самого тегу для *-of-type), з кінця для nth-last-*
+        var sibs = [id]
+        if par >= 0 {
+            sibs = mapGet(ix, "kids")[par]
+        }
+        var ofType = endsWith(pv, "of-type")
+        var fromEnd = startsWith(pv, "nth-last-")
+        var elsN = mapGet(ix, "els")
+        var cnt = 0
+        var mine = 0
+        for sid in sibs {
+            if !ofType || mapGet(elsN[sid], "tag") == etag {
+                cnt = cnt + 1
+                if sid == id {
+                    mine = cnt
+                }
+            }
+        }
+        if fromEnd {
+            mine = cnt - mine + 1
+        }
+        return _cssNthOk(mapGet(sm, "ab"), mine)
+    }
     if pv == "first-child" || pv == "last-child" || pv == "only-child" || pv == "first-of-type" || pv == "last-of-type" {
         if par < 0 {
-            return false
+            // корінь - єдина дитина документа
+            return true
         }
         var sib = mapGet(ix, "kids")[par]
         var p = mapGet(ix, "pos")[id]
@@ -1099,64 +1258,91 @@ func _cssCompoundMatch(ix, id, cp) {
     return true
 }
 
-// відповідність складеного селектора ci (і всіх лівіших) елементу id; пошук з поверненням без рекурсії
-// не потрібен для правильності «пробілу» й «~»: жадібний вибір найближчого предка/брата дає ту саму відповідь,
-// лише якщо далі ліворуч усе збігається - тому тут повний перебір з явним стеком
-func _cssMatchFrom(ix, sel, ci0, id0) {
-    var stack = [[ci0, id0]]
-    var steps = 0
-    while len(stack) > 0 {
-        var fr = pop(stack)
-        var ci = fr[0]
-        var id = fr[1]
-        if !_cssCompoundMatch(ix, id, sel[ci]) {
-            continue
-        }
+// відповідність селектора елементу: f(ci, id) - складений ci збігається з id і лівіші теж; для « » і «~» -
+// «є предок / попередній брат із f(ci-1, ·)», пораховане ланцюжком з пам'яттю (кожна пара (ci, вузол) - один раз;
+// без пам'яті пошук з поверненням був експоненційним на «* * * a», а «~» - квадратичним)
+func _cssF(ix, sel, ci, id, memo) {
+    var key = toString(ci) + ":" + toString(id)
+    if mapHas(memo, key) {
+        return mapGet(memo, key)
+    }
+    var r = false
+    if _cssCompoundMatch(ix, id, sel[ci]) {
         if ci == 0 {
-            return true
-        }
-        steps = steps + 1
-        if steps > 20000 {
-            // патологічні селектори на глибоких деревах - відмова (обмеження часу)
-            return false
-        }
-        var comb = mapGet(sel[ci], "comb")
-        var par = mapGet(ix, "parent")
-        if comb == ">" {
-            if par[id] >= 0 {
-                append(stack, [ci - 1, par[id]])
-            }
-        } else if comb == " " {
-            var a = par[id]
-            var cands = []
-            while a >= 0 {
-                append(cands, a)
-                a = par[a]
-            }
-            var k = len(cands) - 1
-            while k >= 0 {
-                append(stack, [ci - 1, cands[k]])
-                k = k - 1
-            }
-        } else if comb == "+" || comb == "~" {
-            if par[id] >= 0 {
-                var sib = mapGet(ix, "kids")[par[id]]
-                var p = mapGet(ix, "pos")[id]
-                if comb == "+" {
-                    if p > 0 {
-                        append(stack, [ci - 1, sib[p - 1]])
-                    }
-                } else {
-                    var q = 0
-                    while q < p {
-                        append(stack, [ci - 1, sib[q]])
-                        q = q + 1
-                    }
-                }
+            r = true
+        } else {
+            var comb = mapGet(sel[ci], "comb")
+            var par = mapGet(ix, "parent")
+            if comb == ">" {
+                r = par[id] >= 0 && _cssF(ix, sel, ci - 1, par[id], memo)
+            } else if comb == " " {
+                r = _cssChain(ix, sel, ci - 1, id, memo, true)
+            } else if comb == "+" {
+                var pv = _cssPrevSib(ix, id)
+                r = pv >= 0 && _cssF(ix, sel, ci - 1, pv, memo)
+            } else if comb == "~" {
+                r = _cssChain(ix, sel, ci - 1, id, memo, false)
             }
         }
     }
-    return false
+    mapSet(memo, key, r)
+    return r
+}
+
+func _cssPrevSib(ix, id) {
+    var par = mapGet(ix, "parent")[id]
+    if par < 0 {
+        return -1
+    }
+    var p = mapGet(ix, "pos")[id]
+    if p == 0 {
+        return -1
+    }
+    return mapGet(ix, "kids")[par][p - 1]
+}
+
+// A(x) = f(c, next(x)) || A(next(x)), next - батько (up) або попередній брат. Іде від найближчого, зупиняється на
+// першому збігу або на вже відомому A; усім пройденим вузлам записує той самий результат (у них ті самі
+// дальші предки/брати плюс перевірені й хибні ближчі)
+func _cssChain(ix, sel, c, x, memo, up) {
+    var tag = "s"
+    if up {
+        tag = "a"
+    }
+    var chain = []
+    var y = x
+    var res = false
+    while true {
+        var k = tag + toString(c) + ":" + toString(y)
+        if mapHas(memo, k) {
+            res = mapGet(memo, k)
+            break
+        }
+        append(chain, k)
+        var nx = -1
+        if up {
+            nx = mapGet(ix, "parent")[y]
+        } else {
+            nx = _cssPrevSib(ix, y)
+        }
+        if nx < 0 {
+            res = false
+            break
+        }
+        if _cssF(ix, sel, c, nx, memo) {
+            res = true
+            break
+        }
+        y = nx
+    }
+    for k2 in chain {
+        mapSet(memo, k2, res)
+    }
+    return res
+}
+
+func _cssMatchFrom(ix, sel, ci0, id0) {
+    return _cssF(ix, sel, ci0, id0, newMap())
 }
 
 func cssMatches(ix, el, sel) {
@@ -1189,10 +1375,22 @@ func _cssMediaOne(q, width) {
             var inner = trim(substring(part, 1, len(part) - 2))
             var c = indexOf(inner, ":")
             if c < 0 {
+                // (color), (hover), діапазони «width < 600px» - невідомо: хибне (як «not all» для невідомого)
+                ok = false
                 continue
             }
             var feat = trim(substring(inner, 0, c))
             var val = trim(substring(inner, c + 1, len(inner) - c - 1))
+            if feat == "prefers-color-scheme" {
+                if val != "light" {
+                    ok = false
+                }
+                continue
+            }
+            if feat != "min-width" && feat != "max-width" {
+                ok = false
+                continue
+            }
             var px = -1
             if endsWith(val, "px") {
                 px = _cssNumVal(substring(val, 0, len(val) - 2))
@@ -1207,6 +1405,7 @@ func _cssMediaOne(q, width) {
                 }
             }
             if px < 0 {
+                ok = false
                 continue
             }
             if feat == "min-width" && !(width >= px) {
@@ -1246,8 +1445,17 @@ func _cssNumVal(s) {
     return toDouble(t)
 }
 
+// cond: текст умови (через кому - «або») або масив таких текстів (усі мають збігтися), або null
 func cssMediaMatches(cond, width) {
     if cond == null {
+        return true
+    }
+    if isArray(cond) {
+        for c1 in cond {
+            if !cssMediaMatches(c1, width) {
+                return false
+            }
+        }
         return true
     }
     for alt in split(cond, ",") {
@@ -1363,7 +1571,7 @@ func cssStyle(doc, sheets, opts) {
     var order = 0
     for pair in all {
         for r in mapGet(pair[0], "rules") {
-            if !cssMediaMatches(mapGet(r, "media"), width) {
+            if !cssMediaMatches(mapGet(r, "mediaAll"), width) {
                 continue
             }
             for sel in mapGet(r, "selectors") {
@@ -1371,7 +1579,8 @@ func cssStyle(doc, sheets, opts) {
                 if !mapHas(buckets, key) {
                     mapSet(buckets, key, [])
                 }
-                append(mapGet(buckets, key), [sel, mapGet(r, "decls"), pair[1], order, cssSpecificity(sel)])
+                // e[5] - пам'ять відповідності цього селектора на весь каскад (f(ci, id) не залежить від елемента-початку)
+                append(mapGet(buckets, key), [sel, mapGet(r, "decls"), pair[1], order, cssSpecificity(sel), newMap()])
                 order = order + 1
             }
         }
@@ -1396,7 +1605,7 @@ func cssStyle(doc, sheets, opts) {
         for k in keys {
             if mapHas(buckets, k) {
                 for e in mapGet(buckets, k) {
-                    if _cssMatchFrom(ix, e[0], len(e[0]) - 1, id) {
+                    if _cssF(ix, e[0], len(e[0]) - 1, id, e[5]) {
                         append(cand, e)
                     }
                 }
@@ -1407,22 +1616,26 @@ func cssStyle(doc, sheets, opts) {
         var bestW = newMap()
         for e in cand {
             var sp = e[4]
-            for d in e[1] {
-                var lvl = e[2]
-                if mapGet(d, "important") {
-                    lvl = lvl + 3
+            for d0 in e[1] {
+                for d in _cssExpand(d0) {
+                    var lvl = e[2]
+                    if mapGet(d, "important") {
+                        lvl = lvl + 3
+                    }
+                    _cssPut(best, bestW, d, [lvl, sp[0], sp[1], sp[2], e[3]])
                 }
-                _cssPut(best, bestW, d, [lvl, sp[0], sp[1], sp[2], e[3]])
             }
         }
         if mapHas(attrs, "style") {
             var di = 0
-            for d in cssParseDecls(mapGet(attrs, "style")) {
-                var lvl2 = 2
-                if mapGet(d, "important") {
-                    lvl2 = 5
+            for d1 in cssParseDecls(mapGet(attrs, "style")) {
+                for d in _cssExpand(d1) {
+                    var lvl2 = 2
+                    if mapGet(d, "important") {
+                        lvl2 = 5
+                    }
+                    _cssPut(best, bestW, d, [lvl2, 0, 0, 0, di])
                 }
-                _cssPut(best, bestW, d, [lvl2, 0, 0, 0, di])
                 di = di + 1
             }
         }
@@ -1441,6 +1654,10 @@ func cssStyle(doc, sheets, opts) {
         }
         for name in mapKeys(best) {
             var v = mapGet(best, name)
+            var lvv = _cssLowerAscii(v)
+            if lvv == "inherit" || lvv == "initial" || lvv == "unset" {
+                v = lvv
+            }
             if v == "inherit" || (v == "unset" && indexOf(_CSS_INHERITED, name) >= 0) {
                 if pstyle != null && mapHas(pstyle, name) {
                     mapSet(cs, name, mapGet(pstyle, name))
@@ -1513,6 +1730,264 @@ func cssGet(res, el, name) {
         return mapGet(cs, name)
     }
     return _cssInitial(name)
+}
+
+// розгортання скорочень у довгі властивості (скорочення лишається теж): margin, padding (1-4 значення),
+// list-style (тип), font (стиль/вага/розмір/висота рядка/шрифт), background (колір, якщо значення - одне слово
+// або колір серед слів), border-width/-style/-color - ні (лишаються як є)
+func _cssSplitTop(v) {
+    // слова верхнього рівня (не всередині дужок і лапок)
+    var out = []
+    var depth = 0
+    var q = ""
+    var st = 0
+    var n = len(v)
+    for i in 0..n {
+        var c = substring(v, i, 1)
+        if q != "" {
+            if c == q {
+                q = ""
+            }
+            continue
+        }
+        if c == "\"" || c == "'" {
+            q = c
+        } else if c == "(" {
+            depth = depth + 1
+        } else if c == ")" && depth > 0 {
+            depth = depth - 1
+        } else if c == " " && depth == 0 {
+            if i > st {
+                append(out, substring(v, st, i - st))
+            }
+            st = i + 1
+        }
+    }
+    if n > st {
+        append(out, substring(v, st, n - st))
+    }
+    return out
+}
+
+func _cssD(name, value, imp) {
+    var d = newMap()
+    mapSet(d, "name", name)
+    mapSet(d, "value", value)
+    mapSet(d, "important", imp)
+    return d
+}
+
+var _CSS_LIST_TYPES = ["disc", "circle", "square", "decimal", "decimal-leading-zero", "lower-roman", "upper-roman",
+    "lower-alpha", "upper-alpha", "lower-latin", "upper-latin", "lower-greek", "armenian", "georgian", "none",
+    "cjk-ideographic", "hiragana", "katakana", "disclosure-open", "disclosure-closed", "cyrillic"]
+var _CSS_WIDE = ["inherit", "initial", "unset", "revert", "revert-layer"]
+
+func _cssExpand(d) {
+    var out = [d]
+    var nm = mapGet(d, "name")
+    var v = mapGet(d, "value")
+    var imp = mapGet(d, "important")
+    var lv = toLower(v)
+    if indexOf(lv, "var(") >= 0 {
+        return out
+    }
+    if nm == "margin" || nm == "padding" {
+        var p = _cssSplitTop(v)
+        if indexOf(_CSS_WIDE, lv) >= 0 {
+            p = [lv]
+        }
+        if len(p) >= 1 && len(p) <= 4 {
+            var t = p[0]
+            var r = t
+            var bt = t
+            var l = t
+            if len(p) >= 2 {
+                r = p[1]
+                l = p[1]
+            }
+            if len(p) >= 3 {
+                bt = p[2]
+            }
+            if len(p) == 4 {
+                l = p[3]
+            }
+            append(out, _cssD(nm + "-top", t, imp))
+            append(out, _cssD(nm + "-right", r, imp))
+            append(out, _cssD(nm + "-bottom", bt, imp))
+            append(out, _cssD(nm + "-left", l, imp))
+        }
+        return out
+    }
+    if nm == "list-style" {
+        if indexOf(_CSS_WIDE, lv) >= 0 {
+            append(out, _cssD("list-style-type", lv, imp))
+            return out
+        }
+        var lt = "disc"
+        for w in _cssSplitTop(lv) {
+            if indexOf(_CSS_LIST_TYPES, w) >= 0 {
+                lt = w
+            }
+        }
+        append(out, _cssD("list-style-type", lt, imp))
+        return out
+    }
+    if nm == "background" {
+        if indexOf(_CSS_WIDE, lv) >= 0 {
+            append(out, _cssD("background-color", lv, imp))
+            return out
+        }
+        var col = "transparent"
+        for w in _cssSplitTop(v) {
+            var lw = toLower(w)
+            if startsWith(lw, "#") || startsWith(lw, "rgb") || startsWith(lw, "hsl") || indexOf(_CSS_COLORS, lw) >= 0 {
+                col = w
+            }
+        }
+        append(out, _cssD("background-color", col, imp))
+        return out
+    }
+    if nm == "font" {
+        if indexOf(_CSS_WIDE, lv) >= 0 {
+            for k in ["font-style", "font-weight", "font-size", "line-height", "font-family"] {
+                append(out, _cssD(k, lv, imp))
+            }
+            return out
+        }
+        var ws = _cssSplitTop(v)
+        var style = "normal"
+        var weight = "normal"
+        var i = 0
+        // стиль/варіант/вага до розміру
+        while i < len(ws) {
+            var w2 = toLower(ws[i])
+            if w2 == "italic" || w2 == "oblique" {
+                style = w2
+            } else if w2 == "bold" || w2 == "bolder" || w2 == "lighter" || (len(w2) == 3 && endsWith(w2, "00")) {
+                weight = w2
+            } else if w2 == "normal" || w2 == "small-caps" {
+            } else {
+                break
+            }
+            i = i + 1
+        }
+        if i >= len(ws) {
+            return out
+        }
+        var size = ws[i]
+        var lh = "normal"
+        var sl = indexOf(size, "/")
+        if sl > 0 {
+            lh = substring(size, sl + 1, len(size) - sl - 1)
+            size = substring(size, 0, sl)
+        }
+        i = i + 1
+        if i < len(ws) && startsWith(ws[i], "/") {
+            lh = substring(ws[i], 1, len(ws[i]) - 1)
+            if lh == "" && i + 1 < len(ws) {
+                i = i + 1
+                lh = ws[i]
+            }
+            i = i + 1
+        }
+        var fam = join(slice(ws, i, len(ws)), " ")
+        if fam == "" {
+            // системні шрифти (caption, menu...) - лише скорочення
+            return out
+        }
+        append(out, _cssD("font-style", style, imp))
+        append(out, _cssD("font-weight", weight, imp))
+        append(out, _cssD("font-size", toLower(size), imp))
+        append(out, _cssD("line-height", lh, imp))
+        append(out, _cssD("font-family", fam, imp))
+        return out
+    }
+    return out
+}
+
+var _CSS_COLORS = ["transparent", "currentcolor", "black", "white", "red", "green", "blue", "yellow", "gray", "grey",
+    "silver", "maroon", "purple", "fuchsia", "lime", "olive", "navy", "teal", "aqua", "orange", "pink", "brown",
+    "gold", "violet", "indigo", "beige", "ivory", "khaki", "coral", "salmon", "tomato", "crimson", "cyan", "magenta",
+    "lightgray", "lightgrey", "darkgray", "darkgrey", "whitesmoke", "gainsboro", "lightblue", "darkblue", "lightgreen",
+    "darkgreen", "darkred", "skyblue", "steelblue", "slategray", "snow", "linen", "lavender", "tan", "wheat"]
+
+// an+b з тексту «2n+1», «odd», «-n+3», «5»: [a, b] або null
+func _cssNth(text) {
+    var t = toLower(replace(text, " ", ""))
+    if t == "odd" {
+        return [2, 1]
+    }
+    if t == "even" {
+        return [2, 0]
+    }
+    var ni = indexOf(t, "n")
+    var a = 0
+    var bs = t
+    if ni >= 0 {
+        var as = substring(t, 0, ni)
+        if as == "" || as == "+" {
+            a = 1
+        } else if as == "-" {
+            a = -1
+        } else {
+            var av = _cssInt(as)
+            if av == null {
+                return null
+            }
+            a = av
+        }
+        bs = substring(t, ni + 1, len(t) - ni - 1)
+        if bs == "" {
+            return [a, 0]
+        }
+        if !startsWith(bs, "+") && !startsWith(bs, "-") {
+            return null
+        }
+    }
+    var b = _cssInt(bs)
+    if b == null {
+        return null
+    }
+    return [a, b]
+}
+
+func _cssInt(s) {
+    var t = s
+    var neg = false
+    if startsWith(t, "+") {
+        t = substring(t, 1, len(t) - 1)
+    } else if startsWith(t, "-") {
+        neg = true
+        t = substring(t, 1, len(t) - 1)
+    }
+    if t == "" || len(t) > 9 {
+        return null
+    }
+    for i in 0..len(t) {
+        var c = charCode(substring(t, i, 1))
+        if c < 48 || c > 57 {
+            return null
+        }
+    }
+    var v = toInt(t)
+    if neg {
+        return -v
+    }
+    return v
+}
+
+// позиція p (з 1) підходить під an+b
+func _cssNthOk(ab, p) {
+    var a = ab[0]
+    var b = ab[1]
+    if a == 0 {
+        return p == b
+    }
+    var d = p - b
+    if d % a != 0 {
+        return false
+    }
+    return d / a >= 0
 }
 
 [код 0]
