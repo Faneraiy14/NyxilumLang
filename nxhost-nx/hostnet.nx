@@ -711,10 +711,215 @@ func hnParseIp6(s: ptr<uint8>, out: ptr<uint8>) -> bool {
     return true
 }
 
+// обмін із проксі: рівно n байтів (не більше - дані цілі, що прийшли слідом, лишаються в сокеті; аудит 12.12:
+// ціль, що вітається першою, як SMTP/SSH) до спільного дедлайну. 0 - є, 1 - обрив/помилка, 2 - тайм-аут
+func hnSxRead(fd: int64, p: ptr<uint8>, n: int64, deadline: int64) -> int64 {
+    var got: int64 = 0
+    while got < n {
+        var left = (deadline - monoNanos()) / 1000000
+        if left <= 0 {
+            return 2
+        }
+        if !pollIn(fd, left) {
+            continue
+        }
+        var r: int64 = 0
+        if isWindows() {
+            r = fdRead(fd, p + got, n - got)
+        } else {
+            r = syscall(0, fd, p + got, n - got)
+        }
+        if r == -4 || r == -11 {
+            continue
+        }
+        if r <= 0 {
+            return 1
+        }
+        got = got + r
+    }
+    return 0
+}
+
+func hnSxWrite(fd: int64, p: ptr<uint8>, n: int64, deadline: int64) -> int64 {
+    var done: int64 = 0
+    while done < n {
+        var left = (deadline - monoNanos()) / 1000000
+        if left <= 0 {
+            return 2
+        }
+        if !_httpWaitOut(fd, left) {
+            continue
+        }
+        var r: int64 = 0
+        if isWindows() {
+            r = __nx_send(fd, p + done, n - done)
+        } else {
+            r = syscall(44, fd, p + done, n - done, 16384, 0, 0)
+        }
+        if r == -4 || r == -11 {
+            continue
+        }
+        if r <= 0 {
+            return 1
+        }
+        done = done + r
+    }
+    return 0
+}
+
+// NX_SOCKS5=хост:порт (IPv4 чи ім'я; IPv6-адреса проксі не підтримується) - httpFetch/tcpConnect ідуть через
+// SOCKS5-проксі (RFC 1928, без пароля); ім'я цілі передається проксі (DNS робить він). Так браузер Засліну
+// ходить тунелем (zlocal). Коди - як у hnSockConnect; поганий чи недоступний проксі - помилка, не пряме з'єднання.
+func hnSocks5(px: ptr<uint8>, host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
+    var pn = strLen(px)
+    var colon: int64 = -1
+    for i in 0..pn {
+        if px[i] == 58 {
+            colon = i
+        }
+    }
+    r.err = "NX_SOCKS5: потрібно хост:порт"
+    if colon <= 0 || colon == pn - 1 || colon < pn - 6 {
+        return 1
+    }
+    var pp: int64 = 0
+    var pi = colon + 1
+    while pi < pn {
+        if px[pi] < 48 || px[pi] > 57 {
+            return 1
+        }
+        pp = pp * 10 + int64(px[pi]) - 48
+        pi = pi + 1
+    }
+    if pp < 1 || pp > 65535 {
+        return 1
+    }
+    var ph: ptr<uint8> = asptr(alloc(colon + 1))
+    memcpy(ph, px, colon)
+    ph[colon] = 0
+    var hn = strLen(host)
+    var v6 = stackbuf(16)
+    var isV6 = false
+    for i in 0..hn {
+        if host[i] == 58 {
+            isV6 = true
+        }
+    }
+    r.err = "Name or service not known"
+    if (isV6 && !hnParseIp6(host, v6)) || hn == 0 || hn > 255 {
+        free(ph)
+        return 3
+    }
+    var deadline = monoNanos() + timeoutMs * 1000000
+    var fd = httpDial(ph, pp, timeoutMs)
+    free(ph)
+    if fd < 0 {
+        r.err = "NX_SOCKS5: проксі недоступний"
+        if fd == -110 {
+            return 2
+        }
+        return 1
+    }
+    var q = stackbuf(300)
+    q[0] = 5
+    q[1] = 1
+    q[2] = 0
+    var st = hnSxWrite(fd, q, 3, deadline)
+    if st == 0 {
+        st = hnSxRead(fd, q, 2, deadline)
+    }
+    if st == 0 && (q[0] != 5 || q[1] != 0) {
+        st = 1
+    }
+    if st == 0 {
+        var n: int64 = 0
+        q[0] = 5
+        q[1] = 1
+        q[2] = 0
+        if isV6 {
+            q[3] = 4
+            memcpy(q + 4, v6, 16)
+            n = 20
+        } else {
+            q[3] = 3
+            q[4] = uint8(hn)
+            memcpy(q + 5, host, hn)
+            n = 5 + hn
+        }
+        q[n] = uint8((port >> 8) & 255)
+        q[n + 1] = uint8(port & 255)
+        st = hnSxWrite(fd, q, n + 2, deadline)
+    }
+    if st == 0 {
+        st = hnSxRead(fd, q, 4, deadline)
+    }
+    var rep: int64 = -1
+    if st == 0 {
+        if q[0] != 5 {
+            st = 1
+        } else {
+            rep = int64(q[1])
+            var at = int64(q[3])
+            var skip: int64 = -1
+            if at == 1 {
+                skip = 6
+            } else if at == 4 {
+                skip = 18
+            } else if at == 3 {
+                st = hnSxRead(fd, q, 1, deadline)
+                if st == 0 {
+                    skip = int64(q[0]) + 2
+                }
+            }
+            if st == 0 && skip < 0 {
+                st = 1
+            }
+            if st == 0 {
+                st = hnSxRead(fd, q, skip, deadline)
+            }
+        }
+    }
+    if st != 0 || rep != 0 {
+        fdClose(fd)
+        r.err = "NX_SOCKS5: проксі не відповів як SOCKS5"
+        if st == 2 {
+            r.err = "NX_SOCKS5: тайм-аут обміну з проксі"
+            return 2
+        }
+        if st != 0 {
+            return 1
+        }
+        if rep == 4 {
+            r.err = "Name or service not known"
+            return 3
+        }
+        if rep == 6 {
+            return 2
+        }
+        if rep == 5 {
+            r.err = "Connection refused"
+        } else if rep == 2 {
+            r.err = "NX_SOCKS5: проксі заборонив з'єднання"
+        } else {
+            r.err = "NX_SOCKS5: проксі відмовив"
+        }
+        return 1
+    }
+    r.fd = fd
+    return 0
+}
+
 // 0 - є (r.fd), 1 - помилка підключення (r.err - текст ОС), 2 - тайм-аут, 3 - помилка DNS
 func hnSockConnect(host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
     r.fd = -1
     r.err = "Connection refused"
+    var px = envGet("NX_SOCKS5")
+    if px != null && px[0] != 0 {
+        var sr = hnSocks5(px, host, port, timeoutMs, r)
+        hEnvFree(px)                                 // Windows: envGet - новий рядок (аудит 12.12)
+        return sr
+    }
+    hEnvFree(px)
     var fd: int64 = 0
     var colon = false
     var hi: int64 = 0
