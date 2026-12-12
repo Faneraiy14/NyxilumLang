@@ -40,8 +40,17 @@ def answer(q):
         return hdr(1, 1) + enc("other.test") + b"\0\1\0\1" + rr(enc("other.test"), 1, a)
     if m == "no_q":
         return hdr(0, 1) + rr(qname, 1, a)
+    if m == "nx_no_q":           # «нема імені» без питання - підробка, що зупинила б пошук
+        return hdr(0, 0, 3)
+    if m == "nx_ok":
+        return hdr(1, 0, 3) + qsec
+    if m == "fake_then_real":    # спершу підробка з чужим питанням, потім справжня
+        mode["then"] = hdr(1, 1) + qsec + rr(b"\xc0\x0c", 1, a)
+        return hdr(1, 1) + enc("evil.test") + b"\0\1\0\1" + rr(enc("evil.test"), 1, struct.pack(">BBBB", 6, 6, 6, 6))
+    if m == "zero_label":        # нульовий байт усередині мітки
+        return hdr(1, 1) + qsec + rr(b"\x06x\0test\0", 1, a)
     if m == "dot_label":         # одна мітка "x.test" замість x і test - текстом те саме ім'я
-        return hdr(1, 1) + bytes([len(qname) - 2]) + qname[1:-1].replace(bytes([qname[0]]), b".", 0) + b"\0" + b"\0\1\0\1" + rr(b"\xc0\x0c", 1, a)
+        return hdr(1, 1) + b"\x06x.test\0" + b"\0\1\0\1" + rr(b"\xc0\x0c", 1, a)
     if m == "dot_answer":        # відповідь на ім'я з міткою "x.test" (одна мітка з крапкою)
         return hdr(1, 1) + qsec + rr(b"\x06x.test\0", 1, a)
     if m == "long_name":         # 300 байтів міток
@@ -58,6 +67,9 @@ def serve():
         r = answer(q)
         if r:
             sk.sendto(r, addr_)
+            t = mode.pop("then", None)
+            if t:
+                sk.sendto(t, addr_)
 
 threading.Thread(target=serve, daemon=True).start()
 fails = 0
@@ -70,7 +82,7 @@ def case(m, name, want_ip):
         if want_ip == "any":   # лише без падіння й зависання (перший правильний запис - можна взяти)
             ok = out.returncode in (0, 1) and got != ""
         else:
-            ok = (got == want_ip) if want_ip else (out.returncode == 1 and got != "" and not got[0].isdigit())
+            ok = (got == want_ip) if want_ip[0].isdigit() else (out.returncode == 1 and want_ip in got)
         detail = got
         if out.returncode < 0:
             ok = False
@@ -84,8 +96,13 @@ def case(m, name, want_ip):
 case("ok", "x.test", "10.9.8.7")
 case("cname_ok", "x.test", "10.9.8.7")
 case("an_huge", "x.test", "any")
-for m in ["ptr_loop", "ptr_out", "rdlen_out", "cname_loop", "wrong_q", "no_q", "dot_label",
-          "dot_answer", "long_name", "wrong_id", "truncated"]:
-    case(m, "x.test", None)
+case("fake_then_real", "x.test", "10.9.8.7")
+case("nx_ok", "x.test", "ім'я не знайдено")
+BAD = "хибна відповідь"
+TMO = "не відповів"
+for m, want in [("ptr_loop", BAD), ("ptr_out", BAD), ("rdlen_out", BAD), ("cname_loop", "ім'я не знайдено"),
+                ("wrong_q", TMO), ("no_q", TMO), ("nx_no_q", TMO), ("dot_label", TMO), ("dot_answer", BAD),
+                ("zero_label", BAD), ("long_name", BAD), ("wrong_id", TMO), ("truncated", BAD)]:
+    case(m, "x.test", want)
 print("dns_evil: %s" % ("усе" if fails == 0 else "%d провалів" % fails))
 sys.exit(1 if fails else 0)
