@@ -2,7 +2,7 @@
 # tests/serve/serve_test.py - httpServe (крок 5.2): HTTP, двійкові тіла, межі, тайм-аути, WebSocket зі спільним
 # станом між з'єднаннями. Сирі сокети - без сторонніх бібліотек.
 #   python3 tests/serve/serve_test.py NX   (запускає tests/serve/server.nx сам)
-import base64, os, socket, struct, subprocess, sys, threading, time
+import base64, os, re, socket, struct, subprocess, sys, threading, time
 
 NX = sys.argv[1]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -174,11 +174,58 @@ except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):   # Wind
 if not closed:
     try:
         d7 = s7.recv(4096)
-        closed = d7.startswith(b"HTTP/1.1 413") or d7 == b""
+        closed = d7.startswith(b"HTTP/1.1 413") or d7.startswith(b"HTTP/1.1 400") or d7 == b""
     except ConnectionResetError:
         closed = True
 s7.close()
-ok("chunked-рядок без кінця (6 МБ) - 413, а не ріст буфера", closed)
+ok("chunked-рядок без кінця (6 МБ) - 400/413, а не ріст буфера", closed)
+
+# chunked розбирається з місця зупинки (прохід 12.12): раніше кожна порція заново розбирала все тіло - O(n²).
+# 1) по шматочку: рядок розміру, дані й кінцеві заголовки, розрізані будь-де - тіло те саме
+def chunked_parts(parts, pause=0.0):
+    s9 = conn(10)
+    for p in parts:
+        s9.sendall(p)
+        if pause:
+            time.sleep(pause)
+    data = b""
+    while True:
+        try:
+            d = s9.recv(65536)
+        except socket.timeout:
+            break
+        if not d:
+            break
+        data += d
+        if b"\r\n\r\n" in data:
+            hh, _, rest = data.partition(b"\r\n\r\n")
+            m = re.search(rb"Content-Length: (\d+)", hh)
+            if m and len(rest) >= int(m.group(1)):
+                break
+    s9.close()
+    return data
+raw = (b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+       b"5;ext=1\r\nhello\r\n0006\r\n world\r\n1\r\n!\r\n0\r\nX-Trailer: t\r\n\r\n")
+d9 = chunked_parts([raw[i:i + 1] for i in range(len(raw))], 0.002)
+ok("chunked по байту - тіло ціле", d9.startswith(b"HTTP/1.1 200") and d9.endswith(b"hello world!"), d9[-60:])
+# 2) 300 тис. чанків по 1 байту (1,8 МБ дроту) порціями по 256 Б: ціле. Час тут - лише запобіжник (на ноуті
+# 0,06 с, до виправлення - 0,9 с: дрібні порції зливаються, поки сервер зайнятий, тож квадрат «сам себе гасить»)
+body = b"1\r\nx\r\n" * 300000
+big = b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n" + body + b"0\r\n\r\n"
+t0 = time.time()
+d10 = chunked_parts([big[i:i + 256] for i in range(0, len(big), 256)])
+dt = time.time() - t0
+ok("chunked: 300 тис. чанків по 1 Б - ціле (%.2f с)" % dt,
+   d10.startswith(b"HTTP/1.1 200") and d10.endswith(b"x" * 1000) and dt < 20, d10[:80])
+# 3) кінцеві заголовки без кінця - 400, а не очікування вічно
+s11 = conn()
+s11.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + b"X-T: " + b"a" * 9000)
+try:
+    d11 = s11.recv(4096)
+except (ConnectionResetError, socket.timeout):
+    d11 = b""
+s11.close()
+ok("кінцеві заголовки понад 8 КБ - 400", d11.startswith(b"HTTP/1.1 400"), d11[:60])
 
 st, h, b = split(http(b"GET /h204 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
 ok("204 - без тіла, Content-Type і Content-Length", st.startswith("HTTP/1.1 204") and b == b"" and "content-length" not in h and "content-type" not in h, repr(h) + repr(b))

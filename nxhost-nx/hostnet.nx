@@ -2726,6 +2726,21 @@ struct HnSConn {
                            // але за nginx/Cloudflare - підміна запитів (аудит 5.2)
     needUntil: int64       // > 0: заголовки вже розібрано, повний запит - коли в буфері стільки байтів від pos
                            // (не розбирати заголовки наново на кожні 16 КБ тіла - аудит 5.2: квадратичний CPU)
+    // chunked, що прийшов не весь: розбір продовжується з місця зупинки, а не з початку (прохід 12.12: раніше
+    // кожна порція заново розбирала все тіло - O(n²)). Заголовки вже розібраного запиту - у chReq.
+    chBody: ptr<StrBuf>    // != null - чекаємо решту chunked-тіла
+    chHdr: int64           // від pos: початок тіла (після порожніх рядків і заголовків)
+    chCi: int64            // від початку тіла: рядок розміру чанка, з якого продовжити
+    chReq: HnSReq          // method/target/v10/hk/hv запиту, поки тіло не все
+}
+
+// звільнити стан недочитаного chunked-тіла (закриття з'єднання, помилка)
+func hnSConnChFree(sc: ptr<HnSConn>) {
+    if sc.chBody != null {
+        sc.chBody.release()
+        sc.chBody = null
+        hnSReqFree(addr(sc.chReq))
+    }
 }
 
 // типова межа тіла запиту: NX_HTTP_MAX_BODY (байти) або 10 МБ. До 5.2 межі не було взагалі -
@@ -2928,6 +2943,127 @@ func hnIndexOf(p: ptr<uint8>, n: int64, c: uint8) -> int64 {
     return -1
 }
 
+// Тіло chunked з b (від pos з'єднання, n байтів у буфері), починаючи з рядка розміру на hdr + ci0; body - уже
+// розібране. 1 - повне (r.body, байти спожито), 0 - ще не все (стан і заголовки r - у sc, needUntil - скільки
+// байтів чекати), -1 - помилка. Кожен байт дроту розбирається раз (лише рядок розміру поточного чанка - до 4 КБ - і
+// кінцеві заголовки - до 8 КБ разом - можуть перечитуватись), тож час - лінійний за розміром тіла.
+func hnSrvChunks(sc: ptr<HnSConn>, r: ptr<HnSReq>, b: ptr<uint8>, n: int64, hdr: int64, ci0: int64, body: ptr<StrBuf>, ecode: ptr<int64>, edetail: ptr<ptr<uint8>>) -> int64 {
+    // межа самого дроту (розширення, чанки по байту) і, в суворому режимі, тіло до 1 МБ (аудит 5.2)
+    var cmax = sc.maxBody
+    if sc.strict && cmax > 1048576 {
+        cmax = 1048576
+    }
+    var bp = b + hdr
+    var have = n - hdr
+    if have > cmax * 2 + 65536 {
+        body.release()
+        return hnTooLarge(sc, ecode, edetail, hdr)
+    }
+    var ci = ci0
+    var waitFor: int64 = 0      // від pos: скільки байтів потрібно, щоб рушити далі
+    var bad = false
+    while waitFor == 0 && !bad {
+        var lineAt = ci
+        var nlp = hnIndexOf(bp + ci, have - ci, 10)
+        if nlp < 0 {
+            if have - ci > 4096 {
+                bad = true      // рядок розміру без кінця (нулі попереду, розширення) - не чекати вічно
+            } else {
+                waitFor = n + 1
+            }
+            break
+        }
+        if nlp > 4096 {
+            bad = true
+            break
+        }
+        var sz: int64 = 0
+        var k2 = ci
+        while ci + nlp > k2 && _httpHex(bp[k2]) >= 0 {
+            sz = sz * 16 + _httpHex(bp[k2])
+            k2 = k2 + 1
+            if sz > 2147483647 {
+                bad = true      // переповнення sz - крах (аудит 2.3)
+                break
+            }
+        }
+        if bad {
+            break
+        }
+        if sc.strict && (k2 == ci || (bp[k2] != 59 && bp[k2] != 13 && bp[k2] != 10 && bp[k2] != 32 && bp[k2] != 9)) {
+            bad = true          // розмір не hex - не «кінець тіла», а 400
+            break
+        }
+        ci = ci + nlp + 1
+        if sz == 0 {
+            // кінцеві заголовки (trailer) - до порожнього рядка, разом до 8 КБ
+            var t0 = ci
+            var fin = false
+            while !fin {
+                var nl3 = hnIndexOf(bp + ci, have - ci, 10)
+                if nl3 < 0 {
+                    break
+                }
+                var empty = nl3 == 0 || (nl3 == 1 && bp[ci] == 13)
+                ci = ci + nl3 + 1
+                fin = empty
+            }
+            if fin {
+                r.body = body.data
+                r.blen = body.len
+                body.data = null
+                free(body)
+                sc.pos = sc.pos + hdr + ci
+                return 1
+            }
+            if have - t0 > 8192 {
+                bad = true
+                break
+            }
+            ci = lineAt
+            waitFor = n + 1
+        } else if body.len + sz > cmax {
+            body.release()
+            return hnTooLarge(sc, ecode, edetail, hdr)
+        } else if have - ci < sz + 2 {
+            ci = lineAt
+            waitFor = hdr + ci + nlp + 1 + sz + 2
+        } else {
+            body.addN(bp + ci, sz)
+            ci = ci + sz + 2
+        }
+    }
+    if bad {
+        body.release()
+        ecode[0] = 400
+        edetail[0] = "Bad chunk size"
+        sc.pos = sc.pos + hdr
+        return -1
+    }
+    // Expect: 100-continue - відповісти раз, поки тіла ще нема
+    var ex = hnSReqHeader(r, "Expect")
+    if ex != null && hnIEq(ex, "100-continue") && !sc.sentContinue {
+        sc.sentContinue = true
+        sc.c.writeStr("HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    // заголовки - у з'єднання до наступної порції (r звільнить викликач)
+    sc.chBody = body
+    sc.chHdr = hdr
+    sc.chCi = ci
+    sc.chReq.method = r.method
+    sc.chReq.target = r.target
+    sc.chReq.v10 = r.v10
+    sc.chReq.hk = r.hk
+    sc.chReq.hv = r.hv
+    sc.chReq.body = null
+    r.method = null
+    r.target = null
+    r.hk = null
+    r.hv = null
+    sc.needUntil = waitFor
+    return 0
+}
+
 // Розбір запиту з буфера з'єднання. 1 - повний (r заповнено, байти спожито), 0 - ще не весь,
 // -1 - помилка (код і деталь - у ecode/edetail).
 func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: ptr<ptr<uint8>>) -> int64 {
@@ -2944,6 +3080,23 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
         return 0   // тіло ще не все - заголовки вже перевірено
     }
     sc.needUntil = 0
+    if sc.chBody != null {
+        // продовження chunked: заголовки вже розібрано - забрати їх і розбирати тіло з місця зупинки
+        r.hk.release()
+        r.hv.release()
+        r.method = sc.chReq.method
+        r.target = sc.chReq.target
+        r.v10 = sc.chReq.v10
+        r.hk = sc.chReq.hk
+        r.hv = sc.chReq.hv
+        sc.chReq.method = null
+        sc.chReq.target = null
+        sc.chReq.hk = null
+        sc.chReq.hv = null
+        var body0 = sc.chBody
+        sc.chBody = null
+        return hnSrvChunks(sc, r, b, n, sc.chHdr, sc.chCi, body0, ecode, edetail)
+    }
     // порожні рядки перед запитом пропускаються - не більше кількох (аудит 5.2: потік \r\n без кінця
     // ріс у буфері без межі, бо межа заголовків рахувалась уже без них)
     var skip: int64 = 0
@@ -3070,80 +3223,7 @@ func hnSrvParse(sc: ptr<HnSConn>, r: ptr<HnSReq>, ecode: ptr<int64>, edetail: pt
         return -1
     }
     if te != null && httpHasToken(te, "chunked") {
-        // chunked розбирається з початку на кожну порцію - тому межа самого дроту (розширення, трейлери,
-        // чанки по байту) і, в суворому режимі, тіло до 1 МБ (аудит 5.2: без межі - пам'ять і квадратичний CPU)
-        var cmax = sc.maxBody
-        if sc.strict && cmax > 1048576 {
-            cmax = 1048576
-        }
-        if have > cmax * 2 + 65536 {
-            return hnTooLarge(sc, ecode, edetail, skip + hl)
-        }
-        var body = strBufNew()
-        var ci: int64 = 0
-        var done = false
-        while !done && !need {
-            var nlp = hnIndexOf(bp + ci, have - ci, 10)
-            if nlp < 0 {
-                need = true
-                break
-            }
-            var sz: int64 = 0
-            var k2 = ci
-            var huge = false
-            while ci + nlp > k2 && _httpHex(bp[k2]) >= 0 {
-                sz = sz * 16 + _httpHex(bp[k2])
-                k2 = k2 + 1
-                if sz > 2147483647 {
-                    huge = true
-                    break
-                }
-            }
-            if sc.strict && (k2 == ci || (bp[k2] != 59 && bp[k2] != 13 && bp[k2] != 10 && bp[k2] != 32 && bp[k2] != 9)) {
-                huge = true   // розмір не hex - не «кінець тіла», а 400
-            }
-            if huge {
-                // переповнення sz - крах (аудит 2.3)
-                body.release()
-                ecode[0] = 400
-                edetail[0] = "Bad chunk size"
-                sc.pos = sc.pos + skip + hl
-                return -1
-            }
-            ci = ci + nlp + 1
-            if sz == 0 {
-                while true {
-                    var nl3 = hnIndexOf(bp + ci, have - ci, 10)
-                    if nl3 < 0 {
-                        need = true
-                        break
-                    }
-                    var empty = nl3 == 0 || (nl3 == 1 && bp[ci] == 13)
-                    ci = ci + nl3 + 1
-                    if empty {
-                        break
-                    }
-                }
-                if !need {
-                    done = true
-                }
-            } else if body.len + sz > cmax {
-                body.release()
-                return hnTooLarge(sc, ecode, edetail, skip + hl)
-            } else if have - ci < sz + 2 {
-                need = true
-            } else {
-                body.addN(bp + ci, sz)
-                ci = ci + sz + 2
-            }
-        }
-        if !need {
-            r.body = body.data
-            r.blen = body.len
-            sc.pos = sc.pos + skip + hl + ci
-            return 1
-        }
-        body.release()
+        return hnSrvChunks(sc, r, b, n, skip + hl, 0, strBufNew(), ecode, edetail)
     } else if cl != null {
         var len = hAtoll(cl)
         if len < 0 {
@@ -3297,6 +3377,7 @@ func hnRequestMap(vm: ptr<VM>, r: ptr<HnSReq>) -> int64 {
 
 func hnSrvDropConn(s: ptr<HnServer>, i: int64) {
     var sc: ptr<HnSConn> = s.conns.getPtr(i)
+    hnSConnChFree(sc)
     sc.c.close()
     sc.acc.release()
     free(sc)
@@ -3506,6 +3587,7 @@ func hnSrvWebsocket(s: ptr<HnServer>, ci: int64, r: ptr<HnSReq>) -> bool {
         c.pos = 0
         c.len = left
     }
+    hnSConnChFree(sc)
     sc.acc.release()
     free(sc)
     var last = s.conns.pop()
