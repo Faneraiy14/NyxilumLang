@@ -1,0 +1,310 @@
+// sys/jni - виклик Java з NyxilumLang у застосунку Android (крок 5.7, «і назад» до моста Клас.run):
+// import "sys/jni"
+//
+// Програма в libnx.so (nxc --so --jni пакет/Клас) працює на потоці Java, що викликав Клас.run(String[]).
+// Рантайм .so (selfhost/x86_a64.nx) дає два власні номери syscall:
+//   1000 - виклик функції C за AAPCS64 блоком 240 байтів (той самий, що в lib/sys/objc.nx на macOS ARM64):
+//          [0] адреса, [1..8] x0-x7, [9..16] d0-d7, відповідь [17] x0, [18..21] d0-d3, [22..29] стек;
+//   1002 - 0: JNIEnv поточного виклику run, 1: клас моста (jclass). Поза run, не в головному потоці nx чи
+//          не в Android .so - 0 (на інших системах ядро відповідає ENOSYS).
+// Через таблицю JNIEnv кличемо функції JNI напряму. Рядки - UTF-16 (NewString / GetStringRegion), тож
+// U+0000 і символи поза BMP передаються точно (на відміну від modified UTF-8 у GetStringUTFChars).
+// Назви класів і методів - modified UTF-8 (латиниця/кирилиця ок; без U+0000 і символів поза BMP).
+//
+//   var n: int64 = 0
+//   var r = jniCallString(null, "назваМетоду", аргумент16, довжина, addr(n))   // static String m(String)
+//   if r == null { jniLastError() }
+//
+// Лише з головного потоку nx (JNIEnv прив'язаний до потоку Java) і поки триває Клас.run.
+
+import "std.nx"
+
+var __jni_err: ptr<uint8> = null
+var __jni_errOwn = false
+
+// індекси функцій у таблиці JNINativeInterface (специфікація JNI)
+func _jniFn(env: int64, i: int64) -> int64 {
+    var e: ptr<int64> = asptr(env)
+    var t: ptr<int64> = asptr(e[0])
+    return t[i]
+}
+
+func _jniCall(env: int64, i: int64, a: int64, b: int64, c: int64, d: int64) -> int64 {
+    if isWindows() {
+        return 0
+    } else {
+        var k: ptr<int64> = asptr(stackbuf(240))
+        memset(k, 0, 240)
+        k[0] = _jniFn(env, i)
+        k[1] = env
+        k[2] = a
+        k[3] = b
+        k[4] = c
+        k[5] = d
+        if syscall(1000, k) != 0 {
+            return 0
+        }
+        return k[17]
+    }
+    return 0
+}
+
+func _jniSetErr(s: ptr<uint8>, own: bool) {
+    if __jni_errOwn && __jni_err != null {
+        free(__jni_err)
+    }
+    __jni_err = s
+    __jni_errOwn = own
+}
+
+// текст останньої помилки (null - не було); рядок належить бібліотеці
+// Помилку пише лише головний потік nx (той, що має JNIEnv); з інших потоків - сталий рядок, глобальну не чіпаємо
+// (аудит 12.12: інакше воркер міг звільнити рядок, який саме читає головний потік)
+func jniLastError() -> ptr<uint8> {
+    if jniEnv() == 0 {
+        return "Java недоступна: лише в застосунку Android (libnx.so з --jni), з головного потоку nx під час Клас.run"
+    }
+    return __jni_err
+}
+
+// JNIEnv поточного виклику Клас.run (0 - Java недоступна тут)
+func jniEnv() -> int64 {
+    if isWindows() {
+        return 0
+    } else {
+        var e = syscall(1002, 0)
+        if e < 0 {
+            return 0
+        }
+        return e
+    }
+    return 0
+}
+
+// клас моста (той, чий run викликав nx); 0 - недоступний
+func jniClass() -> int64 {
+    if isWindows() {
+        return 0
+    } else {
+        var c = syscall(1002, 1)
+        if c < 0 {
+            return 0
+        }
+        return c
+    }
+    return 0
+}
+
+// UTF-16 -> UTF-8 (пари сурогатів - один символ; самотній сурогат - U+FFFD); alloc, кінцевий 0
+// назви для JNI - модифікований UTF-8: 4-байтних послідовностей (>= 0xF0) і керівних символів не буває;
+// під CheckJNI така назва - аварійне завершення застосунку замість винятку (аудит 12.12)
+// клас - через / (com/x/Util; масив - [..;), метод - без . ; [ / (JVMS 4.2.2); інакше CheckJNI теж обриває застосунок
+func _jniBadName(s: ptr<uint8>, isMethod: bool) -> bool {
+    var i: int64 = 0
+    while s[i] != 0 {
+        var b = s[i]
+        if b >= 0xF0 || b < 32 || b == 46 {
+            return true
+        }
+        if b == 59 && (isMethod || s[0] != 91) {
+            return true
+        }
+        if isMethod && (b == 91 || b == 47) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func _jni16to8(p: ptr<uint16>, n: int64) -> ptr<uint8> {
+    var o: ptr<uint8> = asptr(alloc(n * 3 + 1))
+    if o == null {
+        return o
+    }
+    var j: int64 = 0
+    var i: int64 = 0
+    while i < n {
+        var c = int64(p[i])
+        i = i + 1
+        if c >= 0xD800 && c <= 0xDBFF && i < n && int64(p[i]) >= 0xDC00 && int64(p[i]) <= 0xDFFF {
+            c = 0x10000 + ((c - 0xD800) << 10) + (int64(p[i]) - 0xDC00)
+            i = i + 1
+        } else if c >= 0xD800 && c <= 0xDFFF {
+            c = 0xFFFD
+        }
+        if c < 0x80 {
+            o[j] = uint8(c)
+            j = j + 1
+        } else if c < 0x800 {
+            o[j] = uint8(0xC0 | (c >> 6))
+            o[j + 1] = uint8(0x80 | (c & 63))
+            j = j + 2
+        } else if c < 0x10000 {
+            o[j] = uint8(0xE0 | (c >> 12))
+            o[j + 1] = uint8(0x80 | ((c >> 6) & 63))
+            o[j + 2] = uint8(0x80 | (c & 63))
+            j = j + 3
+        } else {
+            o[j] = uint8(0xF0 | (c >> 18))
+            o[j + 1] = uint8(0x80 | ((c >> 12) & 63))
+            o[j + 2] = uint8(0x80 | ((c >> 6) & 63))
+            o[j + 3] = uint8(0x80 | (c & 63))
+            j = j + 4
+        }
+    }
+    o[j] = 0
+    return o
+}
+
+// новий рядок Java з UTF-16 (локальне посилання; 0 - помилка, виняток уже знято)
+func jniNewString(env: int64, p: ptr<uint16>, n: int64) -> int64 {
+    var s = _jniCall(env, 163, int64(p), n, 0, 0)          // NewString
+    if s == 0 {
+        _jniCall(env, 17, 0, 0, 0, 0)                      // ExceptionClear
+    }
+    return s
+}
+
+// вміст рядка Java як UTF-16 (alloc; довжина в *n); null - помилка
+func jniGetString(env: int64, s: int64, n: ptr<int64>) -> ptr<uint16> {
+    var len = int64(int32(_jniCall(env, 164, s, 0, 0, 0)))   // GetStringLength (jint)
+    if len < 0 {
+        len = 0
+    }
+    var buf: ptr<uint16> = asptr(alloc(len * 2 + 2))
+    if buf == null {
+        return asptr(0)
+    }
+    if len > 0 {
+        _jniCall(env, 220, s, 0, len, int64(buf))           // GetStringRegion
+    }
+    if (_jniCall(env, 228, 0, 0, 0, 0) & 255) != 0 {          // ExceptionCheck
+        _jniCall(env, 17, 0, 0, 0, 0)
+        free(buf)
+        return asptr(0)
+    }
+    n[0] = len
+    return buf
+}
+
+func _jniDel(env: int64, r: int64) {
+    if r != 0 {
+        _jniCall(env, 23, r, 0, 0, 0)                       // DeleteLocalRef
+    }
+}
+
+// відкладений виняток Java -> текст помилки (toString винятку) і зняти його; true - був виняток
+func _jniTakeException(env: int64, what: ptr<uint8>) -> bool {
+    if (_jniCall(env, 228, 0, 0, 0, 0) & 255) == 0 {
+        return false
+    }
+    var ex = _jniCall(env, 15, 0, 0, 0, 0)                  // ExceptionOccurred
+    _jniCall(env, 17, 0, 0, 0, 0)
+    var msg: ptr<uint8> = asptr(0)
+    if ex != 0 {
+        var ec = _jniCall(env, 31, ex, 0, 0, 0)             // GetObjectClass
+        var mid: int64 = 0
+        if ec != 0 {
+            mid = _jniCall(env, 33, ec, int64("toString"), int64("()Ljava/lang/String;"), 0)   // GetMethodID
+        }
+        if mid != 0 {
+            var jv: ptr<int64> = asptr(stackbuf(8))
+            jv[0] = 0
+            var ts = _jniCall(env, 36, ex, mid, int64(jv), 0)   // CallObjectMethodA
+            if (_jniCall(env, 228, 0, 0, 0, 0) & 255) != 0 {
+                _jniCall(env, 17, 0, 0, 0, 0)
+                ts = 0
+            }
+            if ts != 0 {
+                var tn: int64 = 0
+                var t16 = jniGetString(env, ts, addr(tn))
+                if t16 != null {
+                    var t8 = _jni16to8(t16, tn)
+                    free(t16)
+                    if t8 != null {
+                        msg = strCat(what, t8)
+                        free(t8)
+                    }
+                }
+                _jniDel(env, ts)
+            }
+        } else {
+            _jniCall(env, 17, 0, 0, 0, 0)
+        }
+        _jniDel(env, ec)
+        _jniDel(env, ex)
+    }
+    if msg == null {
+        msg = strCat(what, "(без тексту)")
+    }
+    _jniSetErr(msg, true)
+    return true
+}
+
+// static String метод(String) класу cls ("пакет/Клас"; null - клас моста) з аргументом UTF-16.
+// Відповідь - UTF-16 (alloc, довжина в *outLen); null - помилка (jniLastError) або Java повернула null
+// (тоді jniLastError() == null).
+func jniCallString(cls: ptr<uint8>, method: ptr<uint8>, arg: ptr<uint16>, n: int64, outLen: ptr<int64>) -> ptr<uint16> {
+    outLen[0] = 0
+    var env = jniEnv()
+    if env == 0 {
+        return asptr(0)
+    }
+    _jniSetErr(asptr(0), false)
+    if method == null || method[0] == 0 || (cls != null && cls[0] == 0) || n < 0 || n > 0x7fffffff ||
+        _jniBadName(method, true) || (cls != null && _jniBadName(cls, false)) {
+        _jniSetErr("javaCall: неприпустима назва класу чи методу (клас - через /: com/x/Util) або завеликий рядок", false)
+        return asptr(0)
+    }
+    var c: int64 = 0
+    var own = false
+    if cls == null {
+        c = jniClass()
+    } else {
+        c = _jniCall(env, 6, int64(cls), 0, 0, 0)          // FindClass
+        own = true
+        if c == 0 {
+            if !_jniTakeException(env, "клас не знайдено: ") {
+                _jniSetErr("клас не знайдено", false)
+            }
+            return asptr(0)
+        }
+    }
+    var mid = _jniCall(env, 113, c, int64(method), int64("(Ljava/lang/String;)Ljava/lang/String;"), 0)  // GetStaticMethodID
+    if mid == 0 {
+        if !_jniTakeException(env, "нема методу static String(String): ") {
+            _jniSetErr("нема методу static String(String)", false)
+        }
+        if own {
+            _jniDel(env, c)
+        }
+        return asptr(0)
+    }
+    var js = jniNewString(env, arg, n)
+    if js == 0 {
+        _jniSetErr("Java: не вдалося створити рядок (пам'ять)", false)
+        if own {
+            _jniDel(env, c)
+        }
+        return asptr(0)
+    }
+    var jv: ptr<int64> = asptr(stackbuf(8))
+    jv[0] = js
+    var r = _jniCall(env, 116, c, mid, int64(jv), 0)       // CallStaticObjectMethodA
+    _jniDel(env, js)
+    var res: ptr<uint16> = asptr(0)
+    if _jniTakeException(env, "виняток у Java: ") {
+        _jniDel(env, r)
+    } else if r != 0 {
+        res = jniGetString(env, r, outLen)
+        if res == null {
+            _jniSetErr("Java: не вдалося прочитати рядок відповіді", false)
+        }
+        _jniDel(env, r)
+    }
+    if own {
+        _jniDel(env, c)
+    }
+    return res
+}

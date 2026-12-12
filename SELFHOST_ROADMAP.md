@@ -535,7 +535,13 @@ pty, сигнали; швидкість перекладу; релізи linux-a
     у x27, свій стек x28, exit головного потоку nx — повернення коду, дитина fork не повертається в код господаря);
     `libnx.so` — уся мова; `--jni пакет/Клас` — `static native int run(String[])`; APK без Gradle (javac, d8, aapt2,
     zipalign -P 16, apksigner). Емулятор Android 35 (переклад ARM64): tests/android/so_test.sh 70 OK, apk_test OK.
-    Аудит — 2 аудитори. Лишилось: телефон С (справжній ARM64), виклик Java з nx («і назад»), сервіс у фоні.
+    Аудит — 2 аудитори. 12.12 (гілка krok-5.7-java): виклик Java з nx — `javaCall(клас|null, метод, рядок)` ->
+    рядок або null (+ `javaLastError()`), метод `static String метод(String)`; null - клас моста. Рантайм .so: syscall
+    1000 - виклик функції C за AAPCS64 (той самий блок, що на macOS ARM64), 1002 - JNIEnv і клас поточного run
+    (захоплюються атомарно: вкладений чи паралельний run одразу -16, щоб nx не отримав JNIEnv чужого потоку).
+    lib/sys/jni.nx кличе таблицю JNIEnv напряму, рядки - UTF-16 (NewString/GetStringRegion: U+0000 і емодзі точно),
+    винятки Java - текст toString у javaLastError. Лише головний потік nx. Перевірка - tests/android/apk_test.sh.
+    Лишилось: телефон С (справжній ARM64), сервіс у фоні.
 - **Після швидкості (С, 04.12): прохід по вузьких місцях, гонках умов і вразливостях** — рантайм і потоки, nxhost-nx, lib/sys, nyxvm; кожна знахідка — виправлення + тест.
   - **Сітка проти гонок (11.12, гілка q-races; С: «спершу перевірити на гонки, потім пришвидшувати»).** TSan бачить лише
     старий C-код, а nxhost-nx/nyxvm-nx збирає nxc - тому свої стрес-тести: `tests/nxhost/race_stress.sh` (spawn,

@@ -2052,10 +2052,27 @@ func xSoExit(o: ptr<StrBuf>) {
     o.add(".Lso_nomem:\n    adrp x16, .Lso_used\n    str xzr, [x16, :lo12:.Lso_used]\n    mov x0, #-12\n    b .Lso_ret\n")
     o.add(".Lso_busy:\n    mov x0, #-16\n    b .Lso_ret2\n")
     o.add(".Lso_thexit:\n    cmp x8, #231\n    mov x8, #93\n    b.ne .Lso_th2\n    mov x8, #94\n.Lso_th2:\n    svc #0\n")
+    xSoCcall(o)
     if xa_jni != null {
         xSoJni(o)
     }
     o.add(".section .data\n.balign 8\n.Lso_sp:\n    .quad 0\n.Lso_stk:\n    .quad 0\n.Lso_used:\n    .quad 0\n.section .text\n")
+}
+
+// виклик функції C (AAPCS64) з nx - той самий блок, що й .Lm_ccall на macOS ARM64 (lib/sys/objc.nx ocRun):
+// [0] адреса, [1..8] x0-x7, [9..16] d0-d7, [17] відповідь x0, [18..21] d0-d3, [22..29] 64 байти стеку.
+// Регістри x86, яких AAPCS не зберігає (r8, r9, r12-r15 = x6, x7, x11-x14) і xmm0-7 (d0-d7) - на x28;
+// rdx/rbx/rsi/rdi/r10 відновлює .Lsys_out. sp - стек потоку викликача (nx його не чіпає), вирівняний на 16.
+func xSoCcall(o: ptr<StrBuf>) {
+    o.add(".Lso_ccall:\n    cbnz x20, .Lsys_nosys\n    mov x9, x0\n    sub x28, x28, #128\n    stp x6, x7, [x28]\n    stp x11, x12, [x28, #16]\n    stp x13, x14, [x28, #32]\n")
+    o.add("    stp d0, d1, [x28, #48]\n    stp d2, d3, [x28, #64]\n    stp d4, d5, [x28, #80]\n    stp d6, d7, [x28, #96]\n    str x9, [x28, #112]\n")
+    o.add("    ldp d0, d1, [x9, #72]\n    ldp d2, d3, [x9, #88]\n    ldp d4, d5, [x9, #104]\n    ldp d6, d7, [x9, #120]\n")
+    o.add("    sub sp, sp, #64\n    ldp x16, x17, [x9, #176]\n    stp x16, x17, [sp]\n    ldp x16, x17, [x9, #192]\n    stp x16, x17, [sp, #16]\n")
+    o.add("    ldp x16, x17, [x9, #208]\n    stp x16, x17, [sp, #32]\n    ldp x16, x17, [x9, #224]\n    stp x16, x17, [sp, #48]\n")
+    o.add("    ldr x16, [x9]\n    ldp x0, x1, [x9, #8]\n    ldp x2, x3, [x9, #24]\n    ldp x4, x5, [x9, #40]\n    ldp x6, x7, [x9, #56]\n    blr x16\n    add sp, sp, #64\n")
+    o.add("    ldr x9, [x28, #112]\n    str x0, [x9, #136]\n    stp d0, d1, [x9, #144]\n    stp d2, d3, [x9, #160]\n")
+    o.add("    ldp x6, x7, [x28]\n    ldp x11, x12, [x28, #16]\n    ldp x13, x14, [x28, #32]\n")
+    o.add("    ldp d0, d1, [x28, #48]\n    ldp d2, d3, [x28, #64]\n    ldp d4, d5, [x28, #80]\n    ldp d6, d7, [x28, #96]\n    add x28, x28, #128\n    mov x0, #0\n    b .Lsys_out\n")
 }
 
 // міст JNI (5.7): static native int run(String[] args) у класі --jni -> nx_main(n, argv, 0).
@@ -2068,6 +2085,11 @@ func xSoJni(o: ptr<StrBuf>) {
     o.add(":\n")
     o.add("    stp x29, x30, [sp, #-80]!\n    mov x29, sp\n    stp x19, x20, [sp, #16]\n    stp x21, x22, [sp, #32]\n")
     o.add("    stp x23, x24, [sp, #48]\n    stp x25, x26, [sp, #64]\n")
+    // JNIEnv і клас - для викликів Java з nx (syscall 1002). Зайнято (вкладений чи паралельний run) - -16 одразу:
+    // інакше nx міг би отримати JNIEnv чужого потоку
+    o.add("    mov x26, #-16\n    adrp x16, .Lj_env\n    add x16, x16, :lo12:.Lj_env\n")
+    o.add(".Lj_lk:\n    ldaxr x17, [x16]\n    cbnz x17, .Lj_busy\n    stlxr w15, x0, [x16]\n    cbnz w15, .Lj_lk\n")
+    o.add("    adrp x16, .Lj_cls\n    str x1, [x16, :lo12:.Lj_cls]\n")
     o.add("    mov x19, x0\n    mov x20, x2\n    mov x21, #0\n    cbz x20, .Lj_n\n")
     o.add("    ldr x16, [x19]\n    ldr x16, [x16, #1368]\n    mov x0, x19\n    mov x1, x20\n    blr x16\n    sxtw x21, w0\n")
     o.add(".Lj_n:\n    mov x26, #-7\n    cmp x21, #4096\n    b.hi .Lj_out\n    cmp x21, #0\n    csel x21, x21, xzr, gt\n")
@@ -2090,9 +2112,14 @@ func xSoJni(o: ptr<StrBuf>) {
     o.add(".Lj_del:\n    ldr x16, [x19]\n    ldr x16, [x16, #184]\n    mov x0, x19\n    blr x16\n")
     o.add(".Lj_next:\n    add x23, x23, #1\n    b .Lj_rel\n")
     o.add(".Lj_free:\n    add sp, sp, x24\n")
-    o.add(".Lj_out:\n    mov x0, x26\n    ldp x19, x20, [sp, #16]\n    ldp x21, x22, [sp, #32]\n    ldp x23, x24, [sp, #48]\n")
+    o.add(".Lj_out:\n    adrp x16, .Lj_cls\n    str xzr, [x16, :lo12:.Lj_cls]\n    adrp x16, .Lj_env\n    add x16, x16, :lo12:.Lj_env\n    stlr xzr, [x16]\n")
+    o.add(".Lj_busy:\n    mov x0, x26\n    ldp x19, x20, [sp, #16]\n    ldp x21, x22, [sp, #32]\n    ldp x23, x24, [sp, #48]\n")
     o.add("    ldp x25, x26, [sp, #64]\n    ldp x29, x30, [sp], #80\n    ret\n")
-    o.add(".section .rodata\n.Lj_empty:\n    .byte 0\n.section .text\n")
+    // syscall 1002(0|1): JNIEnv / клас; не головний потік nx чи інший номер - 0
+    o.add(".Lso_jenv:\n    cbnz x20, .Lso_jz\n    cmp x0, #1\n    b.hi .Lso_jz\n    adrp x16, .Lj_env\n    add x16, x16, :lo12:.Lj_env\n")
+    o.add("    ldr x0, [x16, x0, lsl #3]\n    b .Lsys_out\n.Lso_jz:\n    mov x0, #0\n    b .Lsys_out\n")
+    o.add(".section .rodata\n.Lj_empty:\n    .byte 0\n")
+    o.add(".section .data\n.balign 8\n.Lj_env:\n    .quad 0\n.Lj_cls:\n    .quad 0\n.section .text\n")
 }
 
 // рантайм перекладу: __nx_sys (syscall x86-64 на AArch64) і __nx_fprem (fmod як x87 fprem)
@@ -2134,6 +2161,12 @@ func xRuntime() {
     if xa_so {
         o.add("    cmp x8, #60\n    b.eq .Lso_exit\n")
         o.add("    cmp x8, #231\n    b.eq .Lso_exit\n")
+        // власні номери (як на macOS ARM64): 1000 - виклик функції C блоком lib/sys/objc.nx (5.7: JNI з nx)
+        o.add("    cmp x8, #1000\n    b.eq .Lso_ccall\n")
+        if xa_jni != null {
+            // 1002 - JNIEnv (0) і клас моста (1) поточного виклику Клас.run; лише головний потік nx
+            o.add("    mov x16, #1002\n    cmp x8, x16\n    b.eq .Lso_jenv\n")
+        }
     }
     o.add("    cmp x8, #262\n    b.eq .Lsys_fstatat\n")
     o.add("    cmp x8, #257\n    b.eq .Lsys_openat\n")
