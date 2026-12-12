@@ -24,7 +24,7 @@ bad() { echo "❌ $1"; [ -n "$2" ] && printf '%s\n' "$2" | head -12 | sed 's/^/ 
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "чекав: $3"$'\n'"маю:   $2"; fi; }
 
 command -v curl >/dev/null || { echo "⚠️  curl не знайдено"; exit 1; }
-for f in sys_server sys_client dns_lookup; do
+for f in sys_server sys_client dns_lookup dns_server_q; do
     if ! out=$(nxc_elf "net/$f.nx" "$W/$f" 2>&1); then bad "компіляція net/$f.nx" "$out"; fi
 done
 [ $fail = 0 ] || { echo "Успішно: $pass | Провалено: $fail"; exit 1; }
@@ -70,6 +70,9 @@ kill $DP 2>/dev/null; wait $DP 2>/dev/null
 # ---------- 4. DNS ----------
 check "DNS: localhost" "$("$W/dns_lookup" localhost)" "127.0.0.1"
 check "DNS: числова адреса" "$("$W/dns_lookup" 10.1.2.3)" "10.1.2.3"
+# ворожий DNS-сервер (прохід 12.12): петлі стиснення, вихід за межі, чуже питання, мітки з крапкою...
+if out=$(python3 dns_evil.py "$W/dns_server_q" 2>&1); then ok "DNS: ворожий сервер ($(printf '%s\n' "$out" | grep -c '^  OK') випадків)"
+else bad "DNS: ворожий сервер" "$(printf '%s\n' "$out" | grep -v '^  OK')"; fi
 if [ "$NX_TEST_DNS" = "1" ]; then
     for host in example.com one.one.one.one; do
         got=$("$W/dns_lookup" "$host")
