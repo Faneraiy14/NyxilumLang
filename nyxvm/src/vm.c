@@ -136,6 +136,15 @@ bool record_alloc(NyxVM *vm)
 }
 
 /* ---------- Стек, кадри ---------- */
+/* sp вгору до to (після виклику/корутини): якщо код зняв більше, ніж поклав (зіпсований чи зловмисний
+   .nxb), слоти між ними - null, не старі значення (їхні об'єкти збирач міг звільнити). Аудит 13.12;
+   так само spRestore у nyxvm-nx/vm.nx */
+static void sp_restore(NyxVM *vm, int to)
+{
+    while (vm->sp < to) vm->stack[vm->sp++] = V_NULL;
+    vm->sp = to;
+}
+
 static void push(NyxVM *vm, Val v)
 {
     if (vm->sp == vm->stack_cap) {
@@ -353,6 +362,7 @@ static void build_traceback(NyxVM *vm, SB *b)
 static void unwind_to_handler(NyxVM *vm, Val err)
 {
     Handler h = vm->handlers[--vm->nhandlers];
+    if (h.stack_depth < 0) h.stack_depth = 0;   /* лише зі зловмисного .nxb (try нижче бази корутини) */
     if (vm->sp > h.stack_depth) vm->sp = h.stack_depth;
     while (vm->ncalls > h.call_depth) {
         frame_free(vm, &vm->cur);
@@ -1150,7 +1160,7 @@ static void coro_suspend(NyxVM *vm)
         co->stack = nx_alloc((size_t)co->nstack * sizeof(Val));
         memcpy(co->stack, vm->stack + r.base_sp, (size_t)co->nstack * sizeof(Val));
     }
-    vm->sp = r.base_sp;
+    sp_restore(vm, r.base_sp);
     co->ncalls = vm->ncalls - r.base_calls - 1;
     if (co->ncalls > 0) {
         co->calls = nx_alloc((size_t)co->ncalls * sizeof(CallRec));
@@ -1168,6 +1178,7 @@ static void coro_suspend(NyxVM *vm)
         for (int32_t i = 0; i < co->nhandlers; i++) {
             Handler h = vm->handlers[r.hfloor + i];
             h.stack_depth -= r.base_sp;
+            if (h.stack_depth < 0) h.stack_depth = 0;   /* аудит 13.12 */
             h.call_depth -= r.base_calls;
             co->handlers[i] = h;
         }
@@ -1218,7 +1229,7 @@ static bool coro_fail(NyxVM *vm)
         vm->cur = vm->calls[--vm->ncalls].frame;
     }
     vm->ip = ret_ip;
-    vm->sp = r.base_sp;
+    sp_restore(vm, r.base_sp);
     vm->nhandlers = r.hfloor;
     vm->yield_pending = false;
     vm->yield_val = V_NULL;
@@ -1361,7 +1372,7 @@ int vm_api_resume(NyxVM *vm, Coro *co, Val in, Val *out)
             vm->final_error = strcpy(nx_alloc(sizeof m), m);
         }
     }
-    vm->sp = saved_sp;
+    sp_restore(vm, saved_sp);
     vm->nhandlers = saved_nh;
     vm->ip = saved_ip;
     flush_out();
@@ -1580,7 +1591,7 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
             vm->cur = vm->calls[vm->ncalls].frame;
         }
     }
-    vm->sp = saved_sp;
+    sp_restore(vm, saved_sp);
     vm->nhandlers = saved_nh;
     vm->ip = saved_ip;
     flush_out();

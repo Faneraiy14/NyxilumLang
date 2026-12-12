@@ -135,6 +135,21 @@ for ((s = 1; s <= ${GEN:-0}; s++)); do
 done
 [ "${GEN:-0}" -gt 0 ] && echo "gen_program.py: $GEN програм"
 
+# зловмисні .nxb, які знайшли аудитори (tests/fuzz/regress/vm-*.nxb; не насіння мутатора - щоб не зсувати
+# золото mut:N): обидві VM - однаковий вивід, без падіння. vm-coro-try-underflow (13.12): try у корутині
+# нижче її бази стеку + yield + повторний resume -> раніше від'ємний SP і запис перед буфером стеку
+if [ "${MUTATE:-0}" -gt 0 ]; then
+    for f in "$ROOT"/tests/fuzz/regress/vm-*.nxb; do
+        [ -f "$f" ] || continue
+        cvm "reg:$(basename "$f")" timeout 5 "$NYXVM_C" "$f"
+        out2=$(timeout 5 "$NYXVM_NX" "$f" 2>&1 </dev/null; echo "[код $?]"); c2=${out2##*\[код }; c2=${c2%\]}
+        total=$((total+1))
+        if [ "$c2" -gt 128 ] && [ "$c2" != 124 ]; then echo "❌ $(basename "$f"): nyxvm-nx упала (код $c2)"; fail=$((fail+1)); failed+=("$(basename "$f")")
+        elif same "$out2"; then pass=$((pass+1))
+        else echo "❌ $(basename "$f")"; diff <(echo "$out1") <(echo "$out2") | head -4; fail=$((fail+1)); failed+=("$(basename "$f")"); fi
+    done
+fi
+
 # зіпсовані .nxb: завантажувач і VM - чесна помилка, без падіння
 if [ "${MUTATE:-0}" -gt 0 ]; then
     seeds=()
