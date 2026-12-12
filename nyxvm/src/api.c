@@ -243,7 +243,7 @@ void nyx_unpin(NyxVM *vm, int pin)
    у nyxvm-nx/host.nx (hostWaitsName) */
 static int host_waits(const char *name)
 {
-    static const char *L = " sleep httpServe httpServer httpGet httpPost httpRequest httpFetch urlStatus tcpConnect unixConnect tcpSend tcpReceive tcpStartTls wsConnect wsSend wsReceive procStart procRun procWait procOutput procErrorOutput procWrite ptyStart ptyRead ptyWrite spawn workerJoin channelSend channelReceive surfaceNextEvent __wtrayPoll ";
+    static const char *L = " sleep httpServe httpServer httpGet httpPost httpRequest httpFetch urlStatus tcpConnect unixConnect tcpSend tcpReceive tcpReadable tcpStartTls wsConnect wsSend wsReceive procStart procRun procWait procOutput procErrorOutput procWrite ptyStart ptyRead ptyWrite spawn workerJoin channelSend channelReceive surfaceNextEvent __wtrayPoll ";
     size_t n = strlen(name);
     if (n == 0) return 0;
     for (const char *p = strstr(L, name); p; p = strstr(p + 1, name))

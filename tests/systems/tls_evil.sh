@@ -19,7 +19,8 @@ run() {  # назва очікуване сценарій лист корінь 
     SP=$!
     local PORT=""
     for _ in $(seq 300); do PORT=$(awk '/^READY/{print $2; exit}' "$W/srv.log" 2>/dev/null); [ -n "$PORT" ] && break; sleep 0.1; done
-    local out; out=$(timeout 30 "$W/tg" 127.0.0.1 $PORT "$W/$ca" "" $host 2>&1 | head -c 2000 | grep -aE "^suite|TLS ERR|hello" | tr '\n' ' ')
+    local out=""
+    [ -n "$PORT" ] && out=$(timeout 30 "$W/tg" 127.0.0.1 "$PORT" "$W/$ca" "" $host 2>&1 | head -c 2000 | grep -aE "^suite|TLS ERR|hello" | tr '\n' ' ')
     kill $SP 2>/dev/null; wait $SP 2>/dev/null; SP=""
     n=$((n + 1))
     if [[ "$out" != *"$want"* ]]; then echo "  ❌ $name: очікувалось «$want», маємо «$out» (порт ${PORT:-нема}; сервер: $(tail -3 "$W/srv.log" | tr '\n' ' '))"; fail=$((fail + 1)); fi
