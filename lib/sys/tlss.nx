@@ -365,7 +365,8 @@ struct TlsS {
     closed: bool
     records: int64           // записів до кінця рукостискання (межа)
     ccsCount: int64
-    kuCount: int64           // KeyUpdate поспіль без даних
+    kuCount: int64           // KeyUpdate без достатньо даних між ними (обнуляється кожні 4 КБ даних)
+    kuBytes: int64           // байтів даних після останнього обнулення kuCount
     emptyCount: int64        // порожніх записів даних поспіль
 
     func TlsS.fail(alert: int64, why: ptr<uint8>) -> bool {
@@ -534,7 +535,8 @@ struct TlsS {
         if typ == 20 {
             // ChangeCipherSpec - лише сумісність, до кінця рукостискання, рівно 01
             self.ccsCount = self.ccsCount + 1
-            if len != 1 || h[5] != 1 || self.ready || self.ccsCount > 2 {
+            // і не до ClientHello (state 0 - його ще не було; RFC 8446 §5: unexpected_message; аудит 13.12)
+            if len != 1 || h[5] != 1 || self.ready || self.ccsCount > 2 || (self.state == 0 && self.hs.len == 0) {
                 return self.fail(10, "неочікуваний ChangeCipherSpec")
             }
             return true
@@ -550,7 +552,9 @@ struct TlsS {
                 return self.fail(22, "завеликий запис")
             }
         } else {
-            if typ != 23 || len < 17 || len - 16 > 16385 {
+            // межа шифротексту - 2^14+256 (перевірено при читанні заголовка); відкритий текст > 2^14 після зняття
+            // доповнення - record_overflow нижче (аудит 13.12: раніше записи з доповненням понад 1 байт відкидались)
+            if typ != 23 || len < 17 {
                 return self.fail(10, "очікувався зашифрований запис")
             }
             var nn = stackbuf(12)
@@ -610,7 +614,13 @@ struct TlsS {
                 return true
             }
             self.emptyCount = 0
-            self.kuCount = 0
+            // KeyUpdate (~60 мкс CPU кожен) чергувався з 1 байтом даних без кінця; тепер ліміт 32 KeyUpdate на
+            // кожні 4 КБ даних (аудит 13.12)
+            self.kuBytes = self.kuBytes + ptLen
+            if self.kuBytes >= 4096 {
+                self.kuBytes = 0
+                self.kuCount = 0
+            }
             self.plain.addN(pt, ptLen)
             return true
         }

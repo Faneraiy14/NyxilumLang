@@ -2,14 +2,16 @@
 # Структурний диференційний фазинг корутин (аудит 13.12.2026): coro_gen.py -> .nxb, кожен - у nyxvm-nx
 # і в C nyxvm з ASan/UBSan (NX_GC_STRESS=2 - збирач на кожному кроці, ловить оживлення знятих слотів).
 # Провал: помилка ASan/UBSan, падіння nyxvm-nx (сигнал) або різний вивід. Знайдене - у tests/fuzz/regress/vm-*.nxb.
-#   NYXVM_NX=/tmp/nyxvm-nx bash tests/fuzz/coro_fuzz.sh [КІЛЬКІСТЬ=300] [ПОЧАТОК=1]
+#   NYXVM_NX=/tmp/nyxvm-nx [CVM=зібрана-C-nyxvm-з-ASan] bash tests/fuzz/coro_fuzz.sh [КІЛЬКІСТЬ=300] [ПОЧАТОК=1]
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 N=${1:-300}; S=${2:-1}
 NX="${NYXVM_NX:?NYXVM_NX=шлях до nyxvm-nx}"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 ulimit -c 0
-"${CC:-cc}" -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    -o "$W/cvm" "$ROOT"/nyxvm/src/*.c "$ROOT"/nyxvm/tools/nyxvm_main.c -lm || { echo "❌ C nyxvm з ASan не зібралась"; exit 1; }
+# CVM - уже зібрана C nyxvm з ASan (у CI linux її збирають до того, як C сховано); інакше - зібрати тут
+if [ -n "${CVM:-}" ]; then cp "$CVM" "$W/cvm"
+else "${CC:-cc}" -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+    -o "$W/cvm" "$ROOT"/nyxvm/src/*.c "$ROOT"/nyxvm/tools/nyxvm_main.c -lm || { echo "❌ C nyxvm з ASan не зібралась"; exit 1; }; fi
 mkdir -p "$W/fz"; python3 "$ROOT/tests/fuzz/coro_gen.py" "$S" $((S + N)) "$W/fz" || exit 1
 export NX_GC_STRESS=2
 bad=0; tmo=0

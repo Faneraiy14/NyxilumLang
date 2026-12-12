@@ -72,32 +72,76 @@ struct HsServer {
     hsTab: ptr<int64>      //   у циклі подій (~10 мс CPU), тож без межі одна IP займала б весь процесор (аудит 5.4)
 }
 
-// кошики «нові з'єднання з IP за вікно 10 с»: 256 пар (хеш IP, лічильник) + початок вікна; збіг хешів - спільний кошик
+// межа нових HTTPS-з'єднань за вікно 10 с (рукостискання ~8 мс CPU у циклі подій):
+//  - на «адресу»: IPv4 цілком, IPv6 - мережа /64 (у нападника з /64 - мільярди адрес);
+//  - кошик знає свій ключ (SipHash з ключем процесу, лінійне зондування 8 слотів): чужа адреса не займе
+//    кошик жертви підібраним збігом хешу; усі 8 слотів зайняті іншими - спільний кошик «решта»;
+//  - на весь сервер - hsPerIp * 10 (не менше 1000): тисячі адрес разом не займуть процесор повністю.
+// Аудит 13.12: раніше 256 кошиків за FNV без ключа й без межі на сервер.
+// hsTab: 256 x (ключ, лічильник), [512] - початок вікна, [513] - лічильник сервера, [514] - кошик «решта»
 func hsHsAllow(s: ptr<HsServer>, ip: ptr<uint8>) -> bool {
     if s.certs == null || s.hsPerIp <= 0 {
         return true
     }
     var now = hsNow()
     if s.hsTab == null {
-        s.hsTab = asptr(alloc(257 * 8))
-        memset(s.hsTab, 0, 257 * 8)
-        s.hsTab[256] = now
+        s.hsTab = asptr(alloc(515 * 8))
+        memset(s.hsTab, 0, 515 * 8)
+        s.hsTab[512] = now
     }
-    if now - s.hsTab[256] >= 10000 {
-        memset(s.hsTab, 0, 256 * 8)
-        s.hsTab[256] = now
+    if now - s.hsTab[512] >= 10000 {
+        memset(s.hsTab, 0, 515 * 8)
+        s.hsTab[512] = now
     }
-    var h: uint64 = 14695981039346656037
-    var i: int64 = 0
-    while ip[i] != 0 {
-        h = (h ^ uint64(ip[i])) * 1099511628211
-        i = i + 1
+    var glob = s.hsPerIp * 10
+    if glob < 1000 {
+        glob = 1000
     }
-    var slot = int64(h & 255)
-    if s.hsTab[slot] >= s.hsPerIp {
+    if s.hsTab[513] >= glob {
         return false
     }
-    s.hsTab[slot] = s.hsTab[slot] + 1
+    var a16 = stackbuf(16)
+    var key: int64 = 0
+    if hnParseIp6(ip, a16) {
+        // ::ffff:a.b.c.d (IPv4 через двостековий сокет) - уся адреса, інакше всі IPv4 потрапили б в одну /64
+        var mapped = a16[10] == 255 && a16[11] == 255
+        var k: int64 = 0
+        while k < 10 && mapped {
+            if a16[k] != 0 {
+                mapped = false
+            }
+            k = k + 1
+        }
+        if mapped {
+            key = sipHash13(a16, 16)
+        } else {
+            key = sipHash13(a16, 8)       // /64
+        }
+    } else {
+        key = sipHash13(ip, strLen(ip))
+    }
+    key = key | 1                         // 0 - вільний слот
+    var cnt: ptr<int64> = asptr(0)
+    var h = (key >> 8) & 255
+    var j: int64 = 0
+    while j < 8 && cnt == null {
+        var k = ((h + j) & 255) * 2
+        if s.hsTab[k] == key {
+            cnt = s.hsTab + (k + 1)
+        } else if s.hsTab[k] == 0 {
+            s.hsTab[k] = key
+            cnt = s.hsTab + (k + 1)
+        }
+        j = j + 1
+    }
+    if cnt == null {
+        cnt = s.hsTab + 514
+    }
+    if cnt[0] >= s.hsPerIp {
+        return false
+    }
+    cnt[0] = cnt[0] + 1
+    s.hsTab[513] = s.hsTab[513] + 1
     return true
 }
 
