@@ -11,16 +11,18 @@ W="$(mktemp -d)"; SP=""; trap '[ -n "$SP" ] && kill $SP 2>/dev/null; rm -rf "$W"
 nxc_elf tls_get.nx "$W/tg" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "❌ tls_get.nx не скомпілювався"; exit 1; }
 python3 tls_pki.py "$W" >/dev/null || exit 1
 (cd "$W" && python3 "$HERE/tls_evil_pki_ip.py" && python3 "$HERE/tls_evil_pki_nc.py") >/dev/null || exit 1
-PORT=$((40000 + RANDOM % 20000)); fail=0; n=0
+fail=0; n=0
 run() {  # назва очікуване сценарій лист корінь хост
     local name=$1 want=$2 scen=$3 leaf=$4 ca=$5 host=$6
-    (cd "$W" && exec timeout 60 python3 "$HERE/tls_evil.py" $PORT $scen . $leaf >"$W/srv.log" 2>&1) &
+    : >"$W/srv.log"
+    (cd "$W" && exec timeout 60 python3 "$HERE/tls_evil.py" 0 $scen . $leaf >"$W/srv.log" 2>&1) &
     SP=$!
-    for _ in $(seq 100); do grep -q READY "$W/srv.log" 2>/dev/null && break; sleep 0.1; done
+    local PORT=""
+    for _ in $(seq 300); do PORT=$(awk '/^READY/{print $2; exit}' "$W/srv.log" 2>/dev/null); [ -n "$PORT" ] && break; sleep 0.1; done
     local out; out=$(timeout 30 "$W/tg" 127.0.0.1 $PORT "$W/$ca" "" $host 2>&1 | head -c 2000 | grep -aE "^suite|TLS ERR|hello" | tr '\n' ' ')
     kill $SP 2>/dev/null; wait $SP 2>/dev/null; SP=""
-    n=$((n + 1)); PORT=$((PORT + 1))
-    if [[ "$out" != *"$want"* ]]; then echo "  ❌ $name: очікувалось «$want», маємо «$out»"; fail=$((fail + 1)); fi
+    n=$((n + 1))
+    if [[ "$out" != *"$want"* ]]; then echo "  ❌ $name: очікувалось «$want», маємо «$out» (порт ${PORT:-нема}; сервер: $(tail -3 "$W/srv.log" | tr '\n' ' '))"; fail=$((fail + 1)); fi
 }
 run "звичайний"                   "hello" normal "" root.pem localhost
 run "close_notify замість SH"     "TLS ERR сервер закрив" plain_close "" root.pem localhost

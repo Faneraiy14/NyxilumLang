@@ -85,7 +85,8 @@ skey = serialization.load_pem_private_key(open(keyfile, 'rb').read(), None)
 
 ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 ls.bind(('127.0.0.1', port)); ls.listen(1)
-print('READY', flush=True)
+# порт 0 - вільний від ОС (12.12: випадковий порт інколи був зайнятий - клієнт стукав не туди, тест мигав)
+print('READY', ls.getsockname()[1], flush=True)
 c, _ = ls.accept()
 log = lambda *a: print('[srv]', *a, flush=True)
 
