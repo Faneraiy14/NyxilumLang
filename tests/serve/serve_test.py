@@ -207,7 +207,7 @@ def chunked_parts(parts, pause=0.0):
 raw = (b"POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
        b"5;ext=1\r\nhello\r\n0006\r\n world\r\n1\r\n!\r\n0\r\nX-Trailer: t\r\n\r\n")
 d9 = chunked_parts([raw[i:i + 1] for i in range(len(raw))], 0.002)
-ok("chunked по байту - тіло ціле", d9.startswith(b"HTTP/1.1 200") and d9.endswith(b"hello world!"), d9[-60:])
+ok("chunked по байту - тіло ціле", d9.startswith(b"HTTP/1.1 200") and d9.endswith(b"hello world!"), repr(d9[-60:]))
 # 2) 300 тис. чанків по 1 байту (1,8 МБ дроту) порціями по 256 Б: ціле. Час тут - лише запобіжник (на ноуті
 # 0,06 с, до виправлення - 0,9 с: дрібні порції зливаються, поки сервер зайнятий, тож квадрат «сам себе гасить»)
 body = b"1\r\nx\r\n" * 300000
@@ -216,7 +216,23 @@ t0 = time.time()
 d10 = chunked_parts([big[i:i + 256] for i in range(0, len(big), 256)])
 dt = time.time() - t0
 ok("chunked: 300 тис. чанків по 1 Б - ціле (%.2f с)" % dt,
-   d10.startswith(b"HTTP/1.1 200") and d10.endswith(b"x" * 1000) and dt < 20, d10[:80])
+   d10.startswith(b"HTTP/1.1 200") and d10.endswith(b"x" * 1000) and dt < 20, repr(d10[:80]))
+# 2б) порожні рядки перед chunked-запитом і між запитами конвеєра - одним пакетом (аудит 12.12: зсув враховувався двічі)
+s12 = conn()
+rq = b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+s12.sendall(b"\r\n" + rq + b"\r\n" + rq.replace(b"hello", b"HELLO"))
+d12 = b""
+try:
+    while d12.count(b"HTTP/1.1 ") < 2 or not d12.endswith(b"HELLO world"):
+        x = s12.recv(65536)
+        if not x:
+            break
+        d12 += x
+except socket.timeout:
+    pass
+s12.close()
+ok("CRLF перед chunked і між запитами - обидва 200 з цілим тілом",
+   d12.count(b"HTTP/1.1 200") == 2 and b"hello world" in d12 and d12.endswith(b"HELLO world"), repr(d12[-200:]))
 # 3) кінцеві заголовки без кінця - 400, а не очікування вічно
 s11 = conn()
 s11.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + b"X-T: " + b"a" * 9000)
@@ -225,7 +241,7 @@ try:
 except (ConnectionResetError, socket.timeout):
     d11 = b""
 s11.close()
-ok("кінцеві заголовки понад 8 КБ - 400", d11.startswith(b"HTTP/1.1 400"), d11[:60])
+ok("кінцеві заголовки понад 8 КБ - 400", d11.startswith(b"HTTP/1.1 400"), repr(d11[:60]))
 
 st, h, b = split(http(b"GET /h204 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
 ok("204 - без тіла, Content-Type і Content-Length", st.startswith("HTTP/1.1 204") and b == b"" and "content-length" not in h and "content-type" not in h, repr(h) + repr(b))
