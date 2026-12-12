@@ -1156,6 +1156,7 @@ static void coro_suspend(NyxVM *vm)
     if (vm->sp > r.base_sp) vm->sp--;   /* null - результат yield(), покладений викликом */
     co->ip = vm->ip;
     co->nstack = vm->sp - r.base_sp;
+    if (co->nstack < 0) co->nstack = 0;   /* корутина зняла чужий стек (зловмисний .nxb): інакше size_t у gc.c obj_size */
     if (co->nstack > 0) {
         co->stack = nx_alloc((size_t)co->nstack * sizeof(Val));
         memcpy(co->stack, vm->stack + r.base_sp, (size_t)co->nstack * sizeof(Val));
@@ -1173,6 +1174,7 @@ static void coro_suspend(NyxVM *vm)
     vm->ip = vm->calls[r.base_calls].ret_ip;
     vm->ncalls = r.base_calls;
     co->nhandlers = vm->nhandlers - r.hfloor;
+    if (co->nhandlers < 0) co->nhandlers = 0;   /* TRY_END нижче hfloor (зловмисний .nxb) */
     if (co->nhandlers > 0) {
         co->handlers = nx_alloc((size_t)co->nhandlers * sizeof(Handler));
         for (int32_t i = 0; i < co->nhandlers; i++) {
