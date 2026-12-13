@@ -9,8 +9,8 @@
 // C# для кожного рядка робить нову VM з копією значень глобальних; тут VM та сама (купа не
 // звільняється), а відкат на помилці - знімок таблиці глобальних (його значення тримає живими
 // прихована глобальна-масив, щоб збирач не забрав їх під час рядка).
-// Розбір і компіляція - у дочірньому процесі (fork): лексер/парсер/компілятор nxc на помилці
-// роблять exit; назад через канал - байти .nxb або текст помилки.
+// Розбір і компіляція - у дочірньому процесі (toolTry: Linux - fork, Windows - nxrepl.exe --nx-try):
+// лексер/парсер/компілятор nxc на помилці роблять exit; назад - байти .nxb або текст помилки.
 import "util.nx"
 import "../nyxvm-nx/vm.nx"
 import "../nyxvm-nx/builtins.nx"
@@ -34,63 +34,29 @@ func knownGlobals(vm: ptr<VM>) -> ptr<Vec> {
     return v
 }
 
-// Розбір рядка, розбір line+попередніх оголошень і компіляція - у дочірньому процесі (лексер,
-// парсер і компілятор nxc на помилці роблять exit, а пам'ять не звільняють - батьківський процес
-// так і лишається малим). Повертає байти .nxb (out[0] - 1, якщо рядок лише з func/struct) або
-// null і текст винятку в errOut.
+// Розбір рядка, розбір line+попередніх оголошень і компіляція - у дочірньому процесі (toolTry, util.nx:
+// лексер, парсер і компілятор nxc на помилці роблять exit, а пам'ять не звільняють - батьківський процес
+// так і лишається малим). Дитині - один буфер: імена встановлених глобальних (кожне + "\n"), 0,
+// попередні оголошення, 0, рядок (у тексті програми нульових байтів не буває: лексер їх не пропускає).
+// Повертає байти .nxb (out[0] - 1, out[1] - 1, якщо рядок лише з func/struct) або null і текст винятку в errOut.
 func build(vm: ptr<VM>, line: ptr<uint8>, n: int64, prior: ptr<StrBuf>, declOut: ptr<int64>, errOut: ptr<ptr<uint8>>) -> ptr<StrBuf> {
-    var fds = stackbuf(8)
-    syscall(22, fds)
-    var pfd: ptr<int32> = asptr(fds)
-    var rd = int64(pfd[0])
-    var wr = int64(pfd[1])
-    var child = toolFork()
-    if child == 0 {
-        fdClose(rd)
-        syscall(33, wr, 1)
-        __diag_fd = 1
-        __diag_head = "Помилка збірки: "
-        var stmts = parseBytes(line, n)
-        var declOnly = stmts.len > 0
-        for i in 0..stmts.len {
-            var k = nodeAt(stmts, i).kind
-            if k != N_FUNC && k != N_STRUCT {
-                declOnly = false
-            }
-        }
-        var comb = strBufNew()
-        comb.addBuf(prior)
-        comb.byte(10)
-        comb.addN(line, n)
-        var prog = parseBytes(comb.data, comb.len)
-        bcKnownGlobals = knownGlobals(vm)
-        bcCompile(prog, asptr(0), asptr(0))
-        var nxb = bcSerialize()
-        var hdr = stackbuf(2)
-        hdr[0] = 1
-        hdr[1] = 0
-        if declOnly {
-            hdr[1] = 1
-        }
-        fdWrite(1, hdr, 2)
-        fdWrite(1, nxb.data, nxb.len)
-        exit(0)
+    var inb = strBufNew()
+    var kg = knownGlobals(vm)
+    for g in 0..kg.len {
+        inb.add(asptr(kg.get(g)))
+        inb.byte(10)
     }
-    fdClose(wr)
+    inb.byte(0)
+    inb.addBuf(prior)
+    inb.byte(0)
+    inb.addN(line, n)
     var msg = strBufNew()
-    var buf = stackbuf(65536)
-    while true {
-        var r = fdRead(rd, buf, 65536)
-        if r == -4 {
-            continue
-        }
-        if r <= 0 {
-            break
-        }
-        msg.addN(buf, r)
+    var rc = toolTry("build", inb.data, inb.len, msg)
+    if rc < 0 {
+        errOut[0] = "не вдалося запустити дочірній процес компілятора"
+        return asptr(0)
     }
-    fdClose(rd)
-    if toolWait(child) == 0 && msg.len >= 2 && msg.data[0] == 1 {
+    if rc == 0 && msg.len >= 2 && msg.data[0] == 1 {
         declOut[0] = int64(msg.data[1])
         return msg
     }
@@ -105,6 +71,59 @@ func build(vm: ptr<VM>, line: ptr<uint8>, n: int64, prior: ptr<StrBuf>, declOut:
         errOut[0] = msg.cstr()
     }
     return asptr(0)
+}
+
+// дитина toolTry: розібрати буфер build(), зібрати .nxb; у stdout - [1, declOnly] + .nxb або текст помилки
+func toolChild(mode: ptr<uint8>, inp: ptr<uint8>, n: int64) -> int64 {
+    __diag_fd = 1
+    __diag_head = "Помилка збірки: "
+    var names = vecNew()
+    var i: int64 = 0
+    var st: int64 = 0
+    while i < n && inp[i] != 0 {
+        if inp[i] == 10 {
+            names.pushPtr(strNDup(inp + st, i - st))
+            st = i + 1
+        }
+        i = i + 1
+    }
+    i = i + 1
+    var ps = i
+    while i < n && inp[i] != 0 {
+        i = i + 1
+    }
+    var pn = i - ps
+    i = i + 1
+    var line = inp + i
+    var ln = n - i
+    if ln < 0 {
+        ln = 0
+    }
+    var stmts = parseBytes(line, ln)
+    var declOnly = stmts.len > 0
+    for k in 0..stmts.len {
+        var kd = nodeAt(stmts, k).kind
+        if kd != N_FUNC && kd != N_STRUCT {
+            declOnly = false
+        }
+    }
+    var comb = strBufNew()
+    comb.addN(inp + ps, pn)
+    comb.byte(10)
+    comb.addN(line, ln)
+    var prog = parseBytes(comb.data, comb.len)
+    bcKnownGlobals = names
+    bcCompile(prog, asptr(0), asptr(0))
+    var nxb = bcSerialize()
+    var hdr = stackbuf(2)
+    hdr[0] = 1
+    hdr[1] = 0
+    if declOnly {
+        hdr[1] = 1
+    }
+    fdWrite(1, hdr, 2)
+    fdWrite(1, nxb.data, nxb.len)
+    return 0
 }
 
 func say8(vm: ptr<VM>, s: ptr<uint8>) {
@@ -225,6 +244,7 @@ func resetRun(vm: ptr<VM>) {
 }
 
 func main() -> int32 {
+    toolTryMain()
     var vm = vmNew()
     natInit()
     vmInit(vm)

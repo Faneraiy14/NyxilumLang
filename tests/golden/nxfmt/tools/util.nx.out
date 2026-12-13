@@ -1,7 +1,8 @@
 // Спільне для інструментів tools/ (H7) без залежностей, крім lib/sys/std.nx: читання файлу як
-// File.ReadAllText (без BOM), «спроба» в дочірньому процесі (fork: лексер/парсер nxc на помилці
-// роблять exit(1) - як виняток у C#), UTF-16 довжина рядка, TrimEnd з char.IsWhiteSpace.
+// File.ReadAllText (без BOM), «спроба» в дочірньому процесі (toolTry: лексер/парсер nxc на помилці
+// роблять exit(1) - як виняток у C#; Linux - fork, Windows - той самий exe з --nx-try), UTF-16 довжина рядка, TrimEnd з char.IsWhiteSpace.
 import "../lib/sys/std.nx"
+import "../lib/sys/proc.nx"
 
 // ---------- файли ----------
 
@@ -109,30 +110,113 @@ func toolNoFile(path: ptr<uint8>) {
     exit(1)
 }
 
-// ---------- «try/catch» через fork ----------
-// toolFork() -> 0 у дочірньому процесі, pid у батьківському.
-// toolWait(pid) -> код виходу дочірнього (128+сигнал, якщо вбито).
-func toolFork() -> int64 {
-    return syscall(57)
+// ---------- «try/catch» у дочірньому процесі ----------
+// Лексер/парсер/компілятор nxc на помилці роблять exit(1) - як виняток у C#, тож «спроба» - окремий процес:
+//   var out = strBufNew()
+//   var rc = toolTry("режим", input, n, out)   // код виходу дитини, її stdout - в out
+// Дитина - функція toolChild(mode, input, n) -> int64 ІНСТРУМЕНТА (пише результат у stdout, повертає код).
+// -1 - дитину не вдалося запустити (Windows: exePath/CreateProcess) - не плутати з її кодами.
+// Linux: fork, stdout дитини - канал до нас (пам'ять батька лишається малою). Windows (fork нема): той самий
+// exe ще раз з аргументами `--nx-try режим`, input - через stdin; main інструмента на початку кличе
+// toolTryMain() - вона виконує toolChild і виходить, якщо це такий запуск.
+func toolTry(mode: ptr<uint8>, input: ptr<uint8>, n: int64, out: ptr<StrBuf>) -> int64 {
+    if isWindows() {
+        var me = exePath()
+        if me == null {
+            return -1
+        }
+        var c = procNew(me)
+        c.arg("--nx-try")
+        c.arg(mode)
+        c.env("NX_TOOL_TRY", "1")   // маркер: `nx format --nx-try x` від користувача дитиною не стане
+        c.stdin(PROC_PIPE)
+        c.stdout(PROC_PIPE)
+        var p = c.start()
+        if p == null {
+            return -1
+        }
+        p.collect(input, n)
+        var rc = p.wait()
+        out.addN(p.out, p.outLen)
+        p.release()
+        return rc
+    } else {
+        var fds = stackbuf(8)
+        syscall(22, fds)
+        var pfd: ptr<int32> = asptr(fds)
+        var rd = int64(pfd[0])
+        var wr = int64(pfd[1])
+        var child = syscall(57)
+        if child == 0 {
+            fdClose(rd)
+            syscall(33, wr, 1)
+            fdClose(wr)
+            exit(toolChild(mode, input, n))
+        }
+        fdClose(wr)
+        var buf = stackbuf(65536)
+        while true {
+            var r = fdRead(rd, buf, 65536)
+            if r == -4 {
+                continue
+            }
+            if r <= 0 {
+                break
+            }
+            out.addN(buf, r)
+        }
+        fdClose(rd)
+        return toolWait(child)
+    }
 }
 
-func toolWait(p: int64) -> int64 {
-    var st: int32 = 0
+// Windows: якщо цей процес - дитина toolTry (`--nx-try режим` і NX_TOOL_TRY=1, input у stdin) - виконати й вийти
+func toolTryMain() {
+    if argCount() < 3 || !strEq(arg(1), "--nx-try") {
+        return
+    }
+    var mk = envGet("NX_TOOL_TRY")
+    if mk == null || !strEq(mk, "1") {
+        return
+    }
+    var inb = strBufNew()
+    var buf = stackbuf(65536)
     while true {
-        var r = syscall(61, p, addr(st), 0, 0)
+        var r = fdRead(0, buf, 65536)
         if r == -4 {
             continue
         }
-        if r < 0 {
-            return -1
+        if r <= 0 {
+            break
         }
-        break
+        inb.addN(buf, r)
     }
-    var s = int64(st)
-    if (s & 127) != 0 {
-        return 128 + (s & 127)
+    inb.byte(0)
+    exit(toolChild(arg(2), inb.data, inb.len - 1))
+}
+
+// код виходу дочірнього процесу (128+сигнал, якщо вбито); лише Linux
+func toolWait(p: int64) -> int64 {
+    if isWindows() {
+        return -1
+    } else {
+        var st: int32 = 0
+        while true {
+            var r = syscall(61, p, addr(st), 0, 0)
+            if r == -4 {
+                continue
+            }
+            if r < 0 {
+                return -1
+            }
+            break
+        }
+        var s = int64(st)
+        if (s & 127) != 0 {
+            return 128 + (s & 127)
+        }
+        return (s >> 8) & 255
     }
-    return (s >> 8) & 255
 }
 
 // ---------- UTF-8 / UTF-16 ----------

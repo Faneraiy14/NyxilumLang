@@ -18,8 +18,8 @@ case "${2:-}" in --arm64) A64="--elf --arch arm64" ;; --macho) A64="--macho" ;; 
 nx_need_nxc
 mkdir -p "$OUT/prelude"
 cd "$ROOT"
-# Windows: поки лише nxcheck - nxfmt/nxlint/nxpkg/nxrepl кличуть Linux-syscall (tools/util.nx), порт на wincall - TODO
-TOOLS="nxfmt nxlint nxcheck nxpkg nxrepl"; [ -n "$PE" ] && TOOLS="nxcheck"
+# Windows - ті самі інструменти (13.12: «спроба» в util.nx - toolTry, без fork: той самий exe з --nx-try)
+TOOLS="nxfmt nxlint nxcheck nxpkg nxrepl"
 for t in $TOOLS; do
     if [ -n "$PE" ]; then "$NXC" tools/$t.nx -o "$OUT/$t.exe" --pe --target windows-x64 >/dev/null
     elif [ -n "$A64" ]; then "$NXC" tools/$t.nx -o "$OUT/$t" $A64 >/dev/null
