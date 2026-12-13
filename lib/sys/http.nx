@@ -323,6 +323,8 @@ struct HttpConn {
     outMax: int64         //   дописати понад це до непорожньої черги - розрив (err 105): клієнт не читає
     stls: ptr<TlsS>       // не null - серверний TLS (httpServe з tlsCert): лише в режимі черги; write шифрує,
                           //   читання - httpTlsRecv (без вводу-виводу всередині TlsS)
+    tpend: ptr<StrBuf>    // TLS: відкритий текст, ще не зашифрований - шифрується порціями, коли черга сокета
+    tpos: int64           //   спорожніла (tlsPump; аудит 13.12: 20 МБ шифрувались за раз і блокували цикл ~9 с)
 
     // є непрочитані байти в буфері (або вдалося дочитати); false - тайм-аут, кінець чи зупинка
     func HttpConn.fill() -> bool {
@@ -550,17 +552,58 @@ struct HttpConn {
         return -1
     }
 
-    // запис у режимі черги; із серверним TLS - спершу зашифрувати
+    // запис у режимі черги; із серверним TLS - спершу зашифрувати (велике - порціями, див. tlsPump)
     func HttpConn.queueWrite(p: ptr<uint8>, n: int64) -> bool {
         if self.stls == null {
             return self.queueRaw(p, n)
         }
-        if self.eof || !self.stls.writePlain(p, n) {
-            self.eof = true
-            self.stls.out.clear()
+        if self.eof {
             return false
         }
-        return self.tlsOut()
+        var waiting = self.pending()
+        if waiting > 0 && waiting + n > self.outMax {
+            self.eof = true   // та сама межа накопичення, що в queueRaw
+            self.err = 105
+            return false
+        }
+        if self.tpend == null {
+            self.tpend = strBufNew()
+        }
+        self.tpend.addN(p, n)
+        return self.tlsPump()
+    }
+
+    // зашифрувати з tpend порціями по 64 КБ, поки в черзі сокета менше 256 КБ шифротексту; решта - на наступний
+    // POLLOUT (flushOut). Порядок записів TLS = порядок шифрування = порядок у черзі
+    func HttpConn.tlsPump() -> bool {
+        if self.tpend == null {
+            return !self.eof
+        }
+        // і не більше 256 КБ за виклик: швидкий клієнт забирає все одразу (черга лишається порожньою), тож без
+        // бюджету вся відповідь знову шифрувалась би за один крок циклу
+        var budget: int64 = 262144
+        while !self.eof && budget > 0 && self.tpend.len - self.tpos > 0 && self.outq.len - self.outPos < 262144 {
+            var k = self.tpend.len - self.tpos
+            if k > 65536 {
+                k = 65536
+            }
+            if !self.stls.writePlain(self.tpend.data + self.tpos, k) {
+                self.eof = true
+                self.stls.out.clear()
+                return false
+            }
+            self.tpos = self.tpos + k
+            budget = budget - k
+            if !self.tlsOut() {
+                return false
+            }
+        }
+        if self.tpos > 0 && self.tpos == self.tpend.len {
+            self.tpend.clear()
+            self.tpend.shrink(262144)
+            self.tpos = 0
+        }
+        return !self.eof
     }
 
     // серверний TLS: накопичене TlsS (рукостискання, сповіщення, записи) - у чергу сокета
@@ -611,8 +654,25 @@ struct HttpConn {
         return true
     }
 
-    // досилати чергу, поки сокет бере; false - розрив
+    // досилати чергу, поки сокет бере (з серверним TLS - дошифровуючи tpend); false - розрив
     func HttpConn.flushOut() -> bool {
+        var pumped = false
+        while true {
+            if !self._flushRaw() {
+                return false
+            }
+            if self.outq.len - self.outPos > 0 || self.tpend == null || self.tpend.len - self.tpos == 0 || pumped {
+                return true   // решта tpend - на наступному POLLOUT (pending() її враховує)
+            }
+            if !self.tlsPump() {
+                return false
+            }
+            pumped = true
+        }
+        return true
+    }
+
+    func HttpConn._flushRaw() -> bool {
         while self.outq.len - self.outPos > 0 {
             var r = self.sendSome(self.outq.data + self.outPos, self.outq.len - self.outPos)
             if r == -11 {
@@ -637,7 +697,11 @@ struct HttpConn {
         if self.outq == null {
             return 0
         }
-        return self.outq.len - self.outPos
+        var n = self.outq.len - self.outPos
+        if self.tpend != null {
+            n = n + self.tpend.len - self.tpos
+        }
+        return n
     }
 
     func HttpConn.writeStr(s: ptr<uint8>) -> bool {
@@ -664,6 +728,9 @@ struct HttpConn {
         }
         if self.outq != null {
             self.outq.release()
+        }
+        if self.tpend != null {
+            self.tpend.release()
         }
         free(self.buf)
         free(self)

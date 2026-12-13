@@ -178,6 +178,16 @@ body = b"".join(x[0] for x in got if isinstance(x, tuple) and len(x) == 2 and x[
 notify = any(isinstance(x, tuple) and len(x) == 2 and x[1] == 21 and x[0] == b"\x01\x00" for x in got)
 ok("запит + close_notify одним сегментом: відповідь, close_notify, EOF за < 3 с", body.startswith(b"HTTP/1.1 200") and notify and got[-1] == "EOF" and dt < 3, (body[:20], notify, got[-1:], round(dt, 1)))
 
+# аудит 13.12: велика відповідь шифрується порціями - 20 МБ через AES-GCM (повільний на nx) не блокують інших
+big = subprocess.Popen(["curl", "-sS", "-o", os.devnull, "-w", "%{size_download}", "--tls13-ciphers", "TLS_AES_128_GCM_SHA256",
+                        "--cacert", P("ca.pem"), URL + "/bigger"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+time.sleep(0.8)
+t0 = time.time()
+small = sh("curl", "-sS", "--cacert", P("ca.pem"), URL + "/")
+dt = time.time() - t0
+bout, berr = big.communicate(timeout=120)
+ok("20 МБ через AES не блокують: дрібний запит паралельно < 1.5 с, велике дійшло ціле", small.stdout.startswith("привіт") and dt < 1.5 and bout.strip() == "20000000", (round(dt, 2), bout.strip(), berr[-100:]))
+
 # звичайний HTTP на HTTPS-порт
 p = socket.create_connection(("127.0.0.1", PORT), 5)
 p.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
