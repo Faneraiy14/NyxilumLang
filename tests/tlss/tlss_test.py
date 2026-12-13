@@ -72,7 +72,7 @@ def s_client(extra, data=b"hello nx\nBYE\n", name="localhost"):
     return r.returncode, r.stdout, r.stderr.decode(errors="replace")
 
 SUITES = {"TLS_AES_128_GCM_SHA256": 4865, "TLS_AES_256_GCM_SHA384": 4866, "TLS_CHACHA20_POLY1305_SHA256": 4867}
-GROUPS = {"X25519MLKEM768": 4588, "X25519": 29, "P-256": 23}
+GROUPS = {"X25519MLKEM768": 4588, "X25519": 29, "P-256": 23, "P-384": 24}
 _v = subprocess.run(["openssl", "version"], capture_output=True, text=True).stdout.split()[1].split(".")
 NEW_SSL = (int(_v[0]), int(_v[1])) >= (3, 5)   # X25519MLKEM768 і команди s_client -adv - з OpenSSL 3.5
 if not NEW_SSL:
@@ -85,7 +85,7 @@ for sn, sv in SUITES.items():
         got = srv_line()
         if out != b"hello nx\nBYE\n" or got != "ok %d %d" % (sv, gv):
             bad.append("%s/%s: rc=%d out=%r srv=%r %s" % (sn, gn, rc, out, got, err[-200:]))
-ok("OpenSSL s_client: 3 набори x 3 групи (з перевіркою ланцюжка й імені), луна", not bad, bad)
+ok("OpenSSL s_client: 3 набори x 4 групи (з перевіркою ланцюжка й імені), луна", not bad, bad)
 
 # HelloRetryRequest: підтримує P-256 і X25519, але частку шле лише... OpenSSL шле частку першої групи;
 # порядок "P-256:X25519" - частка P-256, ми б узяли P-256 одразу. Щоб змусити HRR: група в списку, частки якої
@@ -94,6 +94,10 @@ ok("OpenSSL s_client: 3 набори x 3 групи (з перевіркою л�
 rc, out, err = s_client(["-groups", "ffdhe2048:P-256"])
 got = srv_line()
 ok("HelloRetryRequest: частка лише ffdhe2048 (не наша) -> HRR на P-256 -> луна", out == b"hello nx\nBYE\n" and got.endswith(" 23"), "%r %r %s" % (out, got, err[-300:]))
+
+rc, out, err = s_client(["-groups", "ffdhe2048:P-384"])
+got = srv_line()
+ok("HelloRetryRequest на P-384 (клієнт лише з secp384r1) -> луна", out == b"hello nx\nBYE\n" and got.endswith(" 24"), "%r %r %s" % (out, got, err[-300:]))
 
 rc, out, err = s_client([], name="ed.test")
 got = srv_line()
