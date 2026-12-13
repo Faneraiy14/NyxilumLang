@@ -20,7 +20,7 @@ $PK "$W/bin/My App" "$NB" "$W/a.nxb" data/ data/hello.txt="$W/hello.txt"
 chmod +x "$W/bin/My App"
 out=$(cd / && "$W/bin/My App" один "два три" 2>&1)
 D=$(ls -d "$W/cache/nyxilum-apps/"My_App-* 2>/dev/null | head -1)
-ok "тека в кеші: ім'я з безпечних символів і 16 hex" "$(basename "$D" | sed 's/[0-9a-f]\{16\}$/H/')" "My_App-H"
+ok "тека в кеші: ім'я з безпечних символів і 32 hex" "$(basename "$D" | sed 's/[0-9a-f]\{32\}$/H/')" "My_App-H"
 ok "запуск з пакета: тека, аргументи, ресурс" "$out" "$(printf 'dir=%s\nargs=один,два три\nres=привіт' "$D")"
 ok "позначка — ім'я головного файлу" "$(cat "$D/.nxapp-ok")" "app.nxb"
 ok "тимчасових тек не лишилось" "$(ls "$W/cache/nyxilum-apps" | grep -c tmp)" "0"
@@ -28,12 +28,26 @@ printf 'змінено' > "$D/data/hello.txt"
 ok "повторний запуск бере готову теку" "$("$W/bin/My App" | tail -1)" "res=змінено"
 cp "$W/bin/My App" "$W/bin/other"
 ok "перейменований файл — та сама програма (своя тека за іменем)" "$("$W/bin/other" x | sed -n 2p)" "args=x"
-# зіпсована тека без позначки (обірвана розпаковка іншим способом) - працює з тимчасової
+# зіпсована тека без позначки (обірвана розпаковка) - замінюється свіжою, тимчасових не лишається
 $PK "$W/bin/v2" "$NB" "$W/a.nxb" data/ data/hello.txt="$W/hello.txt" --name0=main.nxb
-H2=$(python3 -c "import sys;d=open(sys.argv[1],'rb').read();print(d[-48:-40].hex())" "$W/bin/v2")
+H2=$(python3 -c "import sys;d=open(sys.argv[1],'rb').read();print(d[-48:-32].hex())" "$W/bin/v2")
 mkdir -p "$W/cache/nyxilum-apps/v2-$H2/junk"
 chmod +x "$W/bin/v2"
-ok "тека без позначки — запуск з тимчасової" "$("$W/bin/v2" | tail -1)" "res=привіт"
+ok "тека без позначки — замінено, програма працює" "$("$W/bin/v2" | tail -1):$(ls "$W/cache/nyxilum-apps/v2-$H2" | tr '\n' ' ')" "res=привіт:data main.nxb "
+ok "тимчасових тек не лишилось (після заміни)" "$(ls "$W/cache/nyxilum-apps" | grep -c tmp)" "0"
+# підмінений чи видалений байткод у кеші - розпаковується заново
+D2="$W/cache/nyxilum-apps/v2-$H2"
+printf 'NXB\0зло' > "$D2/main.nxb"
+ok "підмінений байткод у кеші — розпаковано заново" "$("$W/bin/v2" | tail -1)" "res=привіт"
+rm "$D2/main.nxb"
+ok "видалений байткод у кеші — розпаковано заново" "$("$W/bin/v2" | tail -1)" "res=привіт"
+# одночасні запуски свіжого пакета: усі працюють, тимчасових тек не лишається
+$PK "$W/bin/race" "$NB" "$W/a.nxb" data/ data/hello.txt="$W/hello.txt"
+chmod +x "$W/bin/race"
+for i in 1 2 3 4 5 6 7 8; do ("$W/bin/race" > "$W/race$i.out" 2>&1 &); done
+for _ in $(seq 1 100); do [ "$(cat "$W"/race*.out 2>/dev/null | grep -c '^res=привіт$')" = 8 ] && break; sleep 0.1; done
+ok "8 одночасних запусків — усі працюють" "$(cat "$W"/race*.out | grep -c '^res=привіт$')" "8"
+ok "8 одночасних запусків — тимчасових тек не лишилось" "$(ls "$W/cache/nyxilum-apps" | grep -c tmp)" "0"
 $PK "$W/bin/bad" "$NB" "$W/a.nxb" data/ data/hello.txt="$W/hello.txt" --bad-hash
 chmod +x "$W/bin/bad"
 o=$("$W/bin/bad" 2>&1); c=$?
@@ -42,12 +56,18 @@ $PK "$W/bin/badlen" "$NB" "$W/a.nxb" --bad-len
 chmod +x "$W/bin/badlen"
 o=$("$W/bin/badlen" 2>&1); c=$?
 ok "зіпсована довжина — помилка, код 1" "$c:$(echo "$o" | grep -c 'довжина')" "1:1"
-for evil in "../evil.nxb" "/tmp/evil.nxb" "a//b" "a\\b" "./a" "c:x"; do
+for evil in "../evil.nxb" "/tmp/evil.nxb" "a//b" "a\\b" "./a" "c:x" "a." "x/.. " "NUL" "con.nxb" "com1.txt" "a?b" "a|b"; do
     $PK "$W/bin/evil" "$NB" "$W/a.nxb" --name0="$evil"
     chmod +x "$W/bin/evil"
     o=$("$W/bin/evil" 2>&1); c=$?
     ok "ім'я «$evil» — помилка розпаковки" "$c:$(echo "$o" | grep -c 'розпакувати')" "1:1"
 done
+ok "після помилок тимчасових тек не лишилось" "$(ls "$W/cache/nyxilum-apps" | grep -c tmp)" "0"
+# повтор імені в пакеті (файл двічі, файл і тека) - відмова, а не перезапис
+$PK "$W/bin/dup" "$NB" "$W/a.nxb" x="$W/hello.txt" x="$W/hello.txt"
+chmod +x "$W/bin/dup"
+o=$("$W/bin/dup" 2>&1); c=$?
+ok "повтор імені в пакеті — помилка" "$c:$(echo "$o" | grep -c 'розпакувати')" "1:1"
 ok "нічого не записано поза кешем" "$(ls "$W/cache" | tr '\n' ' ')$(ls "$W" | grep -c evil)" "nyxilum-apps 0"
 ok "nx без пакета — звичайний nx" "$("$NB" --version 2>&1 | head -c 3)" "Nx "
 mkdir -p "$W/home"
