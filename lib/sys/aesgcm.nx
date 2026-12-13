@@ -6,7 +6,7 @@
 // GF(2^8) як x^254 (ланцюжок множень) і афінне перетворення; множення в полі - без розгалужень,
 // маски з бітів. Вісім байтів стану обробляються разом в одному uint64 (кожен байт - своя
 // "доріжка"). Множення в GHASH (GF(2^128)) - побітове, теж маскою, без розгалужень за даними.
-// Ціна - швидкість: це в десятки разів повільніше за табличний AES (див. tests/systems/aead_cross.sh).
+// Ціна - швидкість; CTR тому рахує 4 блоки разом у побітових площинах (aesEncrypt4, 13.12: у рази швидше).
 //
 //   var g: AesGcm
 //   if !aesGcmInit(g, key, 16) { ... довжина ключа не 16 і не 32 ... }
@@ -181,6 +181,225 @@ func aesEncryptBlock(rk: ptr<uint8>, nr: int64, inp: ptr<uint8>, out: ptr<uint8>
     memset(u, 0, 16)
 }
 
+// --- AES на 4 блоки разом, побітові площини (bitslice): для CTR, де блоки незалежні
+// 64 байти (4 блоки по 16) - 64 «доріжки»; площина q[j] - біт j кожного з 64 байтів: доріжка blk*16 + o, o = r + 4c
+// (байт стану FIPS-197). S-блок - той самий x^254 і афінне перетворення, але одне множення в GF(2^8) рахує всі 64 байти
+// разом (64 AND + XOR-и), тож ~50 разів менше операцій, ніж 64 окремі S-блоки. Сталий час: лише AND/XOR/зсуви.
+
+// транспонування бітової матриці 8x8 (рядок i - байт i, стовпець j - біт j); Hacker's Delight 7-3
+func _aesTr8(x0: uint64) -> uint64 {
+    var x = x0
+    var t = (x ^ (x >> 7)) & 0x00AA00AA00AA00AA
+    x = x ^ t ^ (t << 7)
+    t = (x ^ (x >> 14)) & 0x0000CCCC0000CCCC
+    x = x ^ t ^ (t << 14)
+    t = (x ^ (x >> 28)) & 0x00000000F0F0F0F0
+    x = x ^ t ^ (t << 28)
+    return x
+}
+
+// байти -> площини: q[j] біт L = біт j байта p[L] (8 слів по 8 байтів, кожне транспонується)
+func _aesToPlanes(p: ptr<uint8>, q: ptr<uint64>) {
+    for j in 0..8 {
+        q[j] = 0
+    }
+    for w in 0..8 {
+        var t = _aesTr8(_aesLoad64(p + 8 * w))
+        var sh = uint64(8 * w)
+        for j2 in 0..8 {
+            q[j2] = q[j2] | (((t >> uint64(8 * j2)) & 255) << sh)
+        }
+    }
+}
+
+func _aesFromPlanes(q: ptr<uint64>, p: ptr<uint8>) {
+    for w in 0..8 {
+        var sh = uint64(8 * w)
+        var t: uint64 = 0
+        for j in 0..8 {
+            t = t | (((q[j] >> sh) & 255) << uint64(8 * j))
+        }
+        _aesStore64(p + 8 * w, _aesTr8(t))
+    }
+}
+
+// c = a * b у GF(2^8) (x^8 + x^4 + x^3 + x + 1), по площинах; розгорнуто (згенеровано: множення + зведення)
+func _aesMulP(c: ptr<uint64>, a: ptr<uint64>, b: ptr<uint64>) {
+    var a0 = a[0]
+    var a1 = a[1]
+    var a2 = a[2]
+    var a3 = a[3]
+    var a4 = a[4]
+    var a5 = a[5]
+    var a6 = a[6]
+    var a7 = a[7]
+    var b0 = b[0]
+    var b1 = b[1]
+    var b2 = b[2]
+    var b3 = b[3]
+    var b4 = b[4]
+    var b5 = b[5]
+    var b6 = b[6]
+    var b7 = b[7]
+    var t0 = (a0 & b0)
+    var t1 = (a0 & b1) ^ (a1 & b0)
+    var t2 = (a0 & b2) ^ (a1 & b1) ^ (a2 & b0)
+    var t3 = (a0 & b3) ^ (a1 & b2) ^ (a2 & b1) ^ (a3 & b0)
+    var t4 = (a0 & b4) ^ (a1 & b3) ^ (a2 & b2) ^ (a3 & b1) ^ (a4 & b0)
+    var t5 = (a0 & b5) ^ (a1 & b4) ^ (a2 & b3) ^ (a3 & b2) ^ (a4 & b1) ^ (a5 & b0)
+    var t6 = (a0 & b6) ^ (a1 & b5) ^ (a2 & b4) ^ (a3 & b3) ^ (a4 & b2) ^ (a5 & b1) ^ (a6 & b0)
+    var t7 = (a0 & b7) ^ (a1 & b6) ^ (a2 & b5) ^ (a3 & b4) ^ (a4 & b3) ^ (a5 & b2) ^ (a6 & b1) ^ (a7 & b0)
+    var t8 = (a1 & b7) ^ (a2 & b6) ^ (a3 & b5) ^ (a4 & b4) ^ (a5 & b3) ^ (a6 & b2) ^ (a7 & b1)
+    var t9 = (a2 & b7) ^ (a3 & b6) ^ (a4 & b5) ^ (a5 & b4) ^ (a6 & b3) ^ (a7 & b2)
+    var t10 = (a3 & b7) ^ (a4 & b6) ^ (a5 & b5) ^ (a6 & b4) ^ (a7 & b3)
+    var t11 = (a4 & b7) ^ (a5 & b6) ^ (a6 & b5) ^ (a7 & b4)
+    var t12 = (a5 & b7) ^ (a6 & b6) ^ (a7 & b5)
+    var t13 = (a6 & b7) ^ (a7 & b6)
+    var t14 = (a7 & b7)
+    c[0] = t0 ^ t8 ^ t12 ^ t13
+    c[1] = t1 ^ t8 ^ t9 ^ t12 ^ t14
+    c[2] = t2 ^ t9 ^ t10 ^ t13
+    c[3] = t3 ^ t8 ^ t10 ^ t11 ^ t12 ^ t13 ^ t14
+    c[4] = t4 ^ t8 ^ t9 ^ t11 ^ t14
+    c[5] = t5 ^ t9 ^ t10 ^ t12
+    c[6] = t6 ^ t10 ^ t11 ^ t13
+    c[7] = t7 ^ t11 ^ t12 ^ t14
+}
+
+// c = a^2 (лінійне; розгорнуто, згенеровано)
+func _aesSqP(c: ptr<uint64>, a: ptr<uint64>) {
+    var a0 = a[0]
+    var a1 = a[1]
+    var a2 = a[2]
+    var a3 = a[3]
+    var a4 = a[4]
+    var a5 = a[5]
+    var a6 = a[6]
+    var a7 = a[7]
+    c[0] = a0 ^ a4 ^ a6
+    c[1] = a4 ^ a6 ^ a7
+    c[2] = a1 ^ a5
+    c[3] = a4 ^ a5 ^ a6 ^ a7
+    c[4] = a2 ^ a4 ^ a7
+    c[5] = a5 ^ a6
+    c[6] = a3 ^ a5
+    c[7] = a6 ^ a7
+}
+
+// S-блок усіх 64 байтів: x^254 (4 множення, 7 квадратів) і афінне перетворення
+func _aesSubP(q: ptr<uint64>) {
+    var x2: [uint64; 8]
+    var x3: [uint64; 8]
+    var x12: [uint64; 8]
+    var t: [uint64; 8]
+    _aesSqP(x2, q)
+    _aesMulP(x3, x2, q)
+    _aesSqP(t, x3)          // x^6
+    _aesSqP(x12, t)         // x^12
+    _aesMulP(t, x12, x3)    // x^15
+    _aesSqP(t, t)           // x^30
+    _aesSqP(t, t)           // x^60
+    _aesSqP(t, t)           // x^120
+    _aesSqP(t, t)           // x^240
+    _aesMulP(t, t, x12)     // x^252
+    _aesMulP(t, t, x2)      // x^254
+    // s_j = b_j ^ b_{j-1} ^ b_{j-2} ^ b_{j-3} ^ b_{j-4} ^ біт j числа 0x63 (біти 0, 1, 5, 6 - інверсія)
+    q[0] = ~(t[0] ^ t[7] ^ t[6] ^ t[5] ^ t[4])
+    q[1] = ~(t[1] ^ t[0] ^ t[7] ^ t[6] ^ t[5])
+    q[2] = t[2] ^ t[1] ^ t[0] ^ t[7] ^ t[6]
+    q[3] = t[3] ^ t[2] ^ t[1] ^ t[0] ^ t[7]
+    q[4] = t[4] ^ t[3] ^ t[2] ^ t[1] ^ t[0]
+    q[5] = ~(t[5] ^ t[4] ^ t[3] ^ t[2] ^ t[1])
+    q[6] = ~(t[6] ^ t[5] ^ t[4] ^ t[3] ^ t[2])
+    q[7] = t[7] ^ t[6] ^ t[5] ^ t[4] ^ t[3]
+    memset(x2, 0, 64)
+    memset(x3, 0, 64)
+    memset(x12, 0, 64)
+    memset(t, 0, 64)
+}
+
+// ShiftRows: у кожному 16-бітному блоці new[o] = old[(o + 4r) mod 16] для рядка r = o mod 4. Позиції o < 16 - 4r
+// беруть з o + 4r (зсув праворуч), решта - з o + 4r - 16 (зсув ліворуч); маски рядків: 1 -> 0x0222 / 0x2000,
+// 2 -> 0x0044 / 0x4400, 3 -> 0x0008 / 0x8880 (у кожній із 4 груп)
+func _aesShiftP(q: ptr<uint64>) {
+    for j in 0..8 {
+        var x = q[j]
+        q[j] = (x & 0x1111111111111111) | ((x >> 4) & 0x0222022202220222) | ((x << 12) & 0x2000200020002000) | ((x >> 8) & 0x0044004400440044) | ((x << 8) & 0x4400440044004400) | ((x >> 12) & 0x0008000800080008) | ((x << 4) & ~0x777F777F777F777F)
+    }
+}
+
+// обертання рядків у межах стовпця (4 біти): new[r] = old[(r + 1) mod 4] і old[(r + 2) mod 4]
+func _aesRot1(x: uint64) -> uint64 {
+    return ((x >> 1) & 0x7777777777777777) | ((x << 3) & ~0x7777777777777777)
+}
+
+func _aesRot2(x: uint64) -> uint64 {
+    return ((x >> 2) & 0x3333333333333333) | ((x << 2) & ~0x3333333333333333)
+}
+
+// MixColumns: b_r = a_r ^ all ^ xtime(a_r ^ a_{r+1}), all = a_0 ^ a_1 ^ a_2 ^ a_3; xtime по площинах (0x1B = біти 0, 1, 3, 4)
+func _aesMixP(q: ptr<uint64>) {
+    var q0 = q[0]
+    var q1 = q[1]
+    var q2 = q[2]
+    var q3 = q[3]
+    var q4 = q[4]
+    var q5 = q[5]
+    var q6 = q[6]
+    var q7 = q[7]
+    var t0 = q0 ^ _aesRot1(q0)
+    var t1 = q1 ^ _aesRot1(q1)
+    var t2 = q2 ^ _aesRot1(q2)
+    var t3 = q3 ^ _aesRot1(q3)
+    var t4 = q4 ^ _aesRot1(q4)
+    var t5 = q5 ^ _aesRot1(q5)
+    var t6 = q6 ^ _aesRot1(q6)
+    var t7 = q7 ^ _aesRot1(q7)
+    q[0] = q0 ^ t0 ^ _aesRot2(t0) ^ t7
+    q[1] = q1 ^ t1 ^ _aesRot2(t1) ^ t0 ^ t7
+    q[2] = q2 ^ t2 ^ _aesRot2(t2) ^ t1
+    q[3] = q3 ^ t3 ^ _aesRot2(t3) ^ t2 ^ t7
+    q[4] = q4 ^ t4 ^ _aesRot2(t4) ^ t3 ^ t7
+    q[5] = q5 ^ t5 ^ _aesRot2(t5) ^ t4
+    q[6] = q6 ^ t6 ^ _aesRot2(t6) ^ t5
+    q[7] = q7 ^ t7 ^ _aesRot2(t7) ^ t6
+}
+
+// раундові ключі в площинах: rkb[8 * rd + j] - біт j байта rk[16 * rd + o] у всіх 4 блоках
+func aesKeyPlanes(rk: ptr<uint8>, nr: int64, rkb: ptr<uint64>) {
+    var b = stackbuf(64)
+    for rd in 0..nr + 1 {
+        for blk in 0..4 {
+            memcpy(b + 16 * blk, rk + 16 * rd, 16)
+        }
+        _aesToPlanes(b, rkb + 8 * rd)
+    }
+    memset(b, 0, 64)
+}
+
+// 4 блоки (64 байти) inp -> out; rkb - aesKeyPlanes
+func aesEncrypt4(rkb: ptr<uint64>, nr: int64, inp: ptr<uint8>, out: ptr<uint8>) {
+    var q: [uint64; 8]
+    _aesToPlanes(inp, q)
+    for j in 0..8 {
+        q[j] = q[j] ^ rkb[j]
+    }
+    for rd in 1..nr + 1 {
+        _aesSubP(q)
+        _aesShiftP(q)
+        if rd < nr {
+            _aesMixP(q)
+        }
+        for j2 in 0..8 {
+            q[j2] = q[j2] ^ rkb[8 * rd + j2]
+        }
+    }
+    _aesFromPlanes(q, out)
+    for i in 0..8 {
+        q[i] = 0
+    }
+}
+
 // --- GCM (SP 800-38D)
 
 func _gcmLoadBE(p: ptr<uint8>) -> uint64 {
@@ -204,8 +423,9 @@ struct AesGcm {
     hl: uint64
     yh: uint64           // акумулятор GHASH
     yl: uint64
-    ctr: [uint8; 16]     // лічильник (робоче місце)
-    ks: [uint8; 16]      // блок потоку ключа (робоче місце)
+    ctr: [uint8; 64]     // 4 лічильники (робоче місце)
+    ks: [uint8; 64]      // 4 блоки потоку ключа (робоче місце)
+    rkb: [uint64; 120]   // раундові ключі в площинах (aesEncrypt4)
     tag: [uint8; 16]     // обчислений тег (робоче місце)
 
     // Y = (Y ^ X) * H у GF(2^128); біт 0 - старший біт першого байта (§6.3, алгоритм 1)
@@ -255,26 +475,31 @@ struct AesGcm {
 
     // CTR на місці з лічильника J0 + 1 (J0 = nonce | 00000001)
     func AesGcm._ctr(nonce: ptr<uint8>, buf: ptr<uint8>, n: int64) {
-        memcpy(self.ctr, nonce, 12)
         var cnt: uint32 = 2
         var off: int64 = 0
         while off < n {
-            self.ctr[12] = uint8(cnt >> 24)
-            self.ctr[13] = uint8((cnt >> 16) & 255)
-            self.ctr[14] = uint8((cnt >> 8) & 255)
-            self.ctr[15] = uint8(cnt & 255)
-            aesEncryptBlock(self.rk, self.nr, self.ctr, self.ks)
+            // 4 блоки лічильника разом (останні зайві - просто не використовуються)
+            for blk in 0..4 {
+                var c = self.ctr + 16 * blk
+                memcpy(c, nonce, 12)
+                var v = cnt + uint32(blk)
+                c[12] = uint8(v >> 24)
+                c[13] = uint8((v >> 16) & 255)
+                c[14] = uint8((v >> 8) & 255)
+                c[15] = uint8(v & 255)
+            }
+            aesEncrypt4(self.rkb, self.nr, self.ctr, self.ks)
             var m = n - off
-            if m > 16 {
-                m = 16
+            if m > 64 {
+                m = 64
             }
             for i in 0..m {
                 buf[off + i] = buf[off + i] ^ self.ks[i]
             }
-            cnt = cnt + 1
-            off = off + 16
+            cnt = cnt + 4
+            off = off + 64
         }
-        memset(self.ks, 0, 16)
+        memset(self.ks, 0, 64)
     }
 
     // тег у self.tag: E(K, J0) ^ GHASH(H, A, C)
@@ -351,6 +576,7 @@ func aesGcmInit(g: ptr<AesGcm>, key: ptr<uint8>, keyLen: int64) -> bool {
     if g.nr == 0 {
         return false
     }
+    aesKeyPlanes(g.rk, g.nr, g.rkb)
     var z = stackbuf(16)
     memset(z, 0, 16)
     aesEncryptBlock(g.rk, g.nr, z, z)
