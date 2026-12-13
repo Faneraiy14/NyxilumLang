@@ -727,6 +727,15 @@ Evaluate arguments BEFORE `dynBegin` (`dynCall`/`dynSym` inside `dynBegin..dynRu
 NyxilumLang, no structs by value, don't use `tls()` in such a program. Example - `tests/systems/gl_triangle.nx`
 (run it only in a virtual screen: `bash tests/systems/gl_triangle.sh`).
 
+### Sound in system mode (`sys/sound`, S10; Linux x86-64)
+`import "sys/sound"` - PCM output through `libasound.so.2` (ALSA; PipeWire and PulseAudio work through it via the
+`pipewire-alsa`/`pulse` plugins; raw `/dev/snd` would take the device away from PipeWire). Format: signed 16-bit,
+interleaved, 1-2 channels. `soundOpen(rate, channels, latencyMs) -> h` (0 - failed, `soundError()` gives the reason;
+device `"default"`), `soundOpenDev("device", ...)` (`"null"` - silent, for tests), `soundWrite(h, ptr<int16>, frames) -> written`
+(blocks while the buffer is full; an `-EPIPE` underrun is repaired with `snd_pcm_recover`; a frame = one sample per channel),
+`soundAvail(h)`, `soundDrain(h)`, `soundClose(h)`, `soundAvailable()` (is libasound there?). The `sys/dyn` rules apply
+(main thread only). Test - `tests/systems/46_sys_sound.nx`, on the `null` device only.
+
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any
 platform (Windows/Linux/Mac) — pass it a file path:

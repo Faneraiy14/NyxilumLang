@@ -738,6 +738,15 @@ dynCall(dynSymG("abs"), -5, 0, 0, 0, 0, 0)       // до 6 цілих/вказі
 TLS libc), без колбеків із C у NyxilumLang, без структур за значенням, `tls()` у такій програмі не вживати.
 Приклад - `tests/systems/gl_triangle.nx` (запуск лише у віртуальному екрані: `bash tests/systems/gl_triangle.sh`).
 
+### Звук у системному режимі (`sys/sound`, S10; Linux x86-64)
+`import "sys/sound"` - вивід PCM через `libasound.so.2` (ALSA; PipeWire і PulseAudio працюють через нього - плагіни
+`pipewire-alsa`/`pulse`; сирий `/dev/snd` програма відібрала б у PipeWire). Формат: 16 біт зі знаком, interleaved, 1-2 канали.
+`soundOpen(частота, канали, затримкаМс) -> h` (0 - не вдалося, `soundError()` - причина; пристрій `"default"`),
+`soundOpenDev("пристрій", ...)` (`"null"` - без звуку, для тестів), `soundWrite(h, ptr<int16>, кадрів) -> записано`
+(блокує, поки є місце; underrun `-EPIPE` відновлюється `snd_pcm_recover`; кадр = по відліку на канал),
+`soundAvail(h)`, `soundDrain(h)`, `soundClose(h)`, `soundAvailable()` (є libasound?). Правила `sys/dyn` ті самі
+(головний потік). Тест - `tests/systems/46_sys_sound.nx` лише на пристрої `null`.
+
 ## Як запустити
 Після встановлення (див. INSTALL.md) команда `nx` доступна на будь-якій
 платформі (Windows/Linux/Mac) — передайте шлях до файлу:
