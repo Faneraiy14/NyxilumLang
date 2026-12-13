@@ -73,7 +73,7 @@ NX_EXE=src/NyxilumLang/bin/Release/net10.0/Nx NX_NEXT=nxhost/build/nx-next bash 
 | Група | Функції | Файл |
 |---|---|---|
 | Файли й теки | `makeDir`, `dirExists`, `deleteDir`, `listDir`, `movePath`, `copyFile`, `fileModified` | `fs.c` |
-| ОС і середовище | `osPlatform`, `osArchitecture`, `osMemory`, `osCpuCount`, `osEnv`, `osCwd`, `osDiskFree`, `osProcessList`, `nxPath`, `scriptArgs`, `scriptDir` | `os.c` |
+| ОС і середовище | `osPlatform`, `osArchitecture`, `osMemory`, `osCpuCount`, `osEnv`, `osCwd`, `osDiskFree`, `osProcessList`, `nxPath`, `scriptArgs`, `scriptDir`, `stdinEnded` | `os.c` |
 | Час і дати | `now`, `today`, `timestamp`, `timeMs`, `sleep`, `formatDate`, `parseDate` (рядки формату .NET, InvariantCulture, місцевий часовий пояс) | `time.c` |
 | Процеси | `procRun`, `procStart` (опції `cwd`, `env`, `interactive`, `rawArgs`), `procWait`, `procIsRunning`, `procKill` (з усім деревом), `procPid`, `procExitCode`, `procOutput`, `procErrorOutput`, `procWrite`, `procCloseInput` | `proc.c` |
 | Криптографія | `secureRandomBytes` (генератор ОС), `pbkdf2Native` (PBKDF2-HMAC-SHA256) | `crypto.c` |

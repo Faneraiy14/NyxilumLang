@@ -2663,10 +2663,14 @@ typedef struct M {
     int oom;
 } M;
 
+#define RE_BT_MAX (16u * 1024 * 1024)   /* записів стека відкатів на один пошук */
+
 static int bt_push(M *m, int32_t kind, int32_t a, int32_t b)
 {
     if (m->nbt == m->cbt) {
         size_t nc = m->cbt ? m->cbt * 2 : 256;
+        /* стек відкатів росте з кроками (до 200 млн): без межі - гігабайти на один пошук (аудит 13.12) */
+        if (nc > RE_BT_MAX) { m->oom = 1; return 0; }
         Bt *n = realloc(m->bt, nc * sizeof(Bt));
         if (!n) { m->oom = 1; return 0; }
         m->bt = n;

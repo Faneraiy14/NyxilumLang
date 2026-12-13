@@ -539,7 +539,10 @@ NXH_FN(n_tcpReceive)
     int n;
     if (nxh_int32(vm, argv[1], &n) != NYX_OK) return NYX_ERR_RUNTIME;
     if (n < 0) return nyx_raise(vm, "Arithmetic operation resulted in an overflow.");
-    unsigned char *b = malloc(n > 0 ? (size_t)n : 1);
+    /* буфер росте в міру надходження даних, а не n наперед (n - часто довжина з заголовка чужого сервера) */
+    int cap = n > 65536 ? 65536 : (n > 0 ? n : 1);
+    unsigned char *b = malloc((size_t)cap);
+    if (!b) return nyx_raise(vm, "Out of memory");
     int got = 0;
     if (n > 0 && t->disposed) {
         free(b);
@@ -547,7 +550,13 @@ NXH_FN(n_tcpReceive)
     }
     while (got < n) {
         char err[NXH_ERRLEN];
-        long r = nxh_conn_read(t->c, b + got, (size_t)(n - got), t->c->timeout_ms, err);
+        if (got == cap) {
+            int nc = cap > n / 2 ? n : cap * 2;
+            unsigned char *nb = realloc(b, (size_t)nc);
+            if (!nb) { free(b); return nyx_raise(vm, "Out of memory"); }
+            b = nb; cap = nc;
+        }
+        long r = nxh_conn_read(t->c, b + got, (size_t)(cap - got), t->c->timeout_ms, err);
         if (r == 0) {
             free(b);
             return nxh_raisef(vm, "tcpReceive: з'єднання закрито (отримано %d з %d байт)", got, n);

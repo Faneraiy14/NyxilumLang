@@ -47,7 +47,7 @@ const BUILTINS = [
     'createCanvas', 'clearCanvas', 'drawRect', 'drawCircle', 'drawLine', 'drawText',
     'presentCanvas', 'canvasShouldClose', 'closeCanvas',
     'isKeyDown', 'isMouseDown', 'getMouseX', 'getMouseY', 'project3D',
-    'timeMs', 'nxPath', 'scriptArgs', 'scriptDir', 'rgb', 'rgba', 'surfaceOpen', 'surfaceClose', 'surfaceIsOpen', 'surfaceWidth', 'surfaceHeight', 'surfaceTitle',
+    'timeMs', 'nxPath', 'scriptArgs', 'scriptDir', 'stdinEnded', 'rgb', 'rgba', 'surfaceOpen', 'surfaceClose', 'surfaceIsOpen', 'surfaceWidth', 'surfaceHeight', 'surfaceTitle',
     'surfacePresent', 'surfaceClear', 'surfaceRect', 'surfaceRectLine', 'surfaceRoundRect', 'surfaceCircle',
     'surfaceCircleLine', 'surfaceLine', 'surfacePolygon', 'surfaceText', 'textWidth', 'textHeight',
     'surfaceClip', 'surfaceUnclip', 'surfaceNextEvent', 'surfaceMouseX', 'surfaceMouseY', 'surfaceMouseDown',

@@ -367,6 +367,7 @@ struct TlsS {
     ccsCount: int64
     kuCount: int64           // KeyUpdate без достатньо даних між ними (обнуляється кожні 4 КБ даних)
     kuBytes: int64           // байтів даних після останнього обнулення kuCount
+    costly: bool             // почався флайт сервера (ключі, підпис) - для меж рукостискань у httpServe
     emptyCount: int64        // порожніх записів даних поспіль
 
     func TlsS.fail(alert: int64, why: ptr<uint8>) -> bool {
@@ -395,6 +396,7 @@ struct TlsS {
         }
         if k >= self.out.len {
             self.out.clear()
+            self.out.shrink(262144)
             return
         }
         memmove(self.out.data, self.out.data + k, self.out.len - k)
@@ -675,7 +677,11 @@ struct TlsS {
         memcpy(buf, self.plain.data + self.plainPos, k)
         self.plainPos = self.plainPos + k
         if self.plainPos == self.plain.len {
+            if self.plain.cap > 262144 {
+                memset(self.plain.data, 0, self.plain.len)   // відкритий текст - не лишати у звільненому
+            }
             self.plain.clear()
+            self.plain.shrink(262144)
             self.plainPos = 0
         }
         return k
@@ -894,6 +900,17 @@ func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
         i = i + 2
     }
     p = p + cl
+    // перевага сервера (RFC 8446 §4.1.1 дозволяє): ChaCha20-Poly1305, якщо клієнт його пропонує - наш AES-GCM на
+    // чистому nx у ~10 разів повільніший (аудит 13.12: 1.5-3 МБ/с на весь сервер, бо клієнти ставлять AES першим)
+    if s.state == 0 && suite != 0 {
+        var j: int64 = 0
+        while j < cl {
+            if _tlssRd16(b + p - cl + j) == 4867 {
+                suite = 4867
+            }
+            j = j + 2
+        }
+    }
     if suite == 0 {
         return s.fail(40, "нема спільного набору шифрів")   // аудит 5.4: інакше йшов ServerHello з набором 0
     }
@@ -1239,6 +1256,7 @@ func _tlssHello(m: ptr<StrBuf>, s: ptr<TlsS>, random: ptr<uint8>, grp: int64, ke
 
 // ServerHello, далі зашифровані EncryptedExtensions, Certificate, CertificateVerify, Finished
 func _tlssServerFlight(s: ptr<TlsS>, cshare: ptr<uint8>) -> bool {
+    s.costly = true   // далі - дорогі обчислення (ECDHE/ML-KEM, підпис): бюджет рукостискань рахує й невдалі
     var sec: ptr<uint8> = asptr(alloc(512))   // ключі й секрети - затираються наприкінці
     memset(sec, 0, 512)
     var shared = sec
