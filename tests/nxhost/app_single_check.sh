@@ -41,6 +41,17 @@ printf 'NXB\0зло' > "$D2/main.nxb"
 ok "підмінений байткод у кеші — розпаковано заново" "$("$W/bin/v2" | tail -1)" "res=привіт"
 rm "$D2/main.nxb"
 ok "видалений байткод у кеші — розпаковано заново" "$("$W/bin/v2" | tail -1)" "res=привіт"
+# посилання замість теки кешу: ціль не чіпаємо (лише саме посилання), програма працює
+mkdir -p "$W/victim/sub" && echo 1 > "$W/victim/f" && echo 2 > "$W/victim/sub/g"
+rm -rf "$D2" && ln -s "$W/victim" "$D2"
+ok "посилання замість теки кешу — програма працює" "$("$W/bin/v2" | tail -1)" "res=привіт"
+ok "посилання замість теки кешу — ціль ціла" "$(cat "$W/victim/f" "$W/victim/sub/g" | tr '\n' ' ')" "1 2 "
+ok "посилання замінено справжньою текою, сміття немає" "$([ -L "$D2" ] && echo link || echo dir):$(ls "$W/cache/nyxilum-apps" | grep -c 'tmp\|bad')" "dir:0"
+# deleteDir(посилання на теку) знімає посилання, ціль не чіпає
+ln -s "$W/victim" "$W/vlink"
+printf 'func main() {\n    print(toString(deleteDir(scriptArgs()[0])))\n}\n' > "$W/dd.nx"
+dd=$("$NB" "$W/dd.nx" "$W/vlink" 2>&1)
+ok "deleteDir(посилання) — лише посилання" "$dd:$([ -e "$W/vlink" ] && echo є || echo нема):$(cat "$W/victim/f")" "True:нема:1"
 # одночасні запуски свіжого пакета: усі працюють, тимчасових тек не лишається
 $PK "$W/bin/race" "$NB" "$W/a.nxb" data/ data/hello.txt="$W/hello.txt"
 chmod +x "$W/bin/race"
@@ -56,7 +67,7 @@ $PK "$W/bin/badlen" "$NB" "$W/a.nxb" --bad-len
 chmod +x "$W/bin/badlen"
 o=$("$W/bin/badlen" 2>&1); c=$?
 ok "зіпсована довжина — помилка, код 1" "$c:$(echo "$o" | grep -c 'довжина')" "1:1"
-for evil in "../evil.nxb" "/tmp/evil.nxb" "a//b" "a\\b" "./a" "c:x" "a." "x/.. " "NUL" "con.nxb" "com1.txt" "a?b" "a|b"; do
+for evil in "../evil.nxb" "/tmp/evil.nxb" "a//b" "a\\b" "./a" "c:x" "a." "x/.. " "NUL" "con.nxb" "com1.txt" "a?b" "a|b" "CON .txt" "conin\$" "CONOUT\$.x" ".nxapp-ok" ".NXAPP-OK"; do
     $PK "$W/bin/evil" "$NB" "$W/a.nxb" --name0="$evil"
     chmod +x "$W/bin/evil"
     o=$("$W/bin/evil" 2>&1); c=$?
