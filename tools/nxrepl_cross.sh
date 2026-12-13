@@ -29,7 +29,9 @@ KNOWN_HOST="bench_loop test_lib_log test_lib_timers calculator test_archive test
 KNOWN_PATH="complex_demo test_sandbox_symlink test_bad_utf8"   # test_bad_utf8: файл не знайдено (шлях) -> далі null і різний текст внутрішньої помилки
 # Корутина, створена в попередньому рядку REPL: її байткоду вже нема (кожен рядок - свій .nxb) - в
 # обох помилка, але текст внутрішній (C#: "Index was out of range...", nyxvm: "Stack empty").
-KNOWN_STALE="test_coroutines"
+KNOWN_STALE="test_coroutines test_vm_corners test_toplevel_block_var"
+# test_vm_corners, test_toplevel_block_var (12.12): заморожений C# (cs-final) не бачить var у блоці верхнього рівня
+# («try { var a = ...; a[5] }» -> «Змінна 'a' не оголошена»); nx тепер дає справжню помилку (індекс поза межами)
 KNOWN=" $(echo $KNOWN_HOST $KNOWN_PATH $KNOWN_STALE) "
 ok=0; bad=0; skip=0; known=0
 for f in "${FILES[@]}"; do

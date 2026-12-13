@@ -24,5 +24,9 @@ if [ "$FMT" = --pe ]; then TGT="--target windows-x64"; elif [ "$FMT" = --elf-arm
 JNI=""; [ -n "${NX_JNI:-}" ] && JNI="--jni $NX_JNI"
 # -O (Q2, 11.12): регістри для дробових і peephole; NX_NO_OPT=1 - без нього (для порівняння)
 OPT="-O"; [ -n "${NX_NO_OPT:-}" ] && OPT=""
-"$NXC" "$D/main.nx" -o "$EXE" "$FMT" $TGT $JNI $OPT --prelude "$PRE" --lib "$ROOT/lib"
+"$NXC" "$D/main.nx" -o "$EXE" "$FMT" $TGT $JNI $OPT --prelude "$PRE" --lib "$ROOT/lib" || exit 1
+# пакети lib/*.nx (import "webcrypto" тощо) nx шукає поруч, у <тека>/lib (або NX_PATH): посилання на lib репо,
+# якщо там ще нічого нема (12.12, сесія Обрію: без нього «Пакет 'webcrypto' не знайдено»). Лише для звичайної
+# збірки linux-x64: для --pe/arm64/macOS/.so теку пакують (CI: cp -r lib ВИХІД/) - посилання там завадило б
+[ "$RID" = linux-x64 ] && [ ! -e "$OUT/lib" ] && ln -s "$ROOT/lib" "$OUT/lib"
 echo "$EXE"

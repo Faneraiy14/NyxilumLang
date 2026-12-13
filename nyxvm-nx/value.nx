@@ -10,6 +10,7 @@ import "../lib/sys/std.nx"
 import "../selfhost/numparse.nx"
 import "bign.nx"
 import "vmdef.nx"
+import "../lib/sys/siphash.nx"
 
 // ---------- Значення ----------
 // V_NULL = 0xFFF9 << 48 (як int64 - від'ємне)
@@ -398,19 +399,27 @@ func strEqC(s: ptr<Str>, c: ptr<uint8>) -> bool {
     return true
 }
 
+// хеш рядка для словників: SipHash-1-3 з випадковим ключем процесу (прохід 12.12: був FNV-1a без секрету -
+// ключі з мережі, JSON чи запиту, підібрані в один кошик, робили кожну вставку O(n) - hash flooding).
+// Порядок обходу словника - порядок вставки, від хешу не залежить. 31 біт, не 0 (0 - «ще не пораховано»).
 func strHash(s: ptr<Str>) -> int64 {
     if s.hash != 0 {
         return s.hash
     }
-    var h: int64 = 2166136261
-    var p = sdat(s)
-    for i in 0..s.len {
-        h = ((h ^ int64(p[i])) * 16777619) & 4294967295
-    }
+    var h = sipHash13Units(sdat(s), s.len) & 2147483647
     if h == 0 {
         h = 1
     }
     s.hash = h
+    return h
+}
+
+// ключ-не-рядок: 8 байтів (уже нормалізованих) через той самий SipHash - числа з мережі теж не підібрати
+func _keyHash64(b: int64) -> int64 {
+    var h = sipHash13U64(b) & 2147483647
+    if h == 0 {
+        h = 1
+    }
     return h
 }
 
@@ -728,10 +737,9 @@ func keyHash(k: int64) -> int64 {
         if d == 0.0 {
             d = 0.0
         }
-        var b = num(d)
-        return ((b ^ ((b >> 32) & 4294967295)) & 4294967295) * 2654435761 & 4294967295
+        return _keyHash64(num(d))
     }
-    return ((k ^ ((k >> 29) & 34359738367) ^ ((k >> 47) & 131071)) & 4294967295) * 2654435761 & 4294967295
+    return _keyHash64(k)
 }
 
 func dictFind(d: ptr<Dict>, key: int64, h: int64) -> int64 {
@@ -774,11 +782,22 @@ func dictGet(d: ptr<Dict>, key: int64, out: ptr<int64>) -> bool {
 }
 
 // значення за ASCII-ключем без створення рядка
+var __typeKeyHash: int64 = 0
+
 func dictGetC(d: ptr<Dict>, c: ptr<uint8>, out: ptr<int64>) -> bool {
-    var h: int64 = 2166136261
-    var n = strLen(c)
-    for j in 0..n {
-        h = ((h ^ int64(c[j])) * 16777619) & 4294967295
+    var h: int64 = 0
+    if c[0] == 95 && c[1] == 95 && c[2] == 116 && c[3] == 121 && c[4] == 112 && c[5] == 101 && c[6] == 0 {
+        // найчастіший ключ (тип структури - на кожен виклик методу): хеш рахується раз на процес
+        h = atomicLoad(addr(__typeKeyHash))
+        if h == 0 {
+            h = sipHash13Ascii(c, 6) & 2147483647
+            if h == 0 {
+                h = 1
+            }
+            atomicStore(addr(__typeKeyHash), h)
+        }
+    } else {
+        h = sipHash13Ascii(c, strLen(c)) & 2147483647
     }
     if h == 0 {
         h = 1

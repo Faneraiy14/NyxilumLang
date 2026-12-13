@@ -121,6 +121,18 @@ for sv in c n; do
         sleep 1
         kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
         sed -i "s/$port/PORT/g; s/$DEAD/DEAD/g" srv_$sv$cl.log cl2_$sv$cl.log
+        # два одночасні WS-з'єднання (one/two) друкують навперемін: print скидається перед wsReceive
+        # (12.12), тож порядок МІЖ ними залежить від часу - у їхніх місцях спершу рядки one, потім two
+        # (порядок усередині з'єднання зберігається)
+        python3 - srv_$sv$cl.log <<'PY'
+import re, sys
+f = sys.argv[1]; L = open(f, encoding="utf-8", errors="replace").read().split("\n")
+k = lambda l: (m := re.match(r"WS (?:/echo q=)?(one|two)(?: |$)", l)) and m.group(1)
+idx = [i for i, l in enumerate(L) if k(l)]
+grp = [L[i] for i in idx if k(L[i]) == "one"] + [L[i] for i in idx if k(L[i]) == "two"]
+for i, l in zip(idx, grp): L[i] = l
+open(f, "w", encoding="utf-8").write("\n".join(L))
+PY
     done
 done
 cgold client2.log cl2_cc.log; cgold server.log srv_cc.log

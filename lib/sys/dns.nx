@@ -306,6 +306,13 @@ func dnsDecodeName(msg: ptr<uint8>, mlen: int64, pos: int64, out: ptr<uint8>) ->
         if (len & 192) != 0 || p + 1 + len > mlen || o + len + 1 > 254 {
             return -1
         }
+        // крапка чи нульовий байт усередині мітки зробили б інше ім'я в тексті ("a.b" як одна мітка =
+        // дві мітки a і b) - відкинути (прохід 12.12)
+        for q in 0..len {
+            if msg[p + 1 + q] == 46 || msg[p + 1 + q] == 0 {
+                return -1
+            }
+        }
         if o > 0 {
             out[o] = 46
             o = o + 1
@@ -345,29 +352,37 @@ func dnsBuildQuery(buf: ptr<uint8>, id: int64, name: ptr<uint8>) -> int64 {
 }
 
 // розібрати відповідь: розгорнути CNAME від імені cur (його змінює - на кінець ланцюжка);
-// 0 - A знайдено (*out), 1 - лише CNAME (далі питати cur), інакше код помилки
+// 0 - A знайдено (*out), 1 - лише CNAME (далі питати cur), _DNS_IGNORE - не відповідь на наш запит
+// (чуже чи відсутнє питання - відкинути й чекати далі), інакше код помилки
+var _DNS_IGNORE: int64 = -100
+
 func dnsParseReply(msg: ptr<uint8>, mlen: int64, id: int64, cur: ptr<uint8>, out: ptr<uint32>) -> int64 {
     if mlen < 12 || _dnsU16(msg) != id || (msg[2] & 128) == 0 {
         return dnsErrBadReply()
     }
     var rcode = int64(msg[3] & 15)
-    if rcode == 3 {
-        return dnsErrNoName()
-    }
-    if rcode != 0 {
+    if rcode != 0 && rcode != 3 {
         return dnsErrBadReply()
     }
     var qd = _dnsU16(msg + 4)
     var an = _dnsU16(msg + 6)
     var name = stackbuf(256)
     var p: int64 = 12
-    for i in 0..qd {
-        p = dnsDecodeName(msg, mlen, p, name)
-        if p < 0 || p + 4 > mlen {
-            return dnsErrBadReply()
-        }
-        p = p + 4
+    // питання у відповіді - рівно наше (ім'я, тип A, клас IN), і для «нема імені» теж: разом з випадковим id
+    // і з'єднаним сокетом ускладнює підробку (RFC 5452 §9.1; прохід 12.12 - раніше питання не звірялось).
+    // Не наше питання - _DNS_IGNORE: пакет відкидається, обмін чекає справжню відповідь (аудит 12.12: інакше
+    // підробка з вгаданим id обривала запит, а «нема імені» без питання зупиняла пошук на інших серверах)
+    if qd != 1 {
+        return _DNS_IGNORE
     }
+    p = dnsDecodeName(msg, mlen, p, name)
+    if p < 0 || p + 4 > mlen || !_dnsNameEq(name, cur) || _dnsU16(msg + p) != 1 || _dnsU16(msg + p + 2) != 1 {
+        return _DNS_IGNORE
+    }
+    if rcode == 3 {
+        return dnsErrNoName()
+    }
+    p = p + 4
     var start = p
     var changed = false
     var hops: int64 = 0
@@ -470,7 +485,11 @@ func _dnsExchange(fd: int64, name: ptr<uint8>, cur: ptr<uint8>, timeoutMs: int64
             if r < 12 || _dnsU16(reply) != id {
                 continue
             }
-            return dnsParseReply(reply, r, id, cur, out)
+            var pr = dnsParseReply(reply, r, id, cur, out)
+            if pr == _DNS_IGNORE {
+                continue
+            }
+            return pr
         }
     }
     return dnsErrTimeout()

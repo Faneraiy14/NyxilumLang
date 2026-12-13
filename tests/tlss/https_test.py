@@ -159,6 +159,31 @@ for _ in range(30):
         break
 ok("поновлення на ходу: за <=30 с нові з'єднання - з новим сертифікатом (Ed25519)", cn == "two", cn)
 
+# межа рукостискань (аудит 13.12): tlsHandshakesPerIp = 5 - шосте нове з'єднання з тієї ж адреси за 10 с
+# закривається без рукостискання; після запиту з іншої «адреси» (::1 недоступна - перевіряємо лише IPv4)
+lim = os.path.join(T, "lim.nx")
+LP = PORT + 2
+open(lim, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", func(r) { return "x" })\n'
+                     'mapSet(h, "tlsCert", "%s")\nmapSet(h, "tlsKey", "%s")\nmapSet(h, "tlsHandshakesPerIp", 5)\nhttpServe(%d, h)\n'
+                     % (P("one.chain"), P("one.key"), LP))
+ls = subprocess.Popen([NX, lim], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, NX_NO_CACHE="1"))
+for _ in range(100):
+    try:
+        socket.create_connection(("127.0.0.1", LP), 0.2).close(); break
+    except OSError:
+        time.sleep(0.1)
+time.sleep(0.2)
+res = []
+for i in range(7):
+    try:
+        so = ctx.wrap_socket(socket.create_connection(("127.0.0.1", LP), 5), server_hostname="localhost")
+        so.close(); res.append(True)
+    except (ssl.SSLError, OSError):
+        res.append(False)
+ls.kill(); ls.communicate()
+# перше з'єднання циклу очікування (create_connection вище) теж рахується: 5 дозволених = 1 + 4
+ok("tlsHandshakesPerIp = 5: з однієї адреси за 10 с - лише 5 нових з'єднань", res == [True] * 4 + [False] * 3, res)
+
 # tlsCert = null (osEnv без змінної) - помилка, а не мовчазний HTTP
 bad = os.path.join(T, "bad.nx")
 open(bad, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", func(r) { return "x" })\nmapSet(h, "tlsCert", null)\nmapSet(h, "tlsKey", null)\n'

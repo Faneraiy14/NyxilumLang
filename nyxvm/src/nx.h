@@ -102,7 +102,8 @@ enum { OPQ_VM = 1, OPQ_NATIVES = 2, OPQ_HOST = 3, OPQ_CORO = 4 };
 typedef struct Opaque { int kind; } Opaque;
 
 /* C-функція господаря (Фаза E4, api.c) */
-typedef struct HostFn { Str *name; int arity; NyxCFunction fn; void *ud; } HostFn;
+/* waits - може чекати (мережа, процеси, сон...): перед викликом скинути буфер print (12.12, host_waits) */
+typedef struct HostFn { Str *name; int arity; NyxCFunction fn; void *ud; int waits; } HostFn;
 struct NyxClass {
     struct NyxVM *vm;
     Str *name;

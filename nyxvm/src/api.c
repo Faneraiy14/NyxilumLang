@@ -238,6 +238,19 @@ void nyx_unpin(NyxVM *vm, int pin)
 }
 
 /* ---------- C-функції ---------- */
+/* функції господаря, що можуть чекати (мережа, процеси, сон, потоки, події вікна; 12.12): перед ними
+   call_cfn скидає буфер print - процес-батько в каналі бачить вивід одразу. Той самий список -
+   у nyxvm-nx/host.nx (hostWaitsName) */
+static int host_waits(const char *name)
+{
+    static const char *L = " sleep httpServe httpServer httpGet httpPost httpRequest httpFetch urlStatus tcpConnect unixConnect tcpSend tcpReceive tcpReadable tcpStartTls wsConnect wsSend wsReceive procStart procRun procWait procOutput procErrorOutput procWrite ptyStart ptyRead ptyWrite spawn workerJoin channelSend channelReceive surfaceNextEvent __wtrayPoll ";
+    size_t n = strlen(name);
+    if (n == 0) return 0;
+    for (const char *p = strstr(L, name); p; p = strstr(p + 1, name))
+        if (p > L && p[-1] == ' ' && p[n] == ' ') return 1;
+    return 0;
+}
+
 int nyx_register(NyxVM *vm, const char *name, int arity, NyxCFunction fn, void *ud)
 {
     if (!name || !fn) return NYX_ERR_LOAD;
@@ -254,7 +267,7 @@ int nyx_register(NyxVM *vm, const char *name, int arity, NyxCFunction fn, void *
     tmp_free(t);
     if (found) {   /* повторна реєстрація - заміна */
         HostFn *h = &vm->hostfns[as_int_raw(idx)];
-        h->arity = arity; h->fn = fn; h->ud = ud;
+        h->arity = arity; h->fn = fn; h->ud = ud; h->waits = host_waits(name);
         return NYX_OK;
     }
     Str *n = vm_str(vm, name);
@@ -262,7 +275,7 @@ int nyx_register(NyxVM *vm, const char *name, int arity, NyxCFunction fn, void *
         vm->host_cap = vm->host_cap ? vm->host_cap * 2 : 16;
         vm->hostfns = nx_realloc(vm->hostfns, (size_t)vm->host_cap * sizeof(HostFn));
     }
-    HostFn h = { n, arity, fn, ud };
+    HostFn h = { n, arity, fn, ud, host_waits(name) };
     vm->hostfns[vm->nhost] = h;
     saved = nx_heap;
     so = nx_perm_owner;
@@ -307,6 +320,7 @@ static bool call_cfn(NyxVM *vm, const HostFn *h, bool method, Val *args, int arg
     NyxVal ret = V_NULL;
     free(vm->raise_msg);
     vm->raise_msg = NULL;
+    if (h->waits) flush_out();   /* print назовні до очікування (host_waits) */
     vm->native_depth++;   /* збирач не працює, доки C тримає значення */
     int saved_safe = vm->native_safe;
     int rc = h->fn(vm, argc, args, &ret, h->ud);
@@ -437,7 +451,7 @@ int nyx_class_method(NyxClass *c, const char *name, int arity, NyxCFunction fn, 
         c->cap = c->cap ? c->cap * 2 : 8;
         c->methods = nx_realloc(c->methods, (size_t)c->cap * sizeof(HostFn));
     }
-    HostFn h = { vm_str(c->vm, name), arity, fn, ud };
+    HostFn h = { vm_str(c->vm, name), arity, fn, ud, 0 };
     c->methods[c->nmethods++] = h;
     return NYX_OK;
 }
