@@ -5,7 +5,7 @@
 // таблиця S-блока витікають через кеш): S-блок обчислюється арифметично - обернений елемент у
 // GF(2^8) як x^254 (ланцюжок множень) і афінне перетворення; множення в полі - без розгалужень,
 // маски з бітів. Вісім байтів стану обробляються разом в одному uint64 (кожен байт - своя
-// "доріжка"). Множення в GHASH (GF(2^128)) - побітове, теж маскою, без розгалужень за даними.
+// "доріжка"). Множення в GHASH (GF(2^128)) - цілими множеннями з «дірками» (без таблиць і розгалужень).
 // Ціна - швидкість; CTR тому рахує 4 блоки разом у побітових площинах (aesEncrypt4, 13.12: у рази швидше).
 //
 //   var g: AesGcm
@@ -416,11 +416,52 @@ func _gcmStoreBE(p: ptr<uint8>, v: uint64) {
     }
 }
 
+// множення без переносів, молодші 64 біти: біти розкладено по 4 «доріжках» з проміжками в 3 нулі, тож перенос
+// звичайного множення не доходить до сусідньої доріжки (сталий час - лише MUL/AND/XOR)
+func _gcmBmul64(x: uint64, y: uint64) -> uint64 {
+    var m1: uint64 = 0x1111111111111111
+    var m2 = m1 << 1
+    var m4 = m1 << 2
+    var m8 = m1 << 3
+    var x0 = x & m1
+    var x1 = x & m2
+    var x2 = x & m4
+    var x3 = x & m8
+    var y0 = y & m1
+    var y1 = y & m2
+    var y2 = y & m4
+    var y3 = y & m8
+    var z0 = (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)
+    var z1 = (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)
+    var z2 = (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)
+    var z3 = (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)
+    return (z0 & m1) | (z1 & m2) | (z2 & m4) | (z3 & m8)
+}
+
+// перевернути порядок 64 бітів
+func _gcmRev64(x0: uint64) -> uint64 {
+    var x = x0
+    x = ((x >> 1) & 0x5555555555555555) | ((x & 0x5555555555555555) << 1)
+    x = ((x >> 2) & 0x3333333333333333) | ((x & 0x3333333333333333) << 2)
+    x = ((x >> 4) & 0x0F0F0F0F0F0F0F0F) | ((x & 0x0F0F0F0F0F0F0F0F) << 4)
+    x = ((x >> 8) & 0x00FF00FF00FF00FF) | ((x & 0x00FF00FF00FF00FF) << 8)
+    x = ((x >> 16) & 0x0000FFFF0000FFFF) | ((x & 0x0000FFFF0000FFFF) << 16)
+    return (x >> 32) | (x << 32)
+}
+
+// 64x64 -> 128 без переносів: повертає молодші 64, hi[0] - старші (старша половина = rev(молодшої від rev-ів) >> 1)
+func _gcmClmul(x: uint64, y: uint64, hi: ptr<uint64>) -> uint64 {
+    hi[0] = _gcmRev64(_gcmBmul64(_gcmRev64(x), _gcmRev64(y))) >> 1
+    return _gcmBmul64(x, y)
+}
+
 struct AesGcm {
     rk: [uint8; 240]
     nr: int64
     hh: uint64           // H = E(K, 0^128), старша і молодша половини
     hl: uint64
+    hr0: uint64          // H у поданні «біт i = x^i» (rev128) для _mulH
+    hr1: uint64
     yh: uint64           // акумулятор GHASH
     yl: uint64
     ctr: [uint8; 64]     // 4 лічильники (робоче місце)
@@ -428,33 +469,32 @@ struct AesGcm {
     rkb: [uint64; 120]   // раундові ключі в площинах (aesEncrypt4)
     tag: [uint8; 16]     // обчислений тег (робоче місце)
 
-    // Y = (Y ^ X) * H у GF(2^128); біт 0 - старший біт першого байта (§6.3, алгоритм 1)
+    // Y = (Y ^ X) * H у GF(2^128); біт 0 - старший біт першого байта (§6.3). Сталий час: множення без переносів
+    // через цілі множення з «дірками» (_gcmBmul64), Карацуба на 3 множення 64x64, зведення за x^128 = x^7 + x^2 + x + 1
+    // (13.12; звірено зі старим побітовим алгоритмом 1 на 200 000 випадків і з OpenSSL - tests/systems/aead_cross.sh)
     func AesGcm._mulH(xh: uint64, xl: uint64) {
-        var ah = self.yh ^ xh
-        var al = self.yl ^ xl
-        var zh: uint64 = 0
-        var zl: uint64 = 0
-        var vh = self.hh
-        var vl = self.hl
-        var r: uint64 = uint64(0xE1) << 56
-        for i in 0..64 {
-            var m = 0 - ((ah >> uint64(63 - i)) & 1)
-            zh = zh ^ (vh & m)
-            zl = zl ^ (vl & m)
-            var lsb = 0 - (vl & 1)
-            vl = (vl >> 1) | (vh << 63)
-            vh = (vh >> 1) ^ (r & lsb)
-        }
-        for i in 0..64 {
-            var m = 0 - ((al >> uint64(63 - i)) & 1)
-            zh = zh ^ (vh & m)
-            zl = zl ^ (vl & m)
-            var lsb = 0 - (vl & 1)
-            vl = (vl >> 1) | (vh << 63)
-            vh = (vh >> 1) ^ (r & lsb)
-        }
-        self.yh = zh
-        self.yl = zl
+        // стандартний многочлен (біт i = x^i): rev128 - половини міняються місцями й перевертаються
+        var a0 = _gcmRev64(self.yh ^ xh)
+        var a1 = _gcmRev64(self.yl ^ xl)
+        var b0 = self.hr0
+        var b1 = self.hr1
+        var t: [uint64; 1]
+        var lo0 = _gcmClmul(a0, b0, t)
+        var lo1 = t[0]
+        var hi0 = _gcmClmul(a1, b1, t)
+        var hi1 = t[0]
+        var mi0 = _gcmClmul(a0 ^ a1, b0 ^ b1, t) ^ lo0 ^ hi0
+        var mi1 = t[0] ^ lo1 ^ hi1
+        var c0 = lo0
+        var c1 = lo1 ^ mi0
+        var c2 = hi0 ^ mi1
+        var c3 = hi1
+        // зведення: (c1:c0) ^= H ^ H<<1 ^ H<<2 ^ H<<7, H = c3:c2; біти, що вилізли за 128, - ще раз
+        var ov = (c3 >> 63) ^ (c3 >> 62) ^ (c3 >> 57)
+        var r0 = c2 ^ (c2 << 1) ^ (c2 << 2) ^ (c2 << 7) ^ ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7)
+        var r1 = c3 ^ (c3 << 1) ^ (c3 << 2) ^ (c3 << 7) ^ (c2 >> 63) ^ (c2 >> 62) ^ (c2 >> 57)
+        self.yh = _gcmRev64(c0 ^ r0)
+        self.yl = _gcmRev64(c1 ^ r1)
     }
 
     // GHASH над n байтами, останній неповний блок доповнюється нулями
@@ -582,6 +622,8 @@ func aesGcmInit(g: ptr<AesGcm>, key: ptr<uint8>, keyLen: int64) -> bool {
     aesEncryptBlock(g.rk, g.nr, z, z)
     g.hh = _gcmLoadBE(z)
     g.hl = _gcmLoadBE(z + 8)
+    g.hr0 = _gcmRev64(g.hh)
+    g.hr1 = _gcmRev64(g.hl)
     memset(z, 0, 16)
     return true
 }
