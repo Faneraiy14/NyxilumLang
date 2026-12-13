@@ -286,6 +286,10 @@ open(bad, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", fun
                      'try {\n    httpServe(%d, h)\n    print("ЗАПУСТИВСЯ")\n} catch (e) {\n    print("ВІДМОВА " + toString(e))\n}\n' % (PORT + 1))
 r = subprocess.run([NX, bad], capture_output=True, text=True, timeout=20, env=dict(os.environ, NX_NO_CACHE="1"))
 ok("tlsCert/tlsKey = null -> відмова запуску (не мовчазний звичайний HTTP)", "ВІДМОВА" in r.stdout and "tlsCert" in r.stdout, r.stdout + r.stderr)
+open(bad, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", func(r) { return "x" })\nvar c2 = newMap()\nmapSet(c2, "cert", "a")\nmapSet(c2, "key", "b")\nmapSet(h, "tlsCerts", [c2])\n'
+                     'try {\n    httpServe(%d, h)\n    print("ЗАПУСТИВСЯ")\n} catch (e) {\n    print("ВІДМОВА " + toString(e))\n}\n' % (PORT + 1))
+r = subprocess.run([NX, bad], capture_output=True, text=True, timeout=20, env=dict(os.environ, NX_NO_CACHE="1"))
+ok("tlsCerts без tlsCert -> відмова запуску", "ВІДМОВА" in r.stdout and "tlsCerts" in r.stdout, r.stdout + r.stderr)
 urllib.request.urlopen(URL + "/stop", context=ctx, timeout=5).read()
 try:
     out = srv.communicate(timeout=10)[0].decode(errors="replace")

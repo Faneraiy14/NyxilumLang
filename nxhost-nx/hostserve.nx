@@ -70,6 +70,7 @@ struct HsServer {
     certPaths: ptr<ptr<uint8>>
     keyPaths: ptr<ptr<uint8>>
     certSigs: ptr<int64>   // розмір і час зміни файлів кожного сертифіката - поновлення без перезапуску (ACME)
+    certBad: ptr<int64>    // підпис файлів, що не завантажились (повідомити один раз, не кожні 10 с)
     certCheck: int64       // мс наступної перевірки файлів
     hsPerIp: int64         // HTTPS: нових з'єднань з однієї IP за 10 с (0 - без межі); рукостискання = ECDSA + ECDHE
     hsTab: ptr<int64>      //   у циклі подій (~10 мс CPU), тож без межі одна IP займала б весь процесор (аудит 5.4)
@@ -909,7 +910,8 @@ func hsCertSig(s: ptr<HsServer>, i: int64) -> int64 {
 }
 
 // файли сертифіката змінились (поновлення ACME) - перечитати; нові з'єднання - з новим. Старий не звільняється:
-// ним ще можуть користуватися з'єднання посеред рукостискання (кілька КБ раз на ~60 днів)
+// ним ще можуть користуватися з'єднання посеред рукостискання (кілька КБ раз на ~60 днів на сертифікат;
+// tlsServerNew копіює масив вказівників, тож заміна s.certs[i] на льоту безпечна)
 func hsCertReload(s: ptr<HsServer>, now: int64) {
     if s.certs == null || now < s.certCheck {
         return
@@ -917,11 +919,12 @@ func hsCertReload(s: ptr<HsServer>, now: int64) {
     s.certCheck = now + 10000
     for i in 0..s.ncerts {
         var sig = hsCertSig(s, i)
-        if sig != 0 && sig != s.certSigs[i] {
+        if sig != 0 && sig != s.certSigs[i] && sig != s.certBad[i] {
             var err: ptr<uint8> = asptr(0)
             var c = tlsCertLoad(s.certPaths[i], s.keyPaths[i], addr(err))
             if c == null {
-                // напівзаписаний файл (сертифікат новий, ключ ще старий) - спробувати ще раз за 10 с
+                // напівзаписаний файл (сертифікат новий, ключ ще старий): наступна зміна файлів - нова спроба
+                s.certBad[i] = sig
                 hnPrintln(s.vm, hCat3("[Nx] httpServe: новий сертифікат не завантажено (", s.certPaths[i], hCat3("): ", err, " (працює старий)")))
             } else {
                 s.certs[i] = c
@@ -1346,6 +1349,12 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
         free(s)
         return nyx_raise(vm, "httpServe: tlsCert і tlsKey мають бути рядками - шляхами до PEM (без них - приберіть обидва ключі)")
     }
+    var tlv0: int64 = nyx_null()
+    if nyx_field_get(vm, hm, "tlsCerts", addr(tlv0)) != 0 && nyx_type(tlv0) != T_NULL && nyx_type(tcv) != T_STRING {
+        // інакше tlsCerts без типового мовчки вмикав би звичайний HTTP (аудит 13.12)
+        free(s)
+        return nyx_raise(vm, "httpServe: tlsCerts потребує tlsCert і tlsKey (типовий сертифікат)")
+    }
     if nyx_type(tcv) == T_STRING || nyx_type(tkv) == T_STRING {
         if nyx_type(tcv) != T_STRING || nyx_type(tkv) != T_STRING {
             free(s)
@@ -1366,6 +1375,8 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
         s.certPaths = asptr(alloc(8 * s.ncerts))
         s.keyPaths = asptr(alloc(8 * s.ncerts))
         s.certSigs = asptr(alloc(8 * s.ncerts))
+        s.certBad = asptr(alloc(8 * s.ncerts))
+        memset(s.certBad, 0, 8 * s.ncerts)
         s.certPaths[0] = hnToStr(vm, tcv)
         s.keyPaths[0] = hnToStr(vm, tkv)
         for j in 0..nextra {
