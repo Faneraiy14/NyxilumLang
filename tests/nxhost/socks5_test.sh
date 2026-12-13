@@ -40,5 +40,16 @@ out2=$(NX_SOCKS5="127.0.0.1:$DEAD" "$NN" "$HERE/socks5_client.nx" "$HP" "$EP" 2>
 echo "$out2" | grep -q "проксі недоступний" && ! echo "$out2" | grep -q "200 привіт" && ok "проксі недоступний - помилка, без прямого з'єднання" || bad "недоступний проксі" "$out2"
 out3=$(NX_SOCKS5="без-порту" "$NN" "$HERE/socks5_client.nx" "$HP" "$EP" 2>&1)
 echo "$out3" | grep -q "потрібно хост:порт" && ok "погане NX_SOCKS5 - зрозуміла помилка" || bad "погане NX_SOCKS5" "$out3"
+# netSetProxy: перемикання під час роботи (без NX_SOCKS5) - з проксі ім'я йде проксі, "" - напряму, null - як оточення
+out4=$(env -u NX_SOCKS5 "$NN" "$HERE/socks5_switch.nx" "$HP" "$PX" 2>&1)
+echo "$out4" | grep -qx "напряму: 200 привіт" && echo "$out4" | grep -qx "через проксі: 200 привіт" && echo "$out4" | grep -qx "знову: 200 привіт" \
+    && ok "netSetProxy: напряму -> через проксі за ім'ям -> знову" || bad "netSetProxy: увімкнення" "$out4"
+echo "$out4" | grep -q "^вимкнено: помилка" && echo "$out4" | grep -qx "вимкнено, адреса: 200 привіт" && echo "$out4" | grep -q "^як оточення: помилка" \
+    && ok "netSetProxy(\"\") - напряму (ім'я вже не через проксі), null - як оточення" || bad "netSetProxy: вимкнення" "$out4"
+nb=$(echo "$out4" | grep -c "^погане .*: .*netSetProxy")
+[ "$nb" = 7 ] && echo "$out4" | grep -qx "після поганих - стан той самий: 200 привіт" && ok "netSetProxy: 7 поганих значень - помилка, стан не змінено" || bad "netSetProxy: погані значення ($nb з 7)" "$out4"
+printf '%s\n' 'extern func netSetProxy(v)' 'try {' '    netSetProxy("127.0.0.1:1")' '    print("прийнято?!")' '} catch (e) {' '    print(toString(e))' '}' > "$W/sb.nx"
+out5=$(cd "$W" && env -u NX_SOCKS5 NX_SANDBOX=1 "$NN" sb.nx 2>&1)
+echo "$out5" | grep -q "заборонено в пісочниці" && ok "netSetProxy у пісочниці - заборонено" || bad "netSetProxy у пісочниці" "$out5"
 [ $fail == 0 ] && echo "socks5: усе" || echo "❌ є провали"
 exit $fail
