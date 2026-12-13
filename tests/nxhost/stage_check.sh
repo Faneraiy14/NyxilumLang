@@ -28,7 +28,7 @@ APID=""
 fail=0
 cat > "$W/want" <<'WANT'
 key a False
-text ґ
+text ґ ctrl=False
 keyup a False
 mousemove 0.7,0.1 0
 mousedown 1 7,8
