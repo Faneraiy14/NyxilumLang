@@ -62,7 +62,7 @@ sed -i -e 's/ [0-9]*:[0-9]*$/ H/' "$W/out"
 cat > "$W/want" <<'WANT'
 ready H
 key a ctrl=False shift=False
-text a
+text a ctrl=False shift=False alt=False
 keyup a ctrl=False shift=False
 key a ctrl=True shift=False
 keyup a ctrl=True shift=False
@@ -71,7 +71,7 @@ keyup c ctrl=True shift=False
 key Escape ctrl=False shift=False
 keyup Escape ctrl=False shift=False
 key a ctrl=False shift=True
-text A
+text A ctrl=False shift=True alt=False
 keyup a ctrl=False shift=True
 mousemove 33,44
 mousedown 1 50,60 H
