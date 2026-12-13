@@ -352,6 +352,16 @@ dt = time.time() - t0
 s.close()
 ok("простій keep-alive - закрито за ~idleTimeoutMs (3 с)", d == b"" and 2.0 < dt < 6.5, "%r %.1f с" % (d, dt))
 
+# IPv6: типовий host (localhost) слухає ще й ::1; ip у запиті - текстом RFC 5952
+try:
+    s6 = socket.create_connection(("::1", PORT), 5)
+    s6.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    r6 = recv_all(s6)
+    s6.close()
+    ok("IPv6 ::1 - відповідь, ip = ::1", r6.startswith(b"HTTP/1.1 200") and "привіт GET ::1 ".encode() in r6, "%r" % r6[-80:])
+except OSError as e:
+    print("  (IPv6 недоступний у системі: %s - пропущено)" % e)
+
 # аудит 13.12: відповідь, що качається довше idleTimeoutMs, не вважається простоєм - наступний запит на тому ж з'єднанні
 s = conn(15)
 s.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
