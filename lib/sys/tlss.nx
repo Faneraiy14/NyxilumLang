@@ -14,7 +14,7 @@
 //   s.close(); s.release()
 //
 // Набори: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256 (порядок клієнта).
-// Обмін ключами: X25519MLKEM768 (гібрид, постквантовий; перший вибір), X25519, secp256r1; HelloRetryRequest,
+// Обмін ключами: X25519MLKEM768 (гібрид, постквантовий; перший вибір), X25519, secp256r1, secp384r1; HelloRetryRequest,
 // якщо клієнт підтримує нашу групу, але не надіслав її частку. Ключ сервера - ECDSA P-256 або Ed25519 (RSA-
 // підпису в мові нема). ALPN: http/1.1. Свідомо НЕМАЄ: відновлення сесій (PSK, NewSessionTicket), 0-RTT,
 // сертифікатів клієнта - менше коду, менше ризику.
@@ -1076,10 +1076,11 @@ func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
         return s.fail(40, "клієнт не приймає схему підпису нашого ключа")
     }
     // частки ключів: розбір і перевірка довжин
-    var shareOf: ptr<int64> = asptr(stackbuf(24))    // позиції часток 4588, 29, 23 (-1 - нема)
+    var shareOf: ptr<int64> = asptr(stackbuf(32))    // позиції часток 4588, 29, 23, 24 (-1 - нема)
     shareOf[0] = -1
     shareOf[1] = -1
     shareOf[2] = -1
+    shareOf[3] = -1
     var x: int64 = 0
     while x < sharesLen {
         if x + 4 > sharesLen {
@@ -1106,6 +1107,11 @@ func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
             if kl != 65 || shares[x + 4] != 4 {
                 return s.fail(47, "частка secp256r1 не тієї довжини")
             }
+        } else if g == 24 {
+            slot = 3
+            if kl != 97 || shares[x + 4] != 4 {
+                return s.fail(47, "частка secp384r1 не тієї довжини")
+            }
         }
         if slot >= 0 {
             if shareOf[slot] >= 0 {
@@ -1115,11 +1121,12 @@ func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
         }
         x = x + 4 + kl
     }
-    // група: X25519MLKEM768, x25519, secp256r1 - перша, для якої є частка; інакше HRR
-    var prefs: ptr<int64> = asptr(stackbuf(24))
+    // група: X25519MLKEM768, x25519, secp256r1, secp384r1 - перша, для якої є частка; інакше HRR
+    var prefs: ptr<int64> = asptr(stackbuf(32))
     prefs[0] = 4588
     prefs[1] = 29
     prefs[2] = 23
+    prefs[3] = 24
     var grp: int64 = 0
     var gpos: int64 = -1
     if s.state == 1 {
@@ -1128,6 +1135,8 @@ func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
             si = 1
         } else if s.group == 23 {
             si = 2
+        } else if s.group == 24 {
+            si = 3
         }
         if shareOf[si] < 0 {
             return s.fail(47, "другий ClientHello без частки обраної групи")
@@ -1135,7 +1144,7 @@ func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
         grp = s.group
         gpos = shareOf[si]
     } else {
-        for k6 in 0..3 {
+        for k6 in 0..4 {
             if grp == 0 && shareOf[k6] >= 0 && _tlssHasGroup(groups, groupsLen, prefs[k6]) {
                 grp = prefs[k6]
                 gpos = shareOf[k6]
@@ -1153,7 +1162,7 @@ func _tlssClientHello(s: ptr<TlsS>, q: ptr<uint8>, ml: int64) -> bool {
     }
     if grp == 0 {
         var hg: int64 = 0
-        for k7 in 0..3 {
+        for k7 in 0..4 {
             if hg == 0 && _tlssHasGroup(groups, groupsLen, prefs[k7]) {
                 hg = prefs[k7]
             }
@@ -1278,6 +1287,18 @@ func _tlssServerFlight(s: ptr<TlsS>, cshare: ptr<uint8>) -> bool {
             tries = tries + 1
         }
         ok = ok && got && ecdhShared(ECDSA_P256(), priv, cshare, 65, shared)
+    } else if s.group == 24 {
+        // secp384r1 (аудит 13.12: клієнти лише з P-384 раніше отримували відмову)
+        skl = 97
+        sharedLen = 48
+        var got4 = false
+        var tries4 = 0
+        while !got4 && tries4 < 8 && ok {
+            ok = _tlsRandom(priv, 48)
+            got4 = ok && ecdhPublic(ECDSA_P384(), priv, skey)
+            tries4 = tries4 + 1
+        }
+        ok = ok && got4 && ecdhShared(ECDSA_P384(), priv, cshare, 97, shared)
     } else {
         // X25519MLKEM768: частка клієнта ek (1184) || x25519 (32); наша - ct (1088) || x25519 (32);
         // спільний секрет = ss ML-KEM || x25519
@@ -1285,7 +1306,7 @@ func _tlssServerFlight(s: ptr<TlsS>, cshare: ptr<uint8>) -> bool {
         sharedLen = 64
         ok = mlkemEncaps(3, cshare, skey, shared) && _tlsRandom(priv, 32) && x25519Base(skey + 1088, priv) && x25519(shared + 32, priv, cshare + 1184)
     }
-    memset(priv, 0, 32)
+    memset(priv, 0, 48)
     if !ok {
         memset(sec, 0, 512)
         free(sec)
