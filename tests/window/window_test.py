@@ -47,6 +47,11 @@ def x11_part():
         d = display.Display(dpy)
         root = d.screen().root
         root.change_attributes(event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        # менеджер за EWMH: _NET_SUPPORTING_WM_CHECK на корені, _NET_WM_STATE ставить сам (nx читає його назад)
+        chk = root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+        A = d.intern_atom
+        root.change_property(A("_NET_SUPPORTING_WM_CHECK"), A("WINDOW"), 32, [chk.id])
+        chk.change_property(A("_NET_SUPPORTING_WM_CHECK"), A("WINDOW"), 32, [chk.id])
         d.sync()
         e2 = dict(os.environ, DISPLAY=dpy, XAUTHORITY=os.path.join(tmp, "немає"), NX_NO_CACHE="1")
         e2.pop("NX_HEADLESS", None)
@@ -66,6 +71,10 @@ def x11_part():
                 elif ev.type == X.ClientMessage:
                     fmt, data = ev.data
                     msgs.append([d.get_atom_name(ev.client_type)] + list(data[:5]))
+                    if d.get_atom_name(ev.client_type) == "_NET_WM_STATE":
+                        vals = [] if data[0] == 0 else [data[1], data[2]]
+                        ev.window.change_property(A("_NET_WM_STATE"), A("ATOM"), 32, vals)
+                        d.sync()
             if win is not None and not clicked:
                 time.sleep(0.5)   # вікно показане й чекає подій
                 hints = win.get_full_property(d.intern_atom("_MOTIF_WM_HINTS"), X.AnyPropertyType)
@@ -77,12 +86,12 @@ def x11_part():
                 xtest.fake_input(d, X.ButtonRelease, 1)
                 d.sync()
                 clicked = (cx, cy)
-            if clicked and len(msgs) >= 5:
+            if clicked and len(msgs) >= 12:
                 break
             time.sleep(0.02)
         out = app.communicate(timeout=20)[0]
         app = None
-        check("вивід програми", out.split(), ["ready", "move", "False", "done", "True"])
+        check("вивід програми (стан розгортання - з _NET_WM_STATE)", out.split(), ["ready", "move", "False", "max", "True", "restored", "True", "done", "True"])
         if not clicked:
             check("вікно з'явилося", False, True)
             return
@@ -95,7 +104,7 @@ def x11_part():
             ["_NET_WM_STATE", 0, v, h, 1, 0],
             ["WM_CHANGE_STATE", 3, 0, 0, 0, 0],
             ["_NET_WM_MOVERESIZE", cx, cy, 4, 1, 1],
-        ])
+        ] + [["_NET_WM_MOVERESIZE", cx, cy, dd, 1, 1] for dd in [1, 2, 3, 5, 6, 7, 0]])
     finally:
         if app is not None:
             app.kill()
