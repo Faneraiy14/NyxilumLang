@@ -116,6 +116,35 @@ int32_t sat_int(double d)
     return (int32_t)d;
 }
 
+/* Бітові операції: число -> int32 загортанням за модулем 2^32 (як ToInt32 у JS), а не насиченням:
+   0x96000000 (2516582400) >> 24 & 255 = 150. NaN/нескінченність -> 0. Для чисел у межах int32 - те саме,
+   що sat_int. C#-еталон насичував ((int)double), розбіжність свідома (decisions.txt 13.12.2026). */
+int32_t wrap_i32(double d)
+{
+    if (!isfinite(d)) return 0;
+    if (d > -2147483649.0 && d < 2147483648.0) return (int32_t)d;
+    double m = fmod(trunc(d), 4294967296.0);
+    if (m < 0) m += 4294967296.0;
+    return (int32_t)(uint32_t)m;
+}
+
+/* toInt: відкинути дробову частину, межа - int64 (а не int32, як було). NaN -> 0. */
+double to_int_d(double d)
+{
+    if (d != d) return 0;
+    if (d >= 9223372036854775807.0) return 9223372036854775807.0;
+    if (d <= -9223372036854775808.0) return -9223372036854775808.0;
+    return trunc(d) + 0.0;   /* -0 -> +0, як float64(int64(d)) у nyxvm-nx */
+}
+
+/* у межах int32 - ціле значення (intv), поза ними - число */
+Val to_int_val(double d)
+{
+    double t = to_int_d(d);
+    if (t >= -2147483648.0 && t <= 2147483647.0) return intv((int32_t)t);
+    return num(t);
+}
+
 bool trunc_to_int(NyxVM *vm, Val v, int32_t *out)
 {
     double d;
@@ -698,9 +727,9 @@ static bool exec(NyxVM *vm, bool *halt)
     case OP_NOT: if (!pop_bool(vm, &bb)) return false; push(vm, BOOLV(!bb)); break;
     case OP_BIT_AND: case OP_BIT_OR: case OP_BIT_XOR: case OP_SHL: case OP_SHR: {
         if (!pop_num(vm, &y)) return false;
-        uint32_t bi = (uint32_t)sat_int(y);
+        uint32_t bi = (uint32_t)wrap_i32(y);
         if (!pop_num(vm, &x)) return false;
-        uint32_t ai = (uint32_t)sat_int(x);
+        uint32_t ai = (uint32_t)wrap_i32(x);
         int32_t r;
         switch (op) {
         case OP_BIT_AND: r = (int32_t)(ai & bi); break;
@@ -716,7 +745,7 @@ static bool exec(NyxVM *vm, bool *halt)
         push(vm, num((double)r));
         break;
     }
-    case OP_BIT_NOT: if (!pop_num(vm, &x)) return false; push(vm, num((double)(int32_t)~(uint32_t)sat_int(x))); break;
+    case OP_BIT_NOT: if (!pop_num(vm, &x)) return false; push(vm, num((double)(int32_t)~(uint32_t)wrap_i32(x))); break;
     case OP_JUMP: vm->ip = read_arg(vm); break;
     case OP_JUMP_IF_FALSE: { int32_t t = read_arg(vm); if (!pop_bool(vm, &bb)) return false; if (!bb) vm->ip = t; break; }
     case OP_CALL: { int32_t t = read_arg(vm); if (!push_call(vm, t)) return false; break; }
@@ -1043,7 +1072,7 @@ static bool exec(NyxVM *vm, bool *halt)
         push(vm, strv(s ? s : str_c("null")));
         break;
     }
-    case OP_TO_INT: { int32_t i; POP(a); if (!trunc_to_int(vm, a, &i)) return false; push(vm, num(i)); break; }
+    case OP_TO_INT: { double d; POP(a); if (!to_double(vm, a, &d)) return false; push(vm, num(to_int_d(d))); break; }
     case OP_TO_DOUBLE: POP(a); if (!to_double(vm, a, &x)) return false; push(vm, num(x)); break;
     case OP_READ_FILE: case OP_WRITE_FILE: case OP_APPEND_FILE: case OP_FILE_EXISTS:
         return vm_fail(vm, "Опкод %d (історичний файловий) nyxvm не підтримує", op);

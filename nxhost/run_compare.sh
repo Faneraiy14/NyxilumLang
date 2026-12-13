@@ -30,8 +30,9 @@ NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
 [ -x "$NEXT" ] || { echo "Не знайдено: $NEXT"; exit 1; }
 
 # як у run_all.sh (+ test_try_loop_exit.nx звідти ж, але його порівнюємо)
-SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_toplevel_block_var.nx"
+SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_toplevel_block_var.nx test_bitwise_wide.nx"
 # test_toplevel_block_var.nx - 12.12: заморожений C# (тег cs-final) не знає var у блоках верхнього рівня, золота нема
+# test_bitwise_wide.nx - 13.12: C# насичує числа поза int32 у бітових і toInt (нова семантика - decisions.txt 13.12)
 # вивід залежить від процесу, а не від мови: пам'ять процесу, кількість
 # процесів ОС і вільне місце на диску; complex_demo друкує now() - два
 # запуски в різні секунди розходяться

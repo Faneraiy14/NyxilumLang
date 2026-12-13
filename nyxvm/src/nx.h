@@ -429,6 +429,9 @@ bool to_double(NyxVM *vm, Val v, double *out);  /* Convert.ToDouble */
 bool to_bool(NyxVM *vm, Val v, bool *out);      /* Convert.ToBoolean */
 bool trunc_to_int(NyxVM *vm, Val v, int32_t *out);
 int32_t sat_int(double d);                      /* (int)double у .NET 9+ */
+int32_t wrap_i32(double d);                     /* бітові операції: за модулем 2^32 */
+double to_int_d(double d);                      /* toInt: відкинути дріб, межа int64 */
+Val to_int_val(double d);
 bool record_alloc(NyxVM *vm);
 bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out);
 
