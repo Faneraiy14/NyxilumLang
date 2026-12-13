@@ -1046,7 +1046,9 @@ static bool exec(NyxVM *vm, bool *halt)
         vm->handlers[vm->nhandlers++] = h;
         break;
     }
-    case OP_TRY_END: if (vm->nhandlers > 0) vm->nhandlers--; break;
+    /* не нижче межі корутини/колбека: TRY_END у їхньому тілі не знімає try того, хто викликав
+       (компілятор завжди ставить TRY_END у пару; так лише з підробленим .nxb). 13.12.2026 */
+    case OP_TRY_END: if (vm->nhandlers > hfloor(vm)) vm->nhandlers--; break;
     case OP_THROW: {
         Val t = vm->sp > 0 ? vm->stack[--vm->sp] : strv(str_c("помилка"));
         if (vm->nhandlers > hfloor(vm)) { unwind_to_handler(vm, t); break; }
