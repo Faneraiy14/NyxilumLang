@@ -378,6 +378,32 @@ except OSError:
 s.close()
 ok("повільне завантаження 4 МБ (> idleTimeoutMs) - наступний запит на тому ж з'єднанні", slow > 3.2 and need is not None and len(got) == need and second.startswith(b"HTTP/1.1 200"), "%.1f с, %r" % (slow, second[:40]))
 
+# конвеєр: початок другого запиту прийшов разом із першим; поки 4 МБ качаються (> requestTimeoutMs), сервер не читає -
+# час другого запиту рахується від спорожнілої черги, а не від першого байта (аудит 13.12)
+s = conn(15)
+s.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost:")
+got = b""
+need = None
+while need is None or len(got) < need:
+    d = s.recv(65536)
+    if not d:
+        break
+    got += d
+    if need is None and b"\r\n\r\n" in got:
+        hdr, _, _ = got.partition(b"\r\n\r\n")
+        cl = [l for l in hdr.split(b"\r\n") if l.lower().startswith(b"content-length:")]
+        need = len(hdr) + 4 + int(cl[0].split(b":")[1])
+    time.sleep(0.03)
+second = b""
+try:
+    time.sleep(0.3)
+    s.sendall(b" x\r\nConnection: close\r\n\r\n")
+    second = recv_all(s)
+except OSError:
+    pass
+s.close()
+ok("конвеєр: недописаний 2-й запит переживає довгу відповідь на 1-й", need is not None and len(got) == need and second.startswith(b"HTTP/1.1 200"), "%r" % second[:40])
+
 # межа з'єднань з однієї IP (8)
 socks = [conn() for _ in range(8)]
 time.sleep(0.3)
