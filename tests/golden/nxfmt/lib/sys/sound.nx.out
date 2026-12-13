@@ -13,6 +13,10 @@
 //   soundAvail(h) -> вільних кадрів у буфері (від'ємне - помилка), soundDrain(h) - дограти до кінця
 //   soundClose(h), soundError() -> текст останньої помилки ("" - нема)
 //   soundAvailable() -> true, якщо libasound.so.2 завантажується
+// При збої soundWrite повертає від'ємний код (текст - soundError()), а вже записані кадри цього виклику не
+// враховуються (скільки пройшло - невідомо). soundClose чекає, поки пристрій дограє буфер. h == 0 і закритий
+// дескриптор: soundWrite/soundAvail дають -22, решта нічого не роблять. soundError() - указівник на буфер, дійсний
+// до наступної помилки. soundOpen: затримка 1..10000 мс.
 // Цілі відповіді функцій C (int) беруться як int32 (старші 32 біти rax - сміття).
 
 import "sys/std"
@@ -34,6 +38,8 @@ var __snd_drain: int64 = 0
 var __snd_close: int64 = 0
 var __snd_strerror: int64 = 0
 var __snd_err: ptr<uint8> = ""
+var __snd_sb: ptr<StrBuf> = null     // один буфер тексту помилки на процес (не росте з кожною помилкою)
+var __snd_prepare: int64 = 0
 
 func soundInit() -> bool {
     if !__snd_tried {
@@ -49,8 +55,9 @@ func soundInit() -> bool {
             __snd_avail = dynSym(__snd_lib, "snd_pcm_avail_update")
             __snd_drain = dynSym(__snd_lib, "snd_pcm_drain")
             __snd_close = dynSym(__snd_lib, "snd_pcm_close")
+            __snd_prepare = dynSym(__snd_lib, "snd_pcm_prepare")
             __snd_strerror = dynSym(__snd_lib, "snd_strerror")
-            if __snd_open == 0 || __snd_params == 0 || __snd_writei == 0 || __snd_recover == 0 || __snd_avail == 0 || __snd_drain == 0 || __snd_close == 0 {
+            if __snd_open == 0 || __snd_params == 0 || __snd_writei == 0 || __snd_recover == 0 || __snd_avail == 0 || __snd_drain == 0 || __snd_close == 0 || __snd_prepare == 0 {
                 __snd_lib = 0
                 __snd_err = "libasound.so.2: нема потрібних функцій snd_pcm_*"
             }
@@ -75,7 +82,12 @@ func soundFail(what: ptr<uint8>, code: int64) {
             msg = e
         }
     }
-    var sb = strBufNew()
+    if __snd_sb == null {
+        __snd_sb = strBufNew()
+    }
+    var sb = __snd_sb
+    sb.len = 0
+    sb.data[0] = 0
     sb.add(what)
     sb.add(": ")
     sb.add(msg)
@@ -86,15 +98,15 @@ func soundOpenDev(dev: ptr<uint8>, rate: int64, channels: int64, latencyMs: int6
     if !soundInit() {
         return 0
     }
-    if channels < 1 || channels > 2 || rate < 8000 || rate > 192000 || latencyMs < 1 {
-        __snd_err = "soundOpen: 1-2 канали, частота 8000..192000, затримка >= 1 мс"
+    if channels < 1 || channels > 2 || rate < 8000 || rate > 192000 || latencyMs < 1 || latencyMs > 10000 {
+        __snd_err = "soundOpen: 1-2 канали, частота 8000..192000, затримка 1..10000 мс"
         return 0
     }
     var name = dev
     if name == null || name[0] == 0 {
         name = "default"
     }
-    var cell: ptr<int64> = asptr(alloc(16))
+    var cell: ptr<int64> = asptr(stackbuf(16))
     cell[0] = 0
     // snd_pcm_open(&pcm, ім'я, SND_PCM_STREAM_PLAYBACK = 0, режим 0)
     var r = int64(int32(dynCall(__snd_open, int64(cell), int64(name), 0, 0, 0, 0)))
@@ -132,18 +144,31 @@ func soundOpen(rate: int64, channels: int64, latencyMs: int64) -> int64 {
 
 func soundWrite(h: int64, samples: ptr<int16>, frames: int64) -> int64 {
     var d: ptr<SoundDev> = asptr(h)
+    if d == null || d.pcm == 0 {
+        return -22
+    }
     var done: int64 = 0
     var tries: int64 = 0
     while done < frames {
         var p: ptr<uint8> = asptr(samples)
         var r = dynCall(__snd_writei, d.pcm, int64(p + done * d.channels * 2), frames - done, 0, 0, 0)
         if r < 0 {
-            // -EPIPE (underrun), -ESTRPIPE (призупинено) тощо: snd_pcm_recover(pcm, код, тихо = 1)
+            // -EPIPE (underrun), -ESTRPIPE (призупинено): snd_pcm_recover(pcm, код, тихо = 1);
+            // -EBADFD (77: після drain пристрій у SETUP): snd_pcm_prepare
             tries = tries + 1
-            var rr = int64(int32(dynCall(__snd_recover, d.pcm, r, 1, 0, 0, 0)))
-            if rr < 0 || tries > 8 {
+            var rr: int64 = 0
+            if r == -77 {
+                rr = int64(int32(dynCall(__snd_prepare, d.pcm, 0, 0, 0, 0, 0)))
+            } else {
+                rr = int64(int32(dynCall(__snd_recover, d.pcm, r, 1, 0, 0, 0)))
+            }
+            if rr < 0 {
                 soundFail("snd_pcm_writei", r)
                 return rr
+            }
+            if tries > 8 {
+                soundFail("snd_pcm_writei", r)
+                return r
             }
         } else {
             done = done + r
@@ -155,19 +180,31 @@ func soundWrite(h: int64, samples: ptr<int16>, frames: int64) -> int64 {
 
 func soundAvail(h: int64) -> int64 {
     var d: ptr<SoundDev> = asptr(h)
+    if d == null || d.pcm == 0 {
+        return -22
+    }
     return dynCall(__snd_avail, d.pcm, 0, 0, 0, 0, 0)
 }
 
+// дограти буфер до кінця (блокує) і підготувати пристрій до нового запису
 func soundDrain(h: int64) {
     var d: ptr<SoundDev> = asptr(h)
+    if d == null || d.pcm == 0 {
+        return
+    }
     dynCall(__snd_drain, d.pcm, 0, 0, 0, 0, 0)
+    dynCall(__snd_prepare, d.pcm, 0, 0, 0, 0, 0)
 }
 
+// закрити (спершу дограє буфер); повторний soundClose і soundClose(0) безпечні - 16 байтів дескриптора лишаються
 func soundClose(h: int64) {
     var d: ptr<SoundDev> = asptr(h)
+    if d == null || d.pcm == 0 {
+        return
+    }
     dynCall(__snd_drain, d.pcm, 0, 0, 0, 0, 0)
     dynCall(__snd_close, d.pcm, 0, 0, 0, 0, 0)
-    free(d)
+    d.pcm = 0
 }
 
 [код 0]
