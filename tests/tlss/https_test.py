@@ -42,14 +42,25 @@ leaf("other", ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-2
 shutil.copy(P("one.chain"), P("live.crt"))
 shutil.copy(P("one.key"), P("live.key"))
 
+def wait_up(port, proc):
+    # до 60 с: з NX_NO_CACHE сервер спершу компілює lib (у CI-контейнері це довго - CI 49069321759)
+    t0 = time.time()
+    while time.time() - t0 < 60:
+        if proc.poll() is not None:
+            print("сервер упав на старті:", proc.communicate()[0][-2000:].decode(errors="replace"))
+            sys.exit(1)
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.2).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    print("сервер не піднявся за 60 с на порту", port)
+    sys.exit(1)
+
 s0 = socket.socket(); s0.bind(("127.0.0.1", 0)); PORT = s0.getsockname()[1]; s0.close()
 env = dict(os.environ, SERVE_PORT=str(PORT), SERVE_CERT=P("live.crt"), SERVE_KEY=P("live.key"), SERVE_CERT2=P("other.chain"), SERVE_KEY2=P("other.key"), NX_NO_CACHE="1")
 srv = subprocess.Popen([NX, os.path.join(ROOT, "tests", "serve", "server.nx")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
-for _ in range(100):
-    try:
-        socket.create_connection(("127.0.0.1", PORT), 0.2).close(); break
-    except OSError:
-        time.sleep(0.1)
+wait_up(PORT, srv)
 URL = "https://localhost:%d" % PORT
 ctx = ssl.create_default_context(cafile=P("ca.pem"))
 
@@ -235,11 +246,7 @@ open(lim, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", fun
                      'mapSet(h, "tlsCert", "%s")\nmapSet(h, "tlsKey", "%s")\nmapSet(h, "tlsHandshakesPerIp", 5)\nhttpServe(%d, h)\n'
                      % (P("one.chain"), P("one.key"), LP))
 ls = subprocess.Popen([NX, lim], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, NX_NO_CACHE="1"))
-for _ in range(100):
-    try:
-        socket.create_connection(("127.0.0.1", LP), 0.2).close(); break
-    except OSError:
-        time.sleep(0.1)
+wait_up(LP, ls)
 time.sleep(0.2)
 res = []
 for i in range(7):
@@ -260,11 +267,7 @@ open(lim2, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", fu
                       'mapSet(h, "tlsCert", "%s")\nmapSet(h, "tlsKey", "%s")\nmapSet(h, "tlsHandshakesPerIp", 100)\n'
                       'mapSet(h, "tlsHandshakesTotal", 3)\nhttpServe(%d, h)\n' % (P("one.chain"), P("one.key"), LP2))
 ls2 = subprocess.Popen([NX, lim2], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, NX_NO_CACHE="1"))
-for _ in range(100):
-    try:
-        socket.create_connection(("127.0.0.1", LP2), 0.2).close(); break
-    except OSError:
-        time.sleep(0.1)
+wait_up(LP2, ls2)
 empties = [socket.create_connection(("127.0.0.1", LP2), 5) for _ in range(30)]
 time.sleep(0.3)
 for e in empties:
