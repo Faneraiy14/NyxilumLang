@@ -29,20 +29,21 @@ def P(n):
 sh("openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", P("ca.key"))
 sh("openssl", "req", "-x509", "-new", "-key", P("ca.key"), "-subj", "/CN=nx test CA", "-days", "30", "-out", P("ca.pem"),
    "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign")
-def leaf(name, keyargs):
+def leaf(name, keyargs, san="DNS:localhost,IP:127.0.0.1"):
     sh("openssl", *keyargs, "-out", P(name + ".key"))
     sh("openssl", "req", "-new", "-key", P(name + ".key"), "-subj", "/CN=" + name, "-out", P(name + ".csr"))
-    open(P(name + ".ext"), "w").write("subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\n")
+    open(P(name + ".ext"), "w").write("subjectAltName=" + san + "\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\n")
     sh("openssl", "x509", "-req", "-in", P(name + ".csr"), "-CA", P("ca.pem"), "-CAkey", P("ca.key"), "-days", "30",
        "-extfile", P(name + ".ext"), "-out", P(name + ".crt"))
     open(P(name + ".chain"), "w").write(open(P(name + ".crt")).read() + open(P("ca.pem")).read())
 leaf("one", ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"])
 leaf("two", ["genpkey", "-algorithm", "ED25519"])
+leaf("other", ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"], "DNS:other.test")
 shutil.copy(P("one.chain"), P("live.crt"))
 shutil.copy(P("one.key"), P("live.key"))
 
 s0 = socket.socket(); s0.bind(("127.0.0.1", 0)); PORT = s0.getsockname()[1]; s0.close()
-env = dict(os.environ, SERVE_PORT=str(PORT), SERVE_CERT=P("live.crt"), SERVE_KEY=P("live.key"), NX_NO_CACHE="1")
+env = dict(os.environ, SERVE_PORT=str(PORT), SERVE_CERT=P("live.crt"), SERVE_KEY=P("live.key"), SERVE_CERT2=P("other.chain"), SERVE_KEY2=P("other.key"), NX_NO_CACHE="1")
 srv = subprocess.Popen([NX, os.path.join(ROOT, "tests", "serve", "server.nx")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 for _ in range(100):
     try:
@@ -187,6 +188,18 @@ small = sh("curl", "-sS", "--cacert", P("ca.pem"), URL + "/")
 dt = time.time() - t0
 bout, berr = big.communicate(timeout=120)
 ok("20 МБ через AES не блокують: дрібний запит паралельно < 1.5 с, велике дійшло ціле", small.stdout.startswith("привіт") and dt < 1.5 and bout.strip() == "20000000", (round(dt, 2), bout.strip(), berr[-100:]))
+
+# tlsCerts: другий сертифікат за SNI (other.test), без SNI чи з іншим іменем - типовий
+def peer_cn(name):
+    c = ctx.wrap_socket(socket.create_connection(("127.0.0.1", PORT), 10), server_hostname=name)
+    cn = dict(x[0] for x in c.getpeercert()["subject"]).get("commonName")
+    c.close()
+    return cn
+try:
+    cns = (peer_cn("other.test"), peer_cn("localhost"))
+except Exception as e:
+    cns = repr(e)
+ok("tlsCerts: SNI other.test -> свій сертифікат, localhost -> типовий (ланцюжок і ім'я перевірено)", cns == ("other", "one"), cns)
 
 # звичайний HTTP на HTTPS-порт
 p = socket.create_connection(("127.0.0.1", PORT), 5)
