@@ -69,7 +69,7 @@ def readall(s, t=5):
     return out
 
 r = sh("curl", "-sS", "--cacert", P("ca.pem"), "-A", "curl-nx", URL + "/")
-ok("curl: GET / через HTTPS (ланцюжок і ім'я перевірено)", (r.stdout.startswith("привіт GET 127.0.0.1 ua=curl-nx") or r.stdout.startswith("привіт GET ::1 ua=curl-nx"))   # localhost: IPv4 чи IPv6, r.stdout + r.stderr)
+ok("curl: GET / через HTTPS (ланцюжок і ім'я перевірено)", (r.stdout.startswith("привіт GET 127.0.0.1 ua=curl-nx") or r.stdout.startswith("привіт GET ::1 ua=curl-nx")), r.stdout + r.stderr)
 r = sh("curl", "-sS", "--cacert", P("ca.pem"), "--http1.1", "-o", "/dev/null", "-w", "%{http_version} %{size_download}", URL + "/big")
 ok("curl: 4 МБ відповіді через TLS", r.stdout == "1.1 4000000", r.stdout + r.stderr)
 
