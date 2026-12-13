@@ -102,6 +102,13 @@ ok("HelloRetryRequest на P-384 (клієнт лише з secp384r1) -> лун�
 rc, out, err = s_client([], name="ed.test")
 got = srv_line()
 ok("SNI ed.test -> сертифікат Ed25519 (підпис Ed25519, ланцюжок перевірено)", out == b"hello nx\nBYE\n" and got.startswith("ok "), "%r %r %s" % (out, got, err[-300:]))
+# SNI ed.test, але клієнт без ed25519 - не відмова, а типовий сертифікат P-256 (аудит 13.12); перевірка імені -
+# localhost, бо саме його має типовий
+a = ["openssl", "s_client", "-connect", "127.0.0.1:%d" % PORT, "-servername", "ed.test", "-CAfile", P("ca.pem"),
+     "-verify_return_error", "-verify_hostname", "localhost", "-quiet", "-ign_eof", "-tls1_3", "-sigalgs", "ECDSA+SHA256"]
+r = subprocess.run(a, input=b"hello nx\nBYE\n", capture_output=True, timeout=30)
+got = srv_line()
+ok("SNI ed.test без ed25519 у клієнта -> типовий сертифікат P-256, а не відмова", r.stdout == b"hello nx\nBYE\n" and got.startswith("ok "), "%r %r %s" % (r.stdout, got, r.stderr.decode(errors="replace")[-300:]))
 rc, out, err = s_client(["-alpn", "http/1.1"])
 got = srv_line()
 ok("ALPN http/1.1", out == b"hello nx\nBYE\n" and got.startswith("ok "), err[-300:])

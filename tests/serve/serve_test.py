@@ -352,6 +352,84 @@ dt = time.time() - t0
 s.close()
 ok("простій keep-alive - закрито за ~idleTimeoutMs (3 с)", d == b"" and 2.0 < dt < 6.5, "%r %.1f с" % (d, dt))
 
+st4, _, b4 = split(http(b"GET /ipnet HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+ok("req.ipNet: IPv4 - сама адреса", b4 == b"127.0.0.1", repr(b4))
+
+# IPv6: типовий host (localhost) слухає ще й ::1; ip у запиті - текстом RFC 5952.
+# Пропуск - лише коли IPv6 нема в системі (пробний bind), а не коли сервер не відповів на ::1
+def _has_ipv6():
+    try:
+        t = socket.socket(socket.AF_INET6)
+        t.bind(("::1", 0))
+        t.close()
+        return True
+    except OSError:
+        return False
+if _has_ipv6():
+    try:
+        s6 = socket.create_connection(("::1", PORT), 5)
+        s6.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        r6 = recv_all(s6)
+        s6.close()
+        ok("IPv6 ::1 - відповідь, ip = ::1", r6.startswith(b"HTTP/1.1 200") and "привіт GET ::1 ".encode() in r6, "%r" % r6[-80:])
+        s6 = socket.create_connection(("::1", PORT), 5)
+        s6.sendall(b"GET /ipnet HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        r6 = recv_all(s6)
+        s6.close()
+        ok("req.ipNet: IPv6 - мережа /64 (::1 -> ::/64)", r6.endswith(b"\r\n\r\n::/64"), "%r" % r6[-40:])
+    except OSError as e:
+        ok("IPv6 ::1 - сервер слухає", False, repr(e))
+else:
+    print("  (IPv6 нема в системі - пропущено)")
+
+# аудит 13.12: відповідь, що качається довше idleTimeoutMs (3 с), не вважається простоєм - наступний запит на тому ж
+# з'єднанні; і конвеєр: недописаний 2-й запит переживає довгу відповідь на 1-й (requestTimeoutMs 1.5 с).
+# 20 МБ і малий буфер прийому клієнта: інакше на macOS/Windows ядро вбирає всю відповідь одразу, і сервер
+# справедливо бачить простій, поки клієнт дочитує зі своїх буферів
+def slow_get(first, tail_req, pause):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+    s.settimeout(20)
+    s.connect(("127.0.0.1", PORT))
+    s.sendall(first)
+    got = 0
+    need = None
+    head = b""
+    t0 = time.time()
+    while need is None or got < need:
+        d = s.recv(65536)
+        if not d:
+            break
+        if need is None:
+            head += d
+            if b"\r\n\r\n" in head:
+                hdr, _, rest = head.partition(b"\r\n\r\n")
+                cl = [l for l in hdr.split(b"\r\n") if l.lower().startswith(b"content-length:")]
+                need = int(cl[0].split(b":")[1])
+                got = len(rest)
+        else:
+            got += len(d)
+        time.sleep(pause)
+    dt = time.time() - t0
+    second = b""
+    try:
+        time.sleep(0.3)
+        s.sendall(tail_req)
+        second = recv_all(s)
+    except OSError:
+        pass
+    s.close()
+    return dt, need is not None and got == need, second
+
+if sys.platform == "win32":
+    # Windows на loopback вбирає відповідь у буфери попри SO_RCVBUF (CI 49062835539) - перевірка неможлива
+    print("  (Windows: тести повільного клієнта пропущено - буфери loopback)")
+else:
+    dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\n", b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 0.012)
+    ok("повільне завантаження 20 МБ (> idleTimeoutMs) - наступний запит на тому ж з'єднанні", dt > 3.2 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
+    dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost:", b" x\r\nConnection: close\r\n\r\n", 0.012)
+    ok("конвеєр: недописаний 2-й запит переживає довгу відповідь на 1-й", dt > 1.6 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
+
 # межа з'єднань з однієї IP (8)
 socks = [conn() for _ in range(8)]
 time.sleep(0.3)

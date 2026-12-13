@@ -29,6 +29,7 @@ struct HsConn {
     pin: int32
     fd: int64
     ip: ptr<uint8>
+    net: ptr<uint8>        // ключ меж «на адресу»: IPv4 - сама адреса, IPv6 - мережа /64 (у власника /64 - 2^64 адрес)
     dead: bool             // прибрати в кінці кроку циклу (індекси під час обробників не зсуваються)
     closing: bool          // HTTP: відповідь із Connection: close - дочекатися відправки черги й закрити
     linger: int64          // > 0: черга пішла, запис закрито (shutdown) - дочитувати й відкидати вхід до цього мс
@@ -64,10 +65,12 @@ struct HsServer {
     idleMs: int64
     conns: ptr<Vec>        // HsConn
     stop: bool
-    certs: ptr<ptr<TlsCert>> // не null - HTTPS (свій TLS 1.3, lib/sys/tlss.nx): tlsCert/tlsKey
-    certPath: ptr<uint8>
-    keyPath: ptr<uint8>
-    certSig: int64         // розмір і час зміни файлів сертифіката - поновлення без перезапуску (ACME)
+    certs: ptr<ptr<TlsCert>> // не null - HTTPS (свій TLS 1.3, lib/sys/tlss.nx): [0] - tlsCert/tlsKey (типовий),
+    ncerts: int64          //   далі - tlsCerts (вибір за SNI)
+    certPaths: ptr<ptr<uint8>>
+    keyPaths: ptr<ptr<uint8>>
+    certSigs: ptr<int64>   // розмір і час зміни файлів кожного сертифіката - поновлення без перезапуску (ACME)
+    certBad: ptr<int64>    // підпис файлів, що не завантажились (повідомити один раз, не кожні 10 с)
     certCheck: int64       // мс наступної перевірки файлів
     hsPerIp: int64         // HTTPS: нових з'єднань з однієї IP за 10 с (0 - без межі); рукостискання = ECDSA + ECDHE
     hsTab: ptr<int64>      //   у циклі подій (~10 мс CPU), тож без межі одна IP займала б весь процесор (аудит 5.4)
@@ -82,6 +85,99 @@ struct HsServer {
 //    флайт (hsHsOver/hsHsCount), а не accept: порожні connect не з'їдають бюджет (аудит 13.12, повторний).
 // Аудит 13.12: раніше 256 кошиків за FNV без ключа й без межі на сервер.
 // hsTab: 256 x (ключ, лічильник), [512] - початок вікна, [513] - лічильник сервера, [514] - кошик «решта»
+// IPv6 текстом за RFC 5952: малі hex без ведучих нулів, найдовша серія (>= 2) нульових груп - "::"
+func hsFmtIp6(a: ptr<uint8>, out: ptr<uint8>) {
+    var g: ptr<int64> = asptr(stackbuf(64))
+    for i in 0..8 {
+        g[i] = (int64(a[2 * i]) << 8) | int64(a[2 * i + 1])
+    }
+    var bs: int64 = -1
+    var bl: int64 = 0
+    var i: int64 = 0
+    while i < 8 {
+        if g[i] == 0 {
+            var j = i
+            while j < 8 && g[j] == 0 {
+                j = j + 1
+            }
+            if j - i > bl && j - i >= 2 {
+                bs = i
+                bl = j - i
+            }
+            i = j
+        } else {
+            i = i + 1
+        }
+    }
+    var hex: ptr<uint8> = "0123456789abcdef"
+    var n: int64 = 0
+    var k: int64 = 0
+    while k < 8 {
+        if k == bs {
+            out[n] = 58
+            out[n + 1] = 58
+            n = n + 2
+            k = k + bl
+            continue
+        }
+        if k > 0 && k != bs + bl {
+            out[n] = 58
+            n = n + 1
+        } else if k > 0 && bs < 0 {
+            out[n] = 58
+            n = n + 1
+        }
+        var v = g[k]
+        var started = false
+        var sh: int64 = 12
+        while sh >= 0 {
+            var d = (v >> sh) & 15
+            if d != 0 || started || sh == 0 {
+                out[n] = hex[d]
+                n = n + 1
+                started = true
+            }
+            sh = sh - 4
+        }
+        k = k + 1
+    }
+    out[n] = 0
+}
+
+// ключ «одна адреса» для меж: IPv4 (і все, що не IPv6) - як є, IPv6 - "префікс::/64" (нова пам'ять)
+func hsNetKey(ip: ptr<uint8>) -> ptr<uint8> {
+    var a16 = stackbuf(16)
+    if !hnParseIp6(ip, a16) {
+        return hDup(ip)
+    }
+    var mapped = a16[10] == 255 && a16[11] == 255   // ::ffff:a.b.c.d - це IPv4, ключ - уся адреса
+    for k in 0..10 {
+        if a16[k] != 0 {
+            mapped = false
+        }
+    }
+    if mapped {
+        // ::ffff:a.b.c.d (у будь-якому записі) - ключ як у IPv4: "a.b.c.d"
+        var sb = strBufNew()
+        sb.addInt(int64(a16[12]))
+        sb.byte(46)
+        sb.addInt(int64(a16[13]))
+        sb.byte(46)
+        sb.addInt(int64(a16[14]))
+        sb.byte(46)
+        sb.addInt(int64(a16[15]))
+        var r = hDup(sb.data)
+        sb.release()
+        return r
+    }
+    for i in 8..16 {
+        a16[i] = 0
+    }
+    var t = stackbuf(64)
+    hsFmtIp6(a16, t)
+    return hCat3(t, "/64", "")
+}
+
 func hsHsAllow(s: ptr<HsServer>, ip: ptr<uint8>) -> bool {
     if s.certs == null || s.hsPerIp <= 0 {
         return true
@@ -255,13 +351,13 @@ func hsSndBuf(fd: int64, n: int64) {
     }
 }
 
-// прийняти з'єднання з адресою клієнта (IPv4, слухач - tcpListen); fd або < 0
+// прийняти з'єднання з адресою клієнта (IPv4 - "a.b.c.d", IPv6 - RFC 5952, ipOut >= 48 байтів); fd або < 0
 func hsAccept(lfd: int64, ipOut: ptr<uint8>) -> int64 {
     var sa = stackbuf(32)
     for i in 0..32 {
         sa[i] = 0
     }
-    var len: int32 = 16
+    var len: int32 = 28
     var fd: int64 = -1
     if isWindows() {
         fd = wincall("ws2_32.dll!accept", lfd, sa, addr(len))
@@ -280,6 +376,11 @@ func hsAccept(lfd: int64, ipOut: ptr<uint8>) -> int64 {
         if fd < 0 {
             return fd
         }
+    }
+    var fam = int64(sa[0]) | (int64(sa[1]) << 8)
+    if fam == 10 || fam == 23 {
+        hsFmtIp6(sa + 8, ipOut)
+        return fd
     }
     var sb = strBufNew()
     sb.addInt(int64(sa[4]))
@@ -442,6 +543,9 @@ func hsRequestMap(vm: ptr<VM>, r: ptr<HnSReq>, ip: ptr<uint8>) -> int64 {
         }
     }
     nyx_field_set(vm, m, "ip", nyx_string(vm, ipv))
+    var netv = hsNetKey(ipv)
+    nyx_field_set(vm, m, "ipNet", nyx_string(vm, netv))   // для rateHit: IPv6 - мережа /64
+    free(netv)
     var u = hnUtf8Fix(r.target, strLen(r.target))
     nyx_field_set(vm, m, "url", nyx_string(vm, u))
     free(u)
@@ -795,10 +899,10 @@ func hsFileSig(path: ptr<uint8>) -> int64 {
     return int64(h | 1)
 }
 
-// підпис файлів сертифіката й ключа; 0 - не прочитано
-func hsCertSig(s: ptr<HsServer>) -> int64 {
-    var a = hsFileSig(s.certPath)
-    var k = hsFileSig(s.keyPath)
+// підпис файлів сертифіката й ключа i; 0 - не прочитано
+func hsCertSig(s: ptr<HsServer>, i: int64) -> int64 {
+    var a = hsFileSig(s.certPaths[i])
+    var k = hsFileSig(s.keyPaths[i])
     if a == 0 || k == 0 {
         return 0
     }
@@ -806,26 +910,29 @@ func hsCertSig(s: ptr<HsServer>) -> int64 {
 }
 
 // файли сертифіката змінились (поновлення ACME) - перечитати; нові з'єднання - з новим. Старий не звільняється:
-// ним ще можуть користуватися з'єднання посеред рукостискання (кілька КБ раз на ~60 днів)
+// ним ще можуть користуватися з'єднання посеред рукостискання (кілька КБ раз на ~60 днів на сертифікат;
+// tlsServerNew копіює масив вказівників, тож заміна s.certs[i] на льоту безпечна)
 func hsCertReload(s: ptr<HsServer>, now: int64) {
     if s.certs == null || now < s.certCheck {
         return
     }
     s.certCheck = now + 10000
-    var sig = hsCertSig(s)
-    if sig == 0 || sig == s.certSig {
-        return
+    for i in 0..s.ncerts {
+        var sig = hsCertSig(s, i)
+        if sig != 0 && sig != s.certSigs[i] && sig != s.certBad[i] {
+            var err: ptr<uint8> = asptr(0)
+            var c = tlsCertLoad(s.certPaths[i], s.keyPaths[i], addr(err))
+            if c == null {
+                // напівзаписаний файл (сертифікат новий, ключ ще старий): наступна зміна файлів - нова спроба
+                s.certBad[i] = sig
+                hnPrintln(s.vm, hCat3("[Nx] httpServe: новий сертифікат не завантажено (", s.certPaths[i], hCat3("): ", err, " (працює старий)")))
+            } else {
+                s.certs[i] = c
+                s.certSigs[i] = sig
+                hnPrintln(s.vm, hCat3("[Nx] httpServe: сертифікат оновлено (", s.certPaths[i], ")"))
+            }
+        }
     }
-    var err: ptr<uint8> = asptr(0)
-    var c = tlsCertLoad(s.certPath, s.keyPath, addr(err))
-    if c == null {
-        // напівзаписаний файл (сертифікат новий, ключ ще старий) - спробувати ще раз за 10 с
-        hnPrintln(s.vm, hCat3("[Nx] httpServe: новий сертифікат не завантажено: ", err, " (працює старий)"))
-        return
-    }
-    s.certs[0] = c
-    s.certSig = sig
-    hnPrintln(s.vm, "[Nx] httpServe: сертифікат оновлено")
 }
 
 // прочитати й обробити HTTP-з'єднання
@@ -960,6 +1067,7 @@ func hsDrop(s: ptr<HsServer>, i: int64) {
         free(hc.sc)
     }
     free(hc.ip)
+    free(hc.net)
     free(hc)
     var last = s.conns.pop()
     if i < s.conns.len {
@@ -969,7 +1077,7 @@ func hsDrop(s: ptr<HsServer>, i: int64) {
 
 func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
     while true {
-        var ip = stackbuf(16)
+        var ip = stackbuf(48)
         var fd = hsAccept(lfd, ip)
         if fd == -24 || fd == -23 {
             s.acceptPause = hsNow() + 100   // дескрипторів нема: не опитувати слухача 100 мс
@@ -978,20 +1086,23 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
         if fd < 0 {
             return
         }
+        var net = hsNetKey(ip)
         var same: int64 = 0
         for i in 0..s.conns.len {
             var o: ptr<HsConn> = s.conns.getPtr(i)
-            if strEq(o.ip, ip) {
+            if strEq(o.net, net) {
                 same = same + 1
             }
         }
         if s.conns.len >= s.maxConns || (s.maxPerIp > 0 && same >= s.maxPerIp) || !hsHsAllow(s, ip) {
             fdClose(fd)   // перевантаження: відмовити одразу, без відповіді (не тратити запис)
+            free(net)
             continue
         }
         var hc = new(HsConn)
         hc.fd = fd
         hc.ip = hDup(ip)
+        hc.net = net
         hc.lastOut = hsNow()
         hnNonblock(fd, true)
         hsSndBuf(fd, 262144)
@@ -1005,7 +1116,7 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
         sc.strict = true
         sc.last = hsNow()
         if s.certs != null {
-            sc.c.stls = tlsServerNew(s.certs, 1)
+            sc.c.stls = tlsServerNew(s.certs, s.ncerts)
         }
         hc.sc = sc
         s.conns.pushPtr(hc)
@@ -1145,6 +1256,16 @@ func hsReady(s: ptr<HsServer>, hc: ptr<HsConn>) {
         c.flushOut()
         if c.pending() < before {
             hc.lastOut = hsNow()
+            if !hc.isWs {
+                // простій keep-alive рахувати від останньої відправки, а не від прочитаного запиту: інакше
+                // відповідь, що качається довше idleMs, закінчується розривом (аудит 13.12)
+                hc.sc.last = hc.lastOut
+                if c.pending() == 0 && hc.sc.acc.len - hc.sc.pos > 0 {
+                    // черга щойно спорожніла: поки вона була повна, ми не читали (зворотний тиск), тож час
+                    // недописаного наступного запиту конвеєра - від цієї миті, не від першого запиту
+                    hc.sc.t0 = hc.lastOut
+                }
+            }
         }
     }
     if c.eof {
@@ -1228,24 +1349,59 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
         free(s)
         return nyx_raise(vm, "httpServe: tlsCert і tlsKey мають бути рядками - шляхами до PEM (без них - приберіть обидва ключі)")
     }
+    var tlv0: int64 = nyx_null()
+    if nyx_field_get(vm, hm, "tlsCerts", addr(tlv0)) != 0 && nyx_type(tlv0) != T_NULL && nyx_type(tcv) != T_STRING {
+        // інакше tlsCerts без типового мовчки вмикав би звичайний HTTP (аудит 13.12)
+        free(s)
+        return nyx_raise(vm, "httpServe: tlsCerts потребує tlsCert і tlsKey (типовий сертифікат)")
+    }
     if nyx_type(tcv) == T_STRING || nyx_type(tkv) == T_STRING {
         if nyx_type(tcv) != T_STRING || nyx_type(tkv) != T_STRING {
             free(s)
             return nyx_raise(vm, "httpServe: для HTTPS потрібні обидва - tlsCert і tlsKey (шляхи до PEM)")
         }
-        s.certPath = hnToStr(vm, tcv)
-        s.keyPath = hnToStr(vm, tkv)
-        var cerr: ptr<uint8> = asptr(0)
-        var cert = tlsCertLoad(s.certPath, s.keyPath, addr(cerr))
-        if cert == null {
-            free(s)
-            return nyx_raise(vm, hCat3("httpServe: ", cerr, ""))
+        // tlsCerts: [{cert, key}, ...] - ще сертифікати для інших імен (SNI); tlsCert/tlsKey - типовий
+        var tlv: int64 = nyx_null()
+        var nextra: int64 = 0
+        if nyx_field_get(vm, hm, "tlsCerts", addr(tlv)) != 0 && nyx_type(tlv) != T_NULL {
+            if nyx_type(tlv) != T_ARRAY || int64(nyx_array_len(tlv)) > 63 {
+                free(s)
+                return nyx_raise(vm, "httpServe: tlsCerts - масив (до 63) мап {cert, key} зі шляхами до PEM")
+            }
+            nextra = int64(nyx_array_len(tlv))
         }
-        s.certs = asptr(alloc(16))
-        s.certs[0] = cert
+        s.ncerts = 1 + nextra
+        s.certs = asptr(alloc(8 * s.ncerts))
+        s.certPaths = asptr(alloc(8 * s.ncerts))
+        s.keyPaths = asptr(alloc(8 * s.ncerts))
+        s.certSigs = asptr(alloc(8 * s.ncerts))
+        s.certBad = asptr(alloc(8 * s.ncerts))
+        memset(s.certBad, 0, 8 * s.ncerts)
+        s.certPaths[0] = hnToStr(vm, tcv)
+        s.keyPaths[0] = hnToStr(vm, tkv)
+        for j in 0..nextra {
+            var ev = nyx_array_get(tlv, int32(j))
+            var ecv: int64 = nyx_null()
+            var ekv: int64 = nyx_null()
+            if nyx_type(ev) != T_MAP || nyx_field_get(vm, ev, "cert", addr(ecv)) == 0 || nyx_field_get(vm, ev, "key", addr(ekv)) == 0 || nyx_type(ecv) != T_STRING || nyx_type(ekv) != T_STRING {
+                free(s)
+                return nyx_raise(vm, "httpServe: кожен елемент tlsCerts - мапа {cert, key} зі шляхами до PEM")
+            }
+            s.certPaths[1 + j] = hnToStr(vm, ecv)
+            s.keyPaths[1 + j] = hnToStr(vm, ekv)
+        }
+        for j2 in 0..s.ncerts {
+            var cerr: ptr<uint8> = asptr(0)
+            var cert = tlsCertLoad(s.certPaths[j2], s.keyPaths[j2], addr(cerr))
+            if cert == null {
+                free(s)
+                return nyx_raise(vm, hCat3("httpServe: ", s.certPaths[j2], hCat3(": ", cerr, "")))
+            }
+            s.certs[j2] = cert
+            s.certSigs[j2] = hsCertSig(s, j2)
+        }
         s.hsPerIp = hsNumMin(vm, hm, "tlsHandshakesPerIp", 200, 0.0)
         s.hsTotal = hsNumMin(vm, hm, "tlsHandshakesTotal", 600, 0.0)
-        s.certSig = hsCertSig(s)
         s.certCheck = hsNow() + 10000
     }
     s.reqMs = hsNum(vm, hm, "requestTimeoutMs", 30000)

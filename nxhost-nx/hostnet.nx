@@ -3762,6 +3762,30 @@ func hnHostOf(env: ptr<uint8>) -> ptr<uint8> {
 // слухати: 0 - є, інакше -1 (текст у errOut)
 func hnSrvListen(s: ptr<HnServer>, port: int64, errOut: ptr<ptr<uint8>>) -> bool {
     var ip: uint32 = 0
+    var a6 = stackbuf(16)
+    // IPv6-адреса ("::", "::1", "[2001:db8::1]") - лише IPv6
+    var h6 = s.host
+    var hn = strLen(h6)
+    var tmp: ptr<uint8> = null
+    if hn > 2 && h6[0] == 91 && h6[hn - 1] == 93 {
+        tmp = hSub(h6, 1, hn - 1)
+        h6 = tmp
+    }
+    var is6 = hnParseIp6(h6, a6)
+    if tmp != null {
+        free(tmp)
+    }
+    if is6 {
+        var fd6 = hnListen6(a6, port)
+        if fd6 < 0 {
+            errOut[0] = hOsError(0 - fd6)
+            return false
+        }
+        hnNonblock(fd6, true)
+        s.lfd[s.nl] = fd6
+        s.nl = s.nl + 1
+        return true
+    }
     if strEq(s.host, "+") {
         ip = 0
     } else if strEq(s.host, "localhost") {
@@ -3785,7 +3809,77 @@ func hnSrvListen(s: ptr<HnServer>, port: int64, errOut: ptr<ptr<uint8>>) -> bool
     hnNonblock(fd, true)   // неблокувальний слухач
     s.lfd[s.nl] = fd
     s.nl = s.nl + 1
+    // "+" і "localhost" - ще й IPv6 (:: чи ::1) окремим сокетом (V6ONLY); нема IPv6 у системі - мовчки лише IPv4
+    if strEq(s.host, "+") || strEq(s.host, "localhost") {
+        memset(a6, 0, 16)
+        if strEq(s.host, "localhost") {
+            a6[15] = 1
+        }
+        var p6 = port
+        if p6 == 0 {
+            p6 = sockPort(fd)   // порт 0: той самий випадковий порт, що отримав IPv4
+        }
+        var f6 = hnListen6(a6, p6)
+        if f6 >= 0 {
+            hnNonblock(f6, true)
+            s.lfd[s.nl] = f6
+            s.nl = s.nl + 1
+        } else if f6 == -98 {
+            // порт IPv6 зайнятий кимось іншим - не мовчати (інакше клієнти ::1 потрапили б до чужого процесу)
+            s.nl = s.nl - 1
+            fdClose(fd)
+            errOut[0] = hOsError(98)
+            return false
+        }
+    }
     return true
+}
+
+// слухач IPv6 (лише IPv6: IPV6_V6ONLY - IPv4 іде своїм сокетом); fd або -errno
+func hnListen6(a16: ptr<uint8>, port: int64) -> int64 {
+    var sa = stackbuf(28)
+    memset(sa, 0, 28)
+    var fam: int64 = 10
+    if isWindows() {
+        fam = 23
+    }
+    sa[0] = uint8(fam)
+    sa[2] = uint8((port >> 8) & 255)
+    sa[3] = uint8(port & 255)
+    memcpy(sa + 8, a16, 16)
+    var one: int32 = 1
+    if isWindows() {
+        var w = __nx_socket(23, 1, 6)
+        if w < 0 {
+            return w
+        }
+        wincall("ws2_32.dll!setsockopt", w, 41, 27, addr(one), 4)
+        if __nx_i32(wincall("ws2_32.dll!bind", w, sa, 28)) != 0 {
+            return __nx_sockfail(w, __nx_wsaerr())
+        }
+        if __nx_i32(wincall("ws2_32.dll!listen", w, 128)) != 0 {
+            return __nx_sockfail(w, __nx_wsaerr())
+        }
+        return w
+    } else {
+        // syscall - лише в else-гілці isWindows(): ціль windows-x64 інакше не компілюється
+        var fd = syscall(41, 10, 1 | 524288, 0)
+        if fd < 0 {
+            return fd
+        }
+        syscall(54, fd, 1, 2, addr(one), 4)      // SO_REUSEADDR, як tcpListen
+        syscall(54, fd, 41, 26, addr(one), 4)    // IPV6_V6ONLY
+        var r = syscall(49, fd, sa, 28)
+        if r == 0 {
+            r = syscall(50, fd, 128)
+        }
+        if r < 0 {
+            fdClose(fd)
+            return r
+        }
+        return fd
+    }
+    return -1
 }
 
 // неблокувальний режим сокета: Linux - fcntl O_NONBLOCK, Windows - ioctlsocket(FIONBIO)
