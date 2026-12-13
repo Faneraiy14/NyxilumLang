@@ -52,8 +52,8 @@ for _ in range(100):
 URL = "https://localhost:%d" % PORT
 ctx = ssl.create_default_context(cafile=P("ca.pem"))
 
-def tconn():
-    return ctx.wrap_socket(socket.create_connection(("127.0.0.1", PORT), 5), server_hostname="localhost")
+def tconn(ragged=True):
+    return ctx.wrap_socket(socket.create_connection(("127.0.0.1", PORT), 5), server_hostname="localhost", suppress_ragged_eofs=ragged)
 
 def readall(s, t=5):
     s.settimeout(t)
@@ -91,8 +91,8 @@ r = subprocess.run([NX, os.path.join(ROOT, "tests", "tlss", "client.nx")], captu
 ok("свій клієнт nx (lib/sys/tls) -> свій сервер (lib/sys/tlss): GET і POST", "привіт GET 127.0.0.1" in r.stdout and "тіло через TLS" in r.stdout, r.stdout + r.stderr)
 
 # WebSocket через TLS
-def ws_open(name):
-    s = tconn()
+def ws_open(name, ragged=True):
+    s = tconn(ragged)
     key = base64.b64encode(os.urandom(16)).decode()
     s.sendall(("GET /ws?name=%s HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (name, key)).encode())
     resp = b""
@@ -132,6 +132,51 @@ ws_send(a, big)
 got = ws_recv(b)
 ok("wss: повідомлення 60 КБ (кілька записів TLS)", got == (1, ("from: " + "ж" * 30000).encode()) and ws_recv(a) == (1, b"sent"), len(got[1]))
 a.close(); b.close()
+
+# аудит 13.12: WSS закривається з close_notify (раніше голий FIN - «unexpected EOF» у суворих клієнтів)
+c, _ = ws_open("carol", ragged=False); ws_recv(c)
+ws_send(c, b"\x03\xe8", op=8)
+clean = None
+try:
+    c.settimeout(5)
+    while True:
+        d = c.recv(65536)
+        if not d:
+            clean = True; break
+except ssl.SSLEOFError:
+    clean = False
+except Exception as e:
+    clean = repr(e)
+c.close()
+ok("wss: після кадру close - close_notify, а не голий FIN", clean is True, clean)
+
+# аудит 13.12: сервер обирає ChaCha20, якщо клієнт його пропонує (AES-GCM на nx у ~10 разів повільніший)
+t = tconn(); suite = t.cipher()[0]; t.close()
+ok("набір шифрів - ChaCha20-Poly1305 (клієнт пропонує AES першим)", suite == "TLS_CHACHA20_POLY1305_SHA256", suite)
+
+# аудит 13.12: запит і close_notify в одному TCP-сегменті - відповідь, close_notify і закриття одразу
+# (раніше сокет мовчав, EOF не наставав, і з'єднання висіло до idleTimeoutMs)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import raw_client
+rc = raw_client.Conn(PORT)
+rc.handshake(finish=True)
+chunks = []
+class _Grab:
+    def sendall(self, b):
+        chunks.append(b)
+real = rc.s
+rc.s = _Grab()
+rc.send(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+rc.sendenc(21, b"\x01\x00")
+rc.s = real
+t0 = time.time()
+rc.s.sendall(b"".join(chunks))
+got = rc.recv_all(5.0)
+dt = time.time() - t0
+rc.s.close()
+body = b"".join(x[0] for x in got if isinstance(x, tuple) and len(x) == 2 and x[1] == 23)
+notify = any(isinstance(x, tuple) and len(x) == 2 and x[1] == 21 and x[0] == b"\x01\x00" for x in got)
+ok("запит + close_notify одним сегментом: відповідь, close_notify, EOF за < 3 с", body.startswith(b"HTTP/1.1 200") and notify and got[-1] == "EOF" and dt < 3, (body[:20], notify, got[-1:], round(dt, 1)))
 
 # звичайний HTTP на HTTPS-порт
 p = socket.create_connection(("127.0.0.1", PORT), 5)
@@ -183,6 +228,34 @@ for i in range(7):
 ls.kill(); ls.communicate()
 # перше з'єднання циклу очікування (create_connection вище) теж рахується: 5 дозволених = 1 + 4
 ok("tlsHandshakesPerIp = 5: з однієї адреси за 10 с - лише 5 нових з'єднань", res == [True] * 4 + [False] * 3, res)
+
+# загальна межа (аудит 13.12, повторний): tlsHandshakesTotal = 3 - рахуються лише справжні рукостискання;
+# 30 порожніх connect і connect+FIN бюджет не з'їдають
+lim2 = os.path.join(T, "lim2.nx")
+LP2 = PORT + 3
+open(lim2, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", func(r) { return "x" })\n'
+                      'mapSet(h, "tlsCert", "%s")\nmapSet(h, "tlsKey", "%s")\nmapSet(h, "tlsHandshakesPerIp", 100)\n'
+                      'mapSet(h, "tlsHandshakesTotal", 3)\nhttpServe(%d, h)\n' % (P("one.chain"), P("one.key"), LP2))
+ls2 = subprocess.Popen([NX, lim2], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, NX_NO_CACHE="1"))
+for _ in range(100):
+    try:
+        socket.create_connection(("127.0.0.1", LP2), 0.2).close(); break
+    except OSError:
+        time.sleep(0.1)
+empties = [socket.create_connection(("127.0.0.1", LP2), 5) for _ in range(30)]
+time.sleep(0.3)
+for e in empties:
+    e.close()
+time.sleep(0.3)
+res2 = []
+for i in range(5):
+    try:
+        so = ctx.wrap_socket(socket.create_connection(("127.0.0.1", LP2), 5), server_hostname="localhost")
+        so.close(); res2.append(True)
+    except (ssl.SSLError, OSError):
+        res2.append(False)
+ls2.kill(); ls2.communicate()
+ok("tlsHandshakesTotal = 3: порожні connect не рахуються, 4-те рукостискання - відмова", res2 == [True] * 3 + [False] * 2, res2)
 
 # tlsCert = null (osEnv без змінної) - помилка, а не мовчазний HTTP
 bad = os.path.join(T, "bad.nx")
