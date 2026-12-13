@@ -77,6 +77,13 @@ got = r.stdout.strip() or "(нема: код %d, %s)" % (r.returncode, r.stderr.
 good = got.startswith("ВІДМОВА") and "кроків" in got
 fails += not good
 print("  %s regex (?:a|b)*c на 40 млн символів під ulimit: %s" % ("OK    " if good else "ПРОВАЛ", got[:120]))
+# ?maxMessage= перевіряється до підключення (аудит 13.12): хибне значення - зрозуміла помилка, без сокета
+mm = os.path.join(T, "mm.nx")
+open(mm, "w").write('import "postgres"\ntry {\n    pgConnect("postgres://u@127.0.0.1:1/db?maxMessage=abc")\n} catch (e) {\n    print(toString(e))\n}\n')
+r = subprocess.run([NX, mm], capture_output=True, text=True, timeout=60, env=dict(os.environ, NX_NO_CACHE="1", NX_PATH=os.path.join(ROOT, "lib")))
+good = "maxMessage" in r.stdout and "1024" in r.stdout
+fails += not good
+print("  %s ?maxMessage=abc - помилка до підключення: %s" % ("OK    " if good else "ПРОВАЛ", (r.stdout + r.stderr).strip()[:120]))
 # lib/url.nx (аудит 13.12): IPv6 у дужках, "=" у значенні параметра, неправильне %XX лишається як є
 uu = os.path.join(T, "url.nx")
 open(uu, "w").write('import "url"\nvar c = dbParseUrl("postgres://u:p%zz%40@[::1]:6543/db?options=-c search_path=app", 5432, "x")\n'
@@ -86,5 +93,5 @@ want = "::1|6543|p%zz@|-c search_path=app|db"
 good = r.stdout.strip() == want
 fails += not good
 print("  %s dbParseUrl: %s" % ("OK    " if good else "ПРОВАЛ", (r.stdout + r.stderr).strip()[:160]))
-print("db_evil: %d OK, %d провалів" % (len(cases) + 2 - fails, fails))
+print("db_evil: %d OK, %d провалів" % (len(cases) + 3 - fails, fails))
 sys.exit(1 if fails else 0)

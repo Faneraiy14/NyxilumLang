@@ -639,7 +639,7 @@ func main() {
 
 ### Вбудовані функції
 - `print(val)` - вивід у консоль
-- `readLine()`, `readInt()`, `readDouble()` - читання з консолі; `stdinEnded()` (у `nx`) - `true`, якщо читання дійшло до кінця вводу: `readLine()` повертає `""` і для порожнього рядка, і в кінці вводу (`while true { var l = readLine(); if l == "" && stdinEnded() { break } ... }`)
+- `readLine()`, `readInt()`, `readDouble()` - читання з консолі; `stdinEnded()` (у `nx`) - `true`, якщо читання дійшло до кінця вводу: `readLine()` повертає `""` і для порожнього рядка, і в кінці вводу (`while true { var l = readLine(); if l == "" && stdinEnded() { break } ... }`; прапорець свій у кожної VM — у воркері `spawn` окремий)
 - `sqrt(x)`, `sin(x)`, `cos(x)`, `tan(x)`, `asin/acos/atan(x)`, `atan2(y, x)`, `exp(x)`, `log(x)` (натуральний), `pow(x,y)`, `abs(x)`, `sign(x)` (-1/0/1), `round/floor/ceil(x)`, `clamp(x,min,max)`, `lerp(a, b, t)`, `pi()` - математика (кути в радіанах)
 - `structName(v)` - ім'я структури значення або `null`
 - `max/min(a,b)` або `max/min(arr)` - максимум/мінімум двох чисел або всього масиву

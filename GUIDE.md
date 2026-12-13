@@ -646,7 +646,7 @@ func main() {
 
 ### Built-in Functions
 - `print(val)` - console output
-- `readLine()`, `readInt()`, `readDouble()` - read from the console; `stdinEnded()` (in `nx`) - `true` once a read hit the end of input: `readLine()` returns `""` both for an empty line and at end of input (`while true { var l = readLine(); if l == "" && stdinEnded() { break } ... }`)
+- `readLine()`, `readInt()`, `readDouble()` - read from the console; `stdinEnded()` (in `nx`) - `true` once a read hit the end of input: `readLine()` returns `""` both for an empty line and at end of input (`while true { var l = readLine(); if l == "" && stdinEnded() { break } ... }`; the flag is per VM, a `spawn` worker has its own)
 - `sqrt(x)`, `sin(x)`, `cos(x)`, `tan(x)`, `asin/acos/atan(x)`, `atan2(y, x)`, `exp(x)`, `log(x)` (natural), `pow(x,y)`, `abs(x)`, `sign(x)` (-1/0/1), `round/floor/ceil(x)`, `clamp(x,min,max)`, `lerp(a, b, t)`, `pi()` - math (angles in radians)
 - `structName(v)` - the value's struct name or `null`
 - `max/min(a,b)` or `max/min(arr)` - maximum/minimum of two numbers or of an entire array

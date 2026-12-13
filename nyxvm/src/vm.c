@@ -439,11 +439,9 @@ void write_out_str(const Str *s)
 }
 
 /* ---------- Зчитування рядка stdin (Console.ReadLine) ---------- */
-static NX_TLS bool stdin_ended;
+int nyx_stdin_ended(NyxVM *vm) { return vm->stdin_ended ? 1 : 0; }   /* свій у кожної VM, як у nyxvm-nx */
 
-int nyx_stdin_ended(NyxVM *vm) { (void)vm; return stdin_ended ? 1 : 0; }   /* stdin - на потік */
-
-static Str *read_line(void)
+static Str *read_line(NyxVM *vm)
 {
     flush_out();
     size_t cap = 256, n = 0;
@@ -456,7 +454,7 @@ static Str *read_line(void)
         if (n + 1 >= cap) { cap *= 2; buf = nx_realloc(buf, cap); }
         buf[n++] = (char)c;
     }
-    if (!any) { free(buf); stdin_ended = true; return NULL; }   /* stdinEnded(): "" від EOF, не порожній рядок */
+    if (!any) { free(buf); vm->stdin_ended = true; return NULL; }   /* stdinEnded(): "" від EOF, не порожній рядок */
     if (n > 0 && buf[n - 1] == '\r') n--;
     Str *s = str_from_utf8(buf, n);
     free(buf);
@@ -747,14 +745,14 @@ static bool exec(NyxVM *vm, bool *halt)
         break;
     case OP_READ_LINE: {
         if (!vm_allowed(vm, NYX_ALLOW_STDIN, "readLine")) return false;
-        Str *s = read_line();
+        Str *s = read_line(vm);
         push(vm, strv(s ? s : str_new(0)));
         break;
     }
     case OP_READ_INT: case OP_READ_DOUBLE:
         if (!vm_allowed(vm, NYX_ALLOW_STDIN, op == OP_READ_INT ? "readInt" : "readDouble")) return false;
         for (;;) {
-            Str *s = read_line();
+            Str *s = read_line(vm);
             if (!s) return vm_fail(vm, op == OP_READ_INT ? "Ввід закінчився: readInt() не отримав числа"
                                                          : "Ввід закінчився: readDouble() не отримав числа");
             double d;
