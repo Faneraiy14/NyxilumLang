@@ -10,10 +10,16 @@ NX="${NX_EXE:-$ROOT/src/NyxilumLang/bin/Release/net10.0/Nx}"
 LIB="$(dirname "$NX")/lib"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 export NX_NO_CACHE=1
+# Файли з можливостями після заморозки C# (тег cs-final): C# збирає їх інакше або не знає функції - не звіряються
+# (той самий перелік, що CS_SKIP у tests/run_all.sh; новий тест з такою можливістю - сюди теж)
+#   test_toplevel_block_var.nx (12.12) - var у блоці верхнього рівня глобальна
+#   tests/nxhost/stdin_ended.nx (13.12) - вбудована stdinEnded()
+KNOWN=" tests/test_toplevel_block_var.nx tests/nxhost/stdin_ended.nx "
 "$NX" build --bytecode compiler/cli.nx -o "$W/cli.nxb" >/dev/null || { echo "❌ compiler/cli.nx не зібрався"; exit 1; }
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' > "$W/files"; fi
-n=0; same=0; bad=()
+n=0; same=0; bad=(); known=0
 while IFS= read -r f; do
+    case "$KNOWN" in *" $f "*) known=$((known + 1)); continue ;; esac
     n=$((n + 1))
     if out=$("$NX" build --bytecode "$f" -o "$W/ref.nxb" 2>&1); then ref=$(od -An -v -tx1 "$W/ref.nxb" | tr -d ' \n')
     else ref="ERROR: $(printf '%s' "$out" | sed -n 's/^Помилка збірки: //p')"; fi
@@ -26,6 +32,6 @@ while IFS= read -r f; do
     fi
     if [ $ok = 1 ]; then same=$((same + 1)); else bad+=("$f"); fi
 done < "$W/files"
-echo "компілятор на мові = C#: $same з $n"
+echo "компілятор на мові = C#: $same з $n (ще $known - можливості після заморозки C#, не звіряються)"
 for f in "${bad[@]}"; do echo "   ❌ $f"; done
 [ ${#bad[@]} = 0 ]
