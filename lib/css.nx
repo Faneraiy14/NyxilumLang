@@ -1568,6 +1568,97 @@ func _cssBucketKey(sel) {
     return "*"
 }
 
+// --- прискорення каскаду (14.12.2026; сторінка з 400 правилами «… a:hover», «div.k p» - 16 с -> див. tests) ---
+// 1) селектор зі станом взаємодії (:hover, :focus...) поза :not ніколи не збігається - у кошик не йде;
+// 2) фільтр предків (Bloom, 2 x 31 біт): у кожного елемента - відбиток тегів, id і класів усіх предків; селектор
+//    відкидається одразу, якщо серед його складених-предків є ключ, якого у відбитку нема (хибних відмов не буває -
+//    лише хибні «можливо», які далі перевіряє звичайний пошук)
+var _CSS_DEAD_PSEUDO = ["hover", "focus", "visited", "active", "focus-within", "focus-visible", "target"]
+
+func _cssDead(sel) {
+    for cp in sel {
+        for sm in mapGet(cp, "simple") {
+            if mapGet(sm, "k") == "pseudo" && indexOf(_CSS_DEAD_PSEUDO, mapGet(sm, "v")) >= 0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// біт ключа (0..61): [слово 0/1, маска]; кеш у bits
+func _cssBit(bits, key) {
+    if mapHas(bits, key) {
+        return mapGet(bits, key)
+    }
+    var h = 5381
+    for i in 0..len(key) {
+        h = (h * 33 + charCode(substring(key, i, 1))) % 1000003
+    }
+    var b = h % 62
+    var r = [0, 1 << b]
+    if b >= 31 {
+        r = [1, 1 << (b - 31)]
+    }
+    mapSet(bits, key, r)
+    return r
+}
+
+// ключі елемента для фільтра: тег, #id, .клас
+func _cssKeys(el) {
+    var out = [mapGet(el, "tag")]
+    var attrs = mapGet(el, "attrs")
+    if mapHas(attrs, "id") {
+        append(out, "#" + mapGet(attrs, "id"))
+    }
+    if mapHas(attrs, "class") {
+        for c in split(replace(replace(replace(mapGet(attrs, "class"), "\t", " "), "\n", " "), "\r", " "), " ") {
+            if c != "" {
+                append(out, "." + c)
+            }
+        }
+    }
+    return out
+}
+
+// [слово0, слово1] ключів, що мусять бути серед предків: складені лівіше хоча б одного « » чи «>» (до нього -
+// брати, у них ті самі предки); з :not і * - нічого
+func _cssNeed(bits, sel) {
+    var w0 = 0
+    var w1 = 0
+    var anc = false
+    var ci = len(sel) - 1
+    while ci > 0 {
+        var comb = mapGet(sel[ci], "comb")
+        if comb == " " || comb == ">" {
+            anc = true
+        }
+        if anc {
+            for sm in mapGet(sel[ci - 1], "simple") {
+                var k = mapGet(sm, "k")
+                var key = null
+                if k == "tag" && mapGet(sm, "v") != "*" {
+                    key = mapGet(sm, "v")
+                } else if k == "id" {
+                    key = "#" + mapGet(sm, "v")
+                } else if k == "class" {
+                    key = "." + mapGet(sm, "v")
+                }
+                if key != null {
+                    var bt = _cssBit(bits, key)
+                    if bt[0] == 0 {
+                        w0 = w0 | bt[1]
+                    } else {
+                        w1 = w1 | bt[1]
+                    }
+                }
+            }
+        }
+        ci = ci - 1
+    }
+    return [w0, w1]
+}
+
 func cssStyle(doc, sheets, opts) {
     var width = 800
     var useUa = true
@@ -1611,8 +1702,9 @@ func cssStyle(doc, sheets, opts) {
             append(all, [sh, 1])
         }
     }
-    // кошики: ключ -> [[sel, decls, origin, order, spec]]
+    // кошики: ключ -> [[sel, decls, origin, order, spec, memo, розгорнуті, потрібні біти предків]]
     var buckets = newMap()
+    var bits = newMap()
     var order = 0
     for pair in all {
         for r in mapGet(pair[0], "rules") {
@@ -1620,15 +1712,43 @@ func cssStyle(doc, sheets, opts) {
                 continue
             }
             for sel in mapGet(r, "selectors") {
+                if _cssDead(sel) {
+                    order = order + 1
+                    continue
+                }
                 var key = _cssBucketKey(sel)
                 if !mapHas(buckets, key) {
                     mapSet(buckets, key, [])
                 }
                 // e[5] - пам'ять відповідності цього селектора на весь каскад (f(ci, id) не залежить від елемента-початку)
-                append(mapGet(buckets, key), [sel, mapGet(r, "decls"), pair[1], order, cssSpecificity(sel), newMap(), null])
+                append(mapGet(buckets, key), [sel, mapGet(r, "decls"), pair[1], order, cssSpecificity(sel), newMap(), null,
+                    _cssNeed(bits, sel)])
                 order = order + 1
             }
         }
+    }
+    // відбитки предків: anc0/anc1[id] = предки батька + ключі батька (els - у порядку документа: батько раніше)
+    var anc0 = []
+    var anc1 = []
+    var par0 = mapGet(ix, "parent")
+    for id0 in 0..len(els) {
+        var a0 = 0
+        var a1 = 0
+        var pp = par0[id0]
+        if pp >= 0 {
+            a0 = anc0[pp]
+            a1 = anc1[pp]
+            for kk in _cssKeys(els[pp]) {
+                var bt2 = _cssBit(bits, kk)
+                if bt2[0] == 0 {
+                    a0 = a0 | bt2[1]
+                } else {
+                    a1 = a1 | bt2[1]
+                }
+            }
+        }
+        append(anc0, a0)
+        append(anc1, a1)
     }
     var style = []
     // own[id] - властивості, задані самому елементу (правилом чи style=""), до успадкування: cssOwn
@@ -1654,10 +1774,25 @@ func cssStyle(doc, sheets, opts) {
         }
         for k in keys {
             if mapHas(buckets, k) {
+                var m0 = anc0[id]
+                var m1 = anc1[id]
                 for e in mapGet(buckets, k) {
                     steps = steps + 1
                     if deadline != null && steps % 64 == 0 && timeMs() > deadline {
                         throw "cssStyle: час вийшов"
+                    }
+                    var nd = e[7]
+                    if (m0 & nd[0]) != nd[0] || (m1 & nd[1]) != nd[1] {
+                        continue             // потрібного предка точно нема
+                    }
+                    var sl = e[0]
+                    // найправіший складений - напряму (без рядкового ключа пам'яті: кожен елемент - початок один раз)
+                    if !_cssCompoundMatch(ix, id, sl[len(sl) - 1]) {
+                        continue
+                    }
+                    if len(sl) == 1 {
+                        append(cand, e)
+                        continue
                     }
                     if _cssF(ix, e[0], len(e[0]) - 1, id, e[5]) {
                         append(cand, e)
