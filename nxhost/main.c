@@ -21,6 +21,7 @@
 #include "concurrency.h"
 #include "db.h"
 #include "zip.h"
+#include "tar.h"
 #include "net.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,6 +146,7 @@ static void register_all(NyxVM *vm)
     nxh_register_crypto(vm);
     nxh_register_db(vm);
     nxh_register_zip(vm);
+    nxh_register_tar(vm);
     nxh_register_net(vm);
     nxh_register_concurrency(vm);
 #ifndef NXH_NO_REGEX
