@@ -715,6 +715,29 @@ public final class Nx {
 UTF-8: символ U+0000 — байти `C0 80` (для nx це некоректний UTF-8), решта — як у UTF-8. `.so` в APK — без
 стиснення й вирівняна на 16 КБ (`zip -0`, `zipalign -P 16`), тож вантажиться прямо з APK. APK без Gradle і перевірка на емуляторі — `tests/android/apk_test.sh`.
 
+### Системний режим: чужі бібліотеки ОС (`sys/dyn`, S10; Linux x86-64)
+Програма, зібрана `nxc` (статичний режим «як C»), може під час роботи завантажити системну `.so` і кликати її
+функції за C ABI - потрібно лише для драйвера відеокарти (OpenGL: `libGL.so.1`, вікно - `libX11.so.6`):
+
+```
+import "sys/dyn"
+var libm = dynOpen("libm.so.6")                  // 0 - не вдалося, причина - dynError()
+dynBegin(dynSym(libm, "pow"))                    // dynSym(h, ім'я) -> адреса, 0 - символу нема
+dynD(2.0)                                        // double в xmm; dynF(x) - float (32 біти!), dynInt(v) - ціле/вказівник
+dynD(10.0)
+dynRun()                                         // rax; дробова відповідь - dynRetD() / dynRetF()
+print(dynRetD())                                 // 1024
+dynCall(dynSymG("abs"), -5, 0, 0, 0, 0, 0)       // до 6 цілих/вказівників; dynSymG - символ із libc/уже завантажених
+```
+`dynCallSig(fn, "idf", args)` - те саме за описом сигнатури (`i` ціле, `d` double, `f` float; `args` - `ptr<int64>`,
+дробові - сирі біти `float64Bits(x)` / `dynBitsF(x)`). Цілі аргументи понад шість і дробові понад вісім ідуть у стек
+самі (до 32 слів), для variadic-функцій `al` виставлено. Адреси розширень GL - `glXGetProcAddressARB`.
+Як влаштовано: програма, що імпортує `sys/dyn`, збирається як ДИНАМІЧНИЙ ELF (`PT_INTERP /lib64/ld-linux-x86-64.so.2`,
+`DT_NEEDED libc.so.6`; потрібна glibc 2.34+) - ld.so запускає libc до `_start` і заповнює адреси `dlopen`/`dlsym`;
+усі інші програми `nxc` лишаються статичними. Обмеження: функції C - лише з головного потоку (потоки `spawn` без
+TLS libc), без колбеків із C у NyxilumLang, без структур за значенням, `tls()` у такій програмі не вживати.
+Приклад - `tests/systems/gl_triangle.nx` (запуск лише у віртуальному екрані: `bash tests/systems/gl_triangle.sh`).
+
 ## Як запустити
 Після встановлення (див. INSTALL.md) команда `nx` доступна на будь-якій
 платформі (Windows/Linux/Mac) — передайте шлях до файлу:

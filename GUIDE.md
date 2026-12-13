@@ -703,6 +703,30 @@ func main() {
 - `httpServer` listens on `localhost` only; `NX_HTTP_HOST=0.0.0.0` in the environment - all interfaces (needed in Docker / on hosts like Render)
 - ⚠️ `substring(s, start, length)` - the third argument is a LENGTH (like C#), while `slice(arr, start, end)` takes an END index
 
+### System mode: calling the OS's foreign libraries (`sys/dyn`, S10; Linux x86-64)
+A program built by `nxc` (the static "like C" mode) can load a system `.so` at run time and call its functions
+through the C ABI - needed only for the graphics driver (OpenGL: `libGL.so.1`, window - `libX11.so.6`):
+
+```
+import "sys/dyn"
+var libm = dynOpen("libm.so.6")                  // 0 - failed, the reason is dynError()
+dynBegin(dynSym(libm, "pow"))                    // dynSym(h, name) -> address, 0 - no such symbol
+dynD(2.0)                                        // double in xmm; dynF(x) - float (32 bit!), dynInt(v) - integer/pointer
+dynD(10.0)
+dynRun()                                         // rax; a floating-point result - dynRetD() / dynRetF()
+print(dynRetD())                                 // 1024
+dynCall(dynSymG("abs"), -5, 0, 0, 0, 0, 0)       // up to 6 integers/pointers; dynSymG - a symbol from libc/already loaded libs
+```
+`dynCallSig(fn, "idf", args)` - the same with a signature string (`i` integer, `d` double, `f` float; `args` is a
+`ptr<int64>`, floating-point values as raw bits `float64Bits(x)` / `dynBitsF(x)`). Integer arguments beyond six and
+floating-point ones beyond eight go to the stack by themselves (up to 32 words); `al` is set for variadic functions.
+Extension addresses for GL come from `glXGetProcAddressARB`. How it works: a program that imports `sys/dyn` is built as
+a DYNAMIC ELF (`PT_INTERP /lib64/ld-linux-x86-64.so.2`, `DT_NEEDED libc.so.6`; glibc 2.34+ required) - ld.so starts
+libc before `_start` and fills in the addresses of `dlopen`/`dlsym`; every other `nxc` program stays static.
+Limits: C functions only from the main thread (`spawn` threads have no libc TLS), no callbacks from C into
+NyxilumLang, no structs by value, don't use `tls()` in such a program. Example - `tests/systems/gl_triangle.nx`
+(run it only in a virtual screen: `bash tests/systems/gl_triangle.sh`).
+
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any
 platform (Windows/Linux/Mac) — pass it a file path:

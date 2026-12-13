@@ -1,0 +1,179 @@
+// sys/dyn - завантаження системних бібліотек (.so) під час роботи й виклики їхніх функцій за C ABI (S10,
+// Linux x86-64): import "sys/dyn". Потрібно для драйвера відеокарти (libGL, libX11 - вікно й контекст OpenGL).
+//
+// Як влаштовано: програма, що вживає цей модуль, збирається nxc як ДИНАМІЧНИЙ ELF (PT_INTERP
+// /lib64/ld-linux-x86-64.so.2, DT_NEEDED libc.so.6; потрібна glibc 2.34+, де dlopen живе в libc.so.6).
+// ld.so запускає libc до _start, а адреси dlopen/dlsym/dlerror кладе в слоти GOT (релокації GLOB_DAT).
+// Решта програм nxc лишаються статичними - динамічним ELF стає лише програма, що вживає __nx_dynimp /
+// __nx_ccall (тобто цей модуль). Трамплін __nx_ccall_asm будує nxc: бере блок із int64 (нижче),
+// виставляє rdi..r9, xmm0..7 і стек, рівняє стек на 16, ставить al = 8 (variadic: верхня межа векторних
+// регістрів), кличе функцію й повертає rax, xmm0, rdx.
+//
+// Обмеження:
+//   - функції C - лише з ГОЛОВНОГО потоку: потоки spawn() мають власний блок TLS без libc (errno, malloc
+//     у них не працюватимуть); блок виклику один на процес, не потокобезпечний;
+//   - колбеків із C у NyxilumLang нема (події X11 - опитуванням XPending/XNextEvent);
+//   - структури за значенням, відповідь-структура через sret і long double не підтримані;
+//   - слів у стеку - до 32, tls() у такій програмі не вживати (FS належить libc).
+//
+// ЦІЛІ й вказівники - int64 (вказівник: int64(p)); float64 - double у xmm; float32 - float у xmm (старші 32
+// біт не вживаються): glClearColor, glUniform1f беруть float - передавати через dynF, а не dynD.
+//
+//   Прості виклики (до шести цілих аргументів):    dynCall(fn, a, b, c, d, e, f) -> int64
+//   Довільні (цілі, double, float вперемішку):
+//       dynBegin(fn);  dynInt(v);  dynD(x);  dynF(x);  dynRun() -> int64 (rax)
+//       dynRetD() -> float64 (xmm0 після виклику);  dynRetF() -> float32;  dynRetI2() -> int64 (rdx)
+//   За описом сигнатури: dynCallSig(fn, "idf", args) - літери: i - ціле/вказівник, d - double, f - float;
+//       args - ptr<int64>: ціле як є, double - float64Bits(x), float - dynBitsF(x).
+//   Бібліотеки й символи: dynOpen(шлях) -> дескриптор (0 - не вдалося, причина - dynError()),
+//       dynSym(дескриптор, ім'я) -> адреса (0 - нема), dynSymG(ім'я) - у глобальному просторі (libc, libm),
+//       dynGlobal(h, ім'я) - значення змінної-вказівника.
+
+var __dyn_dlopen: int64 = 0
+var __dyn_dlsym: int64 = 0
+var __dyn_dlerror: int64 = 0
+var __dyn_blk: ptr<int64> = null
+var __dyn_ni: int64 = 0
+var __dyn_nf: int64 = 0
+var __dyn_ns: int64 = 0
+
+// блок: [0] адреса, [1..6] цілі, [7..14] xmm0..7, [15] слів у стеку, вихід [16] rax, [17] xmm0, [18] rdx, [20..51] стек
+func dynBlk() -> ptr<int64> {
+    if __dyn_blk == null {
+        __dyn_blk = asptr(alloc(8 * 52))
+        __dyn_dlopen = __nx_dynimp("dlopen")
+        __dyn_dlsym = __nx_dynimp("dlsym")
+        __dyn_dlerror = __nx_dynimp("dlerror")
+    }
+    return __dyn_blk
+}
+
+// почати виклик функції за адресою fn (скидає блок)
+func dynBegin(fn: int64) {
+    var b = dynBlk()
+    memset(b, 0, 8 * 52)
+    b[0] = fn
+    __dyn_ni = 0
+    __dyn_nf = 0
+    __dyn_ns = 0
+}
+
+func dynStack(v: int64) {
+    if __dyn_ns >= 32 {
+        print("dyn: забагато аргументів у стеку (до 32)")
+        exit(1)
+    }
+    __dyn_blk[20 + __dyn_ns] = v
+    __dyn_ns = __dyn_ns + 1
+    __dyn_blk[15] = __dyn_ns
+}
+
+// ціле або вказівник
+func dynInt(v: int64) {
+    if __dyn_ni < 6 {
+        __dyn_blk[1 + __dyn_ni] = v
+        __dyn_ni = __dyn_ni + 1
+    } else {
+        dynStack(v)
+    }
+}
+
+// сирі 64 біти у наступний xmm (або в стек, коли xmm0..7 вже зайняті)
+func dynBits(v: int64) {
+    if __dyn_nf < 8 {
+        __dyn_blk[7 + __dyn_nf] = v
+        __dyn_nf = __dyn_nf + 1
+    } else {
+        dynStack(v)
+    }
+}
+
+func dynBitsF(x: float32) -> int64 {
+    return int64(uint32(float32Bits(x)))
+}
+
+func dynD(x: float64) {
+    dynBits(float64Bits(x))
+}
+
+func dynF(x: float32) {
+    dynBits(dynBitsF(x))
+}
+
+// виконати; rax. Дробова відповідь - dynRetD / dynRetF
+func dynRun() -> int64 {
+    __nx_ccall(__dyn_blk)
+    return __dyn_blk[16]
+}
+
+func dynRetD() -> float64 {
+    return bitsToFloat64(__dyn_blk[17])
+}
+
+func dynRetF() -> float32 {
+    return bitsToFloat32(int32(__dyn_blk[17]))
+}
+
+func dynRetI2() -> int64 {
+    return __dyn_blk[18]
+}
+
+// до шести цілих/вказівникових аргументів (зайві - 0)
+func dynCall(fn: int64, a: int64, b: int64, c: int64, d: int64, e: int64, f: int64) -> int64 {
+    dynBegin(fn)
+    var k = __dyn_blk
+    k[1] = a
+    k[2] = b
+    k[3] = c
+    k[4] = d
+    k[5] = e
+    k[6] = f
+    return dynRun()
+}
+
+// сигнатура: "i" - ціле/вказівник, "d" - double, "f" - float, по одній літері на аргумент
+func dynCallSig(fn: int64, sig: ptr<uint8>, args: ptr<int64>) -> int64 {
+    dynBegin(fn)
+    var k: int64 = 0
+    while sig[k] != 0 {
+        if sig[k] == 105 {
+            dynInt(args[k])
+        } else {
+            dynBits(args[k])
+        }
+        k = k + 1
+    }
+    return dynRun()
+}
+
+// dlopen(шлях, RTLD_NOW | RTLD_GLOBAL); 0 - не вдалося
+func dynOpen(path: ptr<uint8>) -> int64 {
+    dynBlk()
+    return dynCall(__dyn_dlopen, int64(path), 258, 0, 0, 0, 0)
+}
+
+// dlsym(h, ім'я); 0 - символу нема
+func dynSym(h: int64, name: ptr<uint8>) -> int64 {
+    dynBlk()
+    return dynCall(__dyn_dlsym, h, int64(name), 0, 0, 0, 0)
+}
+
+// символ із глобального простору (RTLD_DEFAULT = 0): libc і все, що завантажено з RTLD_GLOBAL (dynOpen)
+func dynSymG(name: ptr<uint8>) -> int64 {
+    return dynSym(0, name)
+}
+
+// текст останньої помилки dlopen/dlsym (null - не було)
+func dynError() -> ptr<uint8> {
+    dynBlk()
+    return asptr(dynCall(__dyn_dlerror, 0, 0, 0, 0, 0, 0))
+}
+
+// значення глобальної змінної-вказівника бібліотеки
+func dynGlobal(h: int64, name: ptr<uint8>) -> int64 {
+    var p: ptr<int64> = asptr(dynSym(h, name))
+    if p == null {
+        return 0
+    }
+    return p[0]
+}
