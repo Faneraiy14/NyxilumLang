@@ -18,8 +18,11 @@ if [ -z "$NXC" ]; then
     "$NX" compile-native selfhost/nxc.nx -o "$NXC" --target linux-x64 >/dev/null || { echo "❌ selfhost/nxc.nx не зібрався"; exit 1; }
 fi
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | while IFS= read -r nf; do grep -q '^// friendly-only: C# не знає' "$nf" || printf '%s\n' "$nf"; done > "$W/files"; fi
-n=0; same=0; bad=()
+# можливості після заморозки C# (тег cs-final) - C# збирає інакше, не звіряються (той самий список - compiler/test_e2e.sh)
+KNOWN=" tests/test_toplevel_block_var.nx tests/nxhost/stdin_ended.nx "
+n=0; same=0; bad=(); known=0
 while IFS= read -r f; do
+    case "$KNOWN" in *" $f "*) known=$((known + 1)); continue ;; esac
     n=$((n + 1))
     rm -f "$W/ref.nxb" "$W/got.nxb"
     ref=$("$NX" build --bytecode "$f" -o "$W/ref.nxb" 2>&1); rc=$?
@@ -32,7 +35,7 @@ while IFS= read -r f; do
         bad+=("$f")
     fi
 done < "$W/files"
-echo "nxc --bytecode = C#: $same з $n"
+echo "nxc --bytecode = C#: $same з $n (ще $known - можливості після заморозки C#, не звіряються)"
 for f in "${bad[@]}"; do echo "   ❌ $f"; done
 status=0; [ ${#bad[@]} = 0 ] || status=1
 
