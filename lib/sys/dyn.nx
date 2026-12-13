@@ -37,6 +37,8 @@ var __dyn_blk2: ptr<int64> = null    // окремий блок для dynCall/d
 var __dyn_ni: int64 = 0
 var __dyn_nf: int64 = 0
 var __dyn_ns: int64 = 0
+var __dyn_pid: int64 = 0
+var __dyn_flush: int64 = 0
 var __dyn_open: bool = false         // між dynBegin і dynRun
 
 func dynFail(msg: ptr<uint8>) {
@@ -52,12 +54,43 @@ func dynInit() {
         __dyn_dlopen = __nx_dynimp("dlopen")
         __dyn_dlsym = __nx_dynimp("dlsym")
         __dyn_dlerror = __nx_dynimp("dlerror")
+        __dyn_pid = syscall(39)
+        __nx_exit_hook = int64(funcaddr(dynAtExit))
     }
+}
+
+// C лише з головного потоку: потоки spawn() мають %fs на свій блок без TLS libc - виклик закінчився б SIGSEGV
+func dynMain() {
+    if __nx_threaded && syscall(186) != __dyn_pid {
+        dynFail("dyn: виклик C лише з головного потоку")
+    }
+}
+
+// fflush(NULL): скинути stdio libc (printf з C), бо вихід nx - прямий exit_group
+func dynFlush() {
+    dynInit()
+    dynMain()
+    if __dyn_flush == 0 {
+        __dyn_flush = dynCall(__dyn_dlsym, 0, int64("fflush"), 0, 0, 0, 0)
+    }
+    if __dyn_flush != 0 {
+        dynCall(__dyn_flush, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+// хук виходу (main повернувся або exit()): з потоку spawn не скидаємо
+func dynAtExit(arg: ptr<void>) -> int64 {
+    if __nx_threaded && syscall(186) != __dyn_pid {
+        return 0
+    }
+    dynFlush()
+    return 0
 }
 
 // почати виклик функції за адресою fn (скидає блок). Аргументи обчислювати ДО dynBegin
 func dynBegin(fn: int64) {
     dynInit()
+    dynMain()
     if fn == 0 {
         dynFail("dyn: dynBegin(0) - адреса функції нульова (dynSym не знайшов символ?)")
     }
@@ -122,6 +155,7 @@ func dynF(x: float32) {
 // виконати; rax. Дробова відповідь - dynRetD / dynRetF
 func dynRun() -> int64 {
     dynNeedBegin()
+    dynMain()
     __dyn_open = false
     __nx_ccall(__dyn_blk)
     return __dyn_blk[16]
@@ -145,6 +179,7 @@ func dynRetI2() -> int64 {
 // до шести цілих/вказівникових аргументів (зайві - 0); власний блок, тож його можна класти в аргументи dynBegin..dynRun
 func dynCall(fn: int64, a: int64, b: int64, c: int64, d: int64, e: int64, f: int64) -> int64 {
     dynInit()
+    dynMain()
     if fn == 0 {
         dynFail("dyn: dynCall(0, ...) - адреса функції нульова (dynSym не знайшов символ?)")
     }
@@ -210,7 +245,15 @@ func dynSymG(name: ptr<uint8>) -> int64 {
 // текст останньої помилки dlopen/dlsym (null - не було)
 func dynError() -> ptr<uint8> {
     dynInit()
-    return asptr(dynCall(__dyn_dlerror, 0, 0, 0, 0, 0, 0))
+    var e: ptr<uint8> = asptr(dynCall(__dyn_dlerror, 0, 0, 0, 0, 0, 0))
+    if e == null {
+        return e
+    }
+    // буфер glibc - тимчасовий; віддаємо копію
+    var n = strLen(e)
+    var c: ptr<uint8> = asptr(alloc(n + 1))
+    memcpy(c, e, n + 1)
+    return c
 }
 
 // значення глобальної змінної-вказівника бібліотеки
