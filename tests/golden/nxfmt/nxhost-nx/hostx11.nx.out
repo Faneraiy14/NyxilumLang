@@ -28,6 +28,99 @@ struct XWin {
     atomDelete: int64
     atomNetName: int64
     atomUtf8: int64
+    rootX: int64        // останнє положення миші на екрані (з ButtonPress/MotionNotify) - для перетягування
+    rootY: int64
+    frameless: bool
+    maxed: bool
+    // атоми керування вікном - один раз на вікно (surfaceIsMaximized щокадру не питає сервер про назви)
+    aMotif: int64
+    aMoveResize: int64
+    aState: int64
+    aMaxV: int64
+    aMaxH: int64
+    aChangeState: int64
+    aWmCheck: int64
+}
+
+func xwWmAtoms(xw: ptr<XWin>) {
+    if xw.aState != 0 {
+        return
+    }
+    xw.aMotif = x11InternAtom(xw.x, "_MOTIF_WM_HINTS")
+    xw.aMoveResize = x11InternAtom(xw.x, "_NET_WM_MOVERESIZE")
+    xw.aMaxV = x11InternAtom(xw.x, "_NET_WM_STATE_MAXIMIZED_VERT")
+    xw.aMaxH = x11InternAtom(xw.x, "_NET_WM_STATE_MAXIMIZED_HORZ")
+    xw.aChangeState = x11InternAtom(xw.x, "WM_CHANGE_STATE")
+    xw.aWmCheck = x11InternAtom(xw.x, "_NET_SUPPORTING_WM_CHECK")
+    xw.aState = x11InternAtom(xw.x, "_NET_WM_STATE")
+}
+
+// ---------- вікно без рамки (Рама, етап 5) ----------
+
+// рамка й заголовок менеджера вікон: _MOTIF_WM_HINTS (flags = 2 - лише decorations; 0 - без рамки)
+func xwSetFrameless(xw: ptr<XWin>, on: bool) {
+    xwWmAtoms(xw)
+    var a = xw.aMotif
+    if a == 0 {
+        return
+    }
+    var d: ptr<uint8> = asptr(stackbuf(20))
+    memset(d, 0, 20)
+    d[0] = uint8(2)
+    if !on {
+        d[8] = uint8(1)
+    }
+    x11ChangeProperty(xw.x, xw.wid, a, a, 32, d, 5)
+    xw.frameless = on
+}
+
+// напрямок _NET_WM_MOVERESIZE: 0 ↖ 1 ↑ 2 ↗ 3 → 4 ↘ 5 ↓ 6 ↙ 7 ← 8 - перетягування
+func xwMoveResize(xw: ptr<XWin>, dir: int64) {
+    xwWmAtoms(xw)
+    var a = xw.aMoveResize
+    if a == 0 {
+        return
+    }
+    x11UngrabPointer(xw.x)
+    x11SendClientMessage(xw.x, xw.wid, a, xw.rootX, xw.rootY, dir, 1, 1)
+}
+
+func xwMinimize(xw: ptr<XWin>) {
+    xwWmAtoms(xw)
+    var a = xw.aChangeState
+    if a != 0 {
+        x11SendClientMessage(xw.x, xw.wid, a, 3, 0, 0, 0, 0)
+    }
+}
+
+func xwMaximize(xw: ptr<XWin>, on: bool) {
+    xwWmAtoms(xw)
+    var st = xw.aState
+    var v = xw.aMaxV
+    var h = xw.aMaxH
+    if st == 0 || v == 0 || h == 0 {
+        return
+    }
+    var act = 0
+    if on {
+        act = 1
+    }
+    x11SendClientMessage(xw.x, xw.wid, st, act, v, h, 1, 0)
+    xw.maxed = on
+}
+
+// розгорнуте: з менеджером вікон за EWMH (на корені є _NET_SUPPORTING_WM_CHECK) - за _NET_WM_STATE вікна
+// (менеджер міг розгорнути сам, Super+↑, чи не виконати запит); без такого менеджера - за останнім surfaceMaximize
+func xwIsMaximized(xw: ptr<XWin>) -> bool {
+    xwWmAtoms(xw)
+    var chk = xw.aWmCheck
+    var st = xw.aState
+    var v = xw.aMaxV
+    var h = xw.aMaxH
+    if chk == 0 || st == 0 || v == 0 || h == 0 || !x11PropertyExists(xw.x, xw.x.root, chk) {
+        return xw.maxed
+    }
+    return x11PropertyHasAtom(xw.x, xw.wid, st, v) && x11PropertyHasAtom(xw.x, xw.wid, st, h)
 }
 
 func xwLoadKeymap(xw: ptr<XWin>) {
@@ -563,6 +656,8 @@ func xwPostKey(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, p: ptr<uint8>, down: bo
     xwPutUtf8(b, cp)
     nyx_field_set(vm, t, "text", hString(vm, b.cstr()))
     b.release()
+    // як у C# і в GUIDE: ctrl/shift/alt є в кожній події клавіатури (програми перевіряють e.ctrl і в "text")
+    xwMods(vm, t, state)
     sfPost(vm, s, t)
 }
 
@@ -644,10 +739,14 @@ func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
             }
         } else if code == 4 || code == 5 {
             if evWin == xw.wid {
+                xw.rootX = x11S16(p, 20)
+                xw.rootY = x11S16(p, 22)
                 xwPostButton(vm, s, p, code == 4)
             }
         } else if code == 6 {
             if evWin == xw.wid {
+                xw.rootX = x11S16(p, 20)
+                xw.rootY = x11S16(p, 22)
                 var m = xwEvent(vm, "mousemove")
                 xwMouse(vm, m, p)
                 sfPost(vm, s, m)
