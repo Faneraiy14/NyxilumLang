@@ -352,6 +352,32 @@ dt = time.time() - t0
 s.close()
 ok("простій keep-alive - закрито за ~idleTimeoutMs (3 с)", d == b"" and 2.0 < dt < 6.5, "%r %.1f с" % (d, dt))
 
+# аудит 13.12: відповідь, що качається довше idleTimeoutMs, не вважається простоєм - наступний запит на тому ж з'єднанні
+s = conn(15)
+s.sendall(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+got = b""
+t0 = time.time()
+need = None
+while need is None or len(got) < need:
+    d = s.recv(65536)
+    if not d:
+        break
+    got += d
+    if need is None and b"\r\n\r\n" in got:
+        hdr, _, _ = got.partition(b"\r\n\r\n")
+        cl = [l for l in hdr.split(b"\r\n") if l.lower().startswith(b"content-length:")]
+        need = len(hdr) + 4 + int(cl[0].split(b":")[1])
+    time.sleep(0.06)
+slow = time.time() - t0
+second = b""
+try:
+    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    second = recv_all(s)
+except OSError:
+    pass
+s.close()
+ok("повільне завантаження 4 МБ (> idleTimeoutMs) - наступний запит на тому ж з'єднанні", slow > 3.2 and need is not None and len(got) == need and second.startswith(b"HTTP/1.1 200"), "%.1f с, %r" % (slow, second[:40]))
+
 # межа з'єднань з однієї IP (8)
 socks = [conn() for _ in range(8)]
 time.sleep(0.3)
