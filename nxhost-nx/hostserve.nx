@@ -29,6 +29,7 @@ struct HsConn {
     pin: int32
     fd: int64
     ip: ptr<uint8>
+    net: ptr<uint8>        // ключ меж «на адресу»: IPv4 - сама адреса, IPv6 - мережа /64 (у власника /64 - 2^64 адрес)
     dead: bool             // прибрати в кінці кроку циклу (індекси під час обробників не зсуваються)
     closing: bool          // HTTP: відповідь із Connection: close - дочекатися відправки черги й закрити
     linger: int64          // > 0: черга пішла, запис закрито (shutdown) - дочитувати й відкидати вхід до цього мс
@@ -139,6 +140,29 @@ func hsFmtIp6(a: ptr<uint8>, out: ptr<uint8>) {
         k = k + 1
     }
     out[n] = 0
+}
+
+// ключ «одна адреса» для меж: IPv4 (і все, що не IPv6) - як є, IPv6 - "префікс::/64" (нова пам'ять)
+func hsNetKey(ip: ptr<uint8>) -> ptr<uint8> {
+    var a16 = stackbuf(16)
+    if !hnParseIp6(ip, a16) {
+        return hDup(ip)
+    }
+    var mapped = a16[10] == 255 && a16[11] == 255   // ::ffff:a.b.c.d - це IPv4, ключ - уся адреса
+    for k in 0..10 {
+        if a16[k] != 0 {
+            mapped = false
+        }
+    }
+    if mapped {
+        return hDup(ip)
+    }
+    for i in 8..16 {
+        a16[i] = 0
+    }
+    var t = stackbuf(64)
+    hsFmtIp6(a16, t)
+    return hCat3(t, "/64", "")
 }
 
 func hsHsAllow(s: ptr<HsServer>, ip: ptr<uint8>) -> bool {
@@ -506,6 +530,9 @@ func hsRequestMap(vm: ptr<VM>, r: ptr<HnSReq>, ip: ptr<uint8>) -> int64 {
         }
     }
     nyx_field_set(vm, m, "ip", nyx_string(vm, ipv))
+    var netv = hsNetKey(ipv)
+    nyx_field_set(vm, m, "ipNet", nyx_string(vm, netv))   // для rateHit: IPv6 - мережа /64
+    free(netv)
     var u = hnUtf8Fix(r.target, strLen(r.target))
     nyx_field_set(vm, m, "url", nyx_string(vm, u))
     free(u)
@@ -1024,6 +1051,7 @@ func hsDrop(s: ptr<HsServer>, i: int64) {
         free(hc.sc)
     }
     free(hc.ip)
+    free(hc.net)
     free(hc)
     var last = s.conns.pop()
     if i < s.conns.len {
@@ -1042,20 +1070,23 @@ func hsAcceptAll(s: ptr<HsServer>, lfd: int64) {
         if fd < 0 {
             return
         }
+        var net = hsNetKey(ip)
         var same: int64 = 0
         for i in 0..s.conns.len {
             var o: ptr<HsConn> = s.conns.getPtr(i)
-            if strEq(o.ip, ip) {
+            if strEq(o.net, net) {
                 same = same + 1
             }
         }
         if s.conns.len >= s.maxConns || (s.maxPerIp > 0 && same >= s.maxPerIp) || !hsHsAllow(s, ip) {
             fdClose(fd)   // перевантаження: відмовити одразу, без відповіді (не тратити запис)
+            free(net)
             continue
         }
         var hc = new(HsConn)
         hc.fd = fd
         hc.ip = hDup(ip)
+        hc.net = net
         hc.lastOut = hsNow()
         hnNonblock(fd, true)
         hsSndBuf(fd, 262144)
