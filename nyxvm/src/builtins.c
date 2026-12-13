@@ -254,7 +254,7 @@ NATIVE(n_randomDouble)
 
 /* ---------- Типи й перетворення ---------- */
 NATIVE(n_toString) { NEED(1); *out = strv(format_value(args[0])); return true; }
-NATIVE(n_toInt) { int32_t i; NEED(1); if (!trunc_to_int(vm, args[0], &i)) return false; *out = intv(i); return true; }
+NATIVE(n_toInt) { double d; NEED(1); if (!to_double(vm, args[0], &d)) return false; *out = to_int_val(d); return true; }
 NATIVE(n_toDouble) { double d; NEED(1); if (!to_double(vm, args[0], &d)) return false; *out = num(d); return true; }
 
 NATIVE(n_typeOf)
