@@ -52,6 +52,9 @@ ln -s "$W/victim" "$W/vlink"
 printf 'func main() {\n    print(toString(deleteDir(scriptArgs()[0])))\n}\n' > "$W/dd.nx"
 dd=$("$NB" "$W/dd.nx" "$W/vlink" 2>&1)
 ok "deleteDir(посилання) — лише посилання" "$dd:$([ -e "$W/vlink" ] && echo є || echo нема):$(cat "$W/victim/f")" "True:нема:1"
+ln -s "$W/victim" "$W/vlink2"
+dd=$("$NB" "$W/dd.nx" "$W/vlink2/" 2>&1)
+ok "deleteDir(посилання/) — теж лише посилання" "$dd:$([ -e "$W/vlink2" ] && echo є || echo нема):$(cat "$W/victim/f" "$W/victim/sub/g" | tr '\n' ' ')" "True:нема:1 2 "
 # одночасні запуски свіжого пакета: усі працюють, тимчасових тек не лишається
 $PK "$W/bin/race" "$NB" "$W/a.nxb" data/ data/hello.txt="$W/hello.txt"
 chmod +x "$W/bin/race"
@@ -67,7 +70,7 @@ $PK "$W/bin/badlen" "$NB" "$W/a.nxb" --bad-len
 chmod +x "$W/bin/badlen"
 o=$("$W/bin/badlen" 2>&1); c=$?
 ok "зіпсована довжина — помилка, код 1" "$c:$(echo "$o" | grep -c 'довжина')" "1:1"
-for evil in "../evil.nxb" "/tmp/evil.nxb" "a//b" "a\\b" "./a" "c:x" "a." "x/.. " "NUL" "con.nxb" "com1.txt" "a?b" "a|b" "CON .txt" "conin\$" "CONOUT\$.x" ".nxapp-ok" ".NXAPP-OK"; do
+for evil in "../evil.nxb" "/tmp/evil.nxb" "a//b" "a\\b" "./a" "c:x" "a." "x/.. " "NUL" "con.nxb" "com1.txt" "a?b" "a|b" "CON .txt" "conin\$" "CONOUT\$.x" ".nxapp-ok" ".NXAPP-OK" ".nxapp-ok/x"; do
     $PK "$W/bin/evil" "$NB" "$W/a.nxb" --name0="$evil"
     chmod +x "$W/bin/evil"
     o=$("$W/bin/evil" 2>&1); c=$?
