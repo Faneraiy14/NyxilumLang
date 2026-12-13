@@ -355,8 +355,17 @@ ok("простій keep-alive - закрито за ~idleTimeoutMs (3 с)", d ==
 st4, _, b4 = split(http(b"GET /ipnet HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
 ok("req.ipNet: IPv4 - сама адреса", b4 == b"127.0.0.1", repr(b4))
 
-# IPv6: типовий host (localhost) слухає ще й ::1; ip у запиті - текстом RFC 5952
-try:
+# IPv6: типовий host (localhost) слухає ще й ::1; ip у запиті - текстом RFC 5952.
+# Пропуск - лише коли IPv6 нема в системі (пробний bind), а не коли сервер не відповів на ::1
+def _has_ipv6():
+    try:
+        t = socket.socket(socket.AF_INET6)
+        t.bind(("::1", 0))
+        t.close()
+        return True
+    except OSError:
+        return False
+if _has_ipv6():
     s6 = socket.create_connection(("::1", PORT), 5)
     s6.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
     r6 = recv_all(s6)
@@ -367,8 +376,8 @@ try:
     r6 = recv_all(s6)
     s6.close()
     ok("req.ipNet: IPv6 - мережа /64 (::1 -> ::/64)", r6.endswith(b"\r\n\r\n::/64"), "%r" % r6[-40:])
-except OSError as e:
-    print("  (IPv6 недоступний у системі: %s - пропущено)" % e)
+else:
+    print("  (IPv6 нема в системі - пропущено)")
 
 # аудит 13.12: відповідь, що качається довше idleTimeoutMs, не вважається простоєм - наступний запит на тому ж з'єднанні
 s = conn(15)
