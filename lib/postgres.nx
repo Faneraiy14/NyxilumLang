@@ -4,6 +4,8 @@
 // TLS (як у libpq): ?sslmode=require - шифрувати без перевірки сертифіката
 // (самопідписані сертифікати БД - норма); ?sslmode=verify-full - шифрувати
 // й перевіряти сертифікат та ім'я хоста.
+// ?maxMessage=байти - межа одного повідомлення сервера (типово 64 МБ: рядок результату чи bytea більші -
+// збільш); захист від ворожого сервера, що оголошує гігабайтне повідомлення.
 // Запити - extended protocol з параметрами $1..$n (значення йдуть окремо від
 // SQL, тож SQL-ін'єкція через параметр неможлива).
 //
@@ -45,9 +47,14 @@ func pgReceive(conn) {
     var sock = mapGet(conn, "sock")
     var head = tcpReceive(sock, 5)
     var length = readU32be(head, 1)
-    // довжина включає саму себе (>= 4); повідомлення сервера PostgreSQL не більші за 1 ГБ (аудит 13.12)
-    if length < 4 || length > 1073741824 {
-        throw "postgres: хибна довжина повідомлення сервера (" + toString(length) + ")"
+    // довжина включає саму себе (>= 4); межа - maxMessage (типово 64 МБ, ?maxMessage=байти в URL): тіло стає
+    // масивом чисел VM (~10 байтів на байт), тож 1 ГБ від ворожого сервера - це ~10 ГБ пам'яті (аудити 13.12)
+    var maxMsg = mapGet(conn, "maxMessage")
+    if isNull(maxMsg) {
+        maxMsg = 67108864
+    }
+    if length < 4 || length > maxMsg + 4 {
+        throw "postgres: хибна або завелика довжина повідомлення сервера (" + toString(length) + " байт; межа maxMessage = " + toString(maxMsg) + ")"
     }
     var body = []
     if length > 4 {
@@ -173,6 +180,10 @@ func pgAuthScram(conn, password) {
     }
     var saltB64 = pgScramAttr(serverFirst, "s")
     var iterations = toInt(pgScramAttr(serverFirst, "i"))
+    // ітерації задає сервер: ворожий i=10000000 - півхвилини CPU; справжні - 4096..600000 (аудит 13.12)
+    if iterations > 1000000 {
+        throw "Postgres SCRAM: завелика кількість ітерацій від сервера (" + toString(iterations) + ")"
+    }
 
     var salted = pgScramSaltedPassword(password, saltB64, iterations)
     var clientKey = hmacSha256(salted, asciiBytes("Client Key"))
@@ -218,6 +229,9 @@ func pgConnect(url) {
     var conn = newMap()
     mapSet(conn, "sock", sock)
     mapSet(conn, "params", newMap())
+    if mapHas(cfg, "maxMessage") {
+        mapSet(conn, "maxMessage", toInt(mapGet(cfg, "maxMessage")))
+    }
 
     var sslmode = mapGet(cfg, "sslmode")
     if sslmode == "require" || sslmode == "prefer" || sslmode == "verify-full" {
@@ -248,7 +262,14 @@ func pgConnect(url) {
     tcpSend(sock, startup)
 
     var password = mapGet(cfg, "password")
+    var nmsg = 0
     while true {
+        // до ReadyForQuery сервер шле кілька десятків повідомлень; безкінечні N/K/S - ворожий сервер (аудит 13.12)
+        nmsg = nmsg + 1
+        if nmsg > 10000 {
+            tcpClose(sock)
+            throw "Postgres: забагато повідомлень сервера до ReadyForQuery"
+        }
         var msg = pgReceive(conn)
         var type = mapGet(msg, "type")
         var mbody = mapGet(msg, "body")

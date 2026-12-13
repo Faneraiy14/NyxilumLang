@@ -7,9 +7,12 @@ import os, socket, struct, subprocess, sys, tempfile, threading, resource
 
 NX = os.path.abspath(sys.argv[1])
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-cases = [("0x7ffffff0", struct.pack(">I", 0x7ffffff0), "хибна довжина"),
-         ("3", struct.pack(">I", 3), "хибна довжина"),
-         ("1 ГБ і обрив", struct.pack(">I", 1 << 30) + b"abcdef", "з'єднання закрито"),
+cases = [("0x7ffffff0", struct.pack(">I", 0x7ffffff0), "довжина повідомлення"),
+         ("3", struct.pack(">I", 3), "довжина повідомлення"),
+         ("1 ГБ (понад maxMessage 64 МБ)", struct.pack(">I", 1 << 30) + b"abcdef", "maxMessage"),
+         ("64 МБ і обрив", struct.pack(">I", 64 << 20) + b"abcdef", "з'єднання закрито"),
+         ("SCRAM i=10000000", b"scram", "ітерацій"),
+         ("безкінечні Notice", b"flood", "забагато повідомлень"),
          ("tcpReceive(2 млрд), 6 байтів і обрив", b"abcdef", "з'єднання закрито")]
 l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); l.bind(("127.0.0.1", 0)); l.listen(8)
 port = l.getsockname()[1]
@@ -21,6 +24,23 @@ def serve():
             c.settimeout(5)
             if name.startswith("tcpReceive"):
                 c.sendall(ln)
+            elif ln == b"scram":
+                c.recv(4096)
+                mech = b"SCRAM-SHA-256\0\0"
+                c.sendall(b"R" + struct.pack(">II", 8 + len(mech), 10) + mech)
+                d = c.recv(4096)                      # SASLInitialResponse: ... n,,n=,r=NONCE
+                nonce = d[d.index(b"r=") + 2:].split(b",")[0]
+                sf = b"r=" + nonce + b"srv,s=c2FsdA==,i=10000000"
+                c.sendall(b"R" + struct.pack(">II", 8 + len(sf), 11) + sf)
+                c.recv(4096)
+            elif ln == b"flood":
+                c.recv(4096)
+                one = b"N" + struct.pack(">I", 5) + b"\0"
+                try:
+                    for _ in range(200):
+                        c.sendall(one * 100)
+                except OSError:
+                    pass
             else:
                 c.recv(4096)       # StartupMessage
                 c.sendall(b"R" + ln)

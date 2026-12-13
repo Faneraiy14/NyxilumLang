@@ -400,8 +400,17 @@ NXH_FN(n_osProcessList)
     return NYX_OK;
 }
 
+/* stdinEnded() - чи дійшов readLine/readInt до кінця вводу (readLine() повертає "" і для порожнього рядка) */
+NXH_FN(n_stdinEnded)
+{
+    (void)ud; (void)argc; (void)argv;
+    *ret = nyx_bool(nyx_stdin_ended(vm));
+    return NYX_OK;
+}
+
 void nxh_register_os(NyxVM *vm)
 {
+    nyx_register(vm, "stdinEnded", -1, n_stdinEnded, NULL);
     nyx_register(vm, "osPlatform", -1, n_osPlatform, NULL);
     nyx_register(vm, "osArchitecture", -1, n_osArchitecture, NULL);
     nyx_register(vm, "osMemory", -1, n_osMemory, NULL);

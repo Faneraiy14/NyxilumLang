@@ -87,6 +87,7 @@ enum {
 
 NyxVal nyx_null(void);
 NyxVal nyx_bool(int b);
+int nyx_stdin_ended(NyxVM *vm);   /* 1 - readLine/readInt дійшов до кінця вводу (stdinEnded()) */
 NyxVal nyx_number(double d);
 NyxVal nyx_string(NyxVM *vm, const char *utf8);
 NyxVal nyx_array_new(NyxVM *vm);
