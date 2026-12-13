@@ -1,0 +1,537 @@
+// Програма одним файлом: до nx (або nx.exe) дописано пакет програми, і nx, запущений з таким хвостом,
+// розпаковує пакет у свій кеш і запускає програму з нього (а не працює як звичайний nx).
+//
+// Будова файлу:  [nx як є] [пакет] [хвіст 48 байтів]
+//   хвіст:  SHA-256 пакета (32) | довжина пакета, u64 LE (8) | "NXAPPK01" (8)
+//   пакет:  записи підряд, кінець - запис типу 0:
+//           тип u8 (1 - файл, 2 - тека) | довжина імені u16 LE | ім'я (UTF-8, відносне, частини через «/»)
+//           [лише файл: довжина u64 LE | байти]
+//   ПЕРШИЙ запис - головний файл (.nxb), його й запускаємо; решта - ресурси поруч (scriptDir - тека пакета).
+//   Теки йдуть перед своїм вмістом (так пише tools/rama_pack.nx --single у Рамі).
+//   Імена - переносні між Linux і Windows: без «..», «.», порожніх частин, «\», «:», <>"|?*, керівних
+//   символів, частин із крапкою чи пробілом у кінці й імен пристроїв Windows (CON, NUL, COM1, LPT1... з
+//   розширенням чи без).
+//
+// Кеш: Linux/macOS - $XDG_CACHE_HOME (абсолютний) або ~/.cache, Windows - %LOCALAPPDATA% (абсолютний); там
+// nyxilum-apps/<ім'я>-<перші 16 байтів SHA-256 hex>/.
+// - Розпаковка - у СВІЖУ тимчасову теку поруч (створену саме цим запуском: наявна тека чи посилання з таким
+//   ім'ям - беремо інше), де теж лише щойно створені теки, і перейменування. Одночасні запуски не бачать
+//   напівзаписаних файлів, а заздалегідь підкладене посилання не направить запис кудись іще.
+// - Позначка «.nxapp-ok» (у ній ім'я головного файлу) - пакет розпаковано повністю.
+// - Кожен запуск звіряє головний файл у кеші з пакетом у самому exe (байт у байт): підмінений чи видалений
+//   байткод - теку прибираємо й розпаковуємо заново. Ресурси далі не перевіряємо (кеш - тека користувача).
+// - Програвши гонку чи при помилці тимчасова тека прибирається; зіпсована готова тека (без позначки чи з
+//   іншим байткодом) - теж.
+// Хеш усього пакета перевіряється перед розпаковкою (пошкоджений файл не запускається).
+// Нова версія програми - інший хеш - інша тека (старі лишаються в кеші).
+
+// довжина хвоста: SHA-256 (32) + довжина пакета (8) + мітка (8)
+var NXPK_TAIL: int64 = 48
+
+func nhPkgU64(b: ptr<uint8>) -> int64 {
+    var v: int64 = 0
+    var i: int64 = 7
+    while i >= 0 {
+        v = v * 256 + int64(b[i])
+        i = i - 1
+    }
+    return v
+}
+
+func nhPkgErr(msg: ptr<uint8>) -> int32 {
+    fdWriteStr(2, "nx: програма одним файлом: ")
+    fdWriteStr(2, msg)
+    fdWriteStr(2, NL)
+    return 1
+}
+
+func nhPkgUp(c: int64) -> int64 {
+    if c >= 97 && c <= 122 {
+        return c - 32
+    }
+    return c
+}
+
+// частина імені s[a..b) - ім'я пристрою Windows (CON, PRN, AUX, NUL, COM0-9, LPT0-9), з розширенням чи без
+func nhPkgDevice(s: ptr<uint8>, a: int64, b: int64) -> bool {
+    var e = a
+    while e < b && int64(s[e]) != 46 {
+        e = e + 1
+    }
+    // «CON .txt» - теж пристрій: пробіли перед крапкою Windows відкидає
+    while e > a && int64(s[e - 1]) == 32 {
+        e = e - 1
+    }
+    var l = e - a
+    if l == 6 || l == 7 {
+        // CONIN$, CONOUT$
+        var w = "CONOUT$"
+        if l == 6 {
+            w = "CONIN$"
+        }
+        for i in 0..l {
+            if nhPkgUp(int64(s[a + i])) != int64(w[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    if l != 3 && l != 4 {
+        return false
+    }
+    var c0 = nhPkgUp(int64(s[a]))
+    var c1 = nhPkgUp(int64(s[a + 1]))
+    var c2 = nhPkgUp(int64(s[a + 2]))
+    if l == 3 {
+        return (c0 == 67 && c1 == 79 && c2 == 78) || (c0 == 80 && c1 == 82 && c2 == 78) || (c0 == 65 && c1 == 85 && c2 == 88) || (c0 == 78 && c1 == 85 && c2 == 76)
+    }
+    var d = int64(s[a + 3])
+    var com = c0 == 67 && c1 == 79 && c2 == 77
+    var lpt = c0 == 76 && c1 == 80 && c2 == 84
+    return (com || lpt) && d >= 48 && d <= 57
+}
+
+// переносне відносне ім'я (правила - у шапці файлу); «.nxapp-ok» у корені (будь-який регістр) - ім'я позначки
+func nhPkgNameOk(s: ptr<uint8>, n: int64) -> bool {
+    if n <= 0 || n > 1024 || int64(s[0]) == 47 {
+        return false
+    }
+    // перша частина шляху «.nxapp-ok» (будь-який регістр) - ім'я позначки; і як тека теж
+    var mk = ".nxapp-ok"
+    if n == 9 || (n > 9 && int64(s[9]) == 47) {
+        var same = true
+        for i in 0..9 {
+            if (int64(s[i]) | 32) != int64(mk[i]) {
+                same = false
+            }
+        }
+        if same {
+            return false
+        }
+    }
+    var partStart: int64 = 0
+    for i in 0..n + 1 {
+        if i == n || int64(s[i]) == 47 {
+            var pl = i - partStart
+            if pl == 0 {
+                return false
+            }
+            // крапка чи пробіл у кінці частини (Windows їх відкидає: «.. » стало б «..»); «.» і «..» - теж тут
+            var last = int64(s[i - 1])
+            if last == 46 || last == 32 {
+                return false
+            }
+            if nhPkgDevice(s, partStart, i) {
+                return false
+            }
+            partStart = i + 1
+        } else {
+            var c = int64(s[i])
+            if c < 32 || c == 127 || c == 92 || c == 58 || c == 60 || c == 62 || c == 34 || c == 124 || c == 63 || c == 42 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func nhPkgReadAll(fd: int64, buf: ptr<uint8>, n: int64) -> bool {
+    var got: int64 = 0
+    while got < n {
+        var r = fdRead(fd, buf + got, n - got)
+        if r <= 0 {
+            return false
+        }
+        got = got + r
+    }
+    return true
+}
+
+// абсолютний шлях Windows: «X:\», «X:/» чи «\\»
+func nhPkgWinAbs(p: ptr<uint8>) -> bool {
+    if p == null || int64(p[0]) == 0 {
+        return false
+    }
+    if int64(p[0]) == 92 && int64(p[1]) == 92 {
+        return true
+    }
+    var c = nhPkgUp(int64(p[0]))
+    return c >= 65 && c <= 90 && int64(p[1]) == 58 && (int64(p[2]) == 92 || int64(p[2]) == 47)
+}
+
+// корінь кешу (новий рядок) або null
+func nhPkgCacheRoot() -> ptr<uint8> {
+    var base: ptr<uint8> = asptr(0)
+    if isWindows() {
+        var la = envGet("LOCALAPPDATA")
+        if nhPkgWinAbs(la) {
+            base = hDup(la)
+        }
+        hEnvFree(la)
+    } else {
+        var xc = envGet("XDG_CACHE_HOME")
+        if xc != null && int64(xc[0]) == 47 {
+            base = hDup(xc)
+        }
+        hEnvFree(xc)
+        if base == null {
+            var home = envGet("HOME")
+            if home != null && int64(home[0]) == 47 {
+                base = hPathJoin(home, ".cache")
+            }
+            hEnvFree(home)
+        }
+    }
+    if base == null {
+        return asptr(0)
+    }
+    // основи кешу може ще не бути (свіжа система, XDG_CACHE_HOME на нову теку) - один рівень створюємо
+    makeDir(base)
+    var root = hPathJoin(base, "nyxilum-apps")
+    free(base)
+    makeDir(root)
+    if !isDir(root) {
+        free(root)
+        return asptr(0)
+    }
+    return root
+}
+
+// ім'я теки в кеші: основа імені exe (без .exe), лише [A-Za-z0-9._-], до 40 символів, і 32 hex хешу
+func nhPkgDirName(exe: ptr<uint8>, h: ptr<uint8>) -> ptr<uint8> {
+    var n = strLen(exe)
+    var start: int64 = 0
+    for i in 0..n {
+        if hIsSep(exe[i]) {
+            start = i + 1
+        }
+    }
+    var end = n
+    if end - start > 4 && int64(exe[end - 4]) == 46 && (int64(exe[end - 3]) | 32) == 101 && (int64(exe[end - 2]) | 32) == 120 && (int64(exe[end - 1]) | 32) == 101 {
+        end = end - 4
+    }
+    var r: ptr<uint8> = asptr(alloc(40 + 1 + 32 + 1))
+    var k: int64 = 0
+    var i = start
+    while i < end && k < 40 {
+        var c = int64(exe[i])
+        var ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || (c == 46 && k > 0)
+        if ok {
+            r[k] = uint8(c)
+        } else {
+            r[k] = uint8(95)
+        }
+        k = k + 1
+        i = i + 1
+    }
+    if k == 0 {
+        r[0] = uint8(97)
+        r[1] = uint8(112)
+        r[2] = uint8(112)
+        k = 3
+    }
+    r[k] = uint8(45)
+    k = k + 1
+    var hex = "0123456789abcdef"
+    for j in 0..16 {
+        r[k] = hex[int64(h[j]) / 16]
+        r[k + 1] = hex[int64(h[j]) % 16]
+        k = k + 2
+    }
+    r[k] = uint8(0)
+    return r
+}
+
+// розпакувати пакет (buf, n) у СВІЖУ теку dir (уже створену цим запуском); true - готово, позначка записана
+func nhPkgExtract(buf: ptr<uint8>, n: int64, dir: ptr<uint8>) -> bool {
+    var main: ptr<uint8> = asptr(0)
+    var p: int64 = 0
+    while p < n {
+        var kind = int64(buf[p])
+        if kind == 0 {
+            if main == null {
+                return false
+            }
+            var mark = hPathJoin(dir, ".nxapp-ok")
+            var w = fileWriteAll(mark, main, strLen(main))
+            free(mark)
+            free(main)
+            return w >= 0
+        }
+        if p + 3 > n {
+            break
+        }
+        var nl = int64(buf[p + 1]) + int64(buf[p + 2]) * 256
+        p = p + 3
+        if p + nl > n || !nhPkgNameOk(buf + p, nl) {
+            break
+        }
+        // перший запис - головний файл
+        if main == null && kind != 1 {
+            break
+        }
+        var name = hSub(asptr(buf), p, p + nl)
+        p = p + nl
+        var path = hPathJoin(dir, name)
+        var ok = false
+        if kind == 2 {
+            // лише нова тека: наявне ім'я (повтор у пакеті) - відмова
+            ok = makeDir(path) == 0
+        } else if kind == 1 && p + 8 <= n {
+            var sz = nhPkgU64(buf + p)
+            p = p + 8
+            // наявний шлях (повтор чи тека з цим ім'ям) - відмова, а не перезапис
+            if sz >= 0 && sz <= n - p && !pathExists(path) {
+                ok = fileWriteAll(path, buf + p, sz) >= 0
+                p = p + sz
+                if ok && main == null {
+                    main = hDup(name)
+                }
+            }
+        }
+        free(path)
+        free(name)
+        if !ok {
+            break
+        }
+    }
+    if main != null {
+        free(main)
+    }
+    return false
+}
+
+// ім'я головного файлу з позначки (новий рядок) або null
+func nhPkgMarker(dir: ptr<uint8>) -> ptr<uint8> {
+    var mark = hPathJoin(dir, ".nxapp-ok")
+    var fd = fileOpen(mark)
+    free(mark)
+    if fd < 0 {
+        return asptr(0)
+    }
+    var b: ptr<uint8> = asptr(alloc(1026))
+    var got: int64 = 0
+    while got < 1025 {
+        var r = fdRead(fd, b + got, 1025 - got)
+        if r <= 0 {
+            break
+        }
+        got = got + r
+    }
+    fdClose(fd)
+    if !nhPkgNameOk(b, got) {
+        free(b)
+        return asptr(0)
+    }
+    b[got] = uint8(0)
+    return b
+}
+
+// головний файл у теці dir той самий, що перший запис пакета у файлі fd (пакет з off)? Повертає його ім'я
+// (новий рядок) або null - тоді теку слід розпакувати заново
+func nhPkgCheck(dir: ptr<uint8>, fd: int64, off: int64, psz: int64) -> ptr<uint8> {
+    var main = nhPkgMarker(dir)
+    if main == null {
+        return asptr(0)
+    }
+    var ml = strLen(main)
+    var hdr: ptr<uint8> = asptr(alloc(3 + ml + 8))
+    var same = psz >= 3 + ml + 8 && fdSeek(fd, off, 0) >= 0 && nhPkgReadAll(fd, hdr, 3 + ml + 8)
+    same = same && int64(hdr[0]) == 1 && int64(hdr[1]) + int64(hdr[2]) * 256 == ml
+    if same {
+        for i in 0..ml {
+            if int64(hdr[3 + i]) != int64(main[i]) {
+                same = false
+            }
+        }
+    }
+    var sz: int64 = -1
+    if same {
+        sz = nhPkgU64(hdr + 3 + ml)
+        same = sz >= 0 && sz <= psz - 3 - ml - 8
+    }
+    free(hdr)
+    var path = hPathJoin(dir, main)
+    if same {
+        same = hIsFile(path) && fileSize(path) == sz
+    }
+    if same {
+        // байт у байт, частинами по 64 КБ
+        var f2 = fileOpen(path)
+        var a: ptr<uint8> = asptr(alloc(65536))
+        var b: ptr<uint8> = asptr(alloc(65536))
+        same = f2 >= 0
+        var left = sz
+        while same && left > 0 {
+            var k = left
+            if k > 65536 {
+                k = 65536
+            }
+            same = nhPkgReadAll(fd, a, k) && nhPkgReadAll(f2, b, k)
+            var j: int64 = 0
+            while same && j < k {
+                same = int64(a[j]) == int64(b[j])
+                j = j + 1
+            }
+            left = left - k
+        }
+        if f2 >= 0 {
+            fdClose(f2)
+        }
+        free(a)
+        free(b)
+    }
+    free(path)
+    if !same {
+        free(main)
+        return asptr(0)
+    }
+    return main
+}
+
+// -1 - у nx немає пакета (звичайний nx); інакше - код виходу програми з пакета
+func nhPkgRun() -> int32 {
+    var exe = hExe()
+    var fd = fileOpen(exe)
+    if fd < 0 {
+        free(exe)
+        return -1
+    }
+    var size = fdSeek(fd, 0, 2)
+    if size < NXPK_TAIL + 1 {
+        fdClose(fd)
+        free(exe)
+        return -1
+    }
+    var tail: ptr<uint8> = asptr(alloc(NXPK_TAIL))
+    var magic = "NXAPPK01"
+    var has = fdSeek(fd, size - NXPK_TAIL, 0) >= 0 && nhPkgReadAll(fd, tail, NXPK_TAIL)
+    if has {
+        for i in 0..8 {
+            if int64(tail[40 + i]) != int64(magic[i]) {
+                has = false
+            }
+        }
+    }
+    if !has {
+        free(tail)
+        fdClose(fd)
+        free(exe)
+        return -1
+    }
+    var psz = nhPkgU64(tail + 32)
+    if psz <= 0 || psz > size - NXPK_TAIL {
+        return nhPkgErr("пакет пошкоджено (довжина)")
+    }
+    var off = size - NXPK_TAIL - psz
+    var root = nhPkgCacheRoot()
+    if root == null {
+        return nhPkgErr("немає теки кешу (HOME, XDG_CACHE_HOME чи LOCALAPPDATA)")
+    }
+    var dn = nhPkgDirName(exe, tail)
+    var dir = hPathJoin(root, dn)
+    free(dn)
+    free(root)
+    free(exe)
+    var main = nhPkgCheck(dir, fd, off, psz)
+    if main == null {
+        var buf: ptr<uint8> = asptr(alloc(psz))
+        if fdSeek(fd, off, 0) < 0 || !nhPkgReadAll(fd, buf, psz) {
+            return nhPkgErr("не вдалося прочитати пакет")
+        }
+        var h: ptr<uint8> = stackbuf(32)
+        sha256(buf, psz, h)
+        for i in 0..32 {
+            if int64(h[i]) != int64(tail[i]) {
+                return nhPkgErr("пакет пошкоджено (хеш не збігається)")
+            }
+        }
+        // свіжа тимчасова тека: наявне ім'я (інший запуск, підкладена тека чи посилання) - наступне
+        var pidS = hInt(pid())
+        var stem = hCat3(dir, ".tmp-", pidS)
+        free(pidS)
+        var tmp: ptr<uint8> = asptr(0)
+        var tries: int64 = 0
+        while tmp == null && tries < 16 {
+            var t: ptr<uint8> = asptr(0)
+            if tries == 0 {
+                t = hDup(stem)
+            } else {
+                var ts = hInt(tries)
+                t = hCat3(stem, "-", ts)
+                free(ts)
+            }
+            if makeDir(t) == 0 {
+                tmp = t
+            } else {
+                free(t)
+            }
+            tries = tries + 1
+        }
+        free(stem)
+        if tmp == null {
+            return nhPkgErr("не вдалося створити тимчасову теку в кеші")
+        }
+        var ok = nhPkgExtract(buf, psz, tmp)
+        free(buf)
+        if !ok {
+            fsRmTree(tmp)
+            return nhPkgErr("не вдалося розпакувати пакет у кеш")
+        }
+        if renamePath(tmp, dir) != 0 {
+            // готова тека вже є: правильна (інший запуск випередив) - беремо її, зіпсована - замінюємо
+            main = nhPkgCheck(dir, fd, off, psz)
+            if main == null {
+                // спершу відсунути (перейменування атомарне, посилання переноситься саме, а не його ціль),
+                // звірити ще раз і лише тоді стерти: інший запуск міг щойно поставити свіжу теку
+                var pidB = hInt(pid())
+                var bad = hCat3(dir, ".bad-", pidB)
+                free(pidB)
+                if renamePath(dir, bad) == 0 {
+                    main = nhPkgCheck(bad, fd, off, psz)
+                    if main != null {
+                        // це свіжа тека іншого запуску - повертаємо на місце
+                        if renamePath(bad, dir) != 0 {
+                            free(dir)
+                            dir = hDup(bad)
+                        }
+                    } else {
+                        fsRmTree(bad)
+                    }
+                }
+                free(bad)
+            }
+            if main == null {
+                if renamePath(tmp, dir) != 0 {
+                    // не вдалося й тепер (відкритий файл, антивірус) - працюємо з тимчасової
+                    free(dir)
+                    dir = tmp
+                    tmp = asptr(0)
+                }
+            }
+            if tmp != null && main != null {
+                fsRmTree(tmp)
+            }
+        }
+        if tmp != null {
+            free(tmp)
+        }
+        if main == null {
+            main = nhPkgCheck(dir, fd, off, psz)
+        }
+        if main == null {
+            return nhPkgErr("не вдалося розпакувати пакет у кеш")
+        }
+    }
+    free(tail)
+    fdClose(fd)
+    var path = hPathJoin(dir, main)
+    free(main)
+    var ac = argCount()
+    setScriptArgs(nhArgsFrom(1), ac - 1)
+    setScriptDir(hFullPath(dir))
+    free(dir)
+    return nhRunFile(path)
+}
+
+[код 0]
