@@ -47,7 +47,14 @@ echo "$out4" | grep -qx "напряму: 200 привіт" && echo "$out4" | gre
 echo "$out4" | grep -q "^вимкнено: помилка" && echo "$out4" | grep -qx "вимкнено, адреса: 200 привіт" && echo "$out4" | grep -q "^як оточення: помилка" \
     && ok "netSetProxy(\"\") - напряму (ім'я вже не через проксі), null - як оточення" || bad "netSetProxy: вимкнення" "$out4"
 nb=$(echo "$out4" | grep -c "^погане .*: .*netSetProxy")
-[ "$nb" = 7 ] && echo "$out4" | grep -qx "після поганих - стан той самий: 200 привіт" && ok "netSetProxy: 7 поганих значень - помилка, стан не змінено" || bad "netSetProxy: погані значення ($nb з 7)" "$out4"
+[ "$nb" = 10 ] && echo "$out4" | grep -qx "після поганих - стан той самий: 200 привіт" && ok "netSetProxy: 10 поганих значень - помилка, стан не змінено" || bad "netSetProxy: погані значення ($nb з 10)" "$out4"
+# з NX_SOCKS5: "" - напряму попри оточення, null - знову через проксі. Запити до 127.0.0.1 - три: на початку (оточення ->
+# проксі), після "" (напряму - запису нема), наприкінці (null -> оточення -> проксі): у лозі проксі рівно 2
+: > "$W/px.log"
+out6=$(NX_SOCKS5="127.0.0.1:$PX" "$NN" "$HERE/socks5_switch.nx" "$HP" "$PX" 2>&1)
+n127=$(grep -c "127.0.0.1 $HP\$" "$W/px.log")
+echo "$out6" | grep -q "^вимкнено: помилка" && echo "$out6" | grep -qx "вимкнено, адреса: 200 привіт" && echo "$out6" | grep -qx "як оточення: 200 привіт" \
+    && [ "$n127" = 2 ] && ok "з NX_SOCKS5: \"\" - напряму попри оточення, null - знову через проксі" || bad "netSetProxy з NX_SOCKS5 (записів 127.0.0.1: $n127, чекали 2)" "$out6"
 printf '%s\n' 'extern func netSetProxy(v)' 'try {' '    netSetProxy("127.0.0.1:1")' '    print("прийнято?!")' '} catch (e) {' '    print(toString(e))' '}' > "$W/sb.nx"
 out5=$(cd "$W" && env -u NX_SOCKS5 NX_SANDBOX=1 "$NN" sb.nx 2>&1)
 echo "$out5" | grep -q "заборонено в пісочниці" && ok "netSetProxy у пісочниці - заборонено" || bad "netSetProxy у пісочниці" "$out5"
