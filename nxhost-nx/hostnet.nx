@@ -909,17 +909,31 @@ func hnSocks5(px: ptr<uint8>, host: ptr<uint8>, port: int64, timeoutMs: int64, r
     return 0
 }
 
+// netSetProxy під час роботи (перемикач «через Заслін» у браузері) - ОДНА комірка, атомарно (аудит 14.12: дві змінні
+// mode/val без бар'єра на arm64 давали mode=1 з val=null - з'єднання тихо йшло напряму): 0 - як NX_SOCKS5,
+// інакше покажчик на рядок ("" - напряму, "хост:порт" - проксі). Старі рядки не звільняються: з'єднання в іншому
+// потоці може саме читати попередній (кілька байтів на перемикання).
+var hnProxyCell: int64 = 0
+
 // 0 - є (r.fd), 1 - помилка підключення (r.err - текст ОС), 2 - тайм-аут, 3 - помилка DNS
 func hnSockConnect(host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
     r.fd = -1
     r.err = "Connection refused"
-    var px = envGet("NX_SOCKS5")
-    if px != null && px[0] != 0 {
-        var sr = hnSocks5(px, host, port, timeoutMs, r)
-        hEnvFree(px)                                 // Windows: envGet - новий рядок (аудит 12.12)
-        return sr
+    var cell = atomicLoad(addr(hnProxyCell))
+    if cell != 0 {
+        var pv: ptr<uint8> = asptr(cell)
+        if pv[0] != 0 {
+            return hnSocks5(pv, host, port, timeoutMs, r)
+        }
+    } else {
+        var px = envGet("NX_SOCKS5")
+        if px != null && px[0] != 0 {
+            var sr = hnSocks5(px, host, port, timeoutMs, r)
+            hEnvFree(px)                                 // Windows: envGet - новий рядок (аудит 12.12)
+            return sr
+        }
+        hEnvFree(px)
     }
-    hEnvFree(px)
     var fd: int64 = 0
     var colon = false
     var hi: int64 = 0
@@ -2096,6 +2110,68 @@ func hnTcpDisposed(vm: ptr<VM>, t: ptr<HnTcp>) -> int32 {
         nm = "System.Net.Security.SslStream"
     }
     return hRaise3(vm, "Cannot access a disposed object.\nObject name: '", nm, "'.")
+}
+
+// netSetProxy(v): "хост:порт" - далі httpFetch/tcpConnect через SOCKS5 (як NX_SOCKS5); "" - напряму, хоч би що
+// в NX_SOCKS5; null - знову як NX_SOCKS5. -> null. Поганий формат - помилка (стан не змінюється).
+// У пісочниці - заборонено: проксі обійшов би перевірку дозволених хостів.
+func n_netSetProxy(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    if sbOn() {
+        return nyx_raise(vm, "netSetProxy: заборонено в пісочниці")
+    }
+    if nyx_type(argv[0]) == T_NULL {
+        atomicStore(addr(hnProxyCell), 0)
+        ret[0] = nyx_null()
+        return 0
+    }
+    if nyx_type(argv[0]) != T_STRING {
+        return nyx_raise(vm, "netSetProxy: потрібен рядок \"хост:порт\", \"\" або null")
+    }
+    var v = hStr(vm, argv[0])
+    var n = strLen(v)
+    if n > 255 {
+        free(v)
+        return nyx_raise(vm, "netSetProxy: адреса довша за 255 символів")
+    }
+    if n > 0 {
+        // хост:порт - рівно одна «:», хост - ім'я чи IPv4 (латиниця, цифри, «.», «-»; IPv6-проксі hnSocks5 не вміє),
+        // порт 1..65535 цифрами
+        var colon: int64 = -1
+        for i in 0..n {
+            var ch = v[i]
+            if ch == 58 {
+                if colon >= 0 {
+                    free(v)
+                    return nyx_raise(vm, "netSetProxy: потрібно хост:порт (одна двокрапка; IPv6-адреса проксі не підтримується)")
+                }
+                colon = i
+            } else if colon < 0 && !((ch >= 97 && ch <= 122) || (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 46 || ch == 45) {
+                free(v)
+                return nyx_raise(vm, "netSetProxy: у хості лише латиниця, цифри, «.» і «-»")
+            }
+        }
+        var pp: int64 = 0
+        var ok = colon > 0 && colon < n - 1 && n - colon - 1 <= 5
+        if ok {
+            for i in colon + 1..n {
+                if v[i] < 48 || v[i] > 57 {
+                    ok = false
+                } else {
+                    pp = pp * 10 + int64(v[i]) - 48
+                }
+            }
+        }
+        if !ok || pp < 1 || pp > 65535 {
+            free(v)
+            return nyx_raise(vm, "netSetProxy: потрібно хост:порт (порт 1..65535)")
+        }
+    }
+    atomicStore(addr(hnProxyCell), int64(v))
+    ret[0] = nyx_null()
+    return 0
 }
 
 func n_tcpConnect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -4194,6 +4270,7 @@ func registerNet(vm: ptr<VM>) {
     nyx_class_shareable(nyx_class_new(vm, "NxTcpConnection", funcaddr(hnTcpFinalize), asptr(0)), funcaddr(hnTcpRetain))
     nyx_class_shareable(nyx_class_new(vm, "NxWebSocket", funcaddr(hnWsFinalize), asptr(0)), funcaddr(hnWsRetain))
     hReg(vm, "tcpConnect", 0 - 1, funcaddr(n_tcpConnect))
+    hReg(vm, "netSetProxy", 0 - 1, funcaddr(n_netSetProxy))
     hReg(vm, "unixConnect", 0 - 1, funcaddr(n_unixConnect))
     hReg(vm, "tcpSend", 0 - 1, funcaddr(n_tcpSend))
     hReg(vm, "tcpReceive", 0 - 1, funcaddr(n_tcpReceive))
