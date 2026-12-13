@@ -3,8 +3,9 @@
 // в арифметиці «подвійний double» (double-double, ~106 біт) і лише наприкінці заокруглюється до
 // double - тобто результат правильно заокруглений, як і в glibc майже завжди (розбіжність
 // можлива лише там, де сама glibc не дає правильного заокруглення, і для субнормальних
-// результатів exp/pow). Зведення аргументу sin/cos/tan - через pi/2 у трьох double; точне
-// для |x| < 2^20 (більші аргументи - менш точно, див. звіт H6).
+// результатів exp/pow). Зведення аргументу sin/cos/tan: для |x| <= 2^20 - через pi/2 у трьох double
+// (Коді-Вейт), для більших - Пейн-Генек за двійковими цифрами 2/pi (точне для всіх double, 13.12.2026;
+// до того великі аргументи, |x| >~ 1e18, розходились з glibc).
 import "nmath.nx"
 
 
@@ -86,7 +87,6 @@ func ddSqrt(vm: ptr<VM>, ah: float64, al: float64) {
 }
 
 // ---------- сталі ----------
-var MT_READY: bool = false
 var INVF_H: ptr<float64> = null
 var INVF_L: ptr<float64> = null
 var INVO_H: ptr<float64> = null
@@ -101,31 +101,41 @@ var LN2_H: float64 = 0.6931471805599453
 var LN2_L: float64 = 2.3190468138462996e-17
 var LN2_L2: float64 = 5.707708438416212e-34
 
+// MT_READY_A (атомарно) - таблиці готові. Кілька VM у потоках можуть рахувати одночасно: кожна заповнює СВОЇ
+// таблиці й лише потім присвоює глобальні (обидві повні й однакові), а прапорець ставить останнім через
+// atomicStore; читач перевіряє його atomicLoad (на ARM64 простий запис/читання не впорядковує вміст таблиць).
+// До 13.12.2026 таблиці виділялись прямо в глобальні - друга VM переписувала їх під першою (аудит).
+var MT_READY_A: int64 = 0
+
 func mtInit(vm: ptr<VM>) {
-    if MT_READY {
+    if atomicLoad(addr(MT_READY_A)) != 0 {
         return
     }
-    INVF_H = asptr(alloc(40 * 8))
-    INVF_L = asptr(alloc(40 * 8))
-    INVO_H = asptr(alloc(40 * 8))
-    INVO_L = asptr(alloc(40 * 8))
+    var ifh: ptr<float64> = asptr(alloc(40 * 8))
+    var ifl: ptr<float64> = asptr(alloc(40 * 8))
+    var ioh: ptr<float64> = asptr(alloc(40 * 8))
+    var iol: ptr<float64> = asptr(alloc(40 * 8))
     var fh = 1.0
     var fl = 0.0
-    INVF_H[0] = 1.0
-    INVF_L[0] = 0.0
+    ifh[0] = 1.0
+    ifl[0] = 0.0
     for n in 1..40 {
         ddDiv(vm, fh, fl, float64(n), 0.0)
         fh = vm.RH
         fl = vm.RL
-        INVF_H[n] = fh
-        INVF_L[n] = fl
+        ifh[n] = fh
+        ifl[n] = fl
     }
     for j in 0..40 {
         ddDiv(vm, 1.0, 0.0, float64(2 * j + 1), 0.0)
-        INVO_H[j] = vm.RH
-        INVO_L[j] = vm.RL
+        ioh[j] = vm.RH
+        iol[j] = vm.RL
     }
-    MT_READY = true   // наприкінці: інший потік не побачить напівготових таблиць
+    INVF_H = ifh
+    INVF_L = ifl
+    INVO_H = ioh
+    INVO_L = iol
+    atomicStore(addr(MT_READY_A), 1)
 }
 
 func pow2(k: int64) -> float64 {
@@ -390,11 +400,218 @@ func mPow(vm: ptr<VM>, x: float64, y: float64) -> float64 {
 // ---------- sin, cos, tan ----------
 // x -> k (квадрант) і r = x - k*pi/2 (RH + RL)
 
+// цифри 2/pi по 24 біти, від старших (70 x 24 = 1680 біт; для double потрібно до ~1100+240).
+// Пораховано цілою арифметикою з pi за формулою Мачіна (16 atan 1/5 - 4 atan 1/239), перевірено
+// збігом перших слів із загальновідомими A2F983 6E4E44 1529FC.
+var TWO_OVER_PI: ptr<int64> = null
+var TWO_OVER_PI_A: int64 = 0   // адреса таблиці, публікується атомарно (як MT_READY_A)
+
+func twoOverPiInit() {
+    var pa = atomicLoad(addr(TWO_OVER_PI_A))
+    if pa != 0 {
+        TWO_OVER_PI = asptr(pa)
+        return
+    }
+    // спершу заповнити, потім опублікувати (паралельні VM у потоках читають без замка)
+    var t: ptr<int64> = asptr(alloc(70 * 8))
+    t[0] = 10680707
+    t[1] = 7228996
+    t[2] = 1387004
+    t[3] = 2578385
+    t[4] = 16069853
+    t[5] = 12639074
+    t[6] = 9804092
+    t[7] = 4427841
+    t[8] = 16666979
+    t[9] = 11263675
+    t[10] = 12935607
+    t[11] = 2387514
+    t[12] = 4345298
+    t[13] = 14681673
+    t[14] = 3074569
+    t[15] = 13734428
+    t[16] = 16653803
+    t[17] = 1880361
+    t[18] = 10960616
+    t[19] = 8533493
+    t[20] = 3062596
+    t[21] = 8710556
+    t[22] = 7349940
+    t[23] = 6258241
+    t[24] = 3772886
+    t[25] = 3769171
+    t[26] = 3798172
+    t[27] = 8675211
+    t[28] = 12450088
+    t[29] = 3874808
+    t[30] = 9961438
+    t[31] = 366607
+    t[32] = 15675153
+    t[33] = 9132554
+    t[34] = 7151469
+    t[35] = 3571407
+    t[36] = 2607881
+    t[37] = 12013382
+    t[38] = 4155038
+    t[39] = 6285869
+    t[40] = 7677882
+    t[41] = 13102053
+    t[42] = 15825725
+    t[43] = 473591
+    t[44] = 9065106
+    t[45] = 15363067
+    t[46] = 6271263
+    t[47] = 9264392
+    t[48] = 5636912
+    t[49] = 4652155
+    t[50] = 7056368
+    t[51] = 13614112
+    t[52] = 10155062
+    t[53] = 1944035
+    t[54] = 9527646
+    t[55] = 15080200
+    t[56] = 6658437
+    t[57] = 6231200
+    t[58] = 6832269
+    t[59] = 16767104
+    t[60] = 5075751
+    t[61] = 3212806
+    t[62] = 1398474
+    t[63] = 7579849
+    t[64] = 6349435
+    t[65] = 12618859
+    t[66] = 4703257
+    t[67] = 12806093
+    t[68] = 14477321
+    t[69] = 2786137
+    TWO_OVER_PI = t
+    atomicStore(addr(TWO_OVER_PI_A), int64(t))
+}
+
+// Пейн-Генек: |x| = m * 2^e (m < 2^53 ціле); x * 2/pi = m * 2^e * sum c_i 2^(-24(i+1)). Доданки, де
+// e - 24(i+1) >= 2, кратні 4 (квадрант не міняють) - їх пропускаємо; беремо 10 слів далі (240 біт) -
+// похибка відкинутого хвоста < 2^-160, а найближча до кратного pi/2 частка для double ~2^-61.
+// Добуток m * C - цілий, 24-бітними словами; ціла частина mod 4 - квадрант, дробова - точно як DD.
+func reduceLarge(vm: ptr<VM>, x: float64) {
+    twoOverPiInit()
+    var neg = x < 0.0
+    var bits = float64Bits(x) & 9223372036854775807
+    var ex = ((bits >> 52) & 2047) - 1075
+    var m = (bits & 4503599627370495) | 4503599627370496
+    var i0: int64 = 0
+    while ex - 24 * (i0 + 1) >= 2 {
+        i0 = i0 + 1
+    }
+    var c: [int64; 10]
+    var j: int64 = 0
+    while j < 10 {
+        // c[0] - наймолодше слово
+        c[j] = TWO_OVER_PI[i0 + 9 - j]
+        j = j + 1
+    }
+    var mm: [int64; 3]
+    mm[0] = m & 16777215
+    mm[1] = (m >> 24) & 16777215
+    mm[2] = m >> 48
+    var p: [int64; 14]
+    j = 0
+    while j < 14 {
+        p[j] = 0
+        j = j + 1
+    }
+    var a: int64 = 0
+    while a < 3 {
+        var b: int64 = 0
+        while b < 10 {
+            p[a + b] = p[a + b] + mm[a] * c[b]
+            b = b + 1
+        }
+        a = a + 1
+    }
+    var carry: int64 = 0
+    j = 0
+    while j < 14 {
+        var v = p[j] + carry
+        p[j] = v & 16777215
+        carry = v >> 24
+        j = j + 1
+    }
+    // F = P * 2^s, s = ex - 24(i0 + 10); одиниці - біт t = -s від молодшого
+    var t = 24 * (i0 + 10) - ex
+    var jt = t / 24
+    var off = t - 24 * jt
+    var ip = (p[jt] >> off) | (p[jt + 1] << (24 - off))
+    var q = ip & 3
+    // дробова частина: біти нижче t; лишаємо в p лише їх
+    p[jt] = p[jt] & ((1 << off) - 1)
+    var hb: int64 = 0
+    if off > 0 {
+        hb = (p[jt] >> (off - 1)) & 1
+    } else {
+        hb = (p[jt - 1] >> 23) & 1
+    }
+    var fneg1 = false
+    if hb == 1 {
+        // дріб >= 1/2: беремо 1 - дріб (точно, доповненням слів нижче t), квадрант + 1
+        fneg1 = true
+        q = (q + 1) & 3
+        var br: int64 = 0
+        j = 0
+        while j <= jt {
+            var full: int64 = 16777216
+            if j == jt {
+                full = 1 << off
+            }
+            var v2 = 0 - p[j] - br
+            if v2 < 0 {
+                v2 = v2 + full
+                br = 1
+            } else {
+                br = 0
+            }
+            p[j] = v2
+            j = j + 1
+        }
+    }
+    // дріб як DD: сума p[j] * 2^(24j - t), від старших (усі доданки невід'ємні - без скорочення)
+    var fh = 0.0
+    var fl = 0.0
+    j = jt
+    while j >= 0 {
+        if p[j] != 0 {
+            var sc = bitsToFloat64((1023 + 24 * j - t) << 52)
+            ddAdd(vm, fh, fl, float64(p[j]) * sc, 0.0)
+            fh = vm.RH
+            fl = vm.RL
+        }
+        j = j - 1
+    }
+    ddMul(vm, fh, fl, PIO2_H, PIO2_L)
+    var rh = vm.RH
+    var rl = vm.RL
+    if fneg1 {
+        rh = fneg(rh)
+        rl = fneg(rl)
+    }
+    if neg {
+        rh = fneg(rh)
+        rl = fneg(rl)
+        q = (4 - q) & 3
+    }
+    vm.RH = rh
+    vm.RL = rl
+    vm.RED_K = q
+}
+
 func reduce(vm: ptr<VM>, x: float64) {
     if mAbs(x) <= 0.7853981633974483 {
         vm.RED_K = 0
         vm.RH = x
         vm.RL = 0.0
+        return
+    }
+    if mAbs(x) > 1048576.0 {
+        reduceLarge(vm, x)
         return
     }
     var k = mRint(x * 0.6366197723675814)
