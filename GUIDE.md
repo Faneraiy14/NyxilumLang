@@ -708,6 +708,7 @@ platform (Windows/Linux/Mac) — pass it a file path:
 `nx program.nx`
 
 Other commands:
+- `nx --env K=V [--env K=V ...] file.nx ...` (since 13.12.2026) - set environment variables via arguments (before everything else; visible to `osEnv` and to `nx` itself, e.g. `NX_STAGE_DIR`); the last value wins and overrides the real environment. Needed on Android: the JNI bridge does not pass the process environment to `libnx.so`, so the host (Rama) passes the screen size and folders this way. On Linux child processes do not inherit these values; on Windows they become the real process environment
 - `nx update-self [--check] [--force]` - update nx itself (and Nx IDE, `lib/`, docs next to it) to the latest NyxilumNode release
 - `nx ide [folder]` - Nx IDE: a blocks (Scratch-like) + code environment with lessons and examples (shipped in the NyxilumNode release; from a clone - `NX_IDE_HOME=/path/to/NyxilumIDE nx ide`)
 - `nx format program.nx` - print formatted code. Safe but limited for now: if the file has comments, or reformatting would change what the code means (the formatter does not yet keep parentheses, hex numbers, method calls...), the file is printed unchanged with a warning on stderr
