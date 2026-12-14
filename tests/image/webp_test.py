@@ -155,6 +155,95 @@ for nm, data in [("без втрат", webp(big, lossless=True, method=4)), ("з
     t0 = time.time(); sz, _ = dump(data, nopix=True); dt = time.time() - t0
     ok("WebP 2000x1500 %s: розбір разом із запуском %.2f с" % (nm, dt), sz == (2000, 1500) and dt < 3, (sz, dt))
 
+# --- VP8 з керованим заголовком: сегменти без update_data, дельти фільтра за межами 0..63, show_frame=0, розміри 1..17 ---
+class BE:
+    """булевий кодер VP8 (RFC 6386 розд. 7)"""
+    def __init__(s): s.out = bytearray(); s.rng = 255; s.bot = 0; s.bitc = 24
+    def _carry(s):
+        i = len(s.out) - 1
+        while i >= 0 and s.out[i] == 255: s.out[i] = 0; i -= 1
+        if i >= 0: s.out[i] += 1
+    def put(s, bit, prob):
+        split = 1 + (((s.rng - 1) * prob) >> 8)
+        if bit: s.bot += split; s.rng -= split
+        else: s.rng = split
+        while s.rng < 128:
+            s.rng <<= 1
+            if s.bot & (1 << 31): s._carry()
+            s.bot = (s.bot << 1) & 0xffffffff
+            s.bitc -= 1
+            if not s.bitc: s.out.append((s.bot >> 24) & 255); s.bot &= 0xffffff; s.bitc = 8
+    def lit(s, v, n):
+        for i in range(n - 1, -1, -1): s.put((int(v) >> i) & 1, 128)
+    def flush(s):
+        c = s.bitc; v = s.bot
+        if v & (1 << (32 - c)): s._carry()
+        v <<= c & 7; c >>= 3
+        while c > 0: v <<= 8; c -= 1
+        for _ in range(4): s.out.append((v >> 24) & 255); v = (v << 8) & 0xffffffff
+    def opt(s, v, bits):
+        if v == 0: s.put(0, 128)
+        else: s.put(1, 128); s.lit(abs(v), bits); s.put(1 if v < 0 else 0, 128)
+
+def vp8_hdr(R, seg, um, ud, simple, lvl, delta, q, lp=0):
+    e = BE()
+    e.lit(0, 1); e.lit(0, 1)
+    e.lit(seg, 1)
+    if seg:
+        e.lit(um, 1); e.lit(ud, 1)
+        if ud:
+            e.lit(R.randrange(2), 1)
+            for _ in range(4): e.opt(R.randint(-60, 60), 7)
+            for _ in range(4): e.opt(R.randint(-63, 63), 6)
+        if um:
+            for _ in range(3):
+                e.lit(1, 1); e.lit(R.randrange(256), 8)
+    e.lit(simple, 1); e.lit(lvl, 6); e.lit(R.randrange(8), 3)
+    e.lit(1 if delta else 0, 1)
+    if delta:
+        e.lit(1, 1)
+        for i in range(8): e.opt(R.choice([-63, -40, 40, 63, 20, -20]), 6)   # сума з рівнем виходить за 0..63
+    e.lit(lp, 2)
+    e.lit(q, 7)
+    for _ in range(5): e.opt(R.randint(-15, 15) if R.random() < .5 else 0, 4)
+    e.lit(1, 1)
+    e.flush()
+    return bytes(e.out)
+
+def vp8_build(w, h, seed, show=1, **hk):
+    R = random.Random(seed)
+    mbs = ((w + 15) // 16) * ((h + 15) // 16)
+    hdr = vp8_hdr(R, **hk)
+    R2 = random.Random(12345)
+    p0 = hdr + bytes(R2.randrange(256) for _ in range(mbs * 40))
+    np_ = 1 << hk.get("lp", 0)
+    tp = [bytes(R2.randrange(256) if R2.random() < 0.07 else 0 for _ in range(mbs * 120)) for _ in range(np_)]
+    tag = (show << 4) | (len(p0) << 5)
+    fr = struct.pack("<I", tag)[:3] + bytes([0x9d, 1, 0x2a]) + struct.pack("<HH", w, h) + p0
+    fr += b"".join(struct.pack("<I", len(t))[:3] for t in tp[:-1]) + b"".join(tp)
+    body = b"WEBP" + b"VP8 " + struct.pack("<I", len(fr)) + fr + (b"\0" if len(fr) & 1 else b"")
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+def vp8_one(name, w, h, seed, **hk):
+    same(name, vp8_build(w, h, seed, **hk))
+
+# сегменти без update_data (абсолютні нулі за замовчуванням) і з update_data
+for seed in range(6):
+    vp8_one("VP8 сегменти без update_data seed %d" % seed, 33, 20, seed, seg=1, um=1, ud=0, simple=seed & 1, lvl=20 + seed, delta=0, q=40)
+# дельти фільтра, сума виходить за 0..63 (один кламп у кінці, як у libwebp)
+for seed in range(6):
+    vp8_one("VP8 дельти фільтра за межами 0..63 seed %d" % seed, 40, 31, seed, seg=0, um=0, ud=0, simple=0, lvl=[0, 5, 30, 40, 63, 10][seed], delta=1, q=60)
+# show_frame=0 - помилка, як у libwebp
+r, _ = dump(vp8_build(16, 16, 1, show=0, seg=0, um=0, ud=0, simple=0, lvl=10, delta=0, q=30), True)
+ok("VP8 show_frame=0 - помилка", isinstance(r, str), r)
+# розміри 1..17 по кожній стороні (з втратами й без)
+for n in range(1, 18):
+    for (w, h) in ((n, 17), (17, n)):
+        vp8_one("VP8 розмір %dx%d" % (w, h), w, h, n * 31 + w, seg=1, um=1, ud=1, simple=n & 1, lvl=n * 3, delta=n & 1, q=50)
+        im = photo(w, h)
+        same("VP8L розмір %dx%d" % (w, h), webp(im, lossless=True))
+        same("VP8 (libwebp) розмір %dx%d" % (w, h), webp(im, quality=60))
+
 # --- зіпсовані, «бомби», фазинг ---
 def lossless_hdr(w, h): return b"\x2f" + struct.pack("<I", (w - 1) | ((h - 1) << 14))   # alpha=0, version=0
 bomb = riff([chunk(b"VP8L", lossless_hdr(16384, 16384) + b"\0" * 64)])
