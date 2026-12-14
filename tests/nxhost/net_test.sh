@@ -147,7 +147,14 @@ grep -q "паралельні 3 => one:c" cl2_nn.log || { fail=$((fail + 1)); ec
 for who in c n; do
     B=$(bin $who)
     P=$(free_port); "$B" "$HERE/net_test_server.nx" "$P" > "chs_$who.srv" 2>&1 & sp=$!
-    for _ in $(seq 1 300); do python3 -c "import socket;socket.create_connection(('127.0.0.1',$P),1)" 2>/dev/null && break; sleep 1; done
+    up=0
+    for _ in $(seq 1 300); do
+        python3 -c "import socket;socket.create_connection(('127.0.0.1',$P),1)" 2>/dev/null && { up=1; break; }
+        kill -0 $sp 2>/dev/null || break   # сервер помер - не чекати 300 с
+        sleep 1
+    done
+    # нестабільно в CI (14.12): сервер не почав слухати - показати чому (вивід сервера, порт)
+    [ $up = 1 ] || { echo "  УВАГА: сервер ($who) не слухає порт $P; живий: $(kill -0 $sp 2>/dev/null && echo так || echo ні); вивід:"; sed 's/^/    | /' "chs_$who.srv" | head -20; }
     python3 "$HERE/net_chunk_evil.py" srv "$P" > "chs_$who.log" 2>&1
     kill -0 $sp 2>/dev/null && echo "сервер живий" >> "chs_$who.log"; kill $sp 2>/dev/null; wait $sp 2>/dev/null
     P2=$(free_port); python3 "$HERE/net_chunk_evil.py" cli "$P2" & pp=$!; sleep 0.5
