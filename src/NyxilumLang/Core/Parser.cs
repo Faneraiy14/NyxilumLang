@@ -26,6 +26,20 @@ public class Parser
     private bool IsAtEnd() => Peek().Type == TokenType.EOF;
     private Token Consume(TokenType type, string msg) { if (Peek().Type == type) return Advance(); throw new Exception($"{msg} на рядку {Peek().Line}, стовпець {Peek().Column}"); }
 
+    // Назва методу/поля після «.»: ідентифікатор або ім'я вбудованої функції (abs, max, sqrt...) -
+    // у просторі структури воно не конфліктує з вбудованою (selfhost/parser.nx: isBuiltinFnWord).
+    private static readonly HashSet<string> BuiltinFnWords = new()
+    {
+        "print", "readLine", "readInt", "readDouble", "readFile", "writeFile", "appendFile", "fileExists",
+        "sqrt", "abs", "pow", "sin", "cos", "tan", "round", "floor", "ceil", "max", "min",
+    };
+    private Token ConsumeMemberName(string msg)
+    {
+        var t = Peek();
+        if (t.Type == TokenType.Keyword && t.Value is string kw && BuiltinFnWords.Contains(kw)) return Advance();
+        return Consume(TokenType.Identifier, msg);
+    }
+
     // Назва нової змінної: слово мови (print, abs, max...) - зрозуміла
     // помилка замість "Очікується назва змінної" (новачки часто так пишуть).
     private Token ConsumeVarName(string msg)
@@ -260,14 +274,14 @@ public class Parser
     {
         Advance();
         
-        var name = Consume(TokenType.Identifier, "Очікується назва функції");
+        var name = parentStructName != null ? ConsumeMemberName("Очікується назва функції") : Consume(TokenType.Identifier, "Очікується назва функції");
         
         string? structName = parentStructName;
         if (Peek().Type == TokenType.Punctuation && Peek().Value == ".")
         {
             Advance();
             structName = name.Value;
-            name = Consume(TokenType.Identifier, "Очікується назва методу");
+            name = ConsumeMemberName("Очікується назва методу");
         }
 
         // Перевантаження операторів (Фаза E5): func Vec2.operator+(o) -
@@ -832,7 +846,7 @@ public class Parser
             if (Peek().Type == TokenType.Punctuation && Peek().Value == ".")
             {
                 Advance();
-                var fieldName = Consume(TokenType.Identifier, "Очікується назва поля");
+                var fieldName = ConsumeMemberName("Очікується назва поля");
                 expr = new MemberAccessExpression(expr, fieldName.Value);
             }
             else if (Peek().Type == TokenType.Punctuation && Peek().Value == "(")

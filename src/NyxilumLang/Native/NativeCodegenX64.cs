@@ -322,6 +322,7 @@ public sealed class NativeCodegenX64
         else if (t.Kind == K.Bool) val = vd.Initializer is LiteralExpression { Value: true } ? "1" : vd.Initializer is LiteralExpression { Value: false } ? "0" : throw Err("глобальна bool: лише true/false");
         else if (t.IsPtr && vd.Initializer is LiteralExpression { Value: string str }) val = StringLabel(str);
         else if (t.IsPtr && vd.Initializer is LiteralExpression { Value: null }) val = "0";
+        else if (t.IsPtr && vd.Initializer is CallExpression { FunctionName: "asptr", Arguments.Count: 1 } ac) val = ConstInt(ac.Arguments[0], T.I64).ToString(CultureInfo.InvariantCulture);
         else if (t.IsInt) val = ConstInt(vd.Initializer, t).ToString(CultureInfo.InvariantCulture);
         else throw Err($"глобальна {vd.Name}: початкове значення має бути сталою");
         _data.AppendLine($"    .balign {Math.Max(1, t.Size)}");
