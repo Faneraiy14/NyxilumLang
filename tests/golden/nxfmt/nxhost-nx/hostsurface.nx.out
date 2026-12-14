@@ -663,8 +663,16 @@ func sfFallback(f: ptr<Ttf>, cp: int64, bold: bool) -> ptr<Ttf> {
 func sfEmoEnd(s: ptr<uint16>, n: int64, i: int64, f: ptr<Ttf>, bold: bool) -> int64 {
     var l: int64 = 0
     var cp = emoPeek(s, n, i, addr(l))
-    if cp < 169 && !((cp >= 48 && cp <= 57) || cp == 35 || cp == 42) {
+    if !emoRangeMaybe(cp) {
         return i
+    }
+    if cp < 169 {
+        // цифра, # або *: лише перед FE0F / U+20E3 (keycap)
+        var l2: int64 = 0
+        var nk = emoPeek(s, n, i + 1, addr(l2))
+        if nk != 65039 && nk != 8419 {
+            return i
+        }
     }
     var has = sfFallback(f, cp, bold) != null
     if !emoCandidate(s, n, i, cp, has) {
@@ -677,6 +685,11 @@ func sfEmoEnd(s: ptr<uint16>, n: int64, i: int64, f: ptr<Ttf>, bold: bool) -> in
     return emoClusterEnd(e, s, n, i, has)
 }
 
+// невидимі символи без ширини: селектори варіантів, ZWJ, ZWNJ (загублені - без бази - не малюються як «?»)
+func sfZeroWidth(cp: int64) -> bool {
+    return (cp >= 65024 && cp <= 65039) || cp == 8205 || cp == 8204
+}
+
 // ширина кластера емодзі s[i..end) при em
 func sfEmoWidth(s: ptr<uint16>, i: int64, end: int64, em: float32) -> int64 {
     var e = emoGet()
@@ -685,13 +698,8 @@ func sfEmoWidth(s: ptr<uint16>, i: int64, end: int64, em: float32) -> int64 {
     var ng = emoClusterGlyphs(e, s, i, end, gp, 32)
     var w: int64 = 0
     for k in 0..ng {
-        var eg = emoRaster(e, gp[k], em)
-        if eg == null {
-            continue
-        }
-        w = w + eg.adv
-        if !eg.cached {
-            egFree(eg)
+        if emoHasGlyph(e, gp[k]) {
+            w = w + emoAdvance(e, gp[k], em)
         }
     }
     return w
@@ -704,9 +712,19 @@ func cvDrawEmoji(c: ptr<Canvas>, s: ptr<uint16>, i: int64, end: int64, x: int64,
     var gp: ptr<int64> = asptr(gl)
     var ng = emoClusterGlyphs(e, s, i, end, gp, 32)
     var pen = x
+    var lim = cint(mRint(float64(em) * 2.0)) + 4
     for k in 0..ng {
+        if !emoHasGlyph(e, gp[k]) {
+            continue
+        }
+        // поза кліпом (з запасом на bearing) - растр не потрібен, лише просунути перо
+        if pen - lim >= c.cx1 || pen + lim <= c.cx0 || by - lim >= c.cy1 || by + lim <= c.cy0 {
+            pen = pen + emoAdvance(e, gp[k], em)
+            continue
+        }
         var eg = emoRaster(e, gp[k], em)
         if eg == null {
+            pen = pen + emoAdvance(e, gp[k], em)
             continue
         }
         var gx = pen + eg.left
@@ -773,7 +791,11 @@ func sfTtfWidth(s: ptr<uint16>, n: int64, size: int64, bold: bool) -> float32 {
     var space = f32(ttfAdvance(f, ttfGlyphIndex(f, 32))) * sc
     var i: int64 = 0
     while i < n {
-        var ee = sfEmoEnd(s, n, i, f, bold)
+        var u0 = int64(s[i])
+        var ee = i
+        if (u0 >= 8204 && u0 <= 65039) || u0 >= 55296 || u0 == 169 || u0 == 174 || (u0 >= 35 && u0 <= 57) {
+            ee = sfEmoEnd(s, n, i, f, bold)
+        }
         if ee > i {
             w = w + f32(sfEmoWidth(s, i, ee, em))
             i = ee
@@ -782,6 +804,9 @@ func sfTtfWidth(s: ptr<uint16>, n: int64, size: int64, bold: bool) -> float32 {
         var cp = sfNextCp(s, n, addr(i))
         if cp == 9 {
             w = w + space * float32(4.0)
+            continue
+        }
+        if cp >= 8204 && sfZeroWidth(cp) {
             continue
         }
         w = w + sfCharWidth(f, em, cp, size, bold)
@@ -807,7 +832,11 @@ func cvDrawTtf(c: ptr<Canvas>, s: ptr<uint16>, n: int64, x: int64, y: int64, siz
     var by = y + baseline
     var i: int64 = 0
     while i < n {
-        var ee = sfEmoEnd(s, n, i, f, bold)
+        var u0 = int64(s[i])
+        var ee = i
+        if (u0 >= 8204 && u0 <= 65039) || u0 >= 55296 || u0 == 169 || u0 == 174 || (u0 >= 35 && u0 <= 57) {
+            ee = sfEmoEnd(s, n, i, f, bold)
+        }
         if ee > i {
             var ew = cvDrawEmoji(c, s, i, ee, cint(mRint(float64(pen))), by, em, ca)
             pen = pen + f32(ew)
@@ -817,6 +846,9 @@ func cvDrawTtf(c: ptr<Canvas>, s: ptr<uint16>, n: int64, x: int64, y: int64, siz
         var cp = sfNextCp(s, n, addr(i))
         if cp == 9 {
             pen = pen + space * float32(4.0)
+            continue
+        }
+        if cp >= 8204 && sfZeroWidth(cp) {
             continue
         }
         var ff = sfFallback(f, cp, bold)
