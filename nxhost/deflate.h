@@ -32,6 +32,8 @@ enum {
 /* Розпакувати сирий потік deflate (deflate64 != 0 - Deflate64, метод 9
  * ZIP: вікно 64 КБ, довжини до 65538). */
 int deflate_inflate(int deflate64, deflate_read_fn rd, deflate_write_fn wr, void *ctx);
+/* те саме; used (якщо не NULL) - скільки байтів входу з'їв потік: далі починається хвіст (gzip) */
+int deflate_inflate_used(int deflate64, deflate_read_fn rd, deflate_write_fn wr, void *ctx, size_t *used);
 
 /* Стиснути весь вхід у сирий потік deflate. 0 - гаразд, <0 - помилка
  * read/write чи пам'яті. */
