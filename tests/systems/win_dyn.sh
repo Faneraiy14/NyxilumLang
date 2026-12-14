@@ -11,7 +11,9 @@ command -v wine >/dev/null || { echo "win_dyn: нема wine - пропущен�
 WS=wineserver; [ -x /usr/lib/x86_64-linux-gnu/wine/wineserver ] && WS=/usr/lib/x86_64-linux-gnu/wine/wineserver
 W="$(mktemp -d)"; trap 'WINEPREFIX="${WINEPREFIX:-$W/pfx}" $WS -k 2>/dev/null; rm -rf "$W"' EXIT
 "$NXC" tests/systems/win_dyn.nx -o "$W/win_dyn.exe" --pe --target windows-x64 || { echo "❌ win_dyn не зібрався"; exit 1; }
-"$NXC" tests/systems/win_dyn_thread.nx -o "$W/win_dyn_thread.exe" --pe --target windows-x64 || { echo "❌ win_dyn_thread не зібрався"; exit 1; }
+for b in win_dyn_thread win_exit_thread; do
+    "$NXC" tests/systems/$b.nx -o "$W/$b.exe" --pe --target windows-x64 || { echo "❌ $b не зібрався"; exit 1; }
+done
 wr() {   # wr ім'я очікуваний-код: вивід має збігатися з tests/systems/ім'я.expected
     (cd "$W" && env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="${WINEPREFIX:-$W/pfx}" WINEDEBUG=-all WINEDLLOVERRIDES="mscoree,mshtml=;winealsa.drv,winepulse.drv=d" timeout 300 wine "$1.exe" >"$1.out" 2>/dev/null); code=$?
     tr -d '\r' < "$W/$1.out" > "$W/$1.txt"
@@ -20,4 +22,5 @@ wr() {   # wr ім'я очікуваний-код: вивід має збіга�
 }
 wr win_dyn 0
 wr win_dyn_thread 1
+wr win_exit_thread 3
 echo "✅ win_dyn"
