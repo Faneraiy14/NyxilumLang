@@ -1,0 +1,259 @@
+// S9/S10: вікно Win32 + контекст WGL (opengl32.dll) через sys/dyn на Windows: кольоровий трикутник у
+// «фіксованому» GL 1.1 (glBegin/glVertex2f), потім шейдер GLSL 1.20 через wglGetProcAddress (GL > 1.1) з
+// glUniform3f (float за позицією), glReadPixels - перевірка кольору. Запуск ЛИШЕ у віртуальному екрані:
+//   bash tests/systems/win_gl.sh   (wine + xvfb-run, Mesa llvmpipe; GLX перекладає сам wine)
+// Без NX_GL_XVFB=1 тест нічого не відкриває: вікна на справжньому екрані - заборонені.
+import "sys/dyn"
+
+var GL: int64 = 0
+var U32: int64 = 0
+var G32: int64 = 0
+var wgpa: int64 = 0
+
+// функція GL: wglGetProcAddress (GL > 1.1), інакше експорт opengl32.dll (GL 1.1)
+func gl(name: ptr<uint8>) -> int64 {
+    var a: int64 = 0
+    if wgpa != 0 {
+        a = dynCall(wgpa, int64(name), 0, 0, 0, 0, 0)
+        if a == 1 || a == 2 || a == 3 || a == -1 {
+            a = 0
+        }
+    }
+    if a == 0 {
+        a = dynSym(GL, name)
+    }
+    if a == 0 {
+        print("нема функції GL:")
+        print(name)
+        exit(1)
+    }
+    return a
+}
+
+func need(lib: int64, name: ptr<uint8>) -> int64 {
+    var a = dynSym(lib, name)
+    if a == 0 {
+        print("нема функції:")
+        print(name)
+        print(dynError())
+        exit(1)
+    }
+    return a
+}
+
+func check(what: ptr<uint8>, got: int64, want: int64, tol: int64) {
+    var d = got - want
+    if d < 0 {
+        d = 0 - d
+    }
+    if d > tol {
+        print("НЕ ТЕ:")
+        print(what)
+        print(got)
+        print(want)
+        exit(1)
+    }
+}
+
+func shader(kind: int64, src: ptr<uint8>) -> int64 {
+    var s = dynCall(gl("glCreateShader"), kind, 0, 0, 0, 0, 0)
+    var p = stackbuf(8)
+    var pp: ptr<int64> = asptr(p)
+    pp[0] = int64(src)
+    dynCall(gl("glShaderSource"), s, 1, int64(p), 0, 0, 0)
+    dynCall(gl("glCompileShader"), s, 0, 0, 0, 0, 0)
+    var ok = stackbuf(8)
+    var okp: ptr<int32> = asptr(ok)
+    okp[0] = 0
+    dynCall(gl("glGetShaderiv"), s, 35713, int64(ok), 0, 0, 0)    // GL_COMPILE_STATUS
+    if okp[0] == 0 {
+        var log = stackbuf(1024)
+        dynCall(gl("glGetShaderInfoLog"), s, 1000, 0, int64(log), 0, 0)
+        print("шейдер не зібрався:")
+        print(log)
+        exit(1)
+    }
+    return s
+}
+
+func readPixel(x: int64, y: int64, px: ptr<uint8>) {
+    dynBegin(gl("glReadPixels"))
+    dynInt(x)
+    dynInt(y)
+    dynInt(1)
+    dynInt(1)
+    dynInt(0x1908)                                                   // GL_RGBA
+    dynInt(0x1401)                                                   // GL_UNSIGNED_BYTE
+    dynInt(int64(px))
+    dynRun()
+}
+
+func vertex(x: float32, y: float32, r: float32, g: float32, b: float32) {
+    dynBegin(gl("glColor3f"))
+    dynF(r)
+    dynF(g)
+    dynF(b)
+    dynRun()
+    dynBegin(gl("glVertex2f"))
+    dynF(x)
+    dynF(y)
+    dynRun()
+}
+
+func triangle() {
+    dynCall(gl("glBegin"), 4, 0, 0, 0, 0, 0)                        // GL_TRIANGLES
+    vertex(-0.7, -0.5, 1.0, 0.0, 0.0)
+    vertex(0.7, -0.5, 0.0, 1.0, 0.0)
+    vertex(0.0, 0.8, 0.0, 0.0, 1.0)
+    dynCall(gl("glEnd"), 0, 0, 0, 0, 0, 0)
+}
+
+func clearBlue() {
+    dynBegin(gl("glClearColor"))
+    dynF(0.0)
+    dynF(0.0)
+    dynF(1.0)
+    dynF(1.0)
+    dynRun()
+    dynCall(gl("glClear"), 16384, 0, 0, 0, 0, 0)                    // GL_COLOR_BUFFER_BIT
+}
+
+func main() -> int32 {
+    if envGet("NX_GL_XVFB") == null {
+        print("пропущено: лише у віртуальному екрані (NX_GL_XVFB=1, див. win_gl.sh)")
+        return 0
+    }
+    GL = dynOpen("opengl32.dll")
+    U32 = dynOpen("user32.dll")
+    G32 = dynOpen("gdi32.dll")
+    if GL == 0 || U32 == 0 || G32 == 0 {
+        print("opengl32/user32/gdi32 не завантажились:")
+        print(dynError())
+        return 1
+    }
+    var k32 = dynOpen("kernel32.dll")
+    var inst = dynCall(need(k32, "GetModuleHandleA"), 0, 0, 0, 0, 0, 0)
+    // вікно вбудованого класу STATIC: WS_POPUP | WS_VISIBLE, 640x480
+    dynBegin(need(U32, "CreateWindowExA"))
+    dynInt(0)
+    dynInt(int64("STATIC"))
+    dynInt(int64("nx gl"))
+    dynInt(0x90000000)
+    dynInt(0)
+    dynInt(0)
+    dynInt(640)
+    dynInt(480)
+    dynInt(0)
+    dynInt(0)
+    dynInt(inst)
+    dynInt(0)
+    var hwnd = dynRun()
+    if hwnd == 0 {
+        print("CreateWindowExA не вдався")
+        return 1
+    }
+    var hdc = dynCall(need(U32, "GetDC"), hwnd, 0, 0, 0, 0, 0)
+
+    // PIXELFORMATDESCRIPTOR: RGBA 32 біти, глибина 24, подвійний буфер, вікно + OpenGL
+    var pf: ptr<uint8> = asptr(stackbuf(48))
+    memset(pf, 0, 48)
+    var pf16: ptr<uint16> = asptr(pf)
+    var pf32: ptr<uint32> = asptr(pf)
+    pf16[0] = 40            // nSize
+    pf16[1] = 1             // nVersion
+    pf32[1] = 0x25          // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+    pf[8] = 0               // PFD_TYPE_RGBA
+    pf[9] = 32              // cColorBits
+    pf[16] = 8              // cAlphaBits
+    pf[23] = 24             // cDepthBits
+    var fmt = dynCall(need(G32, "ChoosePixelFormat"), hdc, int64(pf), 0, 0, 0, 0) & 4294967295
+    if fmt == 0 {
+        print("ChoosePixelFormat: нічого")
+        return 1
+    }
+    if (dynCall(need(G32, "SetPixelFormat"), hdc, fmt, int64(pf), 0, 0, 0) & 4294967295) == 0 {
+        print("SetPixelFormat не вдався")
+        return 1
+    }
+    var ctx = dynCall(need(GL, "wglCreateContext"), hdc, 0, 0, 0, 0, 0)
+    if ctx == 0 {
+        print("wglCreateContext не вдався")
+        return 1
+    }
+    if (dynCall(need(GL, "wglMakeCurrent"), hdc, ctx, 0, 0, 0, 0) & 4294967295) == 0 {
+        print("wglMakeCurrent не вдався")
+        return 1
+    }
+    wgpa = need(GL, "wglGetProcAddress")
+    var ver: ptr<uint8> = asptr(dynCall(gl("glGetString"), 0x1F02, 0, 0, 0, 0, 0))     // GL_VERSION
+    print(ver)
+
+    // 1) GL 1.1: непрограмований трикутник на синьому тлі
+    dynCall(gl("glViewport"), 0, 0, 640, 480, 0, 0)
+    clearBlue()
+    triangle()
+    dynCall(gl("glFinish"), 0, 0, 0, 0, 0, 0)
+    var px: ptr<uint8> = asptr(stackbuf(16))
+    dynCall(gl("glPixelStorei"), 0x0D05, 1, 0, 0, 0, 0)             // GL_PACK_ALIGNMENT
+    // центр трикутника (0, -0.07) екрана: (r + g + b) / 3 від кольорів вершин
+    readPixel(320, 224, px)
+    put("центр: ")
+    print(int64(px[0]))
+    print(int64(px[1]))
+    print(int64(px[2]))
+    print(int64(px[3]))
+    check("центр R", int64(px[0]), 85, 12)
+    check("центр G", int64(px[1]), 85, 12)
+    check("центр B", int64(px[2]), 85, 12)
+    check("центр A", int64(px[3]), 255, 0)
+    readPixel(2, 2, px)
+    check("кут R", int64(px[0]), 0, 0)
+    check("кут G", int64(px[1]), 0, 0)
+    check("кут B", int64(px[2]), 255, 0)
+
+    // 2) GL 2.0 через wglGetProcAddress: колір вершини * uTint (glUniform3f - три float за позицією)
+    var vs = shader(35633, "#version 120\nvarying vec3 vCol;\nvoid main() { vCol = gl_Color.rgb; gl_Position = gl_Vertex; }\n")
+    var fs = shader(35632, "#version 120\nvarying vec3 vCol;\nuniform vec3 uTint;\nvoid main() { gl_FragColor = vec4(vCol * uTint, 1.0); }\n")
+    var prog = dynCall(gl("glCreateProgram"), 0, 0, 0, 0, 0, 0)
+    dynCall(gl("glAttachShader"), prog, vs, 0, 0, 0, 0)
+    dynCall(gl("glAttachShader"), prog, fs, 0, 0, 0, 0)
+    dynCall(gl("glLinkProgram"), prog, 0, 0, 0, 0, 0)
+    var st: ptr<int32> = asptr(stackbuf(8))
+    st[0] = 0
+    dynCall(gl("glGetProgramiv"), prog, 35714, int64(st), 0, 0, 0)     // GL_LINK_STATUS
+    if st[0] == 0 {
+        print("програма не злінкувалась")
+        return 1
+    }
+    clearBlue()
+    dynCall(gl("glUseProgram"), prog, 0, 0, 0, 0, 0)
+    var loc = dynCall(gl("glGetUniformLocation"), prog, int64("uTint"), 0, 0, 0, 0)
+    dynBegin(gl("glUniform3f"))
+    dynInt(loc)
+    dynF(1.0)
+    dynF(0.5)
+    dynF(0.0)
+    dynRun()
+    triangle()
+    dynCall(gl("glFinish"), 0, 0, 0, 0, 0, 0)
+    readPixel(320, 224, px)
+    put("з шейдером: ")
+    print(int64(px[0]))
+    print(int64(px[1]))
+    print(int64(px[2]))
+    check("шейдер R", int64(px[0]), 85, 12)
+    check("шейдер G", int64(px[1]), 43, 12)
+    check("шейдер B", int64(px[2]), 0, 1)
+    check("помилка GL", dynCall(gl("glGetError"), 0, 0, 0, 0, 0, 0) & 4294967295, 0, 0)
+
+    // показ кадру
+    check("SwapBuffers", dynCall(need(G32, "SwapBuffers"), hdc, 0, 0, 0, 0, 0) & 4294967295, 1, 0)
+    dynCall(need(GL, "wglMakeCurrent"), 0, 0, 0, 0, 0, 0)
+    dynCall(need(GL, "wglDeleteContext"), ctx, 0, 0, 0, 0, 0)
+    dynCall(need(U32, "ReleaseDC"), hwnd, hdc, 0, 0, 0, 0)
+    dynCall(need(U32, "DestroyWindow"), hwnd, 0, 0, 0, 0, 0)
+    print("OK")
+    return 0
+}
+
+[код 0]

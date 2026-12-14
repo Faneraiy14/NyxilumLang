@@ -57,6 +57,7 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
     cg_label = 0
     cg_winImports = asptr(0)
     cg_dyn = false
+    cg_wccall = false
     cg_usesTls = false
     cg_dynImps = asptr(0)
     cg_startTls = -1
@@ -320,6 +321,9 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         i = i + 1
     }
 
+    if cg_wccall {
+        winCcallEpilogue()
+    }
     if cg_dyn {
         if cg_usesTls {
             cgFail("tls() несумісний із sys/dyn (FS належить libc)")
@@ -353,6 +357,52 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         o.add(".section .note.GNU-stack,\"\",@progbits\n")
     }
     return o
+}
+
+// Windows x64: трамплін виклику функції DLL за Win64 ABI (S9/S10, sys/dyn на Windows). Блок int64 (як у
+// Linux, але позиційно): [0] адреса, [1..4] rcx rdx r8 r9, [7..10] xmm0..3 (сирі 64 біти; кожен аргумент
+// кладеться в ОБИДВА регістри своєї позиції - так працюють і variadic-функції), [15] n - слів у стеку (аргументи
+// з 5-го, у порядку), [20..] слова стеку; вихід [16] rax, [17] xmm0, [18] rdx. Тіньові 32 байти виділяються тут;
+// стек вирівнюється на 16. Внутрішня угода nx - SysV (блок у rdi); rbx і r12 зберігаються.
+func winCcallEpilogue() {
+    T("__nx_ccall_asm:")
+    T("    push %rbp")
+    T("    mov %rsp, %rbp")
+    T("    push %rbx")
+    T("    push %r12")
+    T("    mov %rdi, %rbx")
+    T("    mov 120(%rbx), %rcx")
+    T("    mov %rcx, %rax")
+    T("    shl $3, %rax")
+    T("    add $47, %rax")
+    T("    and $-16, %rax")
+    T("    sub %rax, %rsp")
+    T("    and $-16, %rsp")
+    T("    mov $0, %r12")
+    T("2:  cmp %rcx, %r12")
+    T("    jge 3f")
+    T("    mov 160(%rbx,%r12,8), %rax")
+    T("    mov %rax, 32(%rsp,%r12,8)")
+    T("    add $1, %r12")
+    T("    jmp 2b")
+    T("3:  movsd 56(%rbx), %xmm0")
+    T("    movsd 64(%rbx), %xmm1")
+    T("    movsd 72(%rbx), %xmm2")
+    T("    movsd 80(%rbx), %xmm3")
+    T("    mov 8(%rbx), %rcx")
+    T("    mov 16(%rbx), %rdx")
+    T("    mov 24(%rbx), %r8")
+    T("    mov 32(%rbx), %r9")
+    T("    mov (%rbx), %r11")
+    T("    call *%r11")
+    T("    mov %rax, 128(%rbx)")
+    T("    movsd %xmm0, 136(%rbx)")
+    T("    mov %rdx, 144(%rbx)")
+    T("    lea -16(%rbp), %rsp")
+    T("    pop %r12")
+    T("    pop %rbx")
+    T("    pop %rbp")
+    T("    ret")
 }
 
 // S10: динамічний ELF. ld.so уже виставив FS (TLS libc) і ініціалізував libc, тож власний arch_prctl

@@ -1,5 +1,6 @@
-// sys/dyn - завантаження системних бібліотек (.so) під час роботи й виклики їхніх функцій за C ABI (S10,
-// Linux x86-64): import "sys/dyn". Потрібно для драйвера відеокарти (libGL, libX11 - вікно й контекст OpenGL).
+// sys/dyn - завантаження системних бібліотек (.so, на Windows .dll) під час роботи й виклики їхніх функцій
+// за C ABI (S10, Linux x86-64 і Windows x64): import "sys/dyn". Потрібно для драйвера відеокарти (libGL, libX11 -
+// вікно й контекст OpenGL; на Windows opengl32/gdi32/user32). API однаковий; відмінності - у кінці заголовка.
 //
 // Як влаштовано: програма, що вживає цей модуль, збирається nxc як ДИНАМІЧНИЙ ELF (PT_INTERP
 // /lib64/ld-linux-x86-64.so.2, DT_NEEDED libc.so.6; потрібна glibc 2.34+, де dlopen живе в libc.so.6).
@@ -16,6 +17,13 @@
 //   - колбеків із C у NyxilumLang нема (події X11 - опитуванням XPending/XNextEvent);
 //   - структури за значенням, відповідь-структура через sret і long double не підтримані;
 //   - слів у стеку - до 32, tls() у такій програмі не вживати (FS належить libc).
+//
+// Windows (nxc --pe --target windows-x64): dynOpen = LoadLibraryW (шлях UTF-8 -> UTF-16), dynSym = GetProcAddress,
+// dynError = GetLastError текстом (FormatMessage), dynSymG шукає в kernel32, msvcrt і всіх відкритих dynOpen
+// (RTLD_DEFAULT на Windows немає). Трамплін __nx_ccall_asm - за Win64 ABI: аргумент за ПОЗИЦІЄЮ йде в rcx, rdx,
+// r8, r9 або xmm0..3 (dynInt/dynD/dynF рахують усі аргументи разом, а не окремо цілі й дробові), решта - у стеку
+// після 32 байтів тіньового місця; кожен із перших чотирьох кладеться в ОБИДВА регістри (variadic-функції:
+// double у xmm і в цілому регістрі). Дробові понад 4 - теж у стек. Потоки spawn() обмежень не мають.
 //
 // ЦІЛІ й вказівники - int64 (вказівник: int64(p)); float64 - double у xmm; float32 - float у xmm (старші 32
 // біт не вживаються): glClearColor, glUniform1f беруть float - передавати через dynF, а не dynD.
@@ -41,6 +49,12 @@ var __dyn_ns: int64 = 0
 var __dyn_pid: int64 = 0
 var __dyn_flush: int64 = 0
 var __dyn_open: bool = false         // між dynBegin і dynRun
+var __dyn_wfmt: int64 = 0            // Windows: FormatMessageA
+var __dyn_wmod: int64 = 0            // Windows: GetModuleHandleA
+var __dyn_wbyte: int64 = 0           // Windows: MultiByteToWideChar
+var __dyn_wwide: int64 = 0           // Windows: WideCharToMultiByte
+var __dyn_werr: int64 = 0            // Windows: код останньої помилки dynOpen/dynSym (0 - нема)
+var __dyn_whs: ptr<int64> = null     // Windows: відкриті бібліотеки для dynSymG (до 64; [0] - кількість)
 
 func dynFail(msg: ptr<uint8>) {
     print(msg)
@@ -52,18 +66,41 @@ func dynInit() {
     if __dyn_blk == null {
         __dyn_blk = asptr(alloc(8 * 52))
         __dyn_blk2 = asptr(alloc(8 * 52))
-        __dyn_dlopen = __nx_dynimp("dlopen")
-        __dyn_dlsym = __nx_dynimp("dlsym")
-        __dyn_dlerror = __nx_dynimp("dlerror")
-        __dyn_pid = syscall(39)
+        if isWindows() {
+            __dyn_dlopen = __nx_dynimp("LoadLibraryW")
+            __dyn_dlsym = __nx_dynimp("GetProcAddress")
+            __dyn_dlerror = __nx_dynimp("GetLastError")
+            __dyn_wfmt = __nx_dynimp("FormatMessageW")
+            __dyn_wmod = __nx_dynimp("GetModuleHandleA")
+            __dyn_wbyte = __nx_dynimp("MultiByteToWideChar")
+            __dyn_wwide = __nx_dynimp("WideCharToMultiByte")
+            __dyn_whs = asptr(alloc(8 * 65))
+            memset(__dyn_whs, 0, 8 * 65)
+        } else {
+            __dyn_dlopen = __nx_dynimp("dlopen")
+            __dyn_dlsym = __nx_dynimp("dlsym")
+            __dyn_dlerror = __nx_dynimp("dlerror")
+            __dyn_pid = syscall(39)
+        }
         __nx_exit_hook = int64(funcaddr(dynAtExit))
     }
 }
 
 // C лише з головного потоку: потоки spawn() мають %fs на свій блок без TLS libc - виклик закінчився б SIGSEGV
 func dynMain() {
-    if __nx_threaded && syscall(186) != __dyn_pid {
-        dynFail("dyn: виклик C лише з головного потоку")
+    if !isWindows() {
+        if __nx_threaded && syscall(186) != __dyn_pid {
+            dynFail("dyn: виклик C лише з головного потоку")
+        }
+    }
+}
+
+// чи це не потік spawn (на Windows - завжди так: потоки мають нормальний TLS)
+func dynOnMain() -> bool {
+    if isWindows() {
+        return true
+    } else {
+        return !(__nx_threaded && syscall(186) != __dyn_pid)
     }
 }
 
@@ -72,7 +109,15 @@ func dynFlush() {
     dynInit()
     dynMain()
     if __dyn_flush == 0 {
-        __dyn_flush = dynCall(__dyn_dlsym, 0, int64("fflush"), 0, 0, 0, 0)
+        if isWindows() {
+            // stdio msvcrt, якщо її завантажено (printf з DLL); ExitProcess буфери не скидає
+            var m = dynCall(__dyn_wmod, int64("msvcrt.dll"), 0, 0, 0, 0, 0)
+            if m != 0 {
+                __dyn_flush = dynCall(__dyn_dlsym, m, int64("fflush"), 0, 0, 0, 0)
+            }
+        } else {
+            __dyn_flush = dynCall(__dyn_dlsym, 0, int64("fflush"), 0, 0, 0, 0)
+        }
     }
     if __dyn_flush != 0 {
         dynCall(__dyn_flush, 0, 0, 0, 0, 0, 0)
@@ -83,7 +128,7 @@ func dynFlush() {
 var __dyn_exiting: bool = false
 
 func dynAtExit(arg: ptr<void>) -> int64 {
-    if __nx_threaded && syscall(186) != __dyn_pid {
+    if !dynOnMain() {
         return 0     // з потоку spawn C не кличемо; stdio libc не скидається (хук лишається для головного потоку)
     }
     if __dyn_exiting {
@@ -125,9 +170,24 @@ func dynStack(v: int64) {
     __dyn_blk[15] = __dyn_ns
 }
 
+// Windows: аргумент за позицією - у rcx/rdx/r8/r9 і в xmm0..3 (обидва, для variadic), п'ятий і далі - у стек
+func dynWinArg(v: int64) {
+    if __dyn_ni < 4 {
+        __dyn_blk[1 + __dyn_ni] = v
+        __dyn_blk[7 + __dyn_ni] = v
+        __dyn_ni = __dyn_ni + 1
+    } else {
+        dynStack(v)
+    }
+}
+
 // ціле або вказівник
 func dynInt(v: int64) {
     dynNeedBegin()
+    if isWindows() {
+        dynWinArg(v)
+        return
+    }
     if __dyn_ni < 6 {
         __dyn_blk[1 + __dyn_ni] = v
         __dyn_ni = __dyn_ni + 1
@@ -139,6 +199,10 @@ func dynInt(v: int64) {
 // сирі 64 біти у наступний xmm (або в стек, коли xmm0..7 вже зайняті)
 func dynBits(v: int64) {
     dynNeedBegin()
+    if isWindows() {
+        dynWinArg(v)
+        return
+    }
     if __dyn_nf < 8 {
         __dyn_blk[7 + __dyn_nf] = v
         __dyn_nf = __dyn_nf + 1
@@ -197,8 +261,18 @@ func dynCall(fn: int64, a: int64, b: int64, c: int64, d: int64, e: int64, f: int
     k[2] = b
     k[3] = c
     k[4] = d
-    k[5] = e
-    k[6] = f
+    if isWindows() {
+        k[7] = a
+        k[8] = b
+        k[9] = c
+        k[10] = d
+        k[20] = e          // 5-й і 6-й аргументи - у стек (нулі, якщо їх не було)
+        k[21] = f
+        k[15] = 2
+    } else {
+        k[5] = e
+        k[6] = f
+    }
     __nx_ccall(k)
     return k[16]
 }
@@ -232,34 +306,164 @@ func dynCallSig(fn: int64, sig: ptr<uint8>, args: ptr<int64>) -> int64 {
     return dynRun()
 }
 
-// dlopen(шлях, RTLD_NOW | RTLD_GLOBAL); 0 - не вдалося
+// Windows: рядок UTF-16 (з нулем) -> UTF-8 у out (cap байтів, з нулем); довжина в байтах
+func dynWideToUtf8(w: ptr<uint16>, out: ptr<uint8>, cap: int64) -> int64 {
+    dynInit()
+    out[0] = 0
+    dynBegin(__dyn_wwide)
+    dynInt(65001)
+    dynInt(0)
+    dynInt(int64(w))
+    dynInt(-1)
+    dynInt(int64(out))
+    dynInt(cap)
+    dynInt(0)
+    dynInt(0)
+    var n = dynRun() & 4294967295
+    if n > 0 {
+        return n - 1
+    }
+    out[0] = 0
+    return 0
+}
+
+// Windows: запам'ятати код помилки (GetLastError) одразу після невдалого виклику
+func dynWinFail() {
+    __dyn_werr = dynCall(__dyn_dlerror, 0, 0, 0, 0, 0, 0) & 4294967295
+    if __dyn_werr == 0 {
+        __dyn_werr = 1168      // ERROR_NOT_FOUND
+    }
+}
+
+// dlopen(шлях, RTLD_NOW | RTLD_GLOBAL) / LoadLibraryW; 0 - не вдалося
 func dynOpen(path: ptr<uint8>) -> int64 {
     dynInit()
+    if isWindows() {
+        var n = strLen(path)
+        var w: ptr<uint16> = asptr(alloc(2 * (n + 1)))
+        // MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n + 1)
+        var r = dynCall(__dyn_wbyte, 65001, 0, int64(path), -1, int64(w), n + 1) & 4294967295
+        if r == 0 {
+            __dyn_werr = 1113  // ERROR_NO_UNICODE_TRANSLATION
+            return 0
+        }
+        var h = dynCall(__dyn_dlopen, int64(w), 0, 0, 0, 0, 0)
+        if h == 0 {
+            dynWinFail()
+            return 0
+        }
+        var hs = __dyn_whs
+        if hs[0] < 64 {
+            hs[1 + hs[0]] = h
+            hs[0] = hs[0] + 1
+        }
+        return h
+    }
     return dynCall(__dyn_dlopen, int64(path), 258, 0, 0, 0, 0)
 }
 
-// dlsym(h, ім'я); 0 - символу нема
+// dlsym(h, ім'я) / GetProcAddress; 0 - символу нема
 func dynSym(h: int64, name: ptr<uint8>) -> int64 {
     dynInit()
-    return dynCall(__dyn_dlsym, h, int64(name), 0, 0, 0, 0)
+    var a = dynCall(__dyn_dlsym, h, int64(name), 0, 0, 0, 0)
+    if isWindows() && a == 0 {
+        dynWinFail()
+    }
+    return a
 }
 
-// символ із глобального простору (RTLD_DEFAULT = 0): libc і все, що завантажено з RTLD_GLOBAL (dynOpen)
+// символ із глобального простору: Linux - RTLD_DEFAULT (libc і все, що завантажено dynOpen); Windows - kernel32,
+// msvcrt (якщо завантажена) і бібліотеки, відкриті dynOpen (у порядку відкриття)
 func dynSymG(name: ptr<uint8>) -> int64 {
-    return dynSym(0, name)
+    if !isWindows() {
+        return dynSym(0, name)
+    }
+    dynInit()
+    var m = dynCall(__dyn_wmod, int64("kernel32.dll"), 0, 0, 0, 0, 0)
+    var a = dynCall(__dyn_dlsym, m, int64(name), 0, 0, 0, 0)
+    if a == 0 {
+        m = dynCall(__dyn_wmod, int64("msvcrt.dll"), 0, 0, 0, 0, 0)
+        if m != 0 {
+            a = dynCall(__dyn_dlsym, m, int64(name), 0, 0, 0, 0)
+        }
+    }
+    var hs = __dyn_whs
+    var i: int64 = 0
+    while a == 0 && i < hs[0] {
+        a = dynCall(__dyn_dlsym, hs[1 + i], int64(name), 0, 0, 0, 0)
+        i = i + 1
+    }
+    if a == 0 {
+        __dyn_werr = 127       // ERROR_PROC_NOT_FOUND
+    }
+    return a
 }
 
-// текст останньої помилки dlopen/dlsym (null - не було)
+// текст останньої помилки dynOpen/dynSym (null - не було): Linux - dlerror, Windows - "код N: текст ОС"
 func dynError() -> ptr<uint8> {
     dynInit()
+    if isWindows() {
+        if __dyn_werr == 0 {
+            return asptr(0)
+        }
+        var code = __dyn_werr
+        __dyn_werr = 0
+        var buf: ptr<uint8> = asptr(alloc(1100))
+        // "код N: " і текст ОС - в одному буфері (текст FormatMessage - з 600-го байта)
+        var msg = buf + 600
+        // FormatMessageW(FROM_SYSTEM | IGNORE_INSERTS, 0, код, 0, буфер, 400, 0) -> UTF-8
+        var wide: ptr<uint16> = asptr(alloc(900))
+        dynBegin(__dyn_wfmt)
+        dynInt(0x1200)
+        dynInt(0)
+        dynInt(code)
+        dynInt(0)
+        dynInt(int64(wide))
+        dynInt(400)
+        dynInt(0)
+        var nw = dynRun() & 4294967295
+        var n: int64 = 0
+        if nw > 0 {
+            n = dynWideToUtf8(wide, msg, 480)
+        }
+        var o: int64 = 0
+        memcpy(buf, "код ", 7)
+        o = 7
+        var digits: int64 = 0
+        var t = code
+        while t > 0 {
+            digits = digits + 1
+            t = t / 10
+        }
+        var q = digits
+        t = code
+        while q > 0 {
+            buf[o + q - 1] = uint8(48 + t % 10)
+            t = t / 10
+            q = q - 1
+        }
+        o = o + digits
+        if n > 0 {
+            while n > 0 && (msg[n - 1] == 10 || msg[n - 1] == 13 || msg[n - 1] == 32) {
+                n = n - 1
+            }
+            buf[o] = 58
+            buf[o + 1] = 32
+            o = o + 2
+            memcpy(buf + o, msg, n)
+            o = o + n
+        }
+        buf[o] = 0
+        return buf
+    }
     var e: ptr<uint8> = asptr(dynCall(__dyn_dlerror, 0, 0, 0, 0, 0, 0))
     if e == null {
         return e
     }
     // буфер glibc - тимчасовий; віддаємо копію
-    var n = strLen(e)
-    var c: ptr<uint8> = asptr(alloc(n + 1))
-    memcpy(c, e, n + 1)
+    var n2 = strLen(e)
+    var c: ptr<uint8> = asptr(alloc(n2 + 1))
+    memcpy(c, e, n2 + 1)
     return c
 }
 
