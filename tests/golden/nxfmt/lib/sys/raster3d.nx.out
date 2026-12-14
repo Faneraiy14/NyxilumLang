@@ -1,0 +1,630 @@
+// sys/raster3d - програмний растеризатор трикутників (свій код): перспективно-коректні UV, z-буфер (float64),
+// відсікання задніх граней, кліпінг (ближня площина + «охоронна смуга» по боках), обрізання по межах картинки,
+// правило заповнення top-left на цілих координатах 1/256 пікселя (без щілин і подвійного малювання між сусідніми
+// трикутниками), вибірка текстури найближчим сусідом, альфа-тест, освітлення Ламберта + ambient (на вершинах).
+// Використання з хоста: raster3dMesh / raster3dDepth / raster3dDraw (nxhost-nx/hostraster.nx, lib/raster3d.nx).
+//
+// Угоди (як в OpenGL і lib/mat4.nx): матриця - 16 чисел за стовпцями, clip = M * (x, y, z, 1); видимий об'єм
+// -w <= x, y, z <= w; y в NDC вгору, на картинці вниз. Лицьова грань - проти годинникової стрілки в NDC (дивлячись
+// на неї). Пікселі - ARGB 0xAARRGGBB (sys/image: Img). Нормалі - 9 чисел (матриця 3x3 за стовпцями, лише поворот)
+// переводять нормаль вершини в простір світла; light - одиничний напрям НА джерело світла.
+import "image.nx"
+
+var R3_CULL_NONE: int64 = 0
+var R3_CULL_BACK: int64 = 1
+var R3_CULL_FRONT: int64 = 2
+
+// охоронна смуга: трикутники ріжуться по |x|, |y| <= G * w, тож координати екрана завжди скінченні й малі
+var R3_GUARD: float64 = 4.0
+
+struct R3Mesh {
+    nv: int64
+    nt: int64
+    pos: ptr<float64>     // 3 на вершину
+    uv: ptr<float64>      // 2 на вершину (0..1, v вниз як у картинці)
+    nrm: ptr<float64>     // 3 на вершину або null
+    idx: ptr<int64>       // 3 на трикутник
+}
+
+struct R3Depth {
+    w: int64
+    h: int64
+    z: ptr<float64>
+}
+
+struct R3Opts {
+    cull: int64
+    alphaTest: int64      // піксель текстури з альфою < alphaTest не малюється (0 - без тесту)
+    lit: bool
+    lx: float64
+    ly: float64
+    lz: float64
+    ambient: float64
+    diffuse: float64
+    nm: ptr<float64>      // 9 чисел або null (одинична)
+}
+
+func r3OptsDefault(o: ptr<R3Opts>) {
+    o.cull = 1
+    o.alphaTest = 128
+    o.lit = false
+    o.lx = 0.0
+    o.ly = 0.0
+    o.lz = 1.0
+    o.ambient = 0.5
+    o.diffuse = 0.5
+    o.nm = asptr(0)
+}
+
+// null - пам'яті не дали
+func r3MeshNew(nv: int64, nt: int64, withNormals: bool) -> ptr<R3Mesh> {
+    if nv < 1 || nt < 0 || nv > 4000000 || nt > 4000000 {
+        return asptr(0)
+    }
+    var m = new(R3Mesh)
+    m.nv = nv
+    m.nt = nt
+    m.pos = asptr(alloc(nv * 24))
+    m.uv = asptr(alloc(nv * 16))
+    m.idx = asptr(alloc(nt * 24 + 8))
+    m.nrm = asptr(0)
+    if withNormals {
+        m.nrm = asptr(alloc(nv * 24))
+    }
+    if m.pos == null || m.uv == null || m.idx == null || (withNormals && m.nrm == null) {
+        r3MeshFree(m)
+        return asptr(0)
+    }
+    return m
+}
+
+func r3MeshFree(m: ptr<R3Mesh>) {
+    if m == null {
+        return
+    }
+    if m.pos != null {
+        free(m.pos)
+    }
+    if m.uv != null {
+        free(m.uv)
+    }
+    if m.nrm != null {
+        free(m.nrm)
+    }
+    if m.idx != null {
+        free(m.idx)
+    }
+    free(m)
+}
+
+// усі індекси в межах 0..nv-1
+func r3MeshOk(m: ptr<R3Mesh>) -> bool {
+    for i in 0..m.nt * 3 {
+        if m.idx[i] < 0 || m.idx[i] >= m.nv {
+            return false
+        }
+    }
+    return true
+}
+
+func r3DepthNew(w: int64, h: int64) -> ptr<R3Depth> {
+    if w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > 40000000 {
+        return asptr(0)
+    }
+    var d = new(R3Depth)
+    d.w = w
+    d.h = h
+    d.z = asptr(alloc(w * h * 8))
+    if d.z == null {
+        free(d)
+        return asptr(0)
+    }
+    r3DepthClear(d)
+    return d
+}
+
+func r3DepthClear(d: ptr<R3Depth>) {
+    var n = d.w * d.h
+    var z = d.z
+    for i in 0..n {
+        z[i] = 1.0e30
+    }
+}
+
+func r3DepthFree(d: ptr<R3Depth>) {
+    if d == null {
+        return
+    }
+    if d.z != null {
+        free(d.z)
+    }
+    free(d)
+}
+
+func r3Floor(d: float64) -> int64 {
+    var t = int64(d)
+    if float64(t) > d {
+        t = t - 1
+    }
+    return t
+}
+
+// відстань від вершини до площини відсікання k (>= 0 - всередині)
+func r3Plane(k: int64, p: ptr<float64>) -> float64 {
+    if k == 0 {
+        return p[2] + p[3]
+    }
+    if k == 1 {
+        return R3_GUARD * p[3] - p[0]
+    }
+    if k == 2 {
+        return R3_GUARD * p[3] + p[0]
+    }
+    if k == 3 {
+        return R3_GUARD * p[3] - p[1]
+    }
+    return R3_GUARD * p[3] + p[1]
+}
+
+// Sutherland-Hodgman по одній площині: вершина = 7 чисел (x, y, z, w, u, v, shade); повертає нову кількість
+func r3ClipPlane(k: int64, src: ptr<float64>, n: int64, dst: ptr<float64>) -> int64 {
+    var m: int64 = 0
+    for i in 0..n {
+        var a = src + i * 7
+        var b = src + ((i + 1) % n) * 7
+        var da = r3Plane(k, a)
+        var db = r3Plane(k, b)
+        var ina = da >= 0.0
+        var inb = db >= 0.0
+        if ina {
+            memcpy(dst + m * 7, a, 56)
+            m = m + 1
+        }
+        if ina != inb {
+            var t = da / (da - db)
+            var o = dst + m * 7
+            for j in 0..7 {
+                o[j] = a[j] + t * (b[j] - a[j])
+            }
+            m = m + 1
+        }
+    }
+    return m
+}
+
+struct R3Ctx {
+    px: ptr<uint32>
+    zb: ptr<float64>
+    w: int64
+    h: int64
+    tex: ptr<uint32>
+    tw: int64
+    th: int64
+    alphaTest: int64
+    cull: int64
+    count: int64
+}
+
+// трикутник у перетвореному вигляді: 3 вершини по 8 чисел (sx, sy у точках 1/256 як числа, z, 1/w, u/w, v/w, s/w, -)
+func r3Tri(c: ptr<R3Ctx>, a: ptr<float64>, b: ptr<float64>, d: ptr<float64>) {
+    var ax = r3Floor(a[0] * 256.0 + 0.5)
+    var ay = r3Floor(a[1] * 256.0 + 0.5)
+    var bx = r3Floor(b[0] * 256.0 + 0.5)
+    var by = r3Floor(b[1] * 256.0 + 0.5)
+    var cx = r3Floor(d[0] * 256.0 + 0.5)
+    var cy = r3Floor(d[1] * 256.0 + 0.5)
+    var area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if area == 0 {
+        return
+    }
+    var p0 = a
+    var p1 = b
+    var p2 = d
+    if area < 0 {
+        // лицьова (проти годинникової в NDC)
+        if c.cull == 2 {
+            return
+        }
+        // міняємо 1 і 2, щоб площа була додатна
+        var tx = bx
+        var ty = by
+        bx = cx
+        by = cy
+        cx = tx
+        cy = ty
+        p1 = d
+        p2 = b
+        area = 0 - area
+    } else if c.cull == 1 {
+        return
+    }
+    var minx = ax
+    var maxx = ax
+    var miny = ay
+    var maxy = ay
+    if bx < minx {
+        minx = bx
+    }
+    if cx < minx {
+        minx = cx
+    }
+    if bx > maxx {
+        maxx = bx
+    }
+    if cx > maxx {
+        maxx = cx
+    }
+    if by < miny {
+        miny = by
+    }
+    if cy < miny {
+        miny = cy
+    }
+    if by > maxy {
+        maxy = by
+    }
+    if cy > maxy {
+        maxy = cy
+    }
+    var x0 = minx >> 8
+    var x1 = maxx >> 8
+    var y0 = miny >> 8
+    var y1 = maxy >> 8
+    if x0 < 0 {
+        x0 = 0
+    }
+    if y0 < 0 {
+        y0 = 0
+    }
+    if x1 > c.w - 1 {
+        x1 = c.w - 1
+    }
+    if y1 > c.h - 1 {
+        y1 = c.h - 1
+    }
+    if x0 > x1 || y0 > y1 {
+        return
+    }
+    // E0: ребро 1->2 (вага вершини 0), E1: 2->0, E2: 0->1; у точці (px, py) в 1/256
+    var d0x = cx - bx
+    var d0y = cy - by
+    var d1x = ax - cx
+    var d1y = ay - cy
+    var d2x = bx - ax
+    var d2y = by - ay
+    // top-left: вісь y вниз, внутрішність - додатний бік; верхнє ребро dy == 0 && dx > 0, ліве dy < 0
+    var bi0: int64 = 0 - 1
+    var bi1: int64 = 0 - 1
+    var bi2: int64 = 0 - 1
+    if d0y < 0 || (d0y == 0 && d0x > 0) {
+        bi0 = 0
+    }
+    if d1y < 0 || (d1y == 0 && d1x > 0) {
+        bi1 = 0
+    }
+    if d2y < 0 || (d2y == 0 && d2x > 0) {
+        bi2 = 0
+    }
+    var sx0 = x0 * 256 + 128
+    var sy0 = y0 * 256 + 128
+    var e0r = d0x * (sy0 - by) - d0y * (sx0 - bx) + bi0
+    var e1r = d1x * (sy0 - cy) - d1y * (sx0 - cx) + bi1
+    var e2r = d2x * (sy0 - ay) - d2y * (sx0 - ax) + bi2
+    var s0x = 0 - d0y * 256
+    var s1x = 0 - d1y * 256
+    var s2x = 0 - d2y * 256
+    var s0y = d0x * 256
+    var s1y = d1x * 256
+    var s2y = d2x * 256
+    var inv = 1.0 / float64(area)
+    // атрибути лінійні по екрану: A(x, y) = (E0 * A0 + E1 * A1 + E2 * A2) / area - градієнти і початкове значення
+    var fe0 = float64(e0r - bi0) * inv
+    var fe1 = float64(e1r - bi1) * inv
+    var fe2 = float64(e2r - bi2) * inv
+    var gx0 = float64(s0x) * inv
+    var gx1 = float64(s1x) * inv
+    var gx2 = float64(s2x) * inv
+    var gy0 = float64(s0y) * inv
+    var gy1 = float64(s1y) * inv
+    var gy2 = float64(s2y) * inv
+    var z0 = p0[2]
+    var z1 = p1[2]
+    var z2 = p2[2]
+    var w0 = p0[3]
+    var w1 = p1[3]
+    var w2 = p2[3]
+    var u0 = p0[4]
+    var u1 = p1[4]
+    var u2 = p2[4]
+    var v0 = p0[5]
+    var v1 = p1[5]
+    var v2 = p2[5]
+    var q0 = p0[6]
+    var q1 = p1[6]
+    var q2 = p2[6]
+    var zr = fe0 * z0 + fe1 * z1 + fe2 * z2
+    var wr = fe0 * w0 + fe1 * w1 + fe2 * w2
+    var ur = fe0 * u0 + fe1 * u1 + fe2 * u2
+    var vr = fe0 * v0 + fe1 * v1 + fe2 * v2
+    var qr = fe0 * q0 + fe1 * q1 + fe2 * q2
+    var zdx = gx0 * z0 + gx1 * z1 + gx2 * z2
+    var wdx = gx0 * w0 + gx1 * w1 + gx2 * w2
+    var udx = gx0 * u0 + gx1 * u1 + gx2 * u2
+    var vdx = gx0 * v0 + gx1 * v1 + gx2 * v2
+    var qdx = gx0 * q0 + gx1 * q1 + gx2 * q2
+    var zdy = gy0 * z0 + gy1 * z1 + gy2 * z2
+    var wdy = gy0 * w0 + gy1 * w1 + gy2 * w2
+    var udy = gy0 * u0 + gy1 * u1 + gy2 * u2
+    var vdy = gy0 * v0 + gy1 * v1 + gy2 * v2
+    var qdy = gy0 * q0 + gy1 * q1 + gy2 * q2
+    var px = c.px
+    var zb = c.zb
+    var tex = c.tex
+    var tw = c.tw
+    var th = c.th
+    var twf = float64(tw)
+    var thf = float64(th)
+    var twm = tw - 1
+    var thm = th - 1
+    var at = c.alphaTest
+    var cw = c.w
+    var cnt: int64 = 0
+    var y = y0
+    while y <= y1 {
+        // проміжок рядка, де всі три ребра дають >= 0 (цілі числа, точно)
+        var xs = x0
+        var xe = x1
+        var empty = false
+        var k = 0
+        while k < 3 {
+            var e = e0r
+            var st = s0x
+            if k == 1 {
+                e = e1r
+                st = s1x
+            } else if k == 2 {
+                e = e2r
+                st = s2x
+            }
+            if st == 0 {
+                if e < 0 {
+                    empty = true
+                }
+            } else if st > 0 {
+                if e < 0 {
+                    var m = x0 + (0 - e + st - 1) / st
+                    if m > xs {
+                        xs = m
+                    }
+                }
+            } else {
+                if e < 0 {
+                    empty = true
+                } else {
+                    var m = x0 + e / (0 - st)
+                    if m < xe {
+                        xe = m
+                    }
+                }
+            }
+            k = k + 1
+        }
+        if !empty && xs <= xe {
+            var dxs = float64(xs - x0)
+            var z = zr + dxs * zdx
+            var iw = wr + dxs * wdx
+            var uu = ur + dxs * udx
+            var vv = vr + dxs * vdx
+            var qq = qr + dxs * qdx
+            var i = y * cw + xs
+            var x = xs
+            while x <= xe {
+                if z >= -1.0 && z <= 1.0 && z < zb[i] {
+                    var rw = 1.0 / iw
+                    var fu = uu * rw * twf
+                    var fv = vv * rw * thf
+                    var tx = twm
+                    var ty = thm
+                    if fu < 0.0 {
+                        tx = 0
+                    } else if fu < twf {
+                        tx = int64(fu)
+                    }
+                    if fv < 0.0 {
+                        ty = 0
+                    } else if fv < thf {
+                        ty = int64(fv)
+                    }
+                    var col = int64(tex[ty * tw + tx])
+                    if ((col >> 24) & 255) >= at {
+                        var si = int64(qq * rw * 256.0 + 0.5)
+                        var r = (((col >> 16) & 255) * si + 128) >> 8
+                        var g = (((col >> 8) & 255) * si + 128) >> 8
+                        var b = ((col & 255) * si + 128) >> 8
+                        if r > 255 {
+                            r = 255
+                        } else if r < 0 {
+                            r = 0
+                        }
+                        if g > 255 {
+                            g = 255
+                        } else if g < 0 {
+                            g = 0
+                        }
+                        if b > 255 {
+                            b = 255
+                        } else if b < 0 {
+                            b = 0
+                        }
+                        px[i] = uint32(4278190080 | (r << 16) | (g << 8) | b)
+                        zb[i] = z
+                        cnt = cnt + 1
+                    }
+                }
+                z = z + zdx
+                iw = iw + wdx
+                uu = uu + udx
+                vv = vv + vdx
+                qq = qq + qdx
+                i = i + 1
+                x = x + 1
+            }
+        }
+        e0r = e0r + s0y
+        e1r = e1r + s1y
+        e2r = e2r + s2y
+        zr = zr + zdy
+        wr = wr + wdy
+        ur = ur + udy
+        vr = vr + vdy
+        qr = qr + qdy
+        y = y + 1
+    }
+    c.count = c.count + cnt
+}
+
+// Малює меш у img; dp - буфер глибини того ж розміру. Повертає кількість записаних пікселів, -1 - розміри не
+// збігаються або пам'яті не дали. m - 16 чисел за стовпцями (MVP).
+func r3Draw(img: ptr<Img>, dp: ptr<R3Depth>, mesh: ptr<R3Mesh>, tex: ptr<Img>, m: ptr<float64>, o: ptr<R3Opts>) -> int64 {
+    if img == null || dp == null || mesh == null || tex == null || img.px == null || tex.px == null {
+        return 0 - 1
+    }
+    if dp.w != img.w || dp.h != img.h || tex.w < 1 || tex.h < 1 {
+        return 0 - 1
+    }
+    var nv = mesh.nv
+    var cv: ptr<float64> = asptr(alloc(nv * 56 + 8))
+    var buf: ptr<float64> = asptr(alloc(2 * 16 * 56))
+    if cv == null || buf == null {
+        if cv != null {
+            free(cv)
+        }
+        if buf != null {
+            free(buf)
+        }
+        return 0 - 1
+    }
+    var nm = o.nm
+    for i in 0..nv {
+        var x = mesh.pos[i * 3]
+        var y = mesh.pos[i * 3 + 1]
+        var z = mesh.pos[i * 3 + 2]
+        var q = cv + i * 7
+        q[0] = m[0] * x + m[4] * y + m[8] * z + m[12]
+        q[1] = m[1] * x + m[5] * y + m[9] * z + m[13]
+        q[2] = m[2] * x + m[6] * y + m[10] * z + m[14]
+        q[3] = m[3] * x + m[7] * y + m[11] * z + m[15]
+        q[4] = mesh.uv[i * 2]
+        q[5] = mesh.uv[i * 2 + 1]
+        var s: float64 = 1.0
+        if o.lit && mesh.nrm != null {
+            var nx = mesh.nrm[i * 3]
+            var ny = mesh.nrm[i * 3 + 1]
+            var nz = mesh.nrm[i * 3 + 2]
+            if nm != null {
+                var rx = nm[0] * nx + nm[3] * ny + nm[6] * nz
+                var ry = nm[1] * nx + nm[4] * ny + nm[7] * nz
+                var rz = nm[2] * nx + nm[5] * ny + nm[8] * nz
+                nx = rx
+                ny = ry
+                nz = rz
+            }
+            var dot = nx * o.lx + ny * o.ly + nz * o.lz
+            if !(dot > 0.0) {
+                dot = 0.0
+            }
+            s = o.ambient + o.diffuse * dot
+        }
+        q[6] = s
+    }
+    var c = new(R3Ctx)
+    c.px = img.px
+    c.zb = dp.z
+    c.w = img.w
+    c.h = img.h
+    c.tex = tex.px
+    c.tw = tex.w
+    c.th = tex.h
+    c.alphaTest = o.alphaTest
+    c.cull = o.cull
+    c.count = 0
+    var wf = float64(img.w)
+    var hf = float64(img.h)
+    var sv: ptr<float64> = asptr(alloc(10 * 64))
+    if sv == null {
+        free(cv)
+        free(buf)
+        return 0 - 1
+    }
+    var bufA = buf
+    var bufB = buf + 16 * 7
+    for t in 0..mesh.nt {
+        var n: int64 = 3
+        for k in 0..3 {
+            memcpy(bufA + k * 7, cv + mesh.idx[t * 3 + k] * 7, 56)
+        }
+        var cur = bufA
+        var oth = bufB
+        var plane: int64 = 0
+        while plane < 5 && n >= 3 {
+            // швидка перевірка: усі всередині - площину пропускаємо
+            var allIn = true
+            for k in 0..n {
+                if !(r3Plane(plane, cur + k * 7) >= 0.0) {
+                    allIn = false
+                }
+            }
+            if !allIn {
+                n = r3ClipPlane(plane, cur, n, oth)
+                var sw = cur
+                cur = oth
+                oth = sw
+            }
+            plane = plane + 1
+        }
+        if n < 3 {
+            continue
+        }
+        // у екран; вершина з w <= 0 після відсікання (дивна матриця) - трикутник відкидаємо
+        var good = true
+        for k in 0..n {
+            var p = cur + k * 7
+            var w = p[3]
+            if !(w > 0.000000001) {
+                good = false
+                break
+            }
+            var rw = 1.0 / w
+            var d = sv + k * 8
+            d[0] = (p[0] * rw * 0.5 + 0.5) * wf
+            d[1] = (0.5 - p[1] * rw * 0.5) * hf
+            d[2] = p[2] * rw
+            d[3] = rw
+            d[4] = p[4] * rw
+            d[5] = p[5] * rw
+            d[6] = p[6] * rw
+            if !(d[0] == d[0] && d[1] == d[1] && d[2] == d[2] && d[4] == d[4] && d[5] == d[5] && d[6] == d[6]) {
+                good = false
+                break
+            }
+            if d[0] > 100000000.0 || d[0] < -100000000.0 || d[1] > 100000000.0 || d[1] < -100000000.0 {
+                good = false
+                break
+            }
+        }
+        if !good {
+            continue
+        }
+        for k in 1..n - 1 {
+            r3Tri(c, sv, sv + k * 8, sv + (k + 1) * 8)
+        }
+    }
+    var cnt = c.count
+    free(sv)
+    free(c)
+    free(cv)
+    free(buf)
+    return cnt
+}
+
+[код 0]

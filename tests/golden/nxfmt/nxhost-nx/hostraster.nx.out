@@ -1,0 +1,479 @@
+// nx на Nyx: 3D-растеризатор і створення картинок - raster3d* та imageCreate/imageFlood/imageFillBox/imagePutPixel/
+// imageWritePng. Ядро - lib/sys/raster3d.nx (без VM), тут лише розбір аргументів і об'єкти Mesh3D/Depth3D.
+// Картинка (Image) - з hostsurface.nx. Опис - lib/raster3d.nx.
+import "../nyxvm-nx/api.nx"
+import "../lib/sys/raster3d.nx"
+import "hostutil.nx"
+import "hostsurface.nx"
+
+func r3MeshFinalize(p: ptr<void>, ud: ptr<void>) {
+    r3MeshFree(asptr(p))
+}
+
+func r3DepthFinalize(p: ptr<void>, ud: ptr<void>) {
+    r3DepthFree(asptr(p))
+}
+
+func r3MeshGet(vm: ptr<VM>, v: int64) -> ptr<R3Mesh> {
+    var m: ptr<R3Mesh> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "Mesh3D")))
+    if m == null {
+        nyx_raise(vm, "Очікувався меш (результат raster3dMesh)")
+    }
+    return m
+}
+
+func r3DepthGet(vm: ptr<VM>, v: int64) -> ptr<R3Depth> {
+    var d: ptr<R3Depth> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "Depth3D")))
+    if d == null {
+        nyx_raise(vm, "Очікувався буфер глибини (результат raster3dDepth)")
+    }
+    return d
+}
+
+// масив чисел -> alloc(n * 8); n має збігатися з want (або кратність, якщо want < 0 і k > 0); null - помилку піднято
+func r3Nums(vm: ptr<VM>, arr: int64, want: int64, name: ptr<uint8>) -> ptr<float64> {
+    if nyx_type(arr) != T_ARRAY {
+        hRaise3(vm, name, ": очікувався масив чисел", "")
+        return asptr(0)
+    }
+    var n = int64(nyx_array_len(arr))
+    if want >= 0 && n != want {
+        hRaise3(vm, name, ": неправильна кількість чисел", "")
+        return asptr(0)
+    }
+    var out: ptr<float64> = asptr(alloc(n * 8 + 8))
+    if out == null {
+        hRaise3(vm, name, ": бракує пам'яті", "")
+        return asptr(0)
+    }
+    for i in 0..n {
+        var d: float64 = 0.0
+        if !hNum(vm, nyx_array_get(arr, int32(i)), addr(d)) {
+            free(out)
+            return asptr(0)
+        }
+        out[i] = d
+    }
+    return out
+}
+
+// raster3dMesh(pos, uv, normals, indices) -> меш; pos [x,y,z,...], uv [u,v,...] (0..1, v вниз), normals [nx,ny,nz,...]
+// або null (без освітлення), indices - по три на трикутник (проти годинникової = лицьова)
+func n_raster3dMesh(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 4) {
+        return 2
+    }
+    var pos = r3Nums(vm, argv[0], 0 - 1, "raster3dMesh pos")
+    if pos == null {
+        return 2
+    }
+    var np = int64(nyx_array_len(argv[0]))
+    if np < 3 || np % 3 != 0 {
+        free(pos)
+        return hRaise(vm, "raster3dMesh: pos - кратна 3 кількість чисел (x, y, z на вершину)")
+    }
+    var nv = np / 3
+    var uv = r3Nums(vm, argv[1], nv * 2, "raster3dMesh uv")
+    if uv == null {
+        free(pos)
+        return 2
+    }
+    var nr: ptr<float64> = asptr(0)
+    if nyx_type(argv[2]) != T_NULL {
+        nr = r3Nums(vm, argv[2], nv * 3, "raster3dMesh normals")
+        if nr == null {
+            free(pos)
+            free(uv)
+            return 2
+        }
+    }
+    var ix = r3Nums(vm, argv[3], 0 - 1, "raster3dMesh indices")
+    if ix == null {
+        free(pos)
+        free(uv)
+        if nr != null {
+            free(nr)
+        }
+        return 2
+    }
+    var ni = int64(nyx_array_len(argv[3]))
+    if ni % 3 != 0 {
+        free(pos)
+        free(uv)
+        free(ix)
+        if nr != null {
+            free(nr)
+        }
+        return hRaise(vm, "raster3dMesh: індекси - по три на трикутник")
+    }
+    var m = r3MeshNew(nv, ni / 3, nr != null)
+    var bad = false
+    if m == null {
+        free(pos)
+        free(uv)
+        free(ix)
+        if nr != null {
+            free(nr)
+        }
+        return hRaise(vm, "raster3dMesh: бракує пам'яті або завелика кількість вершин/трикутників (до 4 млн)")
+    }
+    memcpy(m.pos, pos, nv * 24)
+    memcpy(m.uv, uv, nv * 16)
+    if nr != null {
+        memcpy(m.nrm, nr, nv * 24)
+    }
+    for i in 0..ni {
+        var f = ix[i]
+        if !(f >= 0.0 && f < float64(nv)) || float64(int64(f)) != f {
+            bad = true
+            break
+        }
+        m.idx[i] = int64(f)
+    }
+    free(pos)
+    free(uv)
+    free(ix)
+    if nr != null {
+        free(nr)
+    }
+    if bad {
+        r3MeshFree(m)
+        return hRaise(vm, "raster3dMesh: індекси - цілі числа в межах 0..кількість вершин-1")
+    }
+    ret[0] = nyx_object(vm, nyx_class_find(vm, "Mesh3D"), asptr(m))
+    return 0
+}
+
+func n_raster3dDepth(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var w: int64 = 0
+    var h: int64 = 0
+    if !sfI(vm, argv[0], addr(w)) || !sfI(vm, argv[1], addr(h)) {
+        return 2
+    }
+    var d = r3DepthNew(w, h)
+    if d == null {
+        return hRaise(vm, "raster3dDepth: розмір від 1 до 16384, пікселів до 40 млн")
+    }
+    ret[0] = nyx_object(vm, nyx_class_find(vm, "Depth3D"), asptr(d))
+    return 0
+}
+
+func n_raster3dClear(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var d = r3DepthGet(vm, argv[0])
+    if d == null {
+        return 2
+    }
+    r3DepthClear(d)
+    return 0
+}
+
+// raster3dDraw(img, depth, mesh, tex, matrix16, opts) -> кількість записаних пікселів
+// opts (мапа чи null): cull "back" (типово) | "front" | "none"; alphaTest 0..255 (типово 128); light [x,y,z] (напрям НА
+// світло; вмикає освітлення, потрібні normals), ambient (0.5), diffuse (0.5), normalMatrix [9 чисел за стовпцями]
+func n_raster3dDraw(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 5) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var dp = r3DepthGet(vm, argv[1])
+    if dp == null {
+        return 2
+    }
+    var mesh = r3MeshGet(vm, argv[2])
+    if mesh == null {
+        return 2
+    }
+    var tex = imgGet(vm, argv[3])
+    if tex == null {
+        return 2
+    }
+    var mx = r3Nums(vm, argv[4], 16, "raster3dDraw matrix")
+    if mx == null {
+        return 2
+    }
+    var o = new(R3Opts)
+    r3OptsDefault(o)
+    var opts: int64 = V_NULL
+    if argc >= 6 {
+        opts = argv[5]
+    }
+    var ot = nyx_type(opts)
+    var fail = false
+    if ot == 5 || ot == 6 {
+        var v: int64 = 0
+        if nyx_field_get(vm, opts, "cull", addr(v)) != 0 {
+            var s = hStr(vm, v)
+            if strEq(s, "none") {
+                o.cull = 0
+            } else if strEq(s, "back") {
+                o.cull = 1
+            } else if strEq(s, "front") {
+                o.cull = 2
+            } else {
+                fail = true
+                hRaise(vm, "raster3dDraw: cull - \"back\", \"front\" або \"none\"")
+            }
+            free(s)
+        }
+        if !fail && nyx_field_get(vm, opts, "alphaTest", addr(v)) != 0 {
+            var d: float64 = 0.0
+            if !hNum(vm, v, addr(d)) {
+                fail = true
+            } else {
+                o.alphaTest = cint(d)
+            }
+        }
+        if !fail && nyx_field_get(vm, opts, "ambient", addr(v)) != 0 {
+            if !hNum(vm, v, addr(o.ambient)) {
+                fail = true
+            }
+        }
+        if !fail && nyx_field_get(vm, opts, "diffuse", addr(v)) != 0 {
+            if !hNum(vm, v, addr(o.diffuse)) {
+                fail = true
+            }
+        }
+        if !fail && nyx_field_get(vm, opts, "light", addr(v)) != 0 && nyx_type(v) != T_NULL {
+            var l = r3Nums(vm, v, 3, "raster3dDraw light")
+            if l == null {
+                fail = true
+            } else {
+                o.lit = true
+                o.lx = l[0]
+                o.ly = l[1]
+                o.lz = l[2]
+                free(l)
+            }
+        }
+        if !fail && nyx_field_get(vm, opts, "normalMatrix", addr(v)) != 0 && nyx_type(v) != T_NULL {
+            o.nm = r3Nums(vm, v, 9, "raster3dDraw normalMatrix")
+            if o.nm == null {
+                fail = true
+            }
+        }
+    } else if ot != T_NULL {
+        fail = true
+        hRaise(vm, "raster3dDraw: opts - мапа або null")
+    }
+    var rc: int32 = 2
+    if !fail {
+        var n = r3Draw(im, dp, mesh, tex, mx, o)
+        if n < 0 {
+            rc = hRaise(vm, "raster3dDraw: буфер глибини має бути розміру картинки (або бракує пам'яті)")
+        } else {
+            ret[0] = nyx_number(float64(n))
+            rc = 0
+        }
+    }
+    free(mx)
+    if o.nm != null {
+        free(o.nm)
+    }
+    free(o)
+    return rc
+}
+
+// imageCreate(w, h) -> прозора картинка
+func n_imageNew(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var w: int64 = 0
+    var h: int64 = 0
+    if !sfI(vm, argv[0], addr(w)) || !sfI(vm, argv[1], addr(h)) {
+        return 2
+    }
+    if w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > 40000000 {
+        return hRaise(vm, "imageCreate: розмір від 1 до 16384, пікселів до 40 млн")
+    }
+    var px: ptr<uint32> = asptr(alloc(w * h * 4))
+    if px == null {
+        return hRaise(vm, "imageCreate: бракує пам'яті")
+    }
+    memset(px, 0, w * h * 4)
+    var r = new(Img)
+    r.w = w
+    r.h = h
+    r.px = px
+    ret[0] = imgWrap(vm, r)
+    return 0
+}
+
+// imageFlood(img, argb) - залити всю картинку (0 - прозора)
+func n_imageFill(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var c: int64 = 0
+    if !sfC(vm, argv[1], addr(c)) {
+        return 2
+    }
+    var n = im.w * im.h
+    for i in 0..n {
+        im.px[i] = uint32(c)
+    }
+    return 0
+}
+
+// imageFillBox(img, x, y, w, h, argb) - прямокутник замінює пікселі (без змішування), за межі не виходить
+func n_imageFillRect(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 6) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var x: int64 = 0
+    var y: int64 = 0
+    var w: int64 = 0
+    var h: int64 = 0
+    var c: int64 = 0
+    if !sfI(vm, argv[1], addr(x)) || !sfI(vm, argv[2], addr(y)) || !sfI(vm, argv[3], addr(w)) || !sfI(vm, argv[4], addr(h)) || !sfC(vm, argv[5], addr(c)) {
+        return 2
+    }
+    var x0 = imax(x, 0)
+    var y0 = imax(y, 0)
+    var x1 = imin(x + w, im.w)
+    var y1 = imin(y + h, im.h)
+    var yy = y0
+    while yy < y1 {
+        var xx = x0
+        while xx < x1 {
+            im.px[yy * im.w + xx] = uint32(c)
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    return 0
+}
+
+// imagePutPixel(img, x, y, argb) - за межами нічого не робить
+func n_imageSetPixel(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 4) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var x: int64 = 0
+    var y: int64 = 0
+    var c: int64 = 0
+    if !sfI(vm, argv[1], addr(x)) || !sfI(vm, argv[2], addr(y)) || !sfC(vm, argv[3], addr(c)) {
+        return 2
+    }
+    if x >= 0 && y >= 0 && x < im.w && y < im.h {
+        im.px[y * im.w + x] = uint32(c)
+    }
+    return 0
+}
+
+// imageWritePng(img, шлях) - PNG (RGB; прозорі пікселі лишаються як є в 0xRRGGBB - спершу залийте тло)
+func n_imageSavePng(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var p = hStr(vm, argv[1])
+    if sbCheckPath(vm, p) != 0 {
+        free(p)
+        return 2
+    }
+    var cv = new(Canvas)
+    cv.w = im.w
+    cv.h = im.h
+    cv.px = im.px
+    var n: int64 = 0
+    var png = cvPng(cv, addr(n))
+    free(cv)
+    if png == null {
+        free(p)
+        return hRaise(vm, "imageWritePng: бракує пам'яті для PNG")
+    }
+    var fd: int64 = -1
+    if p[0] != 0 {
+        fd = fileCreate(p)
+    }
+    var ok = fd >= 0
+    if ok {
+        var off: int64 = 0
+        while off < n {
+            var w = fdWrite(fd, png + off, n - off)
+            if w == -4 {
+                continue
+            }
+            if w <= 0 {
+                ok = false
+                break
+            }
+            off = off + w
+        }
+        fdClose(fd)
+    }
+    free(png)
+    if !ok {
+        var a = hCat3("imageWritePng: не вдалося записати ('", p, "')")
+        free(p)
+        var rc = hRaise(vm, a)
+        free(a)
+        return rc
+    }
+    free(p)
+    return 0
+}
+
+// imageResizeInto(src, dst) - зменшити/збільшити src у розмір наявної картинки dst (без нового виділення картинки щокадру)
+func n_imageResizeInto(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var src = imgGet(vm, argv[0])
+    if src == null {
+        return 2
+    }
+    var dst = imgGet(vm, argv[1])
+    if dst == null {
+        return 2
+    }
+    var px = imgScale(src, dst.w, dst.h)
+    if px == null {
+        return hRaise(vm, "imageResizeInto: бракує пам'яті")
+    }
+    memcpy(dst.px, px, dst.w * dst.h * 4)
+    free(px)
+    return 0
+}
+
+func registerRaster3d(vm: ptr<VM>) {
+    nyx_class_new(vm, "Mesh3D", funcaddr(r3MeshFinalize), asptr(0))
+    nyx_class_new(vm, "Depth3D", funcaddr(r3DepthFinalize), asptr(0))
+    hReg(vm, "raster3dMesh", -1, funcaddr(n_raster3dMesh))
+    hReg(vm, "raster3dDepth", -1, funcaddr(n_raster3dDepth))
+    hReg(vm, "raster3dClear", -1, funcaddr(n_raster3dClear))
+    hReg(vm, "raster3dDraw", -1, funcaddr(n_raster3dDraw))
+    hReg(vm, "imageResizeInto", -1, funcaddr(n_imageResizeInto))
+    hReg(vm, "imageCreate", -1, funcaddr(n_imageNew))
+    hReg(vm, "imageFlood", -1, funcaddr(n_imageFill))
+    hReg(vm, "imageFillBox", -1, funcaddr(n_imageFillRect))
+    hReg(vm, "imagePutPixel", -1, funcaddr(n_imageSetPixel))
+    hReg(vm, "imageWritePng", -1, funcaddr(n_imageSavePng))
+}
+
+[код 0]
