@@ -253,7 +253,7 @@ public class Parser
             }
             else
             {
-                var fieldName = Consume(TokenType.Identifier, "Очікується назва поля");
+                var fieldName = ConsumeMemberName("Очікується назва поля");
                 if (Peek().Type == TokenType.Punctuation && Peek().Value == ":")
                 {
                     Advance();
@@ -802,7 +802,7 @@ public class Parser
                 
                 while (Peek().Type != TokenType.Punctuation || Peek().Value != "}")
                 {
-                    var fieldName = Consume(TokenType.Identifier, "Очікується назва поля");
+                    var fieldName = ConsumeMemberName("Очікується назва поля");
                     Consume(TokenType.Punctuation, "Очікується ':'");
                     var fieldValue = ParseExpression();
                     structInit.Fields.Add(new StructFieldInit(fieldName.Value, fieldValue));
