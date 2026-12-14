@@ -109,6 +109,7 @@ typedef struct {
     void *ctx;
     unsigned char in[16384];
     size_t in_pos, in_len;
+    size_t in_total;       /* скільки байтів віддав rd */
     int in_eof;
     uint64_t bitbuf;
     int bitcnt;
@@ -133,6 +134,7 @@ static void inf_refill(Inf *s)
             }
             s->in_len = (size_t)n;
             s->in_pos = 0;
+            s->in_total += (size_t)n;
         }
         s->bitbuf |= (uint64_t)s->in[s->in_pos++] << s->bitcnt;
         s->bitcnt += 8;
@@ -331,7 +333,7 @@ static int inf_fixed(Inf *s, int d64)
     return inf_block(s, d64);
 }
 
-int deflate_inflate(int deflate64, deflate_read_fn rd, deflate_write_fn wr, void *ctx)
+int deflate_inflate_used(int deflate64, deflate_read_fn rd, deflate_write_fn wr, void *ctx, size_t *used)
 {
     Inf *s = malloc(sizeof *s);
     if (!s) return INF_MEM;
@@ -339,6 +341,7 @@ int deflate_inflate(int deflate64, deflate_read_fn rd, deflate_write_fn wr, void
     s->wr = wr;
     s->ctx = ctx;
     s->in_pos = s->in_len = 0;
+    s->in_total = 0;
     s->in_eof = 0;
     s->bitbuf = 0;
     s->bitcnt = 0;
@@ -358,8 +361,14 @@ int deflate_inflate(int deflate64, deflate_read_fn rd, deflate_write_fn wr, void
     } while (rc == INF_OK && !final);
     if (rc != INF_STOP && rc != INF_IO) inf_flush(s);
     if ((rc == INF_OK || rc == INF_EOF) && s->status) rc = s->status;
+    if (used) *used = s->in_total - (s->in_len - s->in_pos) - (size_t)(s->bitcnt / 8);
     free(s);
     return rc;
+}
+
+int deflate_inflate(int deflate64, deflate_read_fn rd, deflate_write_fn wr, void *ctx)
+{
+    return deflate_inflate_used(deflate64, rd, wr, ctx, NULL);
 }
 
 /* ==================== Стиснення ==================== */

@@ -61,6 +61,7 @@ const BUILTINS = [
     'procStart', 'procRun', 'procWait', 'procIsRunning', 'procKill', 'procPid', 'procExitCode',
     'procOutput', 'procErrorOutput', 'procWrite', 'procCloseInput',
     'zipExtract', 'zipEntries', 'zipExtractEntry', 'zipCreate',
+    'tarExtract', 'tarEntries',
 ];
 
 // Ідентифікатор в NyxilumLang може бути кирилицею (напр. "func подвоїти(x)"),

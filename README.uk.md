@@ -98,6 +98,7 @@ nx myprogram.nx
 | Оптимізація гарячих циклів | автоматично, вимикається через `NX_JIT=0` |
 | Файли й теки | `deleteFile`, `makeDir`, `dirExists`, `deleteDir`, `listDir` |
 | Архіви | `zipCreate`, `zipExtract`, `zipEntries`, `zipExtractEntry` |
+| Tar / tar.gz | `tarExtract`, `tarEntries` |
 | Вбудована БД | `dbOpen`, `dbGet/dbSet/dbHas/dbDelete`, `dbKeys`, `dbCount` — персистентна KV-база з WAL |
 | Конкурентність | `spawn(fn, ...args)`/`workerJoin(w)` — ізольовані воркери; `newChannel`/`channelSend`/`channelReceive` |
 | Зовнішні процеси ОС | `procStart`/`procRun` (запустити), `procWait`/`procIsRunning`/`procKill`, `procOutput`/`procErrorOutput` — реальний дочірній процес (не воркер) |

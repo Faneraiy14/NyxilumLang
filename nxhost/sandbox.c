@@ -169,7 +169,7 @@ static const Rule RULES[] = {
     { "fileModified", K_PATH, 0, -1 }, { "dbOpen", K_PATH, 0, -1 }, { "osDiskFree", K_PATH, 0, -1 },
     { "zipExtract", K_PATH, 0, 1 }, { "zipEntries", K_PATH, 0, -1 }, { "zipExtractEntry", K_PATH, 0, 2 },
     { "zipCreate", K_PATH, 0, 1 }, { "readFileBytes", K_PATH, 0, -1 }, { "writeFileBytes", K_PATH, 0, -1 },
-    { "appendFileBytes", K_PATH, 0, -1 },
+    { "appendFileBytes", K_PATH, 0, -1 }, { "tarExtract", K_PATH, 0, 1 }, { "tarEntries", K_PATH, 0, -1 },
     { "tcpConnect", K_NET, -1, -1 }, { "wsConnect", K_NET, -1, -1 }, { "httpServer", K_NET, -1, -1 },
     { "httpGet", K_NET, -1, -1 }, { "urlStatus", K_NET, -1, -1 }, { "httpPost", K_NET, -1, -1 },
     { "httpRequest", K_NET, -1, -1 },

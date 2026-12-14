@@ -216,7 +216,8 @@ public class Compiler
         "procOutput", "procErrorOutput", "procWrite", "procCloseInput",
         "ptyStart", "ptyRead", "ptyWrite", "ptyResize", "ptyIsRunning", "ptyExitCode", "ptyKill",
         "zipExtract", "zipEntries", "zipExtractEntry", "zipCreate",
-        "tcpConnect", "tcpSend", "tcpReceive", "tcpStartTls", "tcpClose"
+        "tcpConnect", "tcpSend", "tcpReceive", "tcpStartTls", "tcpClose",
+        "tarExtract", "tarEntries"
     };
 
     // knownGlobals — імена глобальних змінних, оголошених РАНІШЕ, поза цим

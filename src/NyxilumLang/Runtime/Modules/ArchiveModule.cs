@@ -76,6 +76,30 @@ public static class ArchiveModule
             return true;
         };
 
+        // tarExtract(archivePath, destDir[, maxBytes]) -> кількість розпакованих файлів; tar і tar.gz
+        // (gzip - за байтами 1f 8b), потоково. Захист і формат - TarExtractor.cs.
+        registry["tarExtract"] = args => {
+            if (args.Length < 2) throw new ArgumentOutOfRangeException("index");
+            var archive = args[0].ToString()!;
+            var destDir = args[1].ToString()!;
+            Sandbox.CheckPath(archive);
+            Sandbox.CheckPath(destDir);
+            long max = 0;
+            if (args.Length > 2 && args[2] != null)
+            {
+                var d = Convert.ToDouble(args[2]);
+                max = d >= 9e18 ? long.MaxValue : d > 0 ? (long)d : 0;
+            }
+            return (double)TarExtractor.Extract(archive, destDir, max);
+        };
+
+        // tarEntries(archivePath) -> масив імен файлів (звичайних і жорстких посилань) без розпаковування
+        registry["tarEntries"] = args => {
+            var archive = args[0].ToString()!;
+            Sandbox.CheckPath(archive);
+            return TarExtractor.Entries(archive);
+        };
+
         // zipCreate(zipPath, sourceDir) -> запаковує ЦІЛУ теку в новий zip
         // (напр. експорт світу/збірки). Якщо zipPath уже існує - видаляє
         // спершу: ZipFile.CreateFromDirectory інакше кидає помилку.
