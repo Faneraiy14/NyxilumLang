@@ -1,0 +1,95 @@
+// only-linux-x64 (sys/dyn: динамічний ELF; CI для Windows/arm64 цей тест пропускає)
+// S10: sys/sound - ALSA через libasound.so.2 на пристрої "null" (нічого не звучить): синус 440 Гц, 0,5 с.
+// Без libasound.so.2 тест нічого не перевіряє й теж друкує OK (run_systems не падає на машині без ALSA).
+import "sys/sound"
+
+// самоперевірка: друкує лише «OK» (і на машині без libasound - тоді тихий пропуск: раннер зливає stderr з виводом), а при збої -
+// номер перевірки й код 1; так .expected однаковий для машин з ALSA і без (CI-контейнер ubuntu:24.04 без libasound2)
+var __snd_bad: int64 = 0
+
+func chk(ok: bool, n: int64) {
+    if !ok {
+        print("ПРОВАЛ перевірки")
+        print(n)
+        __snd_bad = 1
+    }
+}
+
+func main() -> int32 {
+    if !soundAvailable() {
+        print("OK")
+        return 0
+    }
+    var libm = dynOpen("libm.so.6")
+    var sinf = dynSym(libm, "sin")
+    var rate: int64 = 44100
+    var frames: int64 = rate / 2
+    var buf: ptr<int16> = asptr(alloc(frames * 4))
+    var i: int64 = 0
+    while i < frames {
+        dynBegin(sinf)
+        dynD(6.283185307179586 * 440.0 * float64(i) / float64(rate))
+        dynRun()
+        var v = int16(dynRetD() * 12000.0)
+        buf[2 * i] = v
+        buf[2 * i + 1] = v
+        i = i + 1
+    }
+    var h = soundOpenDev("null", rate, 2, 50)
+    if h == 0 {
+        print(soundError())
+        return 1
+    }
+    var done: int64 = 0
+    while done < frames {
+        var n: int64 = frames - done
+        if n > 1024 {
+            n = 1024
+        }
+        var w = soundWrite(h, buf + 2 * done, n)
+        if w != n {
+            print("записано не все:")
+            print(w)
+            return 1
+        }
+        done = done + w
+    }
+    chk((done) == 22050, 1)
+    chk(soundAvail(h) >= 0, 2)
+    soundClose(h)
+    // стерео -> моно, інша частота
+    var h2 = soundOpenDev("null", 48000, 1, 20)
+    chk(h2 != 0, 3)
+    chk((soundWrite(h2, buf, 480)) == 480, 4)
+    soundClose(h2)
+    // дограти й писати знову (після drain пристрій у SETUP - потрібен prepare)
+    var h3 = soundOpenDev("null", rate, 2, 50)
+    chk((soundWrite(h3, buf, 1000)) == 1000, 5)
+    soundDrain(h3)
+    chk((soundWrite(h3, buf, 1000)) == 1000, 6)
+    soundClose(h3)
+    soundClose(h3)
+    chk((soundWrite(h3, buf, 10)) == -22, 7)
+    // помилки відкриття не падають; сама ALSA пише про невідомий пристрій у stderr - на час виклику глушимо його
+    var saved = syscall(32, 2)
+    var nul = syscall(2, "/dev/null", 1, 0)
+    syscall(33, nul, 2)
+    chk((soundOpenDev("nosuch", rate, 2, 50)) == 0, 8)
+    syscall(33, saved, 2)
+    syscall(3, nul)
+    syscall(3, saved)
+    chk(strLen(soundError()) > 0, 9)
+    chk((soundOpenDev("null", 0, 2, 50)) == 0, 10)
+    chk((soundOpenDev("null", rate, 3, 50)) == 0, 11)
+    chk((soundOpenDev("null", rate, 2, 100000)) == 0, 12)
+    chk((soundOpen(rate, 2, 0)) == 0, 13)
+    chk(strLen(soundError()) > 0, 14)
+    soundClose(0)
+    chk((soundWrite(0, buf, 10)) == -22, 15)
+    chk((soundAvail(0)) == -22, 16)
+    if __snd_bad != 0 {
+        return 1
+    }
+    print("OK")
+    return 0
+}

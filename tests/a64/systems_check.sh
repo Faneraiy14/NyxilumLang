@@ -22,6 +22,7 @@ pass=0; bad=""
 for f in [0-9]*.nx; do
     b=${f%.nx}
     [ -f "$b.expected" ] || continue
+    grep -q '^// only-linux-x64' "$f" && continue   # sys/dyn, sys/sound - лише Linux x86-64
     want=$(grep -oP '^// expect-exit: \K[0-9]+' "$f"); want=${want:-0}
     if ! "$NXC" "$f" --prelude "$PRE" --lib "$ROOT/lib" -o "$W/$b" --elf --arch arm64 $OPT > "$W/$b.cerr" 2>&1; then
         bad="$bad $b(компіляція: $(head -c 200 "$W/$b.cerr"))"; continue

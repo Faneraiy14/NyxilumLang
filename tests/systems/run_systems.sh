@@ -20,7 +20,7 @@ export NX_LIB="$LIB"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
 pass=0; fail=0
 ok() { echo "✅ $1"; pass=$((pass + 1)); }
-bad() { echo "❌ $1"; [ -n "$2" ] && printf '%s\n' "$2" | head -8 | sed 's/^/    /'; fail=$((fail + 1)); }
+bad() { echo "❌ $1"; [ -n "$2" ] && printf '%s\n' "$2" | head -8 | sed 's/^/    /'; fail=$((fail + 1)); failed_names="$failed_names $1"; }
 
 for f in [0-9]*.nx; do
     n="${f%.nx}"
@@ -220,5 +220,5 @@ for f in check/*.nx; do
     else ok "$n"; fi
 done
 echo "======================================"
-echo "Успішно: $pass | Провалено: $fail"
+echo "Успішно: $pass | Провалено: $fail${failed_names:+ (провалені:$failed_names)}"
 [ $fail = 0 ]

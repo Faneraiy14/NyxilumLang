@@ -1,0 +1,1362 @@
+// sys/tar - розпакування tar і tar.gz для системного режиму x86-64: import "sys/tar"
+// Та сама поведінка, що tarExtract / tarEntries у C#-nx (Runtime/Modules/ArchiveModule.cs) і nx-next
+// (nxhost/tar.c), включно з текстами помилок.
+//
+//   var e = new(TarError)
+//   var n = tarExtract("jre.tar.gz", "куди", 0, e)     // кількість файлів або -1 (текст - e.msg)
+//   var names = tarEntries("jre.tar.gz", e)            // ptr<Vec> рядків (лише файли) або null
+//   tarNamesFree(names)
+// maxBytes - ліміт розпакованого (<= 0 - 4 ГБ); e може бути null; e.msg - alloc.
+//
+// Формат: gzip визначається за байтами 1f 8b (інакше - звичайний tar); потік розпаковується
+// inflateStream (sys/deflate) і подається в автомат порціями, тож пам'ять не залежить від розміру
+// архіву. Заголовки: ustar (з префіксом), GNU (довгі імена 'L' і посилання 'K', base-256 розміри),
+// pax ('x': path, linkpath, size; 'g' - пропускається). Записи: файл ('0', нуль, '7'), тека ('5'),
+// символічне посилання ('2'), жорстке ('1': копія вже розпакованого файлу); решта (пристрої, fifo,
+// розріджені 'S') пропускається. Контрольна сума заголовка перевіряється; кінець - два нульові блоки,
+// обрізаний архів (чи без них) - помилка. Права: файл з будь-яким бітом виконання - 0755, інакше
+// 0644 (на Windows не ставляться); теки - 0755; час зміни не відновлюється. Рахуються файли
+// (звичайні й жорсткі посилання), не теки й не символічні посилання; на Windows символічні
+// посилання пропускаються.
+//
+// Захист (архів з інтернету недовірений): шлях запису - відносний, без "..", без "X:", без '\',
+// без нуль-байта ("." і порожні складові відкидаються); ціль символічного посилання - відносна,
+// ".." лише на початку й не вище за destDir; жоден запис не пишеться крізь символічне посилання
+// (кожна складова шляху перевіряється lstat, вона має бути текою - її створюємо, якщо нема); файл
+// не відкривається за посиланням (O_NOFOLLOW), наявне посилання на місці файлу замінюється.
+// Ліміти: розпаковане (заголовки по 512 байтів, дані файлів, копії жорстких посилань, пропущене, службові записи) - не більше
+// maxBytes, записів - не більше 200000, службовий запис (L, K, x) - не більше 1 МБ. Розміри з
+// заголовка (вісімкові й base-256) перевіряються на переповнення. Частково розпаковане при помилці
+// лишається всередині destDir.
+import "std.nx"
+import "deflate.nx"
+import "zip.nx"
+
+struct TarError {
+    msg: ptr<uint8>
+}
+
+var _TAR_MAX_FILES: int64 = 200000
+var _TAR_MAX_META: int64 = 1048576
+var _TAR_DEF_MAX: int64 = 4294967296
+
+var _TS_HDR: int64 = 0
+var _TS_DATA: int64 = 1
+var _TS_META: int64 = 2
+var _TS_PAD: int64 = 3
+var _TS_END: int64 = 4
+
+struct Tar {
+    extract: bool
+    fn: ptr<uint8>          // "tarExtract" / "tarEntries" - для текстів помилок
+    dest: ptr<uint8>        // повний шлях теки призначення
+    maxBytes: int64
+    state: int64
+    hdr: ptr<uint8>
+    hn: int64
+    zeros: int64
+    remain: int64
+    pad: int64
+    total: int64
+    entries: int64
+    count: int64
+    names: ptr<Vec>
+    metaKind: int64
+    meta: ptr<StrBuf>
+    longName: ptr<uint8>
+    longLink: ptr<uint8>
+    paxPath: ptr<uint8>
+    paxLink: ptr<uint8>
+    paxSize: int64
+    namesBytes: int64
+    out: ptr<ZFile>
+    curPath: ptr<uint8>
+    curExec: bool
+    lastDir: ptr<uint8>
+    err: ptr<uint8>
+}
+
+func _tarSetErr(e: ptr<TarError>, msg: ptr<uint8>) {
+    if e == null {
+        if msg != null {
+            free(msg)
+        }
+        return
+    }
+    if e.msg != null {
+        free(e.msg)
+    }
+    e.msg = msg
+}
+
+// -1 і текст (перша помилка лишається); a і c порожні - помилка ОС як є (текст .NET), без префікса
+func _tarFail(t: ptr<Tar>, a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) -> int64 {
+    if t.err != null {
+        return 0 - 1
+    }
+    var sb = strBufNew()
+    if a[0] != 0 || c[0] != 0 {
+        sb.add(t.fn)
+        sb.add(": ")
+    }
+    sb.add(a)
+    sb.add(b)
+    sb.add(c)
+    t.err = sb.dup()
+    sb.release()
+    return 0 - 1
+}
+
+func _tarFree(p: ptr<uint8>) {
+    if p != null {
+        free(p)
+    }
+}
+
+// ---------- числа в заголовку ----------
+
+// вісімкове поле (пробіли на початку, до NUL чи пробілу); -1 - не число чи переповнення
+func _tarOct(p: ptr<uint8>, n: int64) -> int64 {
+    var i: int64 = 0
+    while i < n && p[i] == 32 {
+        i = i + 1
+    }
+    var v: int64 = 0
+    var digits: int64 = 0
+    while i < n && p[i] >= 48 && p[i] <= 55 {
+        if v > 1152921504606846975 {
+            return 0 - 1
+        }
+        v = v * 8 + int64(p[i]) - 48
+        digits = digits + 1
+        i = i + 1
+    }
+    if digits == 0 {
+        return 0 - 1
+    }
+    while i < n && (p[i] == 32 || p[i] == 0) {
+        i = i + 1
+    }
+    if i < n {
+        return 0 - 1
+    }
+    return v
+}
+
+// розмір: вісімковий або base-256 (старший біт першого байта); -1 - хибний/завеликий/від'ємний
+func _tarSize(p: ptr<uint8>, n: int64) -> int64 {
+    if (p[0] & 128) == 0 {
+        return _tarOct(p, n)
+    }
+    if (p[0] & 64) != 0 {
+        return 0 - 1       // від'ємне
+    }
+    var v: int64 = int64(p[0] & 63)
+    var i: int64 = 1
+    while i < n {
+        if v > 36028797018963967 {
+            return 0 - 1
+        }
+        v = v * 256 + int64(p[i])
+        i = i + 1
+    }
+    return v
+}
+
+// ---------- шляхи ----------
+
+func _tarIsAlpha(c: uint8) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// шлях запису -> відносний нормалізований (alloc) або null, якщо небезпечний
+func _tarNorm(name: ptr<uint8>) -> ptr<uint8> {
+    var n = strLen(name)
+    if n == 0 || name[0] == 47 {
+        if n == 0 {
+            return _zipDup("")
+        }
+        return asptr(0)
+    }
+    if n >= 2 && name[1] == 58 && _tarIsAlpha(name[0]) {
+        return asptr(0)
+    }
+    var out = strBufNew()
+    var i: int64 = 0
+    var bad = false
+    var comps: int64 = 0
+    while i < n && !bad {
+        var c = name[i]
+        if c == 92 {
+            bad = true
+        } else if c == 58 && isWindows() {
+            bad = true
+        } else if c == 47 {
+            i = i + 1
+        } else {
+            var st = i
+            while i < n && name[i] != 47 {
+                if name[i] == 92 {
+                    bad = true
+                }
+                i = i + 1
+            }
+            var l = i - st
+            if l == 1 && name[st] == 46 {
+                // "." - пропускаємо
+            } else if l == 2 && name[st] == 46 && name[st + 1] == 46 {
+                bad = true
+            } else {
+                if out.len > 0 {
+                    out.byte(47)
+                }
+                out.addN(name + st, l)
+                comps = comps + 1
+                if comps > 128 {
+                    bad = true
+                }
+            }
+        }
+    }
+    if !bad && out.len > 2048 {
+        bad = true
+    }
+    if bad {
+        out.release()
+        return asptr(0)
+    }
+    var r = out.dup()
+    out.release()
+    return r
+}
+
+// глибина (кількість складових) тека посилання rel = "a/b/l" -> 2
+func _tarDepth(rel: ptr<uint8>) -> int64 {
+    var d: int64 = 0
+    var i: int64 = 0
+    while rel[i] != 0 {
+        if rel[i] == 47 {
+            d = d + 1
+        }
+        i = i + 1
+    }
+    return d
+}
+
+// ціль символічного посилання: відносна, ".." лише на початку й не вище destDir
+func _tarLinkOk(rel: ptr<uint8>, target: ptr<uint8>) -> bool {
+    var n = strLen(target)
+    if n == 0 || target[0] == 47 {
+        return false
+    }
+    if n >= 2 && target[1] == 58 && _tarIsAlpha(target[0]) {
+        return false
+    }
+    var depth = _tarDepth(rel)
+    var i: int64 = 0
+    var names = false
+    while i < n {
+        if target[i] == 92 {
+            return false
+        }
+        if target[i] == 47 {
+            i = i + 1
+            continue
+        }
+        var st = i
+        while i < n && target[i] != 47 {
+            if target[i] == 92 {
+                return false
+            }
+            i = i + 1
+        }
+        var l = i - st
+        if l == 1 && target[st] == 46 {
+            continue
+        }
+        if l == 2 && target[st] == 46 && target[st + 1] == 46 {
+            if names {
+                return false
+            }
+            depth = depth - 1
+            if depth < 0 {
+                return false
+            }
+        } else {
+            names = true
+        }
+    }
+    return true
+}
+
+// dest + "/" + rel (alloc)
+func _tarJoin(dest: ptr<uint8>, rel: ptr<uint8>) -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add(dest)
+    if sb.len == 0 || sb.data[sb.len - 1] != 47 {
+        sb.byte(47)
+    }
+    sb.add(rel)
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+// ---------- файлова система ----------
+
+// режим lstat (без розкриття посилань); -errno
+func _tarLstat(p: ptr<uint8>, mode: ptr<int64>) -> int64 {
+    if isWindows() {
+        // GetFileAttributesW не розкриває посилань: reparse point (0x400) - як символічне посилання
+        var w = __nx_wpath(p)
+        var at = wincall("GetFileAttributesW", w) & 4294967295
+        free(w)
+        if at == 4294967295 {
+            return 0 - 2
+        }
+        if (at & 1024) != 0 {
+            mode[0] = 40960
+        } else if (at & 16) != 0 {
+            mode[0] = 16384
+        } else {
+            mode[0] = 32768
+        }
+        return 0
+    } else {
+        var st: ptr<uint8> = stackbuf(144)
+        var r2 = syscall(6, p, st)
+        if r2 < 0 {
+            return r2
+        }
+        var m: ptr<uint32> = asptr(st + 24)
+        mode[0] = int64(m[0])
+        return 0
+    }
+    return 0
+}
+
+// скільки початку rel (до від'ємної межі складової) збігається з уже перевіреною текою ld:
+// індекс першої неперевіреної складової; > len(rel) - усе перевірено
+func _tarCommon(rel: ptr<uint8>, ld: ptr<uint8>) -> int64 {
+    var j: int64 = 0
+    var from: int64 = 0
+    while rel[j] != 0 && rel[j] == ld[j] {
+        if rel[j] == 47 {
+            from = j + 1
+        }
+        j = j + 1
+    }
+    if rel[j] == 0 && (ld[j] == 0 || ld[j] == 47) {
+        return j + 1
+    }
+    if ld[j] == 0 && rel[j] == 47 {
+        return j + 1
+    }
+    return from
+}
+
+// перевіряє (і створює, якщо create) складові rel; includeLast - остання теж має бути текою.
+// 0 - гаразд; -1 - помилка (t.err)
+func _tarWalk(t: ptr<Tar>, rel: ptr<uint8>, create: bool, includeLast: bool) -> int64 {
+    // кеш: уже перевірена тека
+    var n = strLen(rel)
+    var from: int64 = 0
+    if t.lastDir != null && create {
+        from = _tarCommon(rel, t.lastDir)
+        if from > n {
+            return 0       // усе вже перевірено
+        }
+    }
+    var full = _tarJoin(t.dest, rel)
+    var base = strLen(full) - n       // початок rel у full
+    var i = from
+    var rc: int64 = 0
+    while i < n && rc == 0 {
+        var j = i
+        while j < n && rel[j] != 47 {
+            j = j + 1
+        }
+        var last = j >= n
+        if last && !includeLast {
+            break
+        }
+        var c = full[base + j]
+        full[base + j] = 0
+        var m: int64 = 0
+        var r = _tarLstat(full, addr(m))
+        if r == 0 - 2 {
+            if create {
+                var mr: int64 = 0
+                if isWindows() {
+                    mr = makeDir(full)
+                } else {
+                    mr = syscall(83, full, 493)
+                }
+                if mr != 0 && mr != 0 - 17 {
+                    var s = _zipIoErr(full, 0 - mr, true)
+                    rc = _tarFail(t, "", s, "")
+                    free(s)
+                }
+            } else {
+                rc = _tarFail(t, "не знайдено '", rel, "'")
+            }
+        } else if r < 0 {
+            var s2 = _zipIoErr(full, 0 - r, false)
+            rc = _tarFail(t, "", s2, "")
+            free(s2)
+        } else if (m & 61440) != 16384 {
+            rc = _tarFail(t, "'", rel, "' проходить крізь символічне посилання або файл")
+        }
+        full[base + j] = c
+        i = j + 1
+    }
+    free(full)
+    if rc == 0 && create && includeLast {
+        _tarFree(t.lastDir)
+        t.lastDir = _zipDup(rel)
+    } else if rc == 0 && create && !includeLast {
+        // кеш для теки-батька
+        var k = n
+        while k > 0 && rel[k - 1] != 47 {
+            k = k - 1
+        }
+        if k > 0 {
+            _tarFree(t.lastDir)
+            t.lastDir = strNDup(rel, k - 1)
+        }
+    }
+    return rc
+}
+
+// відкрити файл для запису без проходу крізь посилання; null і t.err при помилці
+func _tarCreate(t: ptr<Tar>, full: ptr<uint8>, exec: bool) -> ptr<ZFile> {
+    var err: ptr<uint8> = asptr(0)
+    if isWindows() {
+        var wf = _zipOpen(full, _ZF_WRITE, _ZF_CREATE_NEW, _ZF_SHARE_NONE, 0, addr(err))
+        if wf == null {
+            _tarFail(t, "", err, "")
+            free(err)
+        }
+        return wf
+    } else {
+        var fd = syscall(2, full, 524288 | 131072 | 1 | 64 | 128, 420)
+        if fd < 0 {
+            var s = _zipIoErr(full, 0 - fd, false)
+            _tarFail(t, "", s, "")
+            free(s)
+            return asptr(0)
+        }
+        var f = new(ZFile)
+        f.fd = fd
+        f.path = _zipFullPath(full)
+        return f
+    }
+    return asptr(0)
+}
+
+// на місці файлу/посилання (не теки) звільнити шлях; -1 - це тека чи помилка
+func _tarClear(t: ptr<Tar>, full: ptr<uint8>, rel: ptr<uint8>, forFile: bool) -> int64 {
+    var m: int64 = 0
+    var r = _tarLstat(full, addr(m))
+    if r == 0 - 2 {
+        return 0
+    }
+    if r < 0 {
+        var s = _zipIoErr(full, 0 - r, false)
+        var rc = _tarFail(t, "", s, "")
+        free(s)
+        return rc
+    }
+    if (m & 61440) == 16384 {
+        return _tarFail(t, "'", rel, "' - тека, а в архіві не тека")
+    }
+    var u: int64 = 0
+    if isWindows() {
+        u = removeFile(full)
+    } else {
+        u = syscall(87, full)
+    }
+    if u < 0 && u != 0 - 2 {
+        var s2 = _zipIoErr(full, 0 - u, false)
+        var rc2 = _tarFail(t, "", s2, "")
+        free(s2)
+        return rc2
+    }
+    return 0
+}
+
+func _tarChmod(full: ptr<uint8>, exec: bool) {
+    if isWindows() {
+        return
+    } else {
+        var m: int64 = 420
+        if exec {
+            m = 493
+        }
+        syscall(90, full, m)
+    }
+}
+
+// символічне посилання з архіву; на Windows пропускається (не пишемо крізь reparse point)
+func _tarSymlink(t: ptr<Tar>, rel: ptr<uint8>, lk: ptr<uint8>) -> int64 {
+    var rc: int64 = 0
+    if isWindows() {
+        return 0
+    } else {
+        var full2 = _tarJoin(t.dest, rel)
+        if _tarWalk(t, rel, true, false) != 0 || _tarClear(t, full2, rel, false) != 0 {
+            rc = 0 - 1
+        } else {
+            var sr = syscall(88, lk, full2)
+            if sr < 0 {
+                var s = _zipIoErr(full2, 0 - sr, false)
+                rc = _tarFail(t, "", s, "")
+                free(s)
+            }
+        }
+        free(full2)
+    }
+    return rc
+}
+
+// ---------- службові записи ----------
+
+// "довжина ключ=значення\n" ...; -1 - помилка
+func _tarPax(t: ptr<Tar>) -> int64 {
+    var d = t.meta.data
+    var n = t.meta.len
+    var i: int64 = 0
+    while i < n {
+        var l: int64 = 0
+        var j = i
+        while j < n && d[j] >= 48 && d[j] <= 57 {
+            l = l * 10 + int64(d[j]) - 48
+            if l > 2000000 {
+                return _tarFail(t, "неправильний pax-запис", "", "")
+            }
+            j = j + 1
+        }
+        var end = i + l
+        if j == i || j >= n || d[j] != 32 || end > n || end <= j + 2 || d[end - 1] != 10 {
+            return _tarFail(t, "неправильний pax-запис", "", "")
+        }
+        var ks = j + 1
+        var ke = ks
+        while ke < end - 1 && d[ke] != 61 {
+            ke = ke + 1
+        }
+        if ke >= end - 1 {
+            return _tarFail(t, "неправильний pax-запис", "", "")
+        }
+        var vs = ke + 1
+        var vl = end - 1 - vs
+        var kl = ke - ks
+        if kl >= 10 && memEq(d + ks, "GNU.sparse", 10) {
+            return _tarFail(t, "розріджені файли не підтримуються", "", "")
+        }
+        if kl == 4 && memEq(d + ks, "path", 4) || kl == 8 && memEq(d + ks, "linkpath", 8) {
+            var v = strNDup(d + vs, vl)
+            if strLen(v) != vl {
+                free(v)
+                return _tarFail(t, "нуль-байт в імені pax", "", "")
+            }
+            if kl == 4 {
+                _tarFree(t.paxPath)
+                t.paxPath = v
+            } else {
+                _tarFree(t.paxLink)
+                t.paxLink = v
+            }
+        } else if kl == 4 && memEq(d + ks, "size", 4) {
+            var sz: int64 = 0
+            var k: int64 = 0
+            if vl == 0 {
+                return _tarFail(t, "неправильний розмір у заголовку", "", "")
+            }
+            while k < vl {
+                var c = d[vs + k]
+                if c < 48 || c > 57 || sz > 460000000000000000 {
+                    return _tarFail(t, "неправильний розмір у заголовку", "", "")
+                }
+                sz = sz * 10 + int64(c) - 48
+                k = k + 1
+            }
+            t.paxSize = sz
+        }
+        i = end
+    }
+    return 0
+}
+
+// ---------- автомат ----------
+
+func _tarBegin(t: ptr<Tar>, st: int64, size: int64) -> int64 {
+    t.state = st
+    t.remain = size
+    var r = size % 512
+    t.pad = 0
+    if r != 0 {
+        t.pad = 512 - r
+    }
+    if size == 0 {
+        return _tarDone(t)
+    }
+    return 0
+}
+
+// байти поточного стану скінчились
+func _tarDone(t: ptr<Tar>) -> int64 {
+    var st = t.state
+    if st == _TS_DATA {
+        if t.out != null {
+            var f = t.out
+            t.out = asptr(0)
+            f.close()
+            _tarChmod(t.curPath, t.curExec)
+        }
+        if t.curPath != null {
+            free(t.curPath)
+            t.curPath = asptr(0)
+        }
+        t.count = t.count + 1
+    } else if st == _TS_META {
+        var rc: int64 = 0
+        if t.metaKind == 76 || t.metaKind == 75 {
+            var s = t.meta.dup()
+            if t.metaKind == 76 {
+                _tarFree(t.longName)
+                t.longName = s
+            } else {
+                _tarFree(t.longLink)
+                t.longLink = s
+            }
+        } else {
+            rc = _tarPax(t)
+        }
+        t.meta.clear()
+        if rc != 0 {
+            return rc
+        }
+    }
+    if st != _TS_PAD && t.pad > 0 {
+        t.state = _TS_PAD
+        t.remain = t.pad
+        return 0
+    }
+    t.state = _TS_HDR
+    return 0
+}
+
+// порція вмісту; 0 - далі, 1 - кінець архіву, -1 - помилка (t.err)
+func _tarFeed(t: ptr<Tar>, p0: ptr<uint8>, n0: int64) -> int64 {
+    var p = p0
+    var n = n0
+    while n > 0 {
+        if t.state == _TS_END {
+            return 1
+        }
+        if t.state == _TS_HDR {
+            var k = 512 - t.hn
+            if k > n {
+                k = n
+            }
+            memcpy(t.hdr + t.hn, p, k)
+            t.hn = t.hn + k
+            p = p + k
+            n = n - k
+            if t.hn == 512 {
+                t.hn = 0
+                if _tarHeader(t) != 0 {
+                    return 0 - 1
+                }
+            }
+        } else {
+            var k2 = t.remain
+            if k2 > n {
+                k2 = n
+            }
+            if t.state == _TS_DATA {
+                if t.out != null {
+                    var we = t.out.write(p, k2)
+                    if we != null {
+                        t.err = we
+                        return 0 - 1
+                    }
+                }
+            } else if t.state == _TS_META {
+                t.meta.addN(p, k2)
+            }
+            p = p + k2
+            n = n - k2
+            t.remain = t.remain - k2
+            if t.remain == 0 {
+                if _tarDone(t) != 0 {
+                    return 0 - 1
+                }
+            }
+        }
+    }
+    if t.state == _TS_END {
+        return 1
+    }
+    return 0
+}
+
+func _tarSum(h: ptr<uint8>, signed: bool) -> int64 {
+    var s: int64 = 0
+    for i in 0..512 {
+        var c: int64 = int64(h[i])
+        if i >= 148 && i < 156 {
+            c = 32
+        }
+        if signed && c > 127 {
+            c = c - 256
+        }
+        s = s + c
+    }
+    return s
+}
+
+// ім'я в список tarEntries; бюджет пам'яті на імена - 64 МБ
+func _tarName(t: ptr<Tar>, rel: ptr<uint8>) -> int64 {
+    t.namesBytes = t.namesBytes + strLen(rel) + 16
+    if t.namesBytes > 67108864 {
+        return _tarFail(t, "імена файлів перевищують 64 МБ", "", "")
+    }
+    t.names.pushPtr(_zipDup(rel))
+    return 0
+}
+
+func _tarLimit(t: ptr<Tar>, size: int64) -> int64 {
+    if size < 0 || size > t.maxBytes - t.total {
+        var sb = strBufNew()
+        sb.add("розпаковане перевищує ліміт (")
+        sb.addInt(t.maxBytes)
+        sb.add(" байтів)")
+        var s = sb.dup()
+        sb.release()
+        var rc = _tarFail(t, s, "", "")
+        free(s)
+        return rc
+    }
+    t.total = t.total + size
+    return 0
+}
+
+func _tarUnsafe(t: ptr<Tar>, name: ptr<uint8>) -> int64 {
+    return _tarFail(t, "підозрілий шлях у архіві ('", name, "') - можлива атака через шляхи")
+}
+
+// копія файлу (жорстке посилання); -1 - помилка
+func _tarCopy(t: ptr<Tar>, srcRel: ptr<uint8>, rel: ptr<uint8>, exec: bool) -> int64 {
+    if _tarWalk(t, srcRel, false, false) != 0 {
+        return 0 - 1
+    }
+    var sfull = _tarJoin(t.dest, srcRel)
+    var m: int64 = 0
+    var r = _tarLstat(sfull, addr(m))
+    if r < 0 || (m & 61440) != 32768 {
+        free(sfull)
+        return _tarFail(t, "ціль жорсткого посилання '", srcRel, "' не є розпакованим файлом")
+    }
+    var sfd: int64 = 0
+    if isWindows() {
+        sfd = fileOpen(sfull)
+    } else {
+        sfd = syscall(2, sfull, 524288 | 131072, 0)
+    }
+    if sfd < 0 {
+        var s = _zipIoErr(sfull, 0 - sfd, false)
+        var rc0 = _tarFail(t, "", s, "")
+        free(s)
+        free(sfull)
+        return rc0
+    }
+    free(sfull)
+    var full = _tarJoin(t.dest, rel)
+    var rc: int64 = 0
+    if _tarWalk(t, rel, true, false) != 0 || _tarClear(t, full, rel, true) != 0 {
+        rc = 0 - 1
+    }
+    var out: ptr<ZFile> = asptr(0)
+    if rc == 0 {
+        out = _tarCreate(t, full, exec)
+        if out == null {
+            rc = 0 - 1
+        }
+    }
+    if rc == 0 {
+        var buf: ptr<uint8> = asptr(alloc(65536))
+        while rc == 0 {
+            var k = fdRead(sfd, buf, 65536)
+            if k == 0 - 4 {
+                continue
+            }
+            if k < 0 {
+                var s3 = _zipIoErr(rel, 0 - k, false)
+                rc = _tarFail(t, "", s3, "")
+                free(s3)
+                break
+            }
+            if k == 0 {
+                break
+            }
+            if _tarLimit(t, k) != 0 {
+                rc = 0 - 1
+                break
+            }
+            var we = out.write(buf, k)
+            if we != null {
+                t.err = we
+                rc = 0 - 1
+            }
+        }
+        free(buf)
+        out.close()
+        if rc == 0 {
+            _tarChmod(full, exec)
+        }
+    }
+    fdClose(sfd)
+    free(full)
+    return rc
+}
+
+// один заголовок (512 байтів у t.hdr); 0 - гаразд
+func _tarHeader(t: ptr<Tar>) -> int64 {
+    var h = t.hdr
+    var zero = true
+    for i in 0..512 {
+        if h[i] != 0 {
+            zero = false
+            break
+        }
+    }
+    if zero {
+        t.zeros = t.zeros + 1
+        if t.zeros >= 2 {
+            t.state = _TS_END
+        }
+        return 0
+    }
+    t.zeros = 0
+    var want = _tarOct(h + 148, 8)
+    if want < 0 || (want != _tarSum(h, false) && want != _tarSum(h, true)) {
+        return _tarFail(t, "неправильна контрольна сума заголовка", "", "")
+    }
+    // заголовок теж рахується в ліміт: нескінченна черга порожніх записів - теж бомба
+    if _tarLimit(t, 512) != 0 {
+        return 0 - 1
+    }
+    var size = _tarSize(h + 124, 12)
+    if size < 0 {
+        return _tarFail(t, "неправильний розмір у заголовку", "", "")
+    }
+    var tf = int64(h[156])
+    if tf == 76 || tf == 75 || tf == 120 {
+        if size > _TAR_MAX_META {
+            return _tarFail(t, "завеликий службовий запис", "", "")
+        }
+        if _tarLimit(t, size) != 0 {
+            return 0 - 1
+        }
+        t.metaKind = tf
+        t.meta.clear()
+        return _tarBegin(t, _TS_META, size)
+    }
+    if tf == 83 {
+        return _tarFail(t, "розріджені файли не підтримуються", "", "")
+    }
+    if tf == 103 {
+        if _tarLimit(t, size) != 0 {
+            return 0 - 1
+        }
+        return _tarSkip(t, size)
+    }
+    // звичайний запис: ім'я, посилання
+    t.entries = t.entries + 1
+    if t.entries > _TAR_MAX_FILES {
+        return _tarFail(t, "забагато записів (більше 200000)", "", "")
+    }
+    var nm: ptr<uint8> = asptr(0)
+    if t.paxPath != null {
+        nm = t.paxPath
+        t.paxPath = asptr(0)
+    } else if t.longName != null {
+        nm = t.longName
+        t.longName = asptr(0)
+    } else {
+        var sb = strBufNew()
+        if memEq(h + 257, "ustar", 5) && h[262] == 0 && h[345] != 0 {
+            var pl: int64 = 0
+            while pl < 155 && h[345 + pl] != 0 {
+                pl = pl + 1
+            }
+            sb.addN(h + 345, pl)
+            sb.byte(47)
+        }
+        var nl: int64 = 0
+        while nl < 100 && h[nl] != 0 {
+            nl = nl + 1
+        }
+        sb.addN(h, nl)
+        nm = sb.dup()
+        sb.release()
+    }
+    var lk: ptr<uint8> = asptr(0)
+    if t.paxLink != null {
+        lk = t.paxLink
+        t.paxLink = asptr(0)
+    } else if t.longLink != null {
+        lk = t.longLink
+        t.longLink = asptr(0)
+    } else {
+        var ll: int64 = 0
+        while ll < 100 && h[157 + ll] != 0 {
+            ll = ll + 1
+        }
+        lk = strNDup(h + 157, ll)
+    }
+    // ім'я з L/K/pax діє лише на цей запис, хто б його не дав
+    _tarFree(t.paxPath)
+    t.paxPath = asptr(0)
+    _tarFree(t.longName)
+    t.longName = asptr(0)
+    _tarFree(t.paxLink)
+    t.paxLink = asptr(0)
+    _tarFree(t.longLink)
+    t.longLink = asptr(0)
+    if t.paxSize >= 0 {
+        size = t.paxSize
+    }
+    t.paxSize = 0 - 1
+    var mode = _tarOct(h + 100, 8)
+    if mode < 0 {
+        mode = 0
+    }
+    var rc = _tarEntry(t, tf, nm, lk, size, (mode & 73) != 0)
+    free(nm)
+    free(lk)
+    return rc
+}
+
+func _tarEntry(t: ptr<Tar>, tf: int64, nm: ptr<uint8>, lk: ptr<uint8>, size0: int64, exec: bool) -> int64 {
+    var size = size0
+    var nl = strLen(nm)
+    var isFile = tf == 48 || tf == 0 || tf == 55
+    var isDir = tf == 53 || (isFile && nl > 0 && nm[nl - 1] == 47)
+    if isDir {
+        isFile = false
+    }
+    var isSym = tf == 50
+    var isHard = tf == 49
+    if isHard {
+        size = 0
+    }
+    var rel = _tarNorm(nm)
+    if rel == null {
+        return _tarUnsafe(t, nm)
+    }
+    var rc: int64 = 0
+    if !isFile && !isDir && !isSym && !isHard {
+        // пристрої, fifo, розріджені: пропускаємо
+        rc = _tarLimit(t, size)
+        free(rel)
+        if rc != 0 {
+            return rc
+        }
+        return _tarSkip(t, size)
+    }
+    if isFile {
+        if rel[0] == 0 {
+            free(rel)
+            return _tarFail(t, "порожнє ім'я файлу в архіві", "", "")
+        }
+        if _tarLimit(t, size) != 0 {
+            free(rel)
+            return 0 - 1
+        }
+        if t.extract {
+            var full = _tarJoin(t.dest, rel)
+            if _tarWalk(t, rel, true, false) != 0 || _tarClear(t, full, rel, true) != 0 {
+                rc = 0 - 1
+            } else {
+                t.out = _tarCreate(t, full, exec)
+                if t.out == null {
+                    rc = 0 - 1
+                }
+            }
+            if rc != 0 {
+                free(full)
+                free(rel)
+                return rc
+            }
+            t.curPath = full
+            t.curExec = exec
+        } else {
+            rc = _tarName(t, rel)
+            if rc != 0 {
+                free(rel)
+                return rc
+            }
+        }
+        free(rel)
+        return _tarBegin(t, _TS_DATA, size)
+    }
+    if isDir {
+        if _tarLimit(t, size) != 0 {
+            free(rel)
+            return 0 - 1
+        }
+        if t.extract && rel[0] != 0 {
+            rc = _tarWalk(t, rel, true, true)
+        }
+        free(rel)
+        if rc != 0 {
+            return rc
+        }
+        return _tarSkip(t, size)
+    }
+    if isSym {
+        if rel[0] == 0 || !_tarLinkOk(rel, lk) {
+            var rr = _tarFail(t, "символічне посилання '", nm, "' веде за межі теки призначення або неправильне")
+            free(rel)
+            return rr
+        }
+        if _tarLimit(t, size) != 0 {
+            free(rel)
+            return 0 - 1
+        }
+        if t.extract {
+            rc = _tarSymlink(t, rel, lk)
+        }
+        free(rel)
+        if rc != 0 {
+            return rc
+        }
+        return _tarSkip(t, size)
+    }
+    // жорстке посилання
+    var src = _tarNorm(lk)
+    if src == null {
+        free(rel)
+        return _tarUnsafe(t, lk)
+    }
+    if rel[0] == 0 || src[0] == 0 {
+        free(rel)
+        free(src)
+        return _tarFail(t, "неправильне жорстке посилання '", nm, "'")
+    }
+    if t.extract {
+        if !strEq(rel, src) {
+            rc = _tarCopy(t, src, rel, exec)
+        }
+        if rc == 0 {
+            t.count = t.count + 1
+        }
+    } else {
+        rc = _tarName(t, rel)
+        t.count = t.count + 1
+    }
+    free(rel)
+    free(src)
+    return rc
+}
+
+// пропустити size байтів даних (і добивку)
+func _tarSkip(t: ptr<Tar>, size: int64) -> int64 {
+    var r = size % 512
+    t.pad = 0
+    if r != 0 {
+        t.pad = 512 - r
+    }
+    t.state = _TS_PAD
+    t.remain = size + t.pad
+    if t.remain == 0 {
+        t.state = _TS_HDR
+    }
+    return 0
+}
+
+// ---------- вхід ----------
+
+struct _TarIn {
+    f: ptr<ZFile>
+    t: ptr<Tar>
+    crc: uint32
+    isize: int64
+    post: int64          // скільки розпакованого байтів після кінця tar
+}
+
+func _tarRd(ctx: ptr<void>, buf: ptr<uint8>, cap0: int64) -> int64 {
+    var x: ptr<_TarIn> = asptr(ctx)
+    var cap = cap0
+    if cap > 16384 {
+        cap = 16384
+    }
+    var n = x.f.read(buf, cap)
+    if n < 0 {
+        return 0 - 1
+    }
+    return n
+}
+
+// gzip: після кінця tar потік дочитується до кінця (CRC32 і довжина з хвоста gzip), але не більше
+// 1 МБ добивки - далі зупиняємось без перевірки хвоста
+func _tarWr(ctx: ptr<void>, p: ptr<uint8>, n: int64) -> int64 {
+    var x: ptr<_TarIn> = asptr(ctx)
+    x.crc = crc32(x.crc, p, n)
+    x.isize = x.isize + n
+    var r = _tarFeed(x.t, p, n)
+    if r == 1 {
+        x.post = x.post + n
+        if x.post > 1048576 {
+            return 1
+        }
+        return 0
+    }
+    return r
+}
+
+func _tarNew(extract: bool, fn: ptr<uint8>, dest: ptr<uint8>, maxBytes: int64) -> ptr<Tar> {
+    var t = new(Tar)
+    t.extract = extract
+    t.fn = fn
+    t.dest = dest
+    t.maxBytes = maxBytes
+    if maxBytes <= 0 {
+        t.maxBytes = _TAR_DEF_MAX
+    }
+    t.hdr = asptr(alloc(512))
+    t.meta = strBufNew()
+    t.paxSize = 0 - 1
+    if !extract {
+        t.names = vecNew()
+    }
+    return t
+}
+
+func _tarRelease(t: ptr<Tar>) {
+    if t.out != null {
+        t.out.close()
+    }
+    _tarFree(t.curPath)
+    _tarFree(t.longName)
+    _tarFree(t.longLink)
+    _tarFree(t.paxPath)
+    _tarFree(t.paxLink)
+    _tarFree(t.lastDir)
+    free(t.hdr)
+    t.meta.release()
+}
+
+// чистий кінець: після кінцевих блоків або на межі запису (як GNU tar)
+func _tarClean(t: ptr<Tar>) -> bool {
+    return t.state == _TS_END || (t.state == _TS_HDR && t.hn == 0)
+}
+
+// gzip: члени один за одним (заголовок 10 байтів + FEXTRA, FNAME, FCOMMENT, FHCRC, потік deflate,
+// хвіст CRC32 + ISIZE); далі - наступний член, якщо за хвостом знову 1f 8b, інакше решту ігноруємо.
+// b - 512-байтний буфер, у ньому n перших байтів файлу. 0 - гаразд, -1 - помилка (t.err)
+func _tarGz(t: ptr<Tar>, x: ptr<_TarIn>, f: ptr<ZFile>, path: ptr<uint8>, b: ptr<uint8>, n0: int64) -> int64 {
+    var pos: int64 = 0
+    var n = n0
+    var first = true
+    while true {
+        if !first {
+            if !f.seek(pos) {
+                break
+            }
+            n = f.read(b, 10)
+            if n < 10 || b[0] != 31 || b[1] != 139 || b[2] != 8 {
+                break
+            }
+        } else if n < 10 || b[2] != 8 {
+            return _tarFail(t, "непідтримуваний або обрізаний заголовок gzip", "", "")
+        }
+        first = false
+        var fl = int64(b[3])
+        var hl: int64 = 10
+        var bad = false
+        if (fl & 4) != 0 {
+            if f.read(b, 2) != 2 {
+                bad = true
+            } else {
+                var xl = int64(b[0]) + int64(b[1]) * 256
+                hl = hl + 2 + xl
+                while xl > 0 && !bad {
+                    var k = xl
+                    if k > 512 {
+                        k = 512
+                    }
+                    if f.read(b, k) != k {
+                        bad = true
+                    }
+                    xl = xl - k
+                }
+            }
+        }
+        var z: int64 = 0
+        while z < 2 && !bad {
+            if (fl & (8 << z)) != 0 {
+                while !bad {
+                    var c = f.read(b, 1)
+                    hl = hl + 1
+                    if c != 1 {
+                        bad = true
+                    } else if b[0] == 0 {
+                        break
+                    }
+                }
+            }
+            z = z + 1
+        }
+        if !bad && (fl & 2) != 0 {
+            hl = hl + 2
+            if f.read(b, 2) != 2 {
+                bad = true
+            }
+        }
+        if bad {
+            return _tarFail(t, "архів обрізано", "", "")
+        }
+        x.crc = 0
+        x.isize = 0
+        var used: int64 = 0
+        var ir = inflateStreamUsed(false, funcaddr(_tarRd), funcaddr(_tarWr), x, addr(used))
+        if t.err == null {
+            if ir == INF_EOF {
+                _tarFail(t, "архів обрізано", "", "")
+            } else if ir == INF_DATA {
+                _tarFail(t, "пошкоджені дані gzip", "", "")
+            } else if ir == INF_MEM {
+                _tarFail(t, "не вистачає пам'яті", "", "")
+            } else if ir == INF_IO {
+                var s = _zipIoErr(path, 5, false)
+                _tarFail(t, "", s, "")
+                free(s)
+            } else if ir == INF_OK {
+                // хвіст gzip: CRC32 і довжина (за модулем 2^32) розпакованого цим членом
+                if !f.seek(pos + hl + used) || f.read(b, 8) != 8 {
+                    _tarFail(t, "архів обрізано", "", "")
+                } else {
+                    var wc = int64(b[0]) + int64(b[1]) * 256 + int64(b[2]) * 65536 + int64(b[3]) * 16777216
+                    var wl = int64(b[4]) + int64(b[5]) * 256 + int64(b[6]) * 65536 + int64(b[7]) * 16777216
+                    if wc != int64(x.crc) || wl != (x.isize & 4294967295) {
+                        _tarFail(t, "пошкоджені дані gzip", "", "")
+                    }
+                }
+            }
+        }
+        if t.err != null {
+            return 0 - 1
+        }
+        if ir != INF_OK {
+            break
+        }
+        pos = pos + hl + used + 8
+    }
+    return 0
+}
+
+// прочитати й розібрати tar(.gz); 0 - гаразд, -1 - помилка (t.err)
+func _tarRun(t: ptr<Tar>, path: ptr<uint8>) -> int64 {
+    var err: ptr<uint8> = asptr(0)
+    var f = _zipOpen(path, _ZF_READ, _ZF_OPEN, _ZF_SHARE_READ, 0, addr(err))
+    if f == null {
+        _tarFail(t, "", err, "")
+        free(err)
+        return 0 - 1
+    }
+    var x = new(_TarIn)
+    x.f = f
+    x.t = t
+    var b: ptr<uint8> = asptr(alloc(512))
+    var n = f.read(b, 10)
+    var rc: int64 = 0
+    if n >= 2 && b[0] == 31 && b[1] == 139 {
+        rc = _tarGz(t, x, f, path, b, n)
+    } else {
+        // звичайний tar: перші n байтів уже прочитано
+        var r0 = _tarFeed(t, b, n)
+        if r0 < 0 {
+            rc = 0 - 1
+        } else if r0 == 0 {
+            var buf: ptr<uint8> = asptr(alloc(65536))
+            while rc == 0 {
+                var k2 = f.read(buf, 65536)
+                if k2 < 0 {
+                    var s2 = _zipIoErr(path, 5, false)
+                    _tarFail(t, "", s2, "")
+                    free(s2)
+                    rc = 0 - 1
+                    break
+                }
+                if k2 == 0 {
+                    break
+                }
+                var fr = _tarFeed(t, buf, k2)
+                if fr < 0 {
+                    rc = 0 - 1
+                } else if fr == 1 {
+                    break
+                }
+            }
+            free(buf)
+        }
+    }
+    free(b)
+    f.close()
+    free(x)
+    if rc == 0 && t.err == null && !_tarClean(t) {
+        _tarFail(t, "архів обрізано", "", "")
+    }
+    if t.err != null {
+        return 0 - 1
+    }
+    return 0
+}
+
+// розпакувати tar/tar.gz у теку: кількість файлів або -1 (текст - у e)
+func tarExtract(path: ptr<uint8>, dir: ptr<uint8>, maxBytes: int64, e: ptr<TarError>) -> int64 {
+    _tarSetErr(e, asptr(0))
+    var err = _zipMkdirs(dir)
+    if err != null {
+        _tarSetErr(e, err)
+        return 0 - 1
+    }
+    var dest = _zipFullPath(dir)
+    var t = _tarNew(true, "tarExtract", dest, maxBytes)
+    var rc = _tarRun(t, path)
+    var n = t.count
+    if rc != 0 {
+        _tarSetErr(e, t.err)
+        t.err = asptr(0)
+        n = 0 - 1
+    }
+    _tarRelease(t)
+    free(t)
+    free(dest)
+    return n
+}
+
+// імена файлів (звичайних і жорстких посилань) у порядку архіву: ptr<Vec> рядків або null
+func tarEntries(path: ptr<uint8>, e: ptr<TarError>) -> ptr<Vec> {
+    _tarSetErr(e, asptr(0))
+    var t = _tarNew(false, "tarEntries", "", 0)
+    var rc = _tarRun(t, path)
+    var v = t.names
+    if rc != 0 {
+        _tarSetErr(e, t.err)
+        t.err = asptr(0)
+        tarNamesFree(v)
+        v = asptr(0)
+    }
+    _tarRelease(t)
+    free(t)
+    return v
+}
+
+func tarNamesFree(v: ptr<Vec>) {
+    zipNamesFree(v)
+}

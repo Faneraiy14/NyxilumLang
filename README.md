@@ -100,6 +100,7 @@ nx myprogram.nx
 | Hot-loop optimization | automatic, can be disabled via `NX_JIT=0` |
 | Files and directories | `deleteFile`, `makeDir`, `dirExists`, `deleteDir`, `listDir` |
 | Archives | `zipCreate`, `zipExtract`, `zipEntries`, `zipExtractEntry` |
+| Tar / tar.gz | `tarExtract`, `tarEntries` |
 | Built-in database | `dbOpen`, `dbGet/dbSet/dbHas/dbDelete`, `dbKeys`, `dbCount` — persistent KV store with WAL |
 | Concurrency | `spawn(fn, ...args)`/`workerJoin(w)` — isolated workers; `newChannel`/`channelSend`/`channelReceive` |
 | External OS processes | `procStart`/`procRun` (launch), `procWait`/`procIsRunning`/`procKill`, `procOutput`/`procErrorOutput` — a real child process (not a worker) |
