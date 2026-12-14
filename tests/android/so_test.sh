@@ -29,6 +29,7 @@ check_elf() {
 for f in tests/systems/[0-9][0-9]_*.nx; do
     b=$(basename "$f" .nx)
     [ -f tests/systems/c/$b.c ] && continue
+    grep -q '^// only-linux-x64' "$f" && continue   # sys/dyn, sys/sound - лише Linux x86-64
     [ -f tests/systems/$b.expected ] || continue
     [ "$b" = 16_sys_proc ] && continue
     "$NXC" "$f" -o "$W/sys/lib$b.so" --so --prelude $P --lib lib > /dev/null
