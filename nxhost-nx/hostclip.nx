@@ -8,6 +8,7 @@
 
 import "../nyxvm-nx/api.nx"
 import "../lib/sys/proc.nx"
+import "../lib/sys/image.nx"
 import "hostutil.nx"
 
 var CLIP_INTERNAL: ptr<uint8> = null
@@ -88,17 +89,12 @@ func clipWaitExit(p: ptr<Proc>, ms: int64) -> bool {
 }
 
 // вивід утиліти (код 0) або null - нема, впала чи не відповіла за 5 с (тоді - вбита: вставка з
-// буфера не повинна вішати програму, як ReadToEnd у C#)
-func clipRunGet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, a3: ptr<uint8>) -> ptr<uint8> {
+// буфера не повинна вішати програму, як ReadToEnd у C#). Аргументи - масив args із nargs рядків;
+// виводу понад maxBytes - null; довжина виводу (байти, у т.ч. з нулями) - в outLen; результат з нулем у кінці
+func clipRunGetN(prog: ptr<uint8>, args: ptr<ptr<uint8>>, nargs: int64, maxBytes: int64, outLen: ptr<int64>) -> ptr<uint8> {
     var c = procNew(prog)
-    if a1 != null {
-        c.arg(a1)
-    }
-    if a2 != null {
-        c.arg(a2)
-    }
-    if a3 != null {
-        c.arg(a3)
+    for i in 0..nargs {
+        c.arg(args[i])
     }
     c.stdin(PROC_NULL)
     c.stdout(PROC_PIPE)
@@ -126,7 +122,7 @@ func clipRunGet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, a3: ptr<uint8>
             break
         }
         out.addN(chunk, g)
-        if out.len > 268435456 {
+        if out.len > maxBytes {
             ok = false
             break
         }
@@ -148,20 +144,37 @@ func clipRunGet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, a3: ptr<uint8>
     var r: ptr<uint8> = asptr(0)
     if p.code == 0 {
         r = out.dup()
+        outLen[0] = out.len
     }
     out.release()
     p.release()
     return r
 }
 
-// записати text у stdin утиліти; true - вдалося (або утиліта лишилась у фоні власником буфера)
-func clipRunSet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, text: ptr<uint8>) -> bool {
-    var c = procNew(prog)
+func clipRunGet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, a3: ptr<uint8>) -> ptr<uint8> {
+    var a: ptr<ptr<uint8>> = asptr(stackbuf(24))
+    var n: int64 = 0
     if a1 != null {
-        c.arg(a1)
+        a[n] = a1
+        n = n + 1
     }
     if a2 != null {
-        c.arg(a2)
+        a[n] = a2
+        n = n + 1
+    }
+    if a3 != null {
+        a[n] = a3
+        n = n + 1
+    }
+    var l: int64 = 0
+    return clipRunGetN(prog, a, n, 268435456, addr(l))
+}
+
+// записати n байтів data у stdin утиліти; true - вдалося (або утиліта лишилась у фоні власником буфера)
+func clipRunSetN(prog: ptr<uint8>, args: ptr<ptr<uint8>>, nargs: int64, data: ptr<uint8>, n: int64) -> bool {
+    var c = procNew(prog)
+    for i in 0..nargs {
+        c.arg(args[i])
     }
     // stdout/stderr - нікуди: wl-copy/xclip лишаються у фоні власниками буфера, і їхній вивід не
     // чекаємо (канал тримав би нас до кінця їхнього життя)
@@ -173,10 +186,14 @@ func clipRunSet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, text: ptr<uint
     if p == null {
         return false
     }
-    // запис порціями, коли канал готовий, і не довше 1,5 с: утиліта, що не читає stdin, не вішає
-    var n = strLen(text)
+    // запис порціями, коли канал готовий, і не довше 1,5 с (+1 мс на кожен КБ - для картинок):
+    // утиліта, що не читає stdin, не вішає
     var sent: int64 = 0
-    var deadline = clipMs() + 1500
+    var extra = n / 1024
+    if extra > 8500 {
+        extra = 8500       // не довше 10 с разом
+    }
+    var deadline = clipMs() + 1500 + extra
     while sent < n {
         var left = deadline - clipMs()
         if left <= 0 || !clipPoll(p.inFd, 4, left) {
@@ -186,7 +203,7 @@ func clipRunSet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, text: ptr<uint
         if m > 4096 {
             m = 4096
         }
-        var w = fdWrite(p.inFd, text + sent, m)
+        var w = fdWrite(p.inFd, data + sent, m)
         if w == -4 || w == -11 {
             continue
         }
@@ -204,6 +221,20 @@ func clipRunSet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, text: ptr<uint
     var ok = p.code == 0
     p.release()
     return ok
+}
+
+func clipRunSet(prog: ptr<uint8>, a1: ptr<uint8>, a2: ptr<uint8>, text: ptr<uint8>) -> bool {
+    var a: ptr<ptr<uint8>> = asptr(stackbuf(16))
+    var n: int64 = 0
+    if a1 != null {
+        a[n] = a1
+        n = n + 1
+    }
+    if a2 != null {
+        a[n] = a2
+        n = n + 1
+    }
+    return clipRunSetN(prog, a, n, text, strLen(text))
 }
 
 // Windows: буфер відкривається від імені свого невидимого вікна (з NULL EmptyClipboard робить
@@ -337,4 +368,338 @@ func n_clipboardSet(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     __nx_unlock(addr(CLIP_LOCK))
     free(t)
     return 0
+}
+
+// ---------- картинка в буфері (clipboardGetImage / clipboardSetImage) ----------
+// Linux - ті самі утиліти з типом image/png (wl-paste --type, xclip -t); Windows - формат "PNG"
+// (його кладуть браузери й графічні редактори) і CF_DIB/CF_DIBV5. Межа розміру - 64 МБ.
+
+var CLIP_IMG_MAX: int64 = 67108864
+var CLIP_FMT_PNG: int64 = 0
+
+func clipPngFormat() -> int64 {
+    if isWindows() {
+        if CLIP_FMT_PNG == 0 {
+            var w = __nx_wide("PNG")
+            CLIP_FMT_PNG = wincall("user32.dll!RegisterClipboardFormatW", w) & 4294967295
+            free(w)
+        }
+    }
+    return CLIP_FMT_PNG
+}
+
+func clipLe32(p: ptr<uint8>) -> int64 {
+    return int64(p[0]) | (int64(p[1]) << 8) | (int64(p[2]) << 16) | (int64(p[3]) << 24)
+}
+
+func clipSigned32(v: int64) -> int64 {
+    if v >= 2147483648 {
+        return v - 4294967296
+    }
+    return v
+}
+
+// зсув молодшого встановленого біта маски (0 - маски нема); bits - ширина поля
+func clipMaskShift(m: int64) -> int64 {
+    var k: int64 = 0
+    while k < 32 && ((m >> k) & 1) == 0 {
+        k = k + 1
+    }
+    return k
+}
+
+func clipMaskMax(m: int64) -> int64 {
+    var k = clipMaskShift(m)
+    return m >> k
+}
+
+// DIB (BITMAPINFOHEADER/V4/V5 + пікселі) -> картинка; null - не підтримано (лише 24 і 32 біти, BI_RGB/BI_BITFIELDS)
+func clipDibToImg(d: ptr<uint8>, n: int64) -> ptr<Img> {
+    if n < 40 {
+        return asptr(0)
+    }
+    var hs = clipLe32(d)
+    var w = clipSigned32(clipLe32(d + 4))
+    var h = clipSigned32(clipLe32(d + 8))
+    var bpp = int64(d[14]) | (int64(d[15]) << 8)
+    var comp = clipLe32(d + 16)
+    var topDown = false
+    if h < 0 {
+        h = 0 - h
+        topDown = true
+    }
+    if hs < 40 || hs > n || w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > 40000000 {
+        return asptr(0)
+    }
+    if (bpp != 24 && bpp != 32) || (comp != 0 && comp != 3) {
+        return asptr(0)
+    }
+    var mr: int64 = 16711680
+    var mg: int64 = 65280
+    var mb: int64 = 255
+    var ma: int64 = 4278190080
+    var off = hs
+    if comp == 3 && hs == 40 {
+        if n < hs + 12 {
+            return asptr(0)
+        }
+        off = hs + 12        // три маски йдуть після заголовка і для 24 біт
+    }
+    if comp == 3 && bpp == 32 {
+        if hs >= 56 {
+            mr = clipLe32(d + 40)
+            mg = clipLe32(d + 44)
+            mb = clipLe32(d + 48)
+            ma = clipLe32(d + 52)
+        } else if n >= hs + 12 {
+            mr = clipLe32(d + hs)
+            mg = clipLe32(d + hs + 4)
+            mb = clipLe32(d + hs + 8)
+            ma = 0
+        } else {
+            return asptr(0)
+        }
+    }
+    // biClrUsed ігнорується: палітра буває лише при bpp <= 8, а тут тільки 24/32
+    var stride = ((w * bpp + 31) / 32) * 4
+    if off + stride * h > n {
+        return asptr(0)
+    }
+    var im = new(Img)
+    im.w = w
+    im.h = h
+    im.px = asptr(alloc(w * h * 4))
+    if im.px == null {
+        free(im)
+        return asptr(0)
+    }
+    var sr = clipMaskShift(mr)
+    var sg = clipMaskShift(mg)
+    var sb2 = clipMaskShift(mb)
+    var sa = clipMaskShift(ma)
+    var xr = clipMaskMax(mr)
+    var xg = clipMaskMax(mg)
+    var xb = clipMaskMax(mb)
+    var xa = clipMaskMax(ma)
+    var anyA = false
+    for y in 0..h {
+        var sy = h - 1 - y
+        if topDown {
+            sy = y
+        }
+        var row = d + off + sy * stride
+        for x in 0..w {
+            var r: int64 = 0
+            var g: int64 = 0
+            var b: int64 = 0
+            var a: int64 = 255
+            if bpp == 24 {
+                b = int64(row[x * 3])
+                g = int64(row[x * 3 + 1])
+                r = int64(row[x * 3 + 2])
+            } else {
+                var v = clipLe32(row + x * 4)
+                if comp == 0 {
+                    b = v & 255
+                    g = (v >> 8) & 255
+                    r = (v >> 16) & 255
+                    a = (v >> 24) & 255
+                } else {
+                    if xr > 0 {
+                        r = (((v & mr) >> sr) * 255) / xr
+                    }
+                    if xg > 0 {
+                        g = (((v & mg) >> sg) * 255) / xg
+                    }
+                    if xb > 0 {
+                        b = (((v & mb) >> sb2) * 255) / xb
+                    }
+                    if xa > 0 {
+                        a = (((v & ma) >> sa) * 255) / xa
+                    }
+                }
+                if a != 0 {
+                    anyA = true
+                }
+            }
+            im.px[y * w + x] = uint32((a << 24) | (r << 16) | (g << 8) | b)
+        }
+    }
+    if bpp == 32 && !anyA {
+        // альфа у DIB часто нульова (канал не використано): тоді картинка непрозора
+        for i in 0..w * h {
+            im.px[i] = im.px[i] | 4278190080
+        }
+    }
+    return im
+}
+
+// картинка з буфера або null (нема картинки, завелика, не вдалося розібрати)
+func clipImageGet() -> ptr<Img> {
+    clipReap()
+    var im: ptr<Img> = asptr(0)
+    if isWindows() {
+        if clipOpen() {
+            var f = clipPngFormat()
+            var h: int64 = 0
+            if f != 0 && wincall("user32.dll!IsClipboardFormatAvailable", f) != 0 {
+                h = wincall("user32.dll!GetClipboardData", f)
+                if h != 0 {
+                    var sz = wincall("GlobalSize", h)
+                    var p = wincall("GlobalLock", h)
+                    if p != 0 && sz > 0 && sz <= CLIP_IMG_MAX {
+                        var r = imageDecode(asptr(p), sz)
+                        if r.err != 0 {
+                            imageFree(r)
+                        } else {
+                            im = r
+                        }
+                    }
+                    if p != 0 {
+                        wincall("GlobalUnlock", h)
+                    }
+                }
+            }
+            if im == null {
+                var fmt: int64 = 0
+                if wincall("user32.dll!IsClipboardFormatAvailable", 8) != 0 {
+                    fmt = 8                        // CF_DIB (з CF_DIBV5 і CF_BITMAP Windows робить сама)
+                }
+                if fmt != 0 {
+                    h = wincall("user32.dll!GetClipboardData", fmt)
+                    if h != 0 {
+                        var sz2 = wincall("GlobalSize", h)
+                        var p2 = wincall("GlobalLock", h)
+                        if p2 != 0 && sz2 > 0 && sz2 <= CLIP_IMG_MAX {
+                            im = clipDibToImg(asptr(p2), sz2)
+                        }
+                        if p2 != 0 {
+                            wincall("GlobalUnlock", h)
+                        }
+                    }
+                }
+            }
+            wincall("user32.dll!CloseClipboard")
+        }
+        return im
+    }
+    var a: ptr<ptr<uint8>> = asptr(stackbuf(40))
+    var n: int64 = 0
+    var png: ptr<uint8> = asptr(0)
+    if clipWayland() {
+        a[0] = "--no-newline"
+        a[1] = "--type"
+        a[2] = "image/png"
+        png = clipRunGetN("wl-paste", a, 3, CLIP_IMG_MAX, addr(n))
+    }
+    if png == null {
+        a[0] = "-selection"
+        a[1] = "clipboard"
+        a[2] = "-t"
+        a[3] = "image/png"
+        a[4] = "-o"
+        png = clipRunGetN("xclip", a, 5, CLIP_IMG_MAX, addr(n))
+    }
+    if png == null {
+        return asptr(0)
+    }
+    if n >= 8 {
+        var r2 = imageDecode(png, n)
+        if r2.err != 0 {
+            imageFree(r2)
+        } else {
+            im = r2
+        }
+    }
+    free(png)
+    return im
+}
+
+// Windows: HGLOBAL з копією n байтів (GMEM_MOVEABLE); 0 - не вдалося
+func clipGlobalCopy(src: ptr<uint8>, n: int64) -> int64 {
+    if isWindows() {
+        var h = wincall("GlobalAlloc", 2, n)
+        if h == 0 {
+            return 0
+        }
+        var d = wincall("GlobalLock", h)
+        if d == 0 {
+            wincall("GlobalFree", h)
+            return 0
+        }
+        memcpy(asptr(d), src, n)
+        wincall("GlobalUnlock", h)
+        return h
+    }
+    return 0
+}
+
+// покласти картинку в буфер: png - її PNG-кодування (n байтів), im - пікселі (для DIB на Windows)
+func clipImageSet(im: ptr<Img>, png: ptr<uint8>, n: int64) -> bool {
+    clipReap()
+    if isWindows() {
+        var ok = false
+        // CF_DIB: BITMAPINFOHEADER 40 + пікселі BGRA знизу вгору
+        var w = im.w
+        var hh = im.h
+        var dsz = 40 + w * hh * 4
+        var dib: ptr<uint8> = asptr(alloc(dsz))
+        if dib == null {
+            return false
+        }
+        memset(dib, 0, 40)
+        var h32: ptr<int32> = asptr(dib)
+        h32[0] = 40
+        h32[1] = int32(w)
+        h32[2] = int32(hh)
+        var h16: ptr<uint16> = asptr(dib + 12)
+        h16[0] = 1
+        h16[1] = 32
+        var px: ptr<uint32> = asptr(dib + 40)
+        for y in 0..hh {
+            var sy = hh - 1 - y
+            for x in 0..w {
+                px[y * w + x] = im.px[sy * w + x]
+            }
+        }
+        if clipOpen() {
+            wincall("user32.dll!EmptyClipboard")
+            var hd = clipGlobalCopy(dib, dsz)
+            if hd != 0 {
+                if wincall("user32.dll!SetClipboardData", 8, hd) == 0 {
+                    wincall("GlobalFree", hd)
+                } else {
+                    ok = true
+                }
+            }
+            var f = clipPngFormat()
+            if f != 0 {
+                var hp = clipGlobalCopy(png, n)
+                if hp != 0 {
+                    if wincall("user32.dll!SetClipboardData", f, hp) == 0 {
+                        wincall("GlobalFree", hp)
+                    } else {
+                        ok = true
+                    }
+                }
+            }
+            wincall("user32.dll!CloseClipboard")
+        }
+        free(dib)
+        return ok
+    }
+    var a: ptr<ptr<uint8>> = asptr(stackbuf(40))
+    if clipWayland() {
+        a[0] = "--type"
+        a[1] = "image/png"
+        if clipRunSetN("wl-copy", a, 2, png, n) {
+            return true
+        }
+    }
+    a[0] = "-selection"
+    a[1] = "clipboard"
+    a[2] = "-t"
+    a[3] = "image/png"
+    a[4] = "-i"
+    return clipRunSetN("xclip", a, 5, png, n)
 }

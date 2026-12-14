@@ -1011,22 +1011,34 @@ func adler32n(p: ptr<uint8>, n: int64) -> int64 {
 // PNG у пам'яті (alloc), довжина - outLen; null - не дали пам'яті під сирі рядки (найбільший буфер;
 // збої дрібніших alloc у deflate далі не перевіряються)
 func cvPng(c: ptr<Canvas>, outLen: ptr<int64>) -> ptr<uint8> {
-    var rowLen = 1 + c.w * 3
-    var raw: ptr<uint8> = asptr(alloc(rowLen * c.h + 1))
+    return pxPng(c.px, c.w, c.h, false, outLen)
+}
+
+// те саме для масиву пікселів 0xAARRGGBB; alpha - RGBA (тип кольору 6), інакше RGB без альфи
+func pxPng(px: ptr<uint32>, w: int64, h: int64, alpha: bool, outLen: ptr<int64>) -> ptr<uint8> {
+    var bpp: int64 = 3
+    if alpha {
+        bpp = 4
+    }
+    var rowLen = 1 + w * bpp
+    var raw: ptr<uint8> = asptr(alloc(rowLen * h + 1))
     if raw == null {
         return asptr(0)
     }
-    for y in 0..c.h {
+    for y in 0..h {
         var r = raw + y * rowLen
         r[0] = 0
-        for x in 0..c.w {
-            var p = int64(c.px[y * c.w + x])
-            r[1 + x * 3] = uint8((p >> 16) & 255)
-            r[2 + x * 3] = uint8((p >> 8) & 255)
-            r[3 + x * 3] = uint8(p & 255)
+        for x in 0..w {
+            var p = int64(px[y * w + x])
+            r[1 + x * bpp] = uint8((p >> 16) & 255)
+            r[2 + x * bpp] = uint8((p >> 8) & 255)
+            r[3 + x * bpp] = uint8(p & 255)
+            if alpha {
+                r[4 + x * bpp] = uint8((p >> 24) & 255)
+            }
         }
     }
-    var rawLen = rowLen * c.h
+    var rawLen = rowLen * h
     var dl: int64 = 0
     var z = deflateBuf(raw, rawLen, addr(dl))
     var zb = strBufNew()
@@ -1050,10 +1062,13 @@ func cvPng(c: ptr<Canvas>, outLen: ptr<int64>) -> ptr<uint8> {
     sig[7] = 10
     sb.addN(sig, 8)
     var ih = stackbuf(16)
-    sfBE(ih, c.w)
-    sfBE(ih + 4, c.h)
+    sfBE(ih, w)
+    sfBE(ih + 4, h)
     ih[8] = 8
     ih[9] = 2
+    if alpha {
+        ih[9] = 6
+    }
     ih[10] = 0
     ih[11] = 0
     ih[12] = 0
@@ -2215,6 +2230,45 @@ func n_imageDecode(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     return 0
 }
 
+// clipboardGetImage() -> картинка (як imageDecode) або null; clipboardSetImage(картинка)
+func n_clipboardGetImage(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    __nx_lock(addr(CLIP_LOCK))
+    var im = clipImageGet()
+    __nx_unlock(addr(CLIP_LOCK))
+    if im == null {
+        ret[0] = nyx_null()
+        return 0
+    }
+    ret[0] = imgWrap(vm, im)
+    return 0
+}
+
+func n_clipboardSetImage(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var n: int64 = 0
+    var png = pxPng(im.px, im.w, im.h, true, addr(n))
+    if png == null {
+        return hRaise(vm, "clipboardSetImage: бракує пам'яті для PNG")
+    }
+    if n > CLIP_IMG_MAX {
+        free(png)
+        ret[0] = nyx_bool(0)     // понад 64 МБ - як і читання, не кладемо
+        return 0
+    }
+    __nx_lock(addr(CLIP_LOCK))
+    var ok = clipImageSet(im, png, n)
+    __nx_unlock(addr(CLIP_LOCK))
+    free(png)
+    ret[0] = nyx_bool(int32(ok))
+    return 0
+}
+
 func n_imageLastError(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     var e = IMG_LAST_ERR
     if e == 0 {
@@ -2334,6 +2388,29 @@ func imgScale(src: ptr<Img>, dw: int64, dh: int64) -> ptr<uint32> {
                     sb = sb + (c & 255) * a * wgt
                 }
                 cnt = 65536
+            } else if iw == 2 * dw && ih == 2 * dh {
+                // точно вдвічі (SSAA 2x у raster3d): чотири пікселі без діленнь на межі
+                var p0 = int64(src.px[(2 * y) * iw + 2 * x])
+                var p1 = int64(src.px[(2 * y) * iw + 2 * x + 1])
+                var p2 = int64(src.px[(2 * y + 1) * iw + 2 * x])
+                var p3 = int64(src.px[(2 * y + 1) * iw + 2 * x + 1])
+                var a0 = (p0 >> 24) & 255
+                var a1 = (p1 >> 24) & 255
+                var a2 = (p2 >> 24) & 255
+                var a3 = (p3 >> 24) & 255
+                sa = a0 + a1 + a2 + a3
+                cnt = 4
+                if sa == 1020 {
+                    // усі непрозорі: ті самі числа, що дає загальний шлях (floor(сума / 4))
+                    var cr = (((p0 >> 16) & 255) + ((p1 >> 16) & 255) + ((p2 >> 16) & 255) + ((p3 >> 16) & 255)) >> 2
+                    var cg = (((p0 >> 8) & 255) + ((p1 >> 8) & 255) + ((p2 >> 8) & 255) + ((p3 >> 8) & 255)) >> 2
+                    var cb = ((p0 & 255) + (p1 & 255) + (p2 & 255) + (p3 & 255)) >> 2
+                    out[y * dw + x] = uint32(4278190080 | (cr << 16) | (cg << 8) | cb)
+                    continue
+                }
+                sr = ((p0 >> 16) & 255) * a0 + ((p1 >> 16) & 255) * a1 + ((p2 >> 16) & 255) * a2 + ((p3 >> 16) & 255) * a3
+                sg = ((p0 >> 8) & 255) * a0 + ((p1 >> 8) & 255) * a1 + ((p2 >> 8) & 255) * a2 + ((p3 >> 8) & 255) * a3
+                sb = (p0 & 255) * a0 + (p1 & 255) * a1 + (p2 & 255) * a2 + (p3 & 255) * a3
             } else {
                 var sx0 = x * iw / dw
                 var sx1 = imax(sx0 + 1, (x + 1) * iw / dw)
@@ -2719,6 +2796,8 @@ func registerSurface(vm: ptr<VM>) {
     hReg(vm, "surfaceImage", -1, funcaddr(n_surfaceImage))
     hReg(vm, "clipboardGet", -1, funcaddr(n_clipboardGet))
     hReg(vm, "clipboardSet", -1, funcaddr(n_clipboardSet))
+    hReg(vm, "clipboardGetImage", -1, funcaddr(n_clipboardGetImage))
+    hReg(vm, "clipboardSetImage", -1, funcaddr(n_clipboardSetImage))
 }
 
 [код 0]
