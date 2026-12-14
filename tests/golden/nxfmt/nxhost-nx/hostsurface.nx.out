@@ -7,10 +7,12 @@
 // збігаються з C#-nx побайтово (tests/test_surface_pixels.nx).
 import "../nyxvm-nx/api.nx"
 import "../lib/sys/deflate.nx"
+import "../lib/sys/image.nx"
 import "../lib/sys/base64.nx"
 import "hostutil.nx"
 import "fonts_data.nx"
 import "hostttf.nx"
+import "hostemoji.nx"
 import "hostx11.nx"
 import "hostcocoa.nx"
 import "hostwin32.nx"
@@ -657,6 +659,101 @@ func sfFallback(f: ptr<Ttf>, cp: int64, bold: bool) -> ptr<Ttf> {
     return asptr(0)
 }
 
+// кінець кластера емодзі, що починається в s[i] (UTF-16), або i; шрифт емодзі вантажиться лише при потребі
+func sfEmoEnd(s: ptr<uint16>, n: int64, i: int64, f: ptr<Ttf>, bold: bool) -> int64 {
+    var l: int64 = 0
+    var cp = emoPeek(s, n, i, addr(l))
+    if cp < 169 && !((cp >= 48 && cp <= 57) || cp == 35 || cp == 42) {
+        return i
+    }
+    var has = sfFallback(f, cp, bold) != null
+    if !emoCandidate(s, n, i, cp, has) {
+        return i
+    }
+    var e = emoGet()
+    if e == null {
+        return i
+    }
+    return emoClusterEnd(e, s, n, i, has)
+}
+
+// ширина кластера емодзі s[i..end) при em
+func sfEmoWidth(s: ptr<uint16>, i: int64, end: int64, em: float32) -> int64 {
+    var e = emoGet()
+    var gl = stackbuf(256)
+    var gp: ptr<int64> = asptr(gl)
+    var ng = emoClusterGlyphs(e, s, i, end, gp, 32)
+    var w: int64 = 0
+    for k in 0..ng {
+        var eg = emoRaster(e, gp[k], em)
+        if eg == null {
+            continue
+        }
+        w = w + eg.adv
+        if !eg.cached {
+            egFree(eg)
+        }
+    }
+    return w
+}
+
+// кластер емодзі s[i..end): кольорові гліфи з пера (x, базова лінія by); повертає ширину
+func cvDrawEmoji(c: ptr<Canvas>, s: ptr<uint16>, i: int64, end: int64, x: int64, by: int64, em: float32, ca: int64) -> int64 {
+    var e = emoGet()
+    var gl = stackbuf(256)
+    var gp: ptr<int64> = asptr(gl)
+    var ng = emoClusterGlyphs(e, s, i, end, gp, 32)
+    var pen = x
+    for k in 0..ng {
+        var eg = emoRaster(e, gp[k], em)
+        if eg == null {
+            continue
+        }
+        var gx = pen + eg.left
+        var gy = by + eg.top
+        if gx < c.cx1 && gx + eg.w > c.cx0 && gy < c.cy1 && gy + eg.h > c.cy0 {
+            var y0 = imax(gy, c.cy0)
+            var y1 = imin(gy + eg.h, c.cy1)
+            var x0 = imax(gx, c.cx0)
+            var x1 = imin(gx + eg.w, c.cx1)
+            var yy = y0
+            while yy < y1 {
+                var src = (yy - gy) * eg.w - gx
+                var dst = yy * c.w
+                var xx = x0
+                while xx < x1 {
+                    var p = int64(eg.px[src + xx])
+                    var sa = (p >> 24) & 255
+                    if sa != 0 {
+                        var sr = (p >> 16) & 255
+                        var sg = (p >> 8) & 255
+                        var sb = p & 255
+                        if ca < 255 {
+                            sa = sa * ca / 255
+                            sr = sr * ca / 255
+                            sg = sg * ca / 255
+                            sb = sb * ca / 255
+                        }
+                        var d = int64(c.px[dst + xx])
+                        var ia = 255 - sa
+                        var r = sr + ((d >> 16) & 255) * ia / 255
+                        var g = sg + ((d >> 8) & 255) * ia / 255
+                        var b = sb + (d & 255) * ia / 255
+                        c.px[dst + xx] = uint32((imin(r, 255) << 16) | (imin(g, 255) << 8) | imin(b, 255))
+                    }
+                    xx = xx + 1
+                }
+                yy = yy + 1
+            }
+        }
+        pen = pen + eg.adv
+        if !eg.cached {
+            egFree(eg)
+        }
+    }
+    return pen - x
+}
+
 func sfCharWidth(f: ptr<Ttf>, em: float32, cp: int64, size: int64, bold: bool) -> float32 {
     var ff = sfFallback(f, cp, bold)
     if ff != null {
@@ -676,6 +773,12 @@ func sfTtfWidth(s: ptr<uint16>, n: int64, size: int64, bold: bool) -> float32 {
     var space = f32(ttfAdvance(f, ttfGlyphIndex(f, 32))) * sc
     var i: int64 = 0
     while i < n {
+        var ee = sfEmoEnd(s, n, i, f, bold)
+        if ee > i {
+            w = w + f32(sfEmoWidth(s, i, ee, em))
+            i = ee
+            continue
+        }
         var cp = sfNextCp(s, n, addr(i))
         if cp == 9 {
             w = w + space * float32(4.0)
@@ -704,6 +807,13 @@ func cvDrawTtf(c: ptr<Canvas>, s: ptr<uint16>, n: int64, x: int64, y: int64, siz
     var by = y + baseline
     var i: int64 = 0
     while i < n {
+        var ee = sfEmoEnd(s, n, i, f, bold)
+        if ee > i {
+            var ew = cvDrawEmoji(c, s, i, ee, cint(mRint(float64(pen))), by, em, ca)
+            pen = pen + f32(ew)
+            i = ee
+            continue
+        }
         var cp = sfNextCp(s, n, addr(i))
         if cp == 9 {
             pen = pen + space * float32(4.0)
@@ -946,6 +1056,8 @@ struct Surf {
     ww: ptr<WWin>       // вікно Win32 (null - без вікна)
     mw: ptr<MWin>       // вікно AppKit на macOS (null - без вікна)
     st: ptr<Stage>      // сцена Nx IDE (NX_STAGE_DIR; null - ні)
+    frameless: bool     // вікно без рамки (surfaceFrameless; без вікна - лише запам'ятовується)
+    maxed: bool         // розгорнуте (для полотна без вікна і X11 - за останнім surfaceMaximize)
 }
 
 // події вікна (якщо є) - у чергу; ms - скільки чекати першої
@@ -1486,6 +1598,185 @@ func n_surfaceScale(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     return 0
 }
 
+// ---------- вікно без рамки: surfaceFrameless / surfaceStartMove / surfaceStartResize / surfaceMinimize /
+// surfaceMaximize / surfaceIsMaximized (Рама, етап 5; Linux X11 і Windows; без вікна і на macOS - лише стан) ----------
+
+func n_surfaceFrameless(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_BOOL {
+        return hRaise(vm, "surfaceFrameless: другий аргумент - true чи false")
+    }
+    var on = argv[1] == V_TRUE
+    s.frameless = on
+    if s.xw != null && !s.closed {
+        xwSetFrameless(s.xw, on)
+    }
+    if s.ww != null && !s.closed {
+        wwSetFrameless(s.ww, on)
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+// напрямок: "move" або край "n","s","e","w","ne","nw","se","sw" -> код _NET_WM_MOVERESIZE (win = false) чи
+// WM_NCHITTEST (win = true); -1 - невідомий
+func sfEdge(e: ptr<uint8>, win: bool) -> int64 {
+    var x: int64 = -1
+    var w: int64 = -1
+    if strEq(e, "move") {
+        x = 8
+        w = 2
+    } else if strEq(e, "n") {
+        x = 1
+        w = 12
+    } else if strEq(e, "ne") {
+        x = 2
+        w = 14
+    } else if strEq(e, "e") {
+        x = 3
+        w = 11
+    } else if strEq(e, "se") {
+        x = 4
+        w = 17
+    } else if strEq(e, "s") {
+        x = 5
+        w = 15
+    } else if strEq(e, "sw") {
+        x = 6
+        w = 16
+    } else if strEq(e, "w") {
+        x = 7
+        w = 10
+    } else if strEq(e, "nw") {
+        x = 0
+        w = 13
+    }
+    if win {
+        return w
+    }
+    return x
+}
+
+func sfStartMoveResize(vm: ptr<VM>, s: ptr<Surf>, edge: ptr<uint8>) -> int32 {
+    var xd = sfEdge(edge, false)
+    if xd < 0 {
+        return hRaise3(vm, "surfaceStartResize: край «", edge, "» - лише n, s, e, w, ne, nw, se, sw")
+    }
+    // кнопку відпустять уже в циклі менеджера вікон: для програми миша не натиснута
+    s.mouseDown = false
+    if s.xw != null && !s.closed {
+        xwMoveResize(s.xw, xd)
+    }
+    if s.ww != null && !s.closed {
+        wwMoveResize(s.ww, sfEdge(edge, true))
+    }
+    return 0
+}
+
+func n_surfaceStartMove(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    ret[0] = nyx_null()
+    return sfStartMoveResize(vm, s, "move")
+}
+
+func n_surfaceStartResize(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_STRING {
+        return hRaise(vm, "surfaceStartResize: другий аргумент - край (рядок)")
+    }
+    var e = hStr(vm, argv[1])
+    if strEq(e, "move") {
+        free(e)
+        return hRaise(vm, "surfaceStartResize: для перетягування - surfaceStartMove")
+    }
+    ret[0] = nyx_null()
+    var r = sfStartMoveResize(vm, s, e)
+    free(e)
+    return r
+}
+
+func n_surfaceMinimize(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if s.xw != null && !s.closed {
+        xwMinimize(s.xw)
+    }
+    if s.ww != null && !s.closed {
+        wwShow(s.ww, 6)
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_surfaceMaximize(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_BOOL {
+        return hRaise(vm, "surfaceMaximize: другий аргумент - true (розгорнути) чи false (відновити)")
+    }
+    var on = argv[1] == V_TRUE
+    s.maxed = on
+    if s.xw != null && !s.closed {
+        xwMaximize(s.xw, on)
+    }
+    if s.ww != null && !s.closed {
+        if on {
+            wwShow(s.ww, 3)
+        } else {
+            wwShow(s.ww, 9)
+        }
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_surfaceIsMaximized(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var m = s.maxed
+    if s.xw != null && !s.closed {
+        m = xwIsMaximized(s.xw)
+    }
+    if s.ww != null && !s.closed {
+        m = wwIsMaximized(s.ww)
+    }
+    ret[0] = nyx_bool(int32(m))
+    return 0
+}
+
 func n_surfaceTitle(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     if !hNeed(vm, argc, 2) {
         return 2
@@ -1837,6 +2128,301 @@ func n_surfaceGetPixel(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int6
     return 0
 }
 
+// ---------- картинки (крок 5.6): imageDecode / imageResize / surfaceImage ----------
+// Image - об'єкт з ptr<Img> (sys/image: ARGB, 0xAARRGGBB); пам'ять звільняє збирач сміття (imgFinalize)
+
+func imgFinalize(p: ptr<void>, ud: ptr<void>) {
+    imageFree(asptr(p))
+}
+
+func imgGet(vm: ptr<VM>, v: int64) -> ptr<Img> {
+    var im: ptr<Img> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "Image")))
+    if im == null {
+        nyx_raise(vm, "Очікувалася картинка (результат imageDecode)")
+    }
+    return im
+}
+
+func imgWrap(vm: ptr<VM>, im: ptr<Img>) -> int64 {
+    return nyx_object(vm, nyx_class_find(vm, "Image"), asptr(im))
+}
+
+// imageDecode(байти) -> картинка або null (не PNG/JPEG, зіпсовано, завелике); причина - imageLastError()
+var IMG_LAST_ERR: int64 = 0
+
+func n_imageDecode(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var n = int64(nyx_array_len(argv[0]))
+    if n < 0 {
+        return nyx_raise(vm, "imageDecode: аргумент - масив байтів (readFileBytes)")
+    }
+    var b: ptr<uint8> = asptr(alloc(n + 1))
+    for i in 0..n {
+        var v = nyx_array_get(argv[0], int32(i))
+        var d: float64 = -1.0
+        if nyx_is_number(v) != 0 {
+            d = nyx_to_number(v)
+        }
+        if !(d >= 0.0 && d <= 255.0) {
+            free(b)
+            return nyx_raise(vm, "imageDecode: елементи масиву - байти 0..255")
+        }
+        b[i] = uint8(int64(d))
+    }
+    var im = imageDecode(b, n)
+    free(b)
+    IMG_LAST_ERR = im.err
+    if im.err != 0 {
+        imageFree(im)
+        ret[0] = nyx_null()
+        return 0
+    }
+    ret[0] = imgWrap(vm, im)
+    return 0
+}
+
+func n_imageLastError(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var e = IMG_LAST_ERR
+    if e == 0 {
+        ret[0] = nyx_null()
+    } else if e == IMG_UNSUPPORTED {
+        ret[0] = nyx_string(vm, "формат не підтримано (лише PNG і базовий JPEG)")
+    } else if e == IMG_TOOBIG {
+        ret[0] = nyx_string(vm, "картинка завелика (до 16384 px і 40 млн пікселів)")
+    } else if e == IMG_MEM {
+        ret[0] = nyx_string(vm, "бракує пам'яті")
+    } else {
+        ret[0] = nyx_string(vm, "файл зіпсовано")
+    }
+    return 0
+}
+
+func n_imageWidth(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    ret[0] = nyx_number(float64(im.w))
+    return 0
+}
+
+func n_imageHeight(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    ret[0] = nyx_number(float64(im.h))
+    return 0
+}
+
+// imageGetPixel(img, x, y) -> 0xAARRGGBB або -1 за межами
+func n_imageGetPixel(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var x: int64 = 0
+    var y: int64 = 0
+    if !sfI(vm, argv[1], addr(x)) || !sfI(vm, argv[2], addr(y)) {
+        return 2
+    }
+    if x < 0 || y < 0 || x >= im.w || y >= im.h {
+        ret[0] = nyx_number(-1.0)
+    } else {
+        ret[0] = nyx_number(float64(int64(im.px[y * im.w + x])))
+    }
+    return 0
+}
+
+// масштабування: зменшення - середнє по площі (box, з вагою альфи), збільшення - білінійне
+func imgScale(src: ptr<Img>, dw: int64, dh: int64) -> ptr<uint32> {
+    var iw = src.w
+    var ih = src.h
+    var out: ptr<uint32> = asptr(alloc(dw * dh * 4))
+    if out == null {
+        return out
+    }
+    if dw == iw && dh == ih {
+        memcpy(out, src.px, dw * dh * 4)
+        return out
+    }
+    var up = dw >= iw && dh >= ih
+    for y in 0..dh {
+        for x in 0..dw {
+            var sa: int64 = 0
+            var sr: int64 = 0
+            var sg: int64 = 0
+            var sb: int64 = 0
+            var cnt: int64 = 0
+            if up {
+                var fx = (float64(x) + 0.5) * float64(iw) / float64(dw) - 0.5
+                var fy = (float64(y) + 0.5) * float64(ih) / float64(dh) - 0.5
+                if fx < 0.0 {
+                    fx = 0.0
+                }
+                if fy < 0.0 {
+                    fy = 0.0
+                }
+                var x0 = int64(fx)
+                var y0 = int64(fy)
+                var x1 = imin(x0 + 1, iw - 1)
+                var y1 = imin(y0 + 1, ih - 1)
+                var tx = int64((fx - float64(x0)) * 256.0)
+                var ty = int64((fy - float64(y0)) * 256.0)
+                for k in 0..4 {
+                    var px = x0
+                    var py = y0
+                    var wx = 256 - tx
+                    var wy = 256 - ty
+                    if k == 1 || k == 3 {
+                        px = x1
+                        wx = tx
+                    }
+                    if k >= 2 {
+                        py = y1
+                        wy = ty
+                    }
+                    var wgt = wx * wy
+                    var c = int64(src.px[py * iw + px])
+                    var a = (c >> 24) & 255
+                    sa = sa + a * wgt
+                    sr = sr + ((c >> 16) & 255) * a * wgt
+                    sg = sg + ((c >> 8) & 255) * a * wgt
+                    sb = sb + (c & 255) * a * wgt
+                }
+                cnt = 65536
+            } else {
+                var sx0 = x * iw / dw
+                var sx1 = imax(sx0 + 1, (x + 1) * iw / dw)
+                var sy0 = y * ih / dh
+                var sy1 = imax(sy0 + 1, (y + 1) * ih / dh)
+                for yy in sy0..sy1 {
+                    var row = yy * iw
+                    for xx in sx0..sx1 {
+                        var c2 = int64(src.px[row + xx])
+                        var a2 = (c2 >> 24) & 255
+                        sa = sa + a2
+                        sr = sr + ((c2 >> 16) & 255) * a2
+                        sg = sg + ((c2 >> 8) & 255) * a2
+                        sb = sb + (c2 & 255) * a2
+                    }
+                }
+                cnt = (sx1 - sx0) * (sy1 - sy0)
+            }
+            if sa == 0 {
+                out[y * dw + x] = uint32(0)
+            } else {
+                var oa = (sa + cnt / 2) / cnt
+                out[y * dw + x] = uint32((imin(oa, 255) << 24) | (imin(sr / sa, 255) << 16) | (imin(sg / sa, 255) << 8) | imin(sb / sa, 255))
+            }
+        }
+    }
+    return out
+}
+
+// imageResize(img, w, h) -> нова картинка (великі фото - раз, а не щокадру)
+func n_imageResize(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var im = imgGet(vm, argv[0])
+    if im == null {
+        return 2
+    }
+    var w: int64 = 0
+    var h: int64 = 0
+    if !sfI(vm, argv[1], addr(w)) || !sfI(vm, argv[2], addr(h)) {
+        return 2
+    }
+    if w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > 40000000 {
+        return nyx_raise(vm, "imageResize: розмір від 1 до 16384, пікселів до 40 млн")
+    }
+    var px = imgScale(im, w, h)
+    if px == null {
+        return nyx_raise(vm, "imageResize: бракує пам'яті")
+    }
+    var r = new(Img)
+    r.w = w
+    r.h = h
+    r.px = px
+    ret[0] = imgWrap(vm, r)
+    return 0
+}
+
+// surfaceImage(s, img, x, y, w, h) - намалювати; w/h null - власний розмір картинки; (з альфою, у межах обрізання); w/h - розмір на полотні
+func n_surfaceImage(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 4) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var im = imgGet(vm, argv[1])
+    if im == null {
+        return 2
+    }
+    var q: ptr<int64> = asptr(stackbuf(32))
+    if argc >= 6 && nyx_type(argv[4]) != T_NULL && nyx_type(argv[5]) != T_NULL {
+        if !sfR(vm, argv, 2, q) {
+            return 2
+        }
+    } else {
+        var x: int64 = 0
+        var y: int64 = 0
+        if !sfX(vm, argv[2], addr(x)) || !sfX(vm, argv[3], addr(y)) {
+            return 2
+        }
+        q[0] = x
+        q[1] = y
+        q[2] = im.w
+        q[3] = im.h
+    }
+    var dw = q[2]
+    var dh = q[3]
+    if dw <= 0 || dh <= 0 || dw > 16384 || dh > 16384 || dw * dh > 40000000 {
+        return 0
+    }
+    var c = s.cv
+    var x0 = imax(q[0], c.cx0)
+    var x1 = imin(q[0] + dw, c.cx1)
+    var y0 = imax(q[1], c.cy0)
+    var y1 = imin(q[1] + dh, c.cy1)
+    if x1 <= x0 || y1 <= y0 {
+        return 0
+    }
+    var px = imgScale(im, dw, dh)
+    if px == null {
+        return nyx_raise(vm, "surfaceImage: бракує пам'яті")
+    }
+    for yy in y0..y1 {
+        var srow = (yy - q[1]) * dw - q[0]
+        var drow = yy * c.w
+        for xx in x0..x1 {
+            var p = int64(px[srow + xx])
+            var a = (p >> 24) & 255
+            if a == 255 {
+                c.px[drow + xx] = uint32(p & 16777215)
+            } else if a != 0 {
+                c.px[drow + xx] = uint32(cvBlend(int64(c.px[drow + xx]), p, a))
+            }
+        }
+    }
+    free(px)
+    return 0
+}
+
 func n_surfaceNextEvent(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     if !hNeed(vm, argc, 1) {
         return 2
@@ -2007,6 +2593,7 @@ func n_surfacePostEvent(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int
 
 func registerSurface(vm: ptr<VM>) {
     nyx_class_new(vm, "Surface", funcaddr(sfFinalize), asptr(0))
+    nyx_class_new(vm, "Image", funcaddr(imgFinalize), asptr(0))
     hReg(vm, "rgb", -1, funcaddr(n_rgb))
     hReg(vm, "rgba", -1, funcaddr(n_rgba))
     hReg(vm, "surfaceOpen", -1, funcaddr(n_surfaceOpen))
@@ -2040,6 +2627,19 @@ func registerSurface(vm: ptr<VM>) {
     hReg(vm, "surfaceSave", -1, funcaddr(n_surfaceSave))
     hReg(vm, "surfacePostEvent", -1, funcaddr(n_surfacePostEvent))
     hReg(vm, "surfaceDrawFrame", -1, funcaddr(n_surfaceDrawFrame))
+    hReg(vm, "surfaceFrameless", -1, funcaddr(n_surfaceFrameless))
+    hReg(vm, "surfaceStartMove", -1, funcaddr(n_surfaceStartMove))
+    hReg(vm, "surfaceStartResize", -1, funcaddr(n_surfaceStartResize))
+    hReg(vm, "surfaceMinimize", -1, funcaddr(n_surfaceMinimize))
+    hReg(vm, "surfaceMaximize", -1, funcaddr(n_surfaceMaximize))
+    hReg(vm, "surfaceIsMaximized", -1, funcaddr(n_surfaceIsMaximized))
+    hReg(vm, "imageDecode", -1, funcaddr(n_imageDecode))
+    hReg(vm, "imageLastError", -1, funcaddr(n_imageLastError))
+    hReg(vm, "imageWidth", -1, funcaddr(n_imageWidth))
+    hReg(vm, "imageHeight", -1, funcaddr(n_imageHeight))
+    hReg(vm, "imageGetPixel", -1, funcaddr(n_imageGetPixel))
+    hReg(vm, "imageResize", -1, funcaddr(n_imageResize))
+    hReg(vm, "surfaceImage", -1, funcaddr(n_surfaceImage))
     hReg(vm, "clipboardGet", -1, funcaddr(n_clipboardGet))
     hReg(vm, "clipboardSet", -1, funcaddr(n_clipboardSet))
 }

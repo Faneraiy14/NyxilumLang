@@ -1,0 +1,1252 @@
+// nx на Nyx: кольорові емодзі для surface* (surfaceText / textWidth). Свій код за специфікаціями OpenType:
+//   - кольоровий шрифт - з системи (Noto Color Emoji: CBDT/CBLC - PNG-бітмапи; Segoe UI Emoji: COLR v0 + CPAL -
+//     шари векторних гліфів). Шлях можна задати NX_EMOJI_FONT=файл (NX_EMOJI_FONT=none - вимкнути емодзі);
+//   - послідовності (ZWJ, модифікатори шкіри, прапори, keycap, теги) - мінімальний GSUB: типи 1, 2, 4, 5, 6, 7
+//     (ccmp/locl/liga/rlig/clig/calt/rclt), як їх робить сам шрифт;
+//   - кластер емодзі (emoClusterEnd) неподільний: те саме правило для ширини, малювання й переносу рядків;
+//   - растр гліфа (масштабування бітмапа до em: площа при зменшенні, білінійно при збільшенні) кешується за
+//     (гліф, розмір), PNG не розкодовується щокадру.
+// Усі розбори - з перевіркою меж (tU8/tU16/tU32 за межею дають 0; розмір PNG і число шарів обмежені).
+// Платформо-залежного коду нема (лише fileReadAll з прелюдії), тож модуль збирається й з --pe.
+import "hostttf.nx"
+import "../lib/sys/image.nx"
+
+struct Emo {
+    f: ptr<Ttf>
+    cbdt: int64
+    cbdtLen: int64
+    cblc: int64
+    nSub: int64         // кількість IndexSubTableArray
+    subArr: int64       // абсолютний зсув IndexSubTableArray
+    ppem: int64         // ppem смуги бітмапів
+    colr: int64
+    cpal: int64
+    gsub: int64
+    lkList: int64       // абсолютний зсув LookupList
+    nLookups: int64
+    order: ptr<int64>   // індекси лукапів у порядку застосування
+    nOrder: int64
+    cache: ptr<IMap>    // ключ (гліф, em) -> ptr<EGlyph>
+    cacheBytes: int64
+    lock: int32
+}
+
+// растр гліфа: premultiplied ARGB, w x h; left/top - від точки пера й базової лінії (top від'ємний угору)
+struct EGlyph {
+    px: ptr<uint32>
+    w: int64
+    h: int64
+    left: int64
+    top: int64
+    adv: int64
+    cached: bool
+}
+
+var EMO_STATE: int64 = 0        // 0 - ще не пробували, 1 - є, 2 - нема
+var EMO_FONT: ptr<Emo> = null
+var EMO_LOCK: int32 = 0
+
+func emoAddLookup(e: ptr<Emo>, li: int64) {
+    for k in 0..e.nOrder {
+        if e.order[k] == li {
+            return
+        }
+    }
+    if e.nOrder >= 256 {
+        return
+    }
+    // вставка зі збереженням порядку за індексом
+    var p = e.nOrder
+    while p > 0 && e.order[p - 1] > li {
+        e.order[p] = e.order[p - 1]
+        p = p - 1
+    }
+    e.order[p] = li
+    e.nOrder = e.nOrder + 1
+}
+
+func emoTagIs(f: ptr<Ttf>, o: int64, t: ptr<uint8>) -> bool {
+    return tU8(f, o) == int64(t[0]) && tU8(f, o + 1) == int64(t[1]) && tU8(f, o + 2) == int64(t[2]) && tU8(f, o + 3) == int64(t[3])
+}
+
+func emoParseGsub(e: ptr<Emo>) {
+    var f = e.f
+    var g = e.gsub
+    if g <= 0 {
+        return
+    }
+    var fl = g + tU16(f, g + 6)
+    e.lkList = g + tU16(f, g + 8)
+    e.nLookups = tU16(f, e.lkList)
+    var nf = tU16(f, fl)
+    for i in 0..nf {
+        var rec = fl + 2 + i * 6
+        var ok = emoTagIs(f, rec, "ccmp") || emoTagIs(f, rec, "locl") || emoTagIs(f, rec, "liga") || emoTagIs(f, rec, "rlig")
+        ok = ok || emoTagIs(f, rec, "clig") || emoTagIs(f, rec, "calt") || emoTagIs(f, rec, "rclt")
+        if !ok {
+            continue
+        }
+        var ft = fl + tU16(f, rec + 4)
+        var nl = tU16(f, ft + 2)
+        for k in 0..nl {
+            var li = tU16(f, ft + 4 + k * 2)
+            if li < e.nLookups {
+                emoAddLookup(e, li)
+            }
+        }
+    }
+}
+
+func emoParseCblc(e: ptr<Emo>) {
+    var f = e.f
+    var c = e.cblc
+    if c <= 0 || e.cbdt <= 0 {
+        return
+    }
+    var ns = tU32(f, c + 4)
+    if ns <= 0 || ns > 64 {
+        return
+    }
+    // найбільша смуга (для масштабування вниз найякісніша)
+    var best: int64 = -1
+    var bestPpem: int64 = 0
+    for i in 0..ns {
+        var b = c + 8 + i * 48
+        var ppem = tU8(f, b + 44)
+        if ppem > bestPpem {
+            bestPpem = ppem
+            best = b
+        }
+    }
+    if best < 0 || bestPpem <= 0 {
+        return
+    }
+    e.ppem = bestPpem
+    e.subArr = c + tU32(f, best)
+    e.nSub = tU32(f, best + 8)
+    if e.nSub < 0 || e.nSub > 65536 {
+        e.nSub = 0
+    }
+}
+
+func emoLoadFile(path: ptr<uint8>) -> ptr<Emo> {
+    var n: int64 = 0
+    var d = fileReadAll(path, addr(n))
+    if d == null {
+        return asptr(0)
+    }
+    if n < 64 {
+        free(d)
+        return asptr(0)
+    }
+    var f = ttfLoad(d, n)
+    var e: ptr<Emo> = asptr(alloc(sizeof(Emo)))
+    memset(e, 0, sizeof(Emo))
+    e.f = f
+    e.cbdt = tTable(f, "CBDT")
+    e.cblc = tTable(f, "CBLC")
+    e.colr = tTable(f, "COLR")
+    e.cpal = tTable(f, "CPAL")
+    e.gsub = tTable(f, "GSUB")
+    e.cbdtLen = n - e.cbdt
+    emoParseCblc(e)
+    var haveColr = e.colr > 0 && e.cpal > 0 && tU16(f, e.colr) == 0 && f.glyf > 0
+    // COLR v1 теж несе записи v0 у тому ж заголовку (версія 1 - зі зсувами v1 після них): беремо v0-частину
+    if e.colr > 0 && tU16(f, e.colr) == 1 && e.cpal > 0 && f.glyf > 0 {
+        haveColr = true
+    }
+    if e.nSub == 0 && !haveColr {
+        free(d)
+        free(e)
+        return asptr(0)
+    }
+    if !haveColr {
+        e.colr = 0
+    }
+    if e.nSub == 0 {
+        e.cbdt = 0
+    }
+    e.order = asptr(alloc(256 * 8))
+    e.cache = imapNew(256)
+    emoParseGsub(e)
+    return e
+}
+
+func emoTryPaths(e0: ptr<Emo>) -> ptr<Emo> {
+    var e = e0
+    var ev = envGet("NX_EMOJI_FONT")
+    if ev != null && strLen(ev) > 0 {
+        if strEq(ev, "none") {
+            return asptr(0)
+        }
+        return emoLoadFile(ev)
+    }
+    var paths = stackbuf(64)
+    var p: ptr<int64> = asptr(paths)
+    var np: int64 = 0
+    if isWindows() {
+        p[0] = int64(asptr("C:\\Windows\\Fonts\\seguiemj.ttf"))
+        np = 1
+    } else {
+        p[0] = int64(asptr("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"))
+        p[1] = int64(asptr("/usr/share/fonts/noto/NotoColorEmoji.ttf"))
+        p[2] = int64(asptr("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf"))
+        p[3] = int64(asptr("/usr/share/fonts/google-noto-color-emoji/NotoColorEmoji.ttf"))
+        p[4] = int64(asptr("/usr/share/fonts/truetype/noto-color-emoji/NotoColorEmoji.ttf"))
+        p[5] = int64(asptr("/system/fonts/NotoColorEmoji.ttf"))
+        np = 6
+    }
+    for i in 0..np {
+        var path: ptr<uint8> = asptr(p[i])
+        e = emoLoadFile(path)
+        if e != null {
+            return e
+        }
+    }
+    return asptr(0)
+}
+
+// емодзі-шрифт або null (нема в системі); завантажується один раз, при першій потребі
+func emoGet() -> ptr<Emo> {
+    if EMO_STATE == 1 {
+        return EMO_FONT
+    }
+    if EMO_STATE == 2 {
+        return asptr(0)
+    }
+    __nx_lock(addr(EMO_LOCK))
+    if EMO_STATE == 0 {
+        EMO_FONT = emoTryPaths(asptr(0))
+        if EMO_FONT != null {
+            EMO_STATE = 1
+        } else {
+            EMO_STATE = 2
+        }
+    }
+    __nx_unlock(addr(EMO_LOCK))
+    return EMO_FONT
+}
+
+// ---------- GSUB ----------
+struct GBuf {
+    g: ptr<int64>
+    n: int64
+    cap: int64
+}
+
+// індекс у покритті або -1
+func gsCov(f: ptr<Ttf>, cov: int64, g: int64) -> int64 {
+    var fmt = tU16(f, cov)
+    var cnt = tU16(f, cov + 2)
+    if fmt == 1 {
+        var lo: int64 = 0
+        var hi = cnt - 1
+        while lo <= hi {
+            var mid = (lo + hi) / 2
+            var v = tU16(f, cov + 4 + mid * 2)
+            if v == g {
+                return mid
+            }
+            if v < g {
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return -1
+    }
+    if fmt == 2 {
+        var lo2: int64 = 0
+        var hi2 = cnt - 1
+        while lo2 <= hi2 {
+            var mid2 = (lo2 + hi2) / 2
+            var r = cov + 4 + mid2 * 6
+            var s = tU16(f, r)
+            var en = tU16(f, r + 2)
+            if g < s {
+                hi2 = mid2 - 1
+            } else if g > en {
+                lo2 = mid2 + 1
+            } else {
+                return tU16(f, r + 4) + (g - s)
+            }
+        }
+    }
+    return -1
+}
+
+func gsClass(f: ptr<Ttf>, cd: int64, g: int64) -> int64 {
+    if cd <= 0 {
+        return 0
+    }
+    var fmt = tU16(f, cd)
+    if fmt == 1 {
+        var sg = tU16(f, cd + 2)
+        var cnt = tU16(f, cd + 4)
+        if g >= sg && g < sg + cnt {
+            return tU16(f, cd + 6 + (g - sg) * 2)
+        }
+        return 0
+    }
+    if fmt == 2 {
+        var cnt2 = tU16(f, cd + 2)
+        var lo: int64 = 0
+        var hi = cnt2 - 1
+        while lo <= hi {
+            var mid = (lo + hi) / 2
+            var r = cd + 4 + mid * 6
+            if g < tU16(f, r) {
+                hi = mid - 1
+            } else if g > tU16(f, r + 2) {
+                lo = mid + 1
+            } else {
+                return tU16(f, r + 4)
+            }
+        }
+    }
+    return 0
+}
+
+func gsReplace(b: ptr<GBuf>, pos: int64, oldN: int64, ng: ptr<int64>, newN: int64) -> bool {
+    var total = b.n - oldN + newN
+    if total > b.cap || pos + oldN > b.n {
+        return false
+    }
+    var tail = b.n - (pos + oldN)
+    if newN != oldN && tail > 0 {
+        memmove(b.g + (pos + newN) * 8, b.g + (pos + oldN) * 8, tail * 8)
+    }
+    for i in 0..newN {
+        b.g[pos + i] = ng[i]
+    }
+    b.n = total
+    return true
+}
+
+// режими порівняння послідовності: 0 - глифи, 1 - класи (cd), 2 - покриття (arr - масив зсувів від base)
+// elem k порівнюється з b.g[start + dir * k]
+func gsMatch(f: ptr<Ttf>, b: ptr<GBuf>, mode: int64, base: int64, cd: int64, arr: int64, cnt: int64, start: int64, dir: int64) -> bool {
+    for k in 0..cnt {
+        var p = start + dir * k
+        if p < 0 || p >= b.n {
+            return false
+        }
+        var g = b.g[p]
+        var v = tU16(f, arr + k * 2)
+        if mode == 0 {
+            if g != v {
+                return false
+            }
+        } else if mode == 1 {
+            if gsClass(f, cd, g) != v {
+                return false
+            }
+        } else {
+            if gsCov(f, base + v, g) < 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func gsLookupAt(e: ptr<Emo>, b: ptr<GBuf>, li: int64, pos: int64, depth: int64) -> int64 {
+    var f = e.f
+    if li < 0 || li >= e.nLookups || depth > 4 {
+        return 0
+    }
+    var lo = e.lkList + tU16(f, e.lkList + 2 + li * 2)
+    var typ = tU16(f, lo)
+    var ns = tU16(f, lo + 4)
+    for k in 0..ns {
+        var so = lo + tU16(f, lo + 6 + k * 2)
+        var t = typ
+        if t == 7 {
+            t = tU16(f, so + 2)
+            so = so + tU32(f, so + 4)
+        }
+        var r = gsSub(e, b, t, so, pos, depth)
+        if r > 0 {
+            return r
+        }
+    }
+    return 0
+}
+
+// застосувати записи SequenceLookupRecord; повертає, наскільки посунути позицію
+func gsRecords(e: ptr<Emo>, b: ptr<GBuf>, rec: int64, nRec: int64, pos: int64, matched: int64, depth: int64) -> int64 {
+    var f = e.f
+    var shift: int64 = 0
+    for r in 0..nRec {
+        var si = tU16(f, rec + r * 4)
+        var li = tU16(f, rec + r * 4 + 2)
+        var p = pos + si + shift
+        if p < 0 || p >= b.n {
+            continue
+        }
+        var before = b.n
+        gsLookupAt(e, b, li, p, depth + 1)
+        shift = shift + (b.n - before)
+    }
+    var adv = matched + shift
+    if adv < 1 {
+        adv = 1
+    }
+    return adv
+}
+
+func gsSub(e: ptr<Emo>, b: ptr<GBuf>, typ: int64, so: int64, pos: int64, depth: int64) -> int64 {
+    var f = e.f
+    var g = b.g[pos]
+    var fmt = tU16(f, so)
+    if typ == 1 {
+        var ci = gsCov(f, so + tU16(f, so + 2), g)
+        if ci < 0 {
+            return 0
+        }
+        var ng: int64 = 0
+        if fmt == 1 {
+            ng = (g + tS16(f, so + 4)) & 65535
+        } else if fmt == 2 {
+            if ci >= tU16(f, so + 4) {
+                return 0
+            }
+            ng = tU16(f, so + 6 + ci * 2)
+        } else {
+            return 0
+        }
+        b.g[pos] = ng
+        return 1
+    }
+    if typ == 2 && fmt == 1 {
+        var ci2 = gsCov(f, so + tU16(f, so + 2), g)
+        if ci2 < 0 || ci2 >= tU16(f, so + 4) {
+            return 0
+        }
+        var sq = so + tU16(f, so + 6 + ci2 * 2)
+        var gc = tU16(f, sq)
+        if gc < 1 || gc > 16 {
+            return 0
+        }
+        var tmp = stackbuf(128)
+        var tg: ptr<int64> = asptr(tmp)
+        for i in 0..gc {
+            tg[i] = tU16(f, sq + 2 + i * 2)
+        }
+        if !gsReplace(b, pos, 1, tg, gc) {
+            return 0
+        }
+        return gc
+    }
+    if typ == 4 && fmt == 1 {
+        var ci3 = gsCov(f, so + tU16(f, so + 2), g)
+        if ci3 < 0 || ci3 >= tU16(f, so + 4) {
+            return 0
+        }
+        var ls = so + tU16(f, so + 6 + ci3 * 2)
+        var nl = tU16(f, ls)
+        for i in 0..nl {
+            var lg = ls + tU16(f, ls + 2 + i * 2)
+            var lglyph = tU16(f, lg)
+            var cc = tU16(f, lg + 2)
+            if cc < 1 || pos + cc > b.n {
+                continue
+            }
+            if !gsMatch(f, b, 0, 0, 0, lg + 4, cc - 1, pos + 1, 1) {
+                continue
+            }
+            var one = stackbuf(8)
+            var og: ptr<int64> = asptr(one)
+            og[0] = lglyph
+            gsReplace(b, pos, cc, og, 1)
+            return 1
+        }
+        return 0
+    }
+    if typ == 5 {
+        return gsContext(e, b, so, fmt, pos, depth)
+    }
+    if typ == 6 {
+        return gsChain(e, b, so, fmt, pos, depth)
+    }
+    return 0
+}
+
+func gsContext(e: ptr<Emo>, b: ptr<GBuf>, so: int64, fmt: int64, pos: int64, depth: int64) -> int64 {
+    var f = e.f
+    var g = b.g[pos]
+    if fmt == 1 || fmt == 2 {
+        var ci = gsCov(f, so + tU16(f, so + 2), g)
+        if ci < 0 {
+            return 0
+        }
+        var setO: int64 = 0
+        var cd: int64 = 0
+        var mode: int64 = 0
+        if fmt == 1 {
+            if ci >= tU16(f, so + 4) {
+                return 0
+            }
+            setO = tU16(f, so + 6 + ci * 2)
+        } else {
+            cd = so + tU16(f, so + 4)
+            var cls = gsClass(f, cd, g)
+            if cls >= tU16(f, so + 6) {
+                return 0
+            }
+            setO = tU16(f, so + 8 + cls * 2)
+            mode = 1
+        }
+        if setO == 0 {
+            return 0
+        }
+        var rs = so + setO
+        var nr = tU16(f, rs)
+        for i in 0..nr {
+            var ru = rs + tU16(f, rs + 2 + i * 2)
+            var gc = tU16(f, ru)
+            var sc = tU16(f, ru + 2)
+            if gc < 1 || pos + gc > b.n {
+                continue
+            }
+            if !gsMatch(f, b, mode, 0, cd, ru + 4, gc - 1, pos + 1, 1) {
+                continue
+            }
+            return gsRecords(e, b, ru + 4 + (gc - 1) * 2, sc, pos, gc, depth)
+        }
+        return 0
+    }
+    if fmt == 3 {
+        var gc3 = tU16(f, so + 2)
+        var sc3 = tU16(f, so + 4)
+        if gc3 < 1 || pos + gc3 > b.n {
+            return 0
+        }
+        if !gsMatch(f, b, 2, so, 0, so + 6, gc3, pos, 1) {
+            return 0
+        }
+        return gsRecords(e, b, so + 6 + gc3 * 2, sc3, pos, gc3, depth)
+    }
+    return 0
+}
+
+// правило ланцюгового контексту за адресою ru; mode: 0 - глифи, 1 - класи
+func gsChainRule(e: ptr<Emo>, b: ptr<GBuf>, ru: int64, mode: int64, cdB: int64, cdI: int64, cdL: int64, pos: int64, depth: int64) -> int64 {
+    var f = e.f
+    var nb = tU16(f, ru)
+    var bt = ru + 2
+    var ni = tU16(f, bt + nb * 2)
+    var it = bt + nb * 2 + 2
+    if ni < 1 {
+        return 0
+    }
+    var nl = tU16(f, it + (ni - 1) * 2)
+    var lt = it + (ni - 1) * 2 + 2
+    var sc = tU16(f, lt + nl * 2)
+    var rec = lt + nl * 2 + 2
+    if pos + ni > b.n {
+        return 0
+    }
+    // вхід: перший гліф уже перевірено покриттям (fmt 1) або класом (fmt 2); решта - з масиву
+    if !gsMatch(f, b, mode, 0, cdI, it, ni - 1, pos + 1, 1) {
+        return 0
+    }
+    if nb > 0 && !gsMatch(f, b, mode, 0, cdB, bt, nb, pos - 1, -1) {
+        return 0
+    }
+    if nl > 0 && !gsMatch(f, b, mode, 0, cdL, lt, nl, pos + ni, 1) {
+        return 0
+    }
+    return gsRecords(e, b, rec, sc, pos, ni, depth)
+}
+
+func gsChain(e: ptr<Emo>, b: ptr<GBuf>, so: int64, fmt: int64, pos: int64, depth: int64) -> int64 {
+    var f = e.f
+    var g = b.g[pos]
+    if fmt == 1 {
+        var ci = gsCov(f, so + tU16(f, so + 2), g)
+        if ci < 0 || ci >= tU16(f, so + 4) {
+            return 0
+        }
+        var rso = tU16(f, so + 6 + ci * 2)
+        if rso == 0 {
+            return 0
+        }
+        var rs = so + rso
+        var nr = tU16(f, rs)
+        for i in 0..nr {
+            var ru = rs + tU16(f, rs + 2 + i * 2)
+            var r = gsChainRule(e, b, ru, 0, 0, 0, 0, pos, depth)
+            if r > 0 {
+                return r
+            }
+        }
+        return 0
+    }
+    if fmt == 2 {
+        var ci2 = gsCov(f, so + tU16(f, so + 2), g)
+        if ci2 < 0 {
+            return 0
+        }
+        var cdB = so + tU16(f, so + 4)
+        var cdI = so + tU16(f, so + 6)
+        var cdL = so + tU16(f, so + 8)
+        var ncs = tU16(f, so + 10)
+        var cls = gsClass(f, cdI, g)
+        if cls >= ncs {
+            return 0
+        }
+        var cso = tU16(f, so + 12 + cls * 2)
+        if cso == 0 {
+            return 0
+        }
+        var cs = so + cso
+        var nr2 = tU16(f, cs)
+        for i in 0..nr2 {
+            var ru2 = cs + tU16(f, cs + 2 + i * 2)
+            var r2 = gsChainRule(e, b, ru2, 1, cdB, cdI, cdL, pos, depth)
+            if r2 > 0 {
+                return r2
+            }
+        }
+        return 0
+    }
+    if fmt == 3 {
+        var nb = tU16(f, so + 2)
+        var bt = so + 4
+        var ni = tU16(f, bt + nb * 2)
+        var it = bt + nb * 2 + 2
+        var nl = tU16(f, it + ni * 2)
+        var lt = it + ni * 2 + 2
+        var sc = tU16(f, lt + nl * 2)
+        var rec = lt + nl * 2 + 2
+        if ni < 1 || pos + ni > b.n {
+            return 0
+        }
+        if !gsMatch(f, b, 2, so, 0, it, ni, pos, 1) {
+            return 0
+        }
+        if nb > 0 && !gsMatch(f, b, 2, so, 0, bt, nb, pos - 1, -1) {
+            return 0
+        }
+        if nl > 0 && !gsMatch(f, b, 2, so, 0, lt, nl, pos + ni, 1) {
+            return 0
+        }
+        return gsRecords(e, b, rec, sc, pos, ni, depth)
+    }
+    return 0
+}
+
+// послідовність кодових точок -> глифи шрифту після GSUB (без notdef); повертає кількість
+func emoShape(e: ptr<Emo>, cps: ptr<int64>, n: int64, out: ptr<int64>, cap: int64) -> int64 {
+    var b: ptr<GBuf> = asptr(alloc(sizeof(GBuf)))
+    b.g = out
+    b.cap = cap
+    b.n = 0
+    for i in 0..n {
+        if b.n >= cap {
+            break
+        }
+        var g = imapGet(e.f.cmap, cps[i])
+        if g < 0 {
+            // селектори варіантів без гліфа - невидимі (як у HarfBuzz); решта невідомого - notdef (потім прибирається)
+            if (cps[i] >= 65024 && cps[i] <= 65039) || (cps[i] >= 917760 && cps[i] <= 917999) {
+                continue
+            }
+            g = 0
+        }
+        b.g[b.n] = g
+        b.n = b.n + 1
+    }
+    for k in 0..e.nOrder {
+        var li = e.order[k]
+        var p: int64 = 0
+        var guard: int64 = 0
+        while p < b.n && guard < 512 {
+            var r = gsLookupAt(e, b, li, p, 0)
+            if r > 0 {
+                p = p + r
+            } else {
+                p = p + 1
+            }
+            guard = guard + 1
+        }
+    }
+    // прибрати notdef
+    var m: int64 = 0
+    for i in 0..b.n {
+        if b.g[i] != 0 {
+            b.g[m] = b.g[i]
+            m = m + 1
+        }
+    }
+    free(b)
+    return m
+}
+
+// ---------- кластери ----------
+func emoIsRI(cp: int64) -> bool {
+    return cp >= 127462 && cp <= 127487
+}
+
+func emoIsSkin(cp: int64) -> bool {
+    return cp >= 127995 && cp <= 127999
+}
+
+func emoPeek(s: ptr<uint16>, n: int64, i: int64, len: ptr<int64>) -> int64 {
+    if i >= n {
+        len[0] = 0
+        return -1
+    }
+    var c = int64(s[i])
+    len[0] = 1
+    if c >= 55296 && c <= 56319 && i + 1 < n {
+        var d = int64(s[i + 1])
+        if d >= 56320 && d <= 57343 {
+            len[0] = 2
+            return 65536 + ((c - 55296) << 10) + (d - 56320)
+        }
+    }
+    return c
+}
+
+// чи може кодова точка бути елементом емодзі-послідовності після ZWJ
+func emoZwjTarget(e: ptr<Emo>, cp: int64) -> bool {
+    if cp < 8192 {
+        return false
+    }
+    return imapGet(e.f.cmap, cp) >= 0
+}
+
+// Кінець кластера емодзі, що починається в s[i] (UTF-16 індекс), або i, якщо це не емодзі.
+// primaryHas - чи є гліф у звичайному шрифті (тоді без FE0F лишається текстовий вигляд).
+func emoClusterEnd(e: ptr<Emo>, s: ptr<uint16>, n: int64, i: int64, primaryHas: bool) -> int64 {
+    var l0: int64 = 0
+    var cp = emoPeek(s, n, i, addr(l0))
+    if cp < 0 {
+        return i
+    }
+    var j = i + l0
+    var l1: int64 = 0
+    var nx = emoPeek(s, n, j, addr(l1))
+    if nx == 65038 {
+        return i
+    }
+    var isKeycapBase = (cp >= 48 && cp <= 57) || cp == 35 || cp == 42
+    if isKeycapBase {
+        var jj = j
+        if nx == 65039 {
+            jj = jj + 1
+            nx = emoPeek(s, n, jj, addr(l1))
+        }
+        if nx != 8419 {
+            return i
+        }
+        if imapGet(e.f.cmap, 8419) < 0 {
+            return i
+        }
+        return jj + 1
+    }
+    if imapGet(e.f.cmap, cp) < 0 {
+        return i
+    }
+    var ri = emoIsRI(cp)
+    if primaryHas && nx != 65039 && !ri {
+        return i
+    }
+    if cp < 128 {
+        return i
+    }
+    if emoIsSkin(cp) && primaryHas {
+        return i
+    }
+    if ri {
+        if emoIsRI(nx) {
+            j = j + l1
+        }
+        return j
+    }
+    // базовий символ взято; тягнемо хвіст
+    var guard: int64 = 0
+    while j < n && guard < 64 {
+        guard = guard + 1
+        var lx: int64 = 0
+        var c = emoPeek(s, n, j, addr(lx))
+        if c == 65039 || emoIsSkin(c) || c == 8419 || (c >= 917536 && c <= 917631) {
+            j = j + lx
+            continue
+        }
+        if c == 8205 {
+            var lz: int64 = 0
+            var t = emoPeek(s, n, j + lx, addr(lz))
+            if t >= 0 && emoZwjTarget(e, t) {
+                j = j + lx + lz
+                continue
+            }
+        }
+        break
+    }
+    return j
+}
+
+// кодові точки кластера s[i..end) -> глифи; повертає їх кількість
+func emoClusterGlyphs(e: ptr<Emo>, s: ptr<uint16>, i: int64, end: int64, out: ptr<int64>, cap: int64) -> int64 {
+    var cps = stackbuf(320)
+    var cp: ptr<int64> = asptr(cps)
+    var m: int64 = 0
+    var k = i
+    while k < end && m < 40 {
+        var l: int64 = 0
+        cp[m] = emoPeek(s, end, k, addr(l))
+        m = m + 1
+        k = k + l
+    }
+    return emoShape(e, cp, m, out, cap)
+}
+
+func emoAdvance(e: ptr<Emo>, g: int64, em: float32) -> int64 {
+    var a = f32(ttfAdvance(e.f, g)) * em / f32(e.f.upem)
+    return cint(mRint(float64(a)))
+}
+
+// ---------- растр гліфа ----------
+func egFree(g: ptr<EGlyph>) {
+    if g.px != null {
+        free(g.px)
+    }
+    free(g)
+}
+
+func emoSigned8(v: int64) -> int64 {
+    if v >= 128 {
+        return v - 256
+    }
+    return v
+}
+
+// premultiplied ARGB, масштабування src (sw x sh, straight ARGB) до dw x dh
+func emoScale(src: ptr<uint32>, sw: int64, sh: int64, dw: int64, dh: int64) -> ptr<uint32> {
+    var out: ptr<uint32> = asptr(alloc(dw * dh * 4 + 4))
+    var fx = float64(sw) / float64(dw)
+    var fy = float64(sh) / float64(dh)
+    for dy in 0..dh {
+        for dx in 0..dw {
+            var sr = 0.0
+            var sg = 0.0
+            var sb = 0.0
+            var sa = 0.0
+            var wsum = 0.0
+            if fx > 1.0 || fy > 1.0 {
+                // зменшення: усереднення по площі
+                var x0 = float64(dx) * fx
+                var x1 = x0 + fx
+                var y0 = float64(dy) * fy
+                var y1 = y0 + fy
+                var iy = int64(y0)
+                while float64(iy) < y1 && iy < sh {
+                    var wy = 1.0
+                    if float64(iy) < y0 {
+                        wy = wy - (y0 - float64(iy))
+                    }
+                    if float64(iy + 1) > y1 {
+                        wy = wy - (float64(iy + 1) - y1)
+                    }
+                    var ix = int64(x0)
+                    while float64(ix) < x1 && ix < sw {
+                        var wx = 1.0
+                        if float64(ix) < x0 {
+                            wx = wx - (x0 - float64(ix))
+                        }
+                        if float64(ix + 1) > x1 {
+                            wx = wx - (float64(ix + 1) - x1)
+                        }
+                        var wt = wx * wy
+                        var p = int64(src[iy * sw + ix])
+                        var a = float64((p >> 24) & 255)
+                        sa = sa + a * wt
+                        sr = sr + float64((p >> 16) & 255) * a * wt
+                        sg = sg + float64((p >> 8) & 255) * a * wt
+                        sb = sb + float64(p & 255) * a * wt
+                        wsum = wsum + wt
+                        ix = ix + 1
+                    }
+                    iy = iy + 1
+                }
+                if wsum > 0.0 {
+                    sr = sr / wsum
+                    sg = sg / wsum
+                    sb = sb / wsum
+                    sa = sa / wsum
+                }
+            } else {
+                // збільшення: білінійно (центри пікселів)
+                var cx = (float64(dx) + 0.5) * fx - 0.5
+                var cy = (float64(dy) + 0.5) * fy - 0.5
+                if cx < 0.0 {
+                    cx = 0.0
+                }
+                if cy < 0.0 {
+                    cy = 0.0
+                }
+                var ix0 = int64(cx)
+                var iy0 = int64(cy)
+                var tx = cx - float64(ix0)
+                var ty = cy - float64(iy0)
+                var ix1 = ix0 + 1
+                var iy1 = iy0 + 1
+                if ix1 >= sw {
+                    ix1 = sw - 1
+                }
+                if iy1 >= sh {
+                    iy1 = sh - 1
+                }
+                if ix0 >= sw {
+                    ix0 = sw - 1
+                }
+                if iy0 >= sh {
+                    iy0 = sh - 1
+                }
+                for q in 0..4 {
+                    var px = ix0
+                    var py = iy0
+                    var wt2 = (1.0 - tx) * (1.0 - ty)
+                    if q == 1 {
+                        px = ix1
+                        wt2 = tx * (1.0 - ty)
+                    } else if q == 2 {
+                        py = iy1
+                        wt2 = (1.0 - tx) * ty
+                    } else if q == 3 {
+                        px = ix1
+                        py = iy1
+                        wt2 = tx * ty
+                    }
+                    var p2 = int64(src[py * sw + px])
+                    var a2 = float64((p2 >> 24) & 255)
+                    sa = sa + a2 * wt2
+                    sr = sr + float64((p2 >> 16) & 255) * a2 * wt2
+                    sg = sg + float64((p2 >> 8) & 255) * a2 * wt2
+                    sb = sb + float64(p2 & 255) * a2 * wt2
+                    wsum = wsum + wt2
+                }
+                if wsum > 0.0 {
+                    sr = sr / wsum
+                    sg = sg / wsum
+                    sb = sb / wsum
+                    sa = sa / wsum
+                }
+            }
+            // sr/sg/sb тут - сума канал*альфа / вага: вже «premultiplied *255», ділимо на 255
+            var oa = cint(mRint(sa))
+            var or_ = cint(mRint(sr / 255.0))
+            var og = cint(mRint(sg / 255.0))
+            var ob = cint(mRint(sb / 255.0))
+            if oa > 255 {
+                oa = 255
+            }
+            if or_ > oa {
+                or_ = oa
+            }
+            if og > oa {
+                og = oa
+            }
+            if ob > oa {
+                ob = oa
+            }
+            out[dy * dw + dx] = uint32((oa << 24) | (or_ << 16) | (og << 8) | ob)
+        }
+    }
+    return out
+}
+
+// зсув PNG гліфа в CBDT: повертає зсув (абс. у файлі) і метрики; 0 - нема
+func emoCbdtLocate(e: ptr<Emo>, g: int64, ph: ptr<int64>, pw: ptr<int64>, bx: ptr<int64>, by: ptr<int64>, plen: ptr<int64>) -> int64 {
+    var f = e.f
+    for k in 0..e.nSub {
+        var ae = e.subArr + k * 8
+        var first = tU16(f, ae)
+        var last = tU16(f, ae + 2)
+        if g < first || g > last {
+            continue
+        }
+        var st = e.subArr + tU32(f, ae + 4)
+        var ifmt = tU16(f, st)
+        var imgFmt = tU16(f, st + 2)
+        var dataOff = tU32(f, st + 4)
+        var gi = g - first
+        var off0: int64 = 0
+        var off1: int64 = 0
+        var bigO: int64 = -1
+        if ifmt == 1 {
+            off0 = tU32(f, st + 8 + gi * 4)
+            off1 = tU32(f, st + 8 + gi * 4 + 4)
+        } else if ifmt == 3 {
+            off0 = tU16(f, st + 8 + gi * 2)
+            off1 = tU16(f, st + 8 + gi * 2 + 2)
+        } else if ifmt == 2 {
+            var isz = tU32(f, st + 8)
+            off0 = gi * isz
+            off1 = off0 + isz
+            bigO = st + 12
+        } else {
+            return 0
+        }
+        if off1 <= off0 || off0 < 0 {
+            return 0
+        }
+        var p = e.cbdt + dataOff + off0
+        var endp = e.cbdt + dataOff + off1
+        if p < e.cbdt || endp > e.cbdt + e.cbdtLen {
+            return 0
+        }
+        if imgFmt == 17 {
+            ph[0] = tU8(f, p)
+            pw[0] = tU8(f, p + 1)
+            bx[0] = emoSigned8(tU8(f, p + 2))
+            by[0] = emoSigned8(tU8(f, p + 3))
+            plen[0] = tU32(f, p + 5)
+            return p + 9
+        }
+        if imgFmt == 18 {
+            ph[0] = tU8(f, p)
+            pw[0] = tU8(f, p + 1)
+            bx[0] = emoSigned8(tU8(f, p + 2))
+            by[0] = emoSigned8(tU8(f, p + 3))
+            plen[0] = tU32(f, p + 8)
+            return p + 12
+        }
+        if imgFmt == 19 && bigO >= 0 {
+            ph[0] = tU8(f, bigO)
+            pw[0] = tU8(f, bigO + 1)
+            bx[0] = emoSigned8(tU8(f, bigO + 2))
+            by[0] = emoSigned8(tU8(f, bigO + 3))
+            plen[0] = tU32(f, p)
+            return p + 4
+        }
+        return 0
+    }
+    return 0
+}
+
+func emoRasterCbdt(e: ptr<Emo>, g: int64, em: float32) -> ptr<EGlyph> {
+    var h: int64 = 0
+    var w: int64 = 0
+    var bx: int64 = 0
+    var by: int64 = 0
+    var plen: int64 = 0
+    var po = emoCbdtLocate(e, g, addr(h), addr(w), addr(bx), addr(by), addr(plen))
+    if po == 0 || plen < 8 || po + plen > e.f.n {
+        return asptr(0)
+    }
+    var im = imageDecode(e.f.d + po, plen)
+    if im.err != 0 || im.w < 1 || im.h < 1 || im.w > 1024 || im.h > 1024 || im.px == null {
+        imageFree(im)
+        return asptr(0)
+    }
+    // метрики бітмапа - з PNG (метрики CBDT мають збігатися, але довіряємо розмірам картинки)
+    w = im.w
+    h = im.h
+    var sc = float64(em) / float64(e.ppem)
+    var dw = cint(mRint(float64(w) * sc))
+    var dh = cint(mRint(float64(h) * sc))
+    if dw < 1 {
+        dw = 1
+    }
+    if dh < 1 {
+        dh = 1
+    }
+    var eg: ptr<EGlyph> = asptr(alloc(sizeof(EGlyph)))
+    memset(eg, 0, sizeof(EGlyph))
+    eg.px = emoScale(im.px, w, h, dw, dh)
+    eg.w = dw
+    eg.h = dh
+    eg.left = cint(mRint(float64(bx) * sc))
+    eg.top = 0 - cint(mRint(float64(by) * sc))
+    eg.adv = emoAdvance(e, g, em)
+    imageFree(im)
+    return eg
+}
+
+// COLR v0: база -> шари; палітра 0 з CPAL (BGRA)
+func emoColrLayers(e: ptr<Emo>, g: int64, first: ptr<int64>) -> int64 {
+    var f = e.f
+    var c = e.colr
+    var nb = tU16(f, c + 2)
+    var bo = c + tU32(f, c + 4)
+    var lo = c + tU32(f, c + 8)
+    var lo_: int64 = 0
+    var hi = nb - 1
+    while lo_ <= hi {
+        var mid = (lo_ + hi) / 2
+        var r = bo + mid * 6
+        var gg = tU16(f, r)
+        if gg == g {
+            first[0] = lo + tU16(f, r + 2) * 4
+            var cnt = tU16(f, r + 4)
+            if cnt > 64 {
+                cnt = 64
+            }
+            return cnt
+        }
+        if gg < g {
+            lo_ = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return 0
+}
+
+func emoRasterColr(e: ptr<Emo>, g: int64, em: float32) -> ptr<EGlyph> {
+    var f = e.f
+    var first: int64 = 0
+    var nl = emoColrLayers(e, g, addr(first))
+    if nl <= 0 {
+        return asptr(0)
+    }
+    var cp = e.cpal
+    var nColors = tU16(f, cp + 2)
+    var colOff = cp + tU32(f, cp + 8)
+    var pal0 = tU16(f, cp + 12)      // перший запис палітри 0
+    var masks = stackbuf(512)
+    var ms: ptr<int64> = asptr(masks)
+    var minX: int64 = 2147483647
+    var minY: int64 = 2147483647
+    var maxX: int64 = -2147483648
+    var maxY: int64 = -2147483648
+    for k in 0..nl {
+        var lg = tU16(f, first + k * 4)
+        var m = ttfRenderUncached(f, lg, em)
+        ms[k] = int64(m)
+        if m.w > 0 && m.alpha != null {
+            minX = imin(minX, m.left)
+            minY = imin(minY, m.top)
+            maxX = imax(maxX, m.left + m.w)
+            maxY = imax(maxY, m.top + m.h)
+        }
+    }
+    var res: ptr<EGlyph> = asptr(0)
+    if maxX > minX && maxY > minY && maxX - minX <= 2000 && maxY - minY <= 2000 {
+        var w = maxX - minX
+        var h = maxY - minY
+        var eg: ptr<EGlyph> = asptr(alloc(sizeof(EGlyph)))
+        memset(eg, 0, sizeof(EGlyph))
+        eg.px = asptr(alloc(w * h * 4 + 4))
+        memset(eg.px, 0, w * h * 4)
+        eg.w = w
+        eg.h = h
+        eg.left = minX
+        eg.top = minY
+        eg.adv = emoAdvance(e, g, em)
+        for k in 0..nl {
+            var m2: ptr<TGlyph> = asptr(ms[k])
+            if m2.w <= 0 || m2.alpha == null {
+                continue
+            }
+            var pi = tU16(f, first + k * 4 + 2)
+            var cr: int64 = 0
+            var cg: int64 = 0
+            var cb: int64 = 0
+            var ca: int64 = 255
+            if pi != 65535 && pi < nColors {
+                var co = colOff + (pal0 + pi) * 4
+                cb = tU8(f, co)
+                cg = tU8(f, co + 1)
+                cr = tU8(f, co + 2)
+                ca = tU8(f, co + 3)
+            }
+            for yy in 0..m2.h {
+                for xx in 0..m2.w {
+                    var a = int64(m2.alpha[yy * m2.w + xx]) * ca / 255
+                    if a == 0 {
+                        continue
+                    }
+                    var di = (m2.top + yy - minY) * w + (m2.left + xx - minX)
+                    var d = int64(eg.px[di])
+                    var ia = 255 - a
+                    var da = (d >> 24) & 255
+                    var dr = (d >> 16) & 255
+                    var dg = (d >> 8) & 255
+                    var db = d & 255
+                    var oa = a + da * ia / 255
+                    var or_ = cr * a / 255 + dr * ia / 255
+                    var og = cg * a / 255 + dg * ia / 255
+                    var ob = cb * a / 255 + db * ia / 255
+                    eg.px[di] = uint32((oa << 24) | (or_ << 16) | (og << 8) | ob)
+                }
+            }
+        }
+        res = eg
+    }
+    for k in 0..nl {
+        var m3: ptr<TGlyph> = asptr(ms[k])
+        if m3.alpha != null {
+            free(m3.alpha)
+        }
+        free(m3)
+    }
+    return res
+}
+
+// растр гліфа (кешований): null - гліфа нема. Кеш обмежено ~96 МБ; понад - повертається некешований (cached = false)
+func emoRaster(e: ptr<Emo>, g: int64, em: float32) -> ptr<EGlyph> {
+    var key = (g << 20) | ftoi(em * float32(8.0))
+    __nx_lock(addr(e.lock))
+    var hit = imapGet(e.cache, key)
+    __nx_unlock(addr(e.lock))
+    if hit >= 0 {
+        if hit == 0 {
+            return asptr(0)
+        }
+        return asptr(hit)
+    }
+    var eg: ptr<EGlyph> = asptr(0)
+    if e.cbdt > 0 {
+        eg = emoRasterCbdt(e, g, em)
+    }
+    if eg == null && e.colr > 0 {
+        eg = emoRasterColr(e, g, em)
+    }
+    __nx_lock(addr(e.lock))
+    if eg == null {
+        imapSet(e.cache, key, 0)
+        __nx_unlock(addr(e.lock))
+        return asptr(0)
+    }
+    var sz = eg.w * eg.h * 4
+    if e.cacheBytes + sz > 100663296 {
+        __nx_unlock(addr(e.lock))
+        eg.cached = false
+        return eg
+    }
+    e.cacheBytes = e.cacheBytes + sz
+    eg.cached = true
+    imapSet(e.cache, key, int64(eg))
+    __nx_unlock(addr(e.lock))
+    return eg
+}
+
+// Чи може кластер початись тут без звернення до шрифту (швидка відсічка): щоб звичайний текст не вантажив
+// 11 МБ шрифту. Гліф у звичайному шрифті (has) без FE0F/keycap - це текст, не емодзі.
+func emoCandidate(s: ptr<uint16>, n: int64, i: int64, cp: int64, has: bool) -> bool {
+    var l: int64 = 0
+    if (cp >= 48 && cp <= 57) || cp == 35 || cp == 42 {
+        var nx = emoPeek(s, n, i + 1, addr(l))
+        return nx == 65039 || nx == 8419
+    }
+    if cp < 169 {
+        return false
+    }
+    if emoIsRI(cp) {
+        return true
+    }
+    if !has {
+        return (cp >= 8192 && cp <= 13055) || (cp >= 126976 && cp <= 131071)
+    }
+    var l2: int64 = 0
+    var cl = 1
+    if cp >= 65536 {
+        cl = 2
+    }
+    return emoPeek(s, n, i + cl, addr(l2)) == 65039
+}
