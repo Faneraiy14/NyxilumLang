@@ -1,0 +1,510 @@
+// tests/raster3d/raster3d_test.nx - растеризатор lib/raster3d.nx (ядро - lib/sys/raster3d.nx): без щілин і подвійного
+// малювання між сусідніми трикутниками, z-буфер, відсікання задніх граней, кліпінг по ближній площині, перспективна
+// корекція UV, межі й сміттєві координати (NaN, inf, величезні, нульова площа). Без вікна.
+// Запуск: NX_HEADLESS=1 NX_PATH=lib nx tests/raster3d/raster3d_test.nx
+import "image"
+import "raster3d"
+import "mat4"
+import "png"
+
+var passes = 0
+var fails = 0
+func check(name, cond, info) {
+    if cond {
+        passes = passes + 1
+        print("  OK    " + name)
+    } else {
+        fails = fails + 1
+        print("  ПРОВАЛ " + name + "  " + toString(info))
+    }
+}
+
+var seed = 12345
+func rnd() {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 2147483648
+}
+
+// ортографічна матриця «піксельні координати -> NDC» (x вправо, y вниз), z = z
+func pixMat(w, h) {
+    return [2 / w, 0, 0, 0, 0, -2 / h, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1]
+}
+
+func white() {
+    var t = imageCreate(1, 1)
+    imageFlood(t, 0xFFFFFFFF)
+    return t
+}
+
+func tri(img, dep, tex, m, x0, y0, x1, y1, x2, y2, z, opts) {
+    var mesh = raster3dMesh([x0, y0, z, x1, y1, z, x2, y2, z], [0, 0, 1, 0, 0, 1], null, [0, 1, 2])
+    return raster3dDraw(img, dep, mesh, tex, m, opts)
+}
+
+func countSet(img) {
+    var c = 0
+    for y in 0..imageHeight(img) {
+        for x in 0..imageWidth(img) {
+            if imageGetPixel(img, x, y) != 0 {
+                c = c + 1
+            }
+        }
+    }
+    return c
+}
+
+func fails_(fn) {
+    var ok = false
+    try {
+        fn()
+    } catch (e) {
+        ok = true
+    }
+    return ok
+}
+
+func mk(kv) {
+    var m = newMap()
+    var i = 0
+    while i < len(kv) {
+        mapSet(m, kv[i], kv[i + 1])
+        i = i + 2
+    }
+    return m
+}
+
+var none = mk(["cull", "none"])
+var tex = white()
+
+// --- 1. квадрат з двох трикутників: кожен піксель рівно раз ---
+func part1() {
+    var img = imageCreate(16, 16)
+    var dep = raster3dDepth(16, 16)
+    var m = pixMat(16, 16)
+    var a = tri(img, dep, tex, m, 0, 0, 16, 0, 16, 16, 0.5, none)
+    var b = tri(img, dep, tex, m, 0, 0, 16, 16, 0, 16, 0.4, none)
+    check("квадрат 16x16 з двох трикутників: 256 = " + toString(a) + " + " + toString(b), a + b == 256 && countSet(img) == 256, a + b)
+}
+
+// --- 2. випадкові опуклі чотирикутники: розбиття різними діагоналями дає однакове покриття, без накладань ---
+func part2() {
+    var okAll = true
+    var info = ""
+    for t in 0..40 {
+        var cx = 20 + rnd() * 24
+        var cy = 20 + rnd() * 24
+        var p = []
+        for k in 0..4 {
+            var ang = (k + rnd() * 0.5) * 1.5707963
+            var r = 6 + rnd() * 14
+            append(p, [cx + cos(ang) * r, cy + sin(ang) * r])
+        }
+        var m = pixMat(64, 64)
+        var covers = []
+        for split in 0..2 {
+            var img = imageCreate(64, 64)
+            var dep = raster3dDepth(64, 64)
+            var s = 0
+            if split == 0 {
+                s = tri(img, dep, tex, m, p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], 0.5, none)
+                s = s + tri(img, dep, tex, m, p[0][0], p[0][1], p[2][0], p[2][1], p[3][0], p[3][1], 0.4, none)
+            } else {
+                s = tri(img, dep, tex, m, p[1][0], p[1][1], p[2][0], p[2][1], p[3][0], p[3][1], 0.5, none)
+                s = s + tri(img, dep, tex, m, p[1][0], p[1][1], p[3][0], p[3][1], p[0][0], p[0][1], 0.4, none)
+            }
+            append(covers, [s, countSet(img), img])
+        }
+        if covers[0][0] != covers[0][1] || covers[1][0] != covers[1][1] {
+            okAll = false
+            info = "накладання у випадку " + toString(t)
+        }
+        var same = true
+        for y in 0..64 {
+            for x in 0..64 {
+                if (imageGetPixel(covers[0][2], x, y) != 0) != (imageGetPixel(covers[1][2], x, y) != 0) {
+                    same = false
+                }
+            }
+        }
+        if !same {
+            okAll = false
+            info = "різні діагоналі дають різне покриття, випадок " + toString(t)
+        }
+    }
+    check("40 випадкових чотирикутників: без накладань, діагональ не змінює покриття", okAll, info)
+}
+
+// --- 3. сітка з розхиталими внутрішніми вершинами: без щілин (покриття = прямокутник) і без накладань ---
+func part3() {
+    var G = 12
+    var xs = []
+    var ys = []
+    for j in 0..G + 1 {
+        var row = []
+        for i in 0..G + 1 {
+            var x = 1.5 + i * (16 / G)
+            var y = 2.25 + j * (16 / G)
+            if i > 0 && i < G && j > 0 && j < G {
+                x = x + (rnd() - 0.5) * 1.2
+                y = y + (rnd() - 0.5) * 1.2
+            }
+            append(row, [x, y])
+        }
+        append(xs, row)
+    }
+    var img = imageCreate(24, 24)
+    var dep = raster3dDepth(24, 24)
+    var m = pixMat(24, 24)
+    var total = 0
+    var z = 0.9
+    for j in 0..G {
+        for i in 0..G {
+            var a = xs[j][i]
+            var b = xs[j][i + 1]
+            var c = xs[j + 1][i + 1]
+            var d = xs[j + 1][i]
+            total = total + tri(img, dep, tex, m, a[0], a[1], b[0], b[1], c[0], c[1], z, none)
+            z = z - 0.001
+            total = total + tri(img, dep, tex, m, a[0], a[1], c[0], c[1], d[0], d[1], z, none)
+            z = z - 0.001
+        }
+    }
+    // прямокутник x 1.5..17.5 (центри пікселів 1.5..16.5 -> стовпці 1..16), y 2.25..18.25 (центри 2.5..17.5 -> рядки 2..17)
+    var want = 16 * 16
+    var cnt = countSet(img)
+    var inside = true
+    for y in 0..24 {
+        for x in 0..24 {
+            var inr = x >= 1 && x <= 16 && y >= 2 && y <= 17
+            if (imageGetPixel(img, x, y) != 0) != inr {
+                inside = false
+            }
+        }
+    }
+    check("сітка 12x12 з розхитаними вершинами: рівно 256 пікселів, " + toString(total) + " записів", cnt == want && total == want && inside, [cnt, total])
+}
+
+// --- 4. z-буфер: ближчий перекриває незалежно від порядку ---
+func part4() {
+    var red = imageCreate(1, 1)
+    imageFlood(red, 0xFFFF0000)
+    var blue = imageCreate(1, 1)
+    imageFlood(blue, 0xFF0000FF)
+    var m = pixMat(16, 16)
+    for order in 0..2 {
+        var img = imageCreate(16, 16)
+        var dep = raster3dDepth(16, 16)
+        if order == 0 {
+            tri(img, dep, red, m, 0, 0, 16, 0, 0, 16, 0.2, none)
+            tri(img, dep, blue, m, 0, 0, 16, 0, 0, 16, 0.6, none)
+        } else {
+            tri(img, dep, blue, m, 0, 0, 16, 0, 0, 16, 0.6, none)
+            tri(img, dep, red, m, 0, 0, 16, 0, 0, 16, 0.2, none)
+        }
+        check("z-буфер, порядок " + toString(order) + ": червоний (ближчий) зверху", imageGetPixel(img, 2, 2) == 0xFFFF0000, imageGetPixel(img, 2, 2))
+        raster3dClear(dep)
+        var n = tri(img, dep, blue, m, 0, 0, 16, 0, 0, 16, 0.6, none)
+        check("raster3dClear: після очищення малює знову", n > 0 && imageGetPixel(img, 2, 2) == 0xFF0000FF, n)
+    }
+}
+
+// --- 5. відсікання задніх граней ---
+func part5() {
+    var m = pixMat(16, 16)
+    // у піксельних координатах (y вниз) (0,0)-(16,0)-(0,16) - за годинниковою на екрані = задня; проти годинникової = лицьова
+    var img = imageCreate(16, 16)
+    var dep = raster3dDepth(16, 16)
+    var back = tri(img, dep, tex, m, 0, 0, 16, 0, 0, 16, 0.5, null)
+    var front = tri(img, dep, tex, m, 0, 0, 0, 16, 16, 0, 0.1, null)
+    check("cull back: лицьова малюється (" + toString(front) + "), задня - ні", front > 100 && back == 0, [front, back])
+    var img2 = imageCreate(16, 16)
+    var dep2 = raster3dDepth(16, 16)
+    var b2 = tri(img2, dep2, tex, m, 0, 0, 16, 0, 0, 16, 0.5, mk(["cull", "front"]))
+    var f2 = tri(img2, dep2, tex, m, 0, 0, 0, 16, 16, 0, 0.1, mk(["cull", "front"]))
+    check("cull front: навпаки", f2 == 0 && b2 > 100, [f2, b2])
+    var img3 = imageCreate(16, 16)
+    var dep3 = raster3dDepth(16, 16)
+    var b3 = tri(img3, dep3, tex, m, 0, 0, 0, 16, 16, 0, 0.1, none)
+    check("cull none: малює обидві", b3 > 100, b3)
+}
+
+// --- 6. кліпінг по ближній площині ---
+func part6() {
+    var w = 64
+    var h = 64
+    var proj = mat4Perspective(1.5707963, 1, 0.1, 100)
+    var m = proj.toArray()
+    var img = imageCreate(w, h)
+    var dep = raster3dDepth(w, h)
+    // повністю позаду камери (камера в 0 дивиться на -z; z > 0 - позаду)
+    var n1 = tri(img, dep, tex, m, -1, -1, 1, -1, 0, 1, 2, none)
+    // мешу не можна сказати z у tri() для різних вершин - окремий меш
+    check("трикутник позаду камери не малюється", n1 == 0 && countSet(img) == 0, n1)
+    var t2 = raster3dMesh([-1, -1, -2, 1, -1, -2, 0, 1, -2], [0, 0, 1, 0, 0, 1], null, [0, 1, 2])
+    var n2 = raster3dDraw(img, dep, t2, tex, m, none)
+    check("трикутник перед камерою малюється", n2 > 100, n2)
+    // підлога y=-1 від z=+5 (позаду) до z=-20: малюється лише нижня половина екрана, горизонт - рядок 32
+    var img3 = imageCreate(w, h)
+    var dep3 = raster3dDepth(w, h)
+    var floor_ = raster3dMesh([-5, -1, 5, 5, -1, 5, 5, -1, -20, -5, -1, -20], [0, 0, 1, 0, 1, 1, 0, 1], null, [0, 3, 2, 0, 2, 1])
+    var n3 = raster3dDraw(img3, dep3, floor_, tex, m, none)
+    var above = 0
+    var below = 0
+    for y in 0..h {
+        for x in 0..w {
+            if imageGetPixel(img3, x, y) != 0 {
+                if y < 32 {
+                    above = above + 1
+                } else {
+                    below = below + 1
+                }
+            }
+        }
+    }
+    check("підлога, що перетинає ближню площину: обрізана, нічого вище горизонту", n3 > 500 && above == 0 && below == n3, [n3, above, below])
+    // повністю ззаду - дзеркально з кроком w < 0 не виходить
+    var behind = raster3dMesh([-5, -1, 5, 5, -1, 5, 5, -1, 3, -5, -1, 3], [0, 0, 1, 0, 1, 1, 0, 1], null, [0, 3, 2, 0, 2, 1])
+    var img4 = imageCreate(w, h)
+    check("підлога цілком позаду - нуль пікселів", raster3dDraw(img4, raster3dDepth(w, h), behind, tex, m, none) == 0, 0)
+}
+
+// --- 7. перспективна корекція: смугаста текстура на підлозі ---
+func part7() {
+    var w = 128
+    var h = 128
+    var proj = mat4Perspective(1.5707963, 1, 0.1, 100)
+    var m = proj.toArray()
+    // текстура 8x8: смуги за u (парні стовпці білі, непарні сині), за v (рядки теж чергуються через колір)
+    var t = imageCreate(8, 8)
+    for y in 0..8 {
+        for x in 0..8 {
+            var c = 0xFFFFFFFF
+            if (x + y) % 2 == 1 {
+                c = 0xFF0000FF
+            }
+            imagePutPixel(t, x, y, c)
+        }
+    }
+    var img = imageCreate(w, h)
+    var dep = raster3dDepth(w, h)
+    // підлога y=-1: z від -2 (v=0) до -10 (v=1), x від -4 до 4 (u 0..1). Дивимось у -z.
+    var quad = raster3dMesh([-4, -1, -2, 4, -1, -2, 4, -1, -10, -4, -1, -10], [0, 0, 1, 0, 1, 1, 0, 1], null, [0, 3, 2, 0, 2, 1])
+    var n = raster3dDraw(img, dep, quad, t, m, none)
+    check("підлога з текстурою намальована", n > 1000, n)
+    // межі за v у середньому стовпці x=64: u=0.5 - межа між стовпцями 3 і 4, беремо x=64+1 (u трохи більше) - колір чергується з рядком
+    var x = 66
+    var prev = imageGetPixel(img, x, 127)
+    var edges = []
+    for y in 0..128 {
+        var yy = 127 - y
+        var c = imageGetPixel(img, x, yy)
+        if c != 0 && prev != 0 && c != prev {
+            append(edges, yy)
+        }
+        if c != 0 {
+            prev = c
+        }
+    }
+    // очікувані межі рядків текстури: v = k/8, глибина d = 2 + 8 * k / 8 = 2 + k, рядок екрана = 64 * (1 + 1 / d)
+    var okRows = len(edges) >= 6
+    var worst = 0
+    var k = 1
+    var yy2 = []
+    while k < 8 {
+        append(yy2, 64 * (1 + 1 / (2 + k)))
+        k = k + 1
+    }
+    // межі йдуть від ближніх (низ екрана) до дальніх; k = 1 - найближча (d=3) -> найнижча межа
+    for i in 0..len(yy2) {
+        if i < len(edges) {
+            var diff = abs(edges[i] + 1 - yy2[i])
+            if diff > worst {
+                worst = diff
+            }
+        }
+    }
+    check("перспективна корекція за v: межі рядків за формулою (відхил " + toString(worst) + " px)", okRows && worst <= 1.5, [edges, yy2])
+    // прямі лінії: межа між стовпцями u=3/8 і 4/8 (u=0.5: x = 64 + 0 -> вертикальна), u = 0.25: x_screen = 64 + 64 * (-4 + 8*0.25)/d = 64 - 128/d
+    // для кожного рядка перевіряємо, що позиція межі лежить на прямій лінії (однакове відхилення ≤ 1 px від 64 - 128/d)
+    var worstU = 0
+    var cntU = 0
+    for yy in 70..127 {
+        var d = 1 / ((yy + 0.5) / 64 - 1)
+        var expected = 64 - 128 / d
+        // шукаємо перехід між стовпцем (u<0.25) і (u>=0.25) - колір змінюється на кожному текселі, тож шукаємо найближчу зміну до expected
+        var best = 1000
+        for xx in 1..127 {
+            var a = imageGetPixel(img, xx - 1, yy)
+            var b = imageGetPixel(img, xx, yy)
+            if a != 0 && b != 0 && a != b {
+                var dd = abs(xx - expected)
+                if dd < best {
+                    best = dd
+                }
+            }
+        }
+        if best < 1000 {
+            cntU = cntU + 1
+            if best > worstU {
+                worstU = best
+            }
+        }
+    }
+    check("перспективна корекція за u: вертикаль u=0.25 - пряма лінія (відхил " + toString(worstU) + " px, рядків " + toString(cntU) + ")", cntU > 20 && worstU <= 1.5, [worstU, cntU])
+}
+
+// --- 8. альфа-тест ---
+func part8() {
+    var t = imageCreate(2, 1)
+    imagePutPixel(t, 0, 0, 0xFF00FF00)
+    imagePutPixel(t, 1, 0, 0x10FF0000)
+    var m = pixMat(16, 16)
+    var img = imageCreate(16, 16)
+    var dep = raster3dDepth(16, 16)
+    var mesh = raster3dMesh([0, 0, 0.5, 16, 0, 0.5, 16, 16, 0.5, 0, 16, 0.5], [0, 0, 1, 0, 1, 1, 0, 1], null, [0, 1, 2, 0, 2, 3])
+    var n = raster3dDraw(img, dep, mesh, t, m, none)
+    check("alphaTest: лівий піксель текстури малюється, правий (альфа 16) - ні", n == 128 && imageGetPixel(img, 2, 2) == 0xFF00FF00 && imageGetPixel(img, 12, 2) == 0, n)
+    var img2 = imageCreate(16, 16)
+    var n2 = raster3dDraw(img2, raster3dDepth(16, 16), mesh, t, m, mk(["cull", "none", "alphaTest", 0]))
+    check("alphaTest 0: малюється все", n2 == 256, n2)
+    // прозорий піксель не пише глибину: за ним видно далекий
+    var img3 = imageCreate(16, 16)
+    var dep3 = raster3dDepth(16, 16)
+    raster3dDraw(img3, dep3, mesh, t, m, none)
+    var far = tri(img3, dep3, white(), m, 0, 0, 16, 0, 16, 16, 0.9, none)
+    var far2 = tri(img3, dep3, white(), m, 0, 0, 16, 16, 0, 16, 0.9, none)
+    check("прозорий піксель не закриває далекий", far + far2 == 128 && imageGetPixel(img3, 12, 2) == 0xFFFFFFFF, far + far2)
+}
+
+// --- 9. освітлення ---
+func part9() {
+    var m = pixMat(16, 16)
+    var mesh = raster3dMesh([0, 0, 0.5, 16, 0, 0.5, 16, 16, 0.5, 0, 16, 0.5], [0, 0, 1, 0, 1, 1, 0, 1], [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], [0, 1, 2, 0, 2, 3])
+    var t = imageCreate(1, 1)
+    imageFlood(t, 0xFF808080)
+    var img = imageCreate(16, 16)
+    raster3dDraw(img, raster3dDepth(16, 16), mesh, t, m, mk(["cull", "none", "light", [0, 0, 1], "ambient", 0.5, "diffuse", 0.5]))
+    check("світло вздовж нормалі: повна яскравість (0x80 -> 0x80)", imageGetPixel(img, 5, 5) == 0xFF808080, imageGetPixel(img, 5, 5))
+    var img2 = imageCreate(16, 16)
+    raster3dDraw(img2, raster3dDepth(16, 16), mesh, t, m, mk(["cull", "none", "light", [0, 0, -1], "ambient", 0.5, "diffuse", 0.5]))
+    check("світло ззаду: лише ambient (0x80 * 0.5 = 0x40)", imageGetPixel(img2, 5, 5) == 0xFF404040, imageGetPixel(img2, 5, 5))
+    var img3 = imageCreate(16, 16)
+    raster3dDraw(img3, raster3dDepth(16, 16), mesh, t, m, mk(["cull", "none", "light", [1, 0, 0], "ambient", 0.25, "diffuse", 0.75, "normalMatrix", [0, 0, 1, 0, 1, 0, -1, 0, 0]]))
+    // normalMatrix колонками: (0,0,1) -> (-1,0,0)?; нормаль (0,0,1) * M = 3-й стовпець (-1,0,0): dot з (1,0,0) = -1 -> ambient
+    check("normalMatrix повертає нормалі", imageGetPixel(img3, 5, 5) == 0xFF202020, imageGetPixel(img3, 5, 5))
+}
+
+// --- 10. межі і сміття ---
+func part10() {
+    var w = 32
+    var h = 32
+    var m = pixMat(w, h)
+    var img = imageCreate(w, h)
+    var dep = raster3dDepth(w, h)
+    var big = 1.0e30
+    var n1 = tri(img, dep, tex, m, -big, -big, big, -big, 0, big, 0.5, none)
+    check("величезні координати (1e30): без падіння", n1 >= 0 && n1 <= w * h, n1)
+    var img1 = imageCreate(w, h)
+    var n1b = tri(img1, raster3dDepth(w, h), tex, m, -1.0e6, -1.0e6, 1.0e6, -1.0e6, 0, 1.0e6, 0.5, none)
+    check("координати 1e6: екран залито повністю", n1b == w * h && countSet(img1) == w * h, n1b)
+    var img2 = imageCreate(w, h)
+    var dep2 = raster3dDepth(w, h)
+    var huge = 1.0e300
+    var n2 = tri(img2, dep2, tex, m, -huge, -huge, huge, -huge, 0, huge, 0.5, none)
+    check("координати 1e300: без падіння", n2 >= 0, n2)
+    var nan = 0 / 0
+    var inf = 1.0e308 * 10
+    var img3 = imageCreate(w, h)
+    var dep3 = raster3dDepth(w, h)
+    var n3 = tri(img3, dep3, tex, m, nan, 0, 10, 0, 0, 10, 0.5, none)
+    n3 = n3 + tri(img3, dep3, tex, m, inf, 0, 10, 0, 0, 10, 0.5, none)
+    n3 = n3 + tri(img3, dep3, tex, m, -inf, -inf, inf, -inf, 0, inf, 0.5, none)
+    n3 = n3 + tri(img3, dep3, tex, m, 0, 0, 10, 10, 20, 20, 0.5, none)
+    n3 = n3 + tri(img3, dep3, tex, m, 5, 5, 5, 5, 5, 5, 0.5, none)
+    n3 = n3 + tri(img3, dep3, tex, m, 0, 0, 10, 0, 0, 10, nan, none)
+    check("NaN, inf, нульова площа, вироджені: нічого не малюється, не падає", n3 == 0 && countSet(img3) == 0, n3)
+    var img4 = imageCreate(w, h)
+    var dep4 = raster3dDepth(w, h)
+    var mesh = raster3dMesh([0, 0, 0.5, 10, 0, 0.5, 0, 10, 0.5], [0, 0, 1, 0, 0, 1], null, [0, 1, 2])
+    var nanM = [nan, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    var infM = [inf, 0, 0, 0, 0, inf, 0, 0, 0, 0, 1, 0, 0, 0, 0, inf]
+    check("матриця з NaN/inf: нуль пікселів", raster3dDraw(img4, dep4, mesh, tex, nanM, none) == 0 && raster3dDraw(img4, dep4, mesh, tex, infM, none) == 0, 0)
+    // за межами екрана - нічого, часткове - обрізано
+    var img5 = imageCreate(w, h)
+    var dep5 = raster3dDepth(w, h)
+    var n5 = tri(img5, dep5, tex, m, -1000, -1000, -900, -1000, -1000, -900, 0.5, none)
+    var n6 = tri(img5, dep5, tex, m, 20, 20, 52, 20, 20, 52, 0.5, none)
+    check("поза екраном - 0; частково - лише всередині", n5 == 0 && n6 > 100 && n6 < 32 * 32 / 2 + 40, [n5, n6])
+    // z поза [-1, 1] не малюється
+    var n7 = tri(img5, dep5, tex, m, 0, 0, 32, 0, 0, 32, 5, none)
+    var n8 = tri(img5, dep5, tex, m, 0, 0, 32, 0, 0, 32, -5, none)
+    check("z поза [-1, 1] (далека/ближня) - не малюється", n7 == 0 && n8 == 0, [n7, n8])
+    // помилки аргументів
+    check("розмір буфера глибини не збігається - помилка", fails_(func() { raster3dDraw(img5, raster3dDepth(8, 8), mesh, tex, m, none) }), 0)
+    check("дробовий індекс (2.9) - помилка", fails_(func() { raster3dMesh([0, 0, 0, 1, 0, 0, 0, 1, 0], [0, 0, 1, 0, 0, 1], null, [0, 1, 2.9]) }), 0)
+    check("індекси не кратні 3 - помилка", fails_(func() { raster3dMesh([0, 0, 0, 1, 0, 0, 0, 1, 0], [0, 0, 1, 0, 0, 1], null, [0, 1]) }), 0)
+    check("індекс поза вершинами - помилка", fails_(func() { raster3dMesh([0, 0, 0], [0, 0], null, [0, 1, 2]) }), 0)
+    check("pos не кратний 3 - помилка", fails_(func() { raster3dMesh([0, 0], [0, 0], null, [0, 0, 0]) }), 0)
+    check("матриця не з 16 чисел - помилка", fails_(func() { raster3dDraw(img5, dep5, mesh, tex, [1, 2], none) }), 0)
+    check("неправильний cull - помилка", fails_(func() { raster3dDraw(img5, dep5, mesh, tex, m, mk(["cull", "x"])) }), 0)
+    check("imageCreate(0, 5) - помилка", fails_(func() { imageCreate(0, 5) }), 0)
+    check("raster3dDepth(100000, 1) - помилка", fails_(func() { raster3dDepth(100000, 1) }), 0)
+}
+
+// --- 11. текстура вибирається найближчим сусідом, межі UV утримуються ---
+func part11() {
+    var t = imageCreate(2, 2)
+    imagePutPixel(t, 0, 0, 0xFFFF0000)
+    imagePutPixel(t, 1, 0, 0xFF00FF00)
+    imagePutPixel(t, 0, 1, 0xFF0000FF)
+    imagePutPixel(t, 1, 1, 0xFFFFFFFF)
+    var m = pixMat(16, 16)
+    var img = imageCreate(16, 16)
+    // UV виходять за 0..1 - затискання, а не вихід за пам'ять
+    var mesh = raster3dMesh([0, 0, 0.5, 16, 0, 0.5, 16, 16, 0.5, 0, 16, 0.5], [-3, -3, 4, -3, 4, 4, -3, 4], null, [0, 1, 2, 0, 2, 3])
+    var n = raster3dDraw(img, raster3dDepth(16, 16), mesh, t, m, none)
+    check("UV за межами 0..1 затискаються, не падає", n == 256, n)
+    var img2 = imageCreate(16, 16)
+    var mesh2 = raster3dMesh([0, 0, 0.5, 16, 0, 0.5, 16, 16, 0.5, 0, 16, 0.5], [0, 0, 1, 0, 1, 1, 0, 1], null, [0, 1, 2, 0, 2, 3])
+    raster3dDraw(img2, raster3dDepth(16, 16), mesh2, t, m, none)
+    check("чотири текселі у чотирьох чвертях", imageGetPixel(img2, 3, 3) == 0xFFFF0000 && imageGetPixel(img2, 12, 3) == 0xFF00FF00 && imageGetPixel(img2, 3, 12) == 0xFF0000FF && imageGetPixel(img2, 12, 12) == 0xFFFFFFFF, 0)
+}
+
+part1()
+part2()
+part3()
+part4()
+part5()
+part6()
+part7()
+part8()
+part9()
+part10()
+part11()
+
+// --- 12. імена не конфліктують з lib/png.nx (imageNew там своя), imageResizeInto, від'ємний ambient ---
+func part12() {
+    var a = imageNew(4, 4)
+    check("lib/png.nx imageNew живе поруч з raster3d", typeOf(a) != "null", 0)
+    var im = imageCreate(4, 4)
+    imageFlood(im, 0xFF102030)
+    var dst = imageCreate(2, 2)
+    imageResizeInto(im, dst)
+    check("imageResizeInto: 4x4 -> 2x2 у наявну картинку", imageGetPixel(dst, 1, 1) == 0xFF102030 && imageWidth(dst) == 2, imageGetPixel(dst, 1, 1))
+    var m = pixMat(16, 16)
+    var mesh = raster3dMesh([0, 0, 0.5, 16, 0, 0.5, 16, 16, 0.5, 0, 16, 0.5], [0, 0, 1, 0, 1, 1, 0, 1], [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], [0, 1, 2, 0, 2, 3])
+    var t = imageCreate(1, 1)
+    imageFlood(t, 0xFF808080)
+    var img = imageCreate(16, 16)
+    raster3dDraw(img, raster3dDepth(16, 16), mesh, t, m, mk(["cull", "none", "light", [0, 0, 1], "ambient", -2, "diffuse", 0]))
+    check("від'ємне освітлення дає чорний, а не переповнення", imageGetPixel(img, 5, 5) == 0xFF000000, imageGetPixel(img, 5, 5))
+}
+
+part12()
+
+print("raster3d: " + toString(passes) + " OK, " + toString(fails) + " провалів")
+if fails > 0 {
+    exit(1)
+}
+
+[код 0]
