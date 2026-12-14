@@ -209,7 +209,7 @@ public class Compiler
         "surfacePresent", "surfaceClear", "surfaceRect", "surfaceRectLine", "surfaceRoundRect", "surfaceCircle",
         "surfaceCircleLine", "surfaceLine", "surfacePolygon", "surfaceText", "textWidth", "textHeight", "surfaceFont", "surfaceScale",
         "surfaceClip", "surfaceUnclip", "surfaceNextEvent", "surfaceMouseX", "surfaceMouseY", "surfaceMouseDown",
-        "surfaceKeyDown", "surfaceDrawFrame", "surfaceGetPixel", "surfaceSave", "surfacePostEvent", "clipboardGet", "clipboardSet",
+        "surfaceKeyDown", "surfaceDrawFrame", "surfaceGetPixel", "surfaceSave", "surfacePostEvent", "clipboardGet", "clipboardSet", "clipboardGetImage", "clipboardSetImage",
         "gc_stats", "gc_collect", "gc_limit", "exit",
         "dbOpen", "dbClose", "dbSet", "dbGet", "dbHas", "dbDelete", "dbKeys", "dbCount", "dbCheckpoint",
         "procStart", "procRun", "procWait", "procIsRunning", "procKill", "procPid", "procExitCode",

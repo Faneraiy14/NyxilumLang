@@ -186,6 +186,9 @@ public static class SurfaceModule
         };
         r["clipboardGet"] = a => NxClipboard.Get();
         r["clipboardSet"] = a => { NxClipboard.Set(a[0]?.ToString() ?? ""); return null; };
+        // картинки (Image) є лише в новому nx (nxhost-nx): у C#-виконавці буфер без картинок - null / false
+        r["clipboardGetImage"] = a => null;
+        r["clipboardSetImage"] = a => false;
     }
 
 }
