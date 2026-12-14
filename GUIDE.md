@@ -628,6 +628,12 @@ func main() {
   TrueType parser and rasterizer, so text looks the same on every platform). Glyphs a font lacks
   (arrows, √) come from the other font or Terminus. The text cell is still `size` pixels tall, so a
   layout made for the pixel font doesn't shift.
+  Color emoji (`"sans"`/`"mono"`): if the system has a color emoji font - Noto Color Emoji (CBDT/CBLC; Linux,
+  Android) or Segoe UI Emoji (COLR v0 + CPAL, `C:\Windows\Fonts\seguiemj.ttf`) - `surfaceText` draws them in
+  color and `textWidth` measures them. Sequences (ZWJ families, skin tones, flags, keycaps, FE0F) are composed by
+  the font itself through GSUB and come out as one glyph; a cluster is never split. The font loads on the first
+  emoji; `NX_EMOJI_FONT=file` picks another font, `NX_EMOJI_FONT=none` turns it off. A font without CBDT/CBLC or COLR v0 (e.g. COLR v1 only, as in newer Noto builds) is not accepted as an emoji font: the search continues, otherwise emoji stay a fallback glyph. `"pixel"` doesn't draw
+  emoji. macOS (sbix) - not yet.
 - UI scale: `surfaceScale(k)` (e.g. `1.5`) returns the previous one. The program keeps drawing and
   receiving mouse coordinates in logical pixels, the canvas is `k` times larger, TTF text stays crisp.
 - Clipping: `surfaceClip(s, x, y, w, h)` ... `surfaceUnclip(s)` (nestable).
