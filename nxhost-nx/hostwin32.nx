@@ -20,6 +20,7 @@ struct WWin {
     evq: ptr<Vec>       // сирі події: по 6 int64 на подію (тип, a, b, c, d, модифікатори)
     alive: bool         // false - вікно знищене (WM_DESTROY)
     hiSur: int64        // старша половина сурогатної пари з WM_CHAR, 0 - нема
+    drops: ptr<Vec>     // кинуті файли (WM_DROPFILES): по рядку на подію, шляхи UTF-8 через \n
 }
 
 var WW_CLASS_DONE = false
@@ -35,6 +36,7 @@ var WE_KEYUP: int64 = 6
 var WE_TEXT: int64 = 7
 var WE_RESIZE: int64 = 8
 var WE_CLOSE: int64 = 9
+var WE_DROP: int64 = 10
 
 func wwFind(hwnd: int64) -> ptr<WWin> {
     if WW_LIST == null {
@@ -161,6 +163,42 @@ func wtProc(hwnd: int64, m: int64, wp: int64, lp: int64) -> bool {
 }
 
 // віконна процедура (кличе Windows через __nx_wndproc_asm на потоці, що робить DispatchMessageW)
+// WM_DROPFILES: шляхи (UTF-16 -> UTF-8, через \n; до 4096 штук) і точка скидання - у чергу вікна
+func wwDrop(w: ptr<WWin>, hdrop: int64) {
+    if isWindows() {
+        var n = wincall("shell32.dll!DragQueryFileW", hdrop, 4294967295, 0, 0) & 4294967295
+        if n > 4096 {
+            n = 4096
+        }
+        var sb = strBufNew()
+        for i in 0..n {
+            var len = wincall("shell32.dll!DragQueryFileW", hdrop, i, 0, 0) & 4294967295
+            if len == 0 || len > 32767 {
+                continue
+            }
+            var buf: ptr<uint8> = asptr(alloc((len + 2) * 2))
+            wincall("shell32.dll!DragQueryFileW", hdrop, i, buf, len + 1)
+            var u = __nx_utf8(asptr(buf))
+            if sb.len > 0 {
+                sb.byte(10)
+            }
+            sb.add(u)
+            free(u)
+            free(buf)
+        }
+        var pt: ptr<int32> = asptr(stackbuf(8))
+        pt[0] = 0
+        pt[1] = 0
+        wincall("shell32.dll!DragQueryPoint", hdrop, pt)
+        wincall("shell32.dll!DragFinish", hdrop)
+        if sb.len > 0 && w.drops.len < 16 {
+            w.drops.push(int64(sb.dup()))
+            wwQueue(w, WE_DROP, int64(pt[0]), int64(pt[1]), 0, 0)
+        }
+        sb.release()
+    }
+}
+
 func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 {
     if isWindows() {
         var m = msg & 4294967295
@@ -259,6 +297,10 @@ func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 
                 wwQueue(w, WE_TEXT, cp, 0, 0, 0)
                 return 0
             }
+            if m == 563 {                      // WM_DROPFILES: файли з Провідника (DragAcceptFiles)
+                wwDrop(w, wp)
+                return 0
+            }
             if m == 16 {                       // WM_CLOSE: вікно закривається (як FormClosed у C#)
                 wwQueue(w, WE_CLOSE, 0, 0, 0, 0)
             }
@@ -328,6 +370,7 @@ func wwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
         var ww: ptr<WWin> = asptr(alloc(sizeof(WWin)))
         memset(ww, 0, sizeof(WWin))
         ww.evq = vecNew()
+        ww.drops = vecNew()
         ww.w = w
         ww.h = h
         ww.alive = true
@@ -349,6 +392,7 @@ func wwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
             return asptr(0)
         }
         ww.hwnd = hwnd
+        wincall("shell32.dll!DragAcceptFiles", hwnd, 1)
         wincall("user32.dll!ShowWindow", hwnd, 5)
         // справжня клієнтська область (Windows має найменшу ширину вікна): якщо не та, що просили, -
         // подія resize, як Resize у WinForms
@@ -394,6 +438,10 @@ func wwClose(ww: ptr<WWin>) {
     }
     wwForget(ww)
     ww.evq.release()
+    for i in 0..ww.drops.len {
+        free(asptr(ww.drops.data[i]))
+    }
+    ww.drops.release()
     if ww.frame != null {
         free(ww.frame)
     }
@@ -650,6 +698,34 @@ func wwPump(vm: ptr<VM>, s: ptr<Surf>, ww: ptr<WWin>, ms: int64) {
             sfPost(vm, s, e6)
         } else if t == WE_CLOSE {
             sfPost(vm, s, wwEvent(vm, "close"))
+        } else if t == WE_DROP {
+            if ww.drops.len > 0 {
+                var ds: ptr<uint8> = asptr(ww.drops.data[0])
+                memmove(ww.drops.data, ww.drops.data + 1, (ww.drops.len - 1) * 8)
+                ww.drops.len = ww.drops.len - 1
+                var paths = nyx_array_new(vm)
+                var st: int64 = 0
+                var k2: int64 = 0
+                var dn = strLen(ds)
+                while k2 <= dn {
+                    if k2 == dn || ds[k2] == 10 {
+                        if k2 > st {
+                            var one = strNDup(ds + st, k2 - st)
+                            nyx_array_push(vm, paths, hString(vm, one))
+                            free(one)
+                        }
+                        st = k2 + 1
+                    }
+                    k2 = k2 + 1
+                }
+                free(ds)
+                var e7 = wwEvent(vm, "drop")
+                nyx_field_set(vm, e7, "paths", paths)
+                nyx_field_set(vm, e7, "urls", nyx_array_new(vm))
+                nyx_field_set(vm, e7, "x", nyx_number(float64(a)))
+                nyx_field_set(vm, e7, "y", nyx_number(float64(b)))
+                sfPost(vm, s, e7)
+            }
         }
     }
     q.len = 0

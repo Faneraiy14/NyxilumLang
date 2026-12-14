@@ -628,10 +628,19 @@ func main() {
   `x`, `y`, `button` (1 ліва, 2 середня, 3 права), `dy` (колесо), `key` (`"a"`, `"Enter"`,
   `"Left"`, `"F5"`... - для літер латинська навіть в українській розкладці, тож Ctrl+C працює завжди),
   `text` (набраний символ з урахуванням розкладки), `ctrl`/`shift`/`alt`, `width`/`height` (resize), `time`.
+- Файли з файлового менеджера ОС (перетягування у вікно; новий `nx`, Linux X11 і Windows): подія `drop` -
+  `paths` (масив шляхів `file://`, розкодованих: пробіли, кирилиця, `%20`), `urls` (решта URI, напр. посилання
+  з браузера), `x`, `y` (точка у вікні). Для підсвітки на X11 ще `dragenter` / `dragover` (`x`, `y`) і `dragleave`
+  (курсор пішов або перетягування скасовано; перед `drop` його нема). На Windows приходить лише `drop`
+  (WM_DROPFILES). X11: протокол XDND v5, вибірка `text/uri-list` до 1 МБ, лише локальні `file://`, `%00` відкидається.
+  У Рамі - `ramaOn(вузол, "drop", ...)`.
 - Опитування (для ігор): `surfaceMouseX/Y(s)`, `surfaceMouseDown(s)`, `surfaceKeyDown(s, "Left")`.
 - Інше: `surfaceWidth/Height(s)`, `surfaceTitle(s, назва)`, `surfaceGetPixel(s, x, y)`,
   `surfaceSave(s, "кадр.png")`, `surfacePostEvent(s, подія)` (штучна подія - для тестів і демо),
-  `clipboardGet()` / `clipboardSet(текст)`, `timeMs()` (мілісекунди від старту програми - для інтервалів). Мітки часу (як `Date.now()` у JS) - `nowMs()` (мс від 1970; у `nx`, оголошувати `extern func nowMs()`).
+  `clipboardGet()` / `clipboardSet(текст)`, картинка в буфері (новий `nx`): `clipboardGetImage()` - картинка
+  (як `imageDecode`: `imageWidth/Height/GetPixel`, `surfaceImage`) або `null`; `clipboardSetImage(img)` - `true`,
+  якщо вдалося (X11/Wayland: `xclip`/`wl-clipboard`, тип `image/png`; Windows: формат `PNG` і `CF_DIB`; до 64 МБ;
+  у C#-`nx` - завжди `null`/`false`), `timeMs()` (мілісекунди від старту програми - для інтервалів). Мітки часу (як `Date.now()` у JS) - `nowMs()` (мс від 1970; у `nx`, оголошувати `extern func nowMs()`).
 - `NX_HEADLESS=1` - полотно без вікна (автотести, CI): усе працює, крім показу на екрані.
 - Новий `nx` (nxhost-nx) малює піксель-у-піксель як C#-nx. Вікно: на Linux - X11 (свій клієнт протоколу,
   без Xlib; `DISPLAY`, cookie з `~/.Xauthority`); на Windows - Win32 (user32/gdi32 напряму, без WinForms).
