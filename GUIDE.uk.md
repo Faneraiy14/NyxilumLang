@@ -370,6 +370,7 @@ extern func малюватиКуб(вікно, кут)
 - **Програма одним файлом** — до `nx` (`nx.exe`) дописано пакет: байткод і ресурси, у кінці — SHA-256 пакета, його довжина й мітка `NXAPPK01` (формат — `nxhost-nx/apppkg.nx`; пише його `tools/rama_pack.nx --single` у Рамі). Такий файл при запуску розпаковує пакет у кеш користувача (`$XDG_CACHE_HOME` чи `~/.cache`, на Windows `%LOCALAPPDATA%`, тека `nyxilum-apps/<ім'я>-<хеш>/`) і запускає перший файл пакета з усіма аргументами; `scriptDir()` — тека в кеші (ресурси там же). Повторні запуски беруть уже розпаковане, але щоразу звіряють головний файл у кеші з пакетом (підмінений чи видалений — розпакувати заново); нова версія — новий хеш — нова тека. Пошкоджений файл (хеш не збігається) не запускається. Імена в пакеті — переносні: без `..`, `/` на початку, `\`, `:`, `<>"|?*`, крапки чи пробілу в кінці частини, імен пристроїв Windows (`CON`, `NUL`, `COM1`…). Файл можна перейменовувати.
 - **`lib/window.nx`** — вікно без рамки для власного заголовка (лише `nx`; Linux X11 через менеджер вікон за EWMH, Windows; без вікна й на macOS — лише стан): `surfaceFrameless(s, true/false)`, `surfaceStartMove(s)` і `surfaceStartResize(s, "n"|"s"|"e"|"w"|"ne"|"nw"|"se"|"sw")` — одразу після `mousedown` лівою: далі вікно тягне система, а `mouseup` програма не отримає; `surfaceMinimize(s)`, `surfaceMaximize(s, true/false)`, `surfaceIsMaximized(s)`. Розгорнуте вікно без рамки на Windows накриває панель задач.
 - **`lib/image.nx`** — картинки (лише `nx`, розбір у господарі, свій код): `imageDecode(bytes)` → картинка або `null` (`imageLastError()`), PNG (усі типи) і базовий JPEG (з EXIF-поворотом; прогресивний — поки ні); `imageWidth`, `imageHeight`, `imageGetPixel(img, x, y)`, `imageResize(img, w, h)` (зменшення — середнє по площі); `surfaceImage(s, img, x, y, w, h)` (`w`/`h` = `null` — власний розмір; з альфою й обрізанням).
+- **`lib/open.nx`** — відкрити посилання в системному браузері чи файл/теку в системній програмі: `openUrl(url)` (лише `http://`, `https://`, `mailto:` без `attach`; лише друковані ASCII без пробілів і `" < > | ^ \` { }` — не-ASCII треба %-кодувати; інакше помилка), `openPath(absDir)` (лише абсолютний шлях до наявної ТЕКИ, не пакунка-програми на кшталт `.app` — файл чи пакунок у «типовій програмі» міг би запуститись). Повертає `true`, якщо програму запущено (не чекає її), `false` — якщо не вдалось (нема `xdg-open`/`open`, `/bin/sh`, пісочниця). Linux/BSD — `xdg-open`, macOS — `open`, Windows — `rundll32 url.dll,FileProtocolHandler` (без `cmd.exe`, адреса — один аргумент). На Android — `openUrl` з `lib/android.nx`.
 - **`lib/notify.nx`** — системні сповіщення: `notify(title, body, opts)` → id або `null` (`notifyLastError()`); `opts`: `app`, `icon`, `replaces` (id), `urgency` 0/1/2, `timeoutMs`. Linux — свій клієнт D-Bus (GNOME, KDE, XFCE, sway); Windows і macOS — поки ні.
 - Мережа для бібліотек (лише `nx`, оголошуються через `extern func`): `httpFetch(url, method, body, headers, timeoutS)` — як `httpRequest`, але без переадресацій, з заголовками відповіді (`res.headers`, імена малими); тіло — рядок (UTF-8 розкодовано, невалідне -> U+FFFD, BOM прибрано); шостий аргумент `true` (`extern func httpFetch(url, method, body, headers, timeoutS, binary)`) — тіло байтами в `bytes` (масив чисел 0..255, для картинок; `body` тоді порожній); сьомий — межа тіла в байтах (`…, binary, maxBytes)`): більше — помилка «Response body is larger than the limit…», читання обривається одразу (Content-Length перевіряється наперед); `unixConnect(path)` — unix-сокет (те саме з'єднання, що `tcpConnect`; `"@ім'я"` — абстрактний); `writeFilePrivate(path, text)` — файл лише для власника (0600), атомарно. CR/LF у значеннях заголовків `httpRequest`/`httpFetch` — помилка; `tcpStartTls` відмовляє, якщо сервер надіслав дані до початку TLS.
 - **`lib/crypto.nx`** — хеші на ЧИСТІЙ NyxilumLang, без нативного коду: `sha1`, `sha256`, `md5`, `hmacSha256(key, msg)`, `pbkdf2Sha256(password, salt, iterations, dkLen)`, `randomBytes(n)` (генератор ОС, `secureRandomBytes` - годиться і для ключів, і для nonce). Для паролів і протоколів, не для масових даних: у VM SHA-256 ~4 мс на 64-байтовий блок.
@@ -715,6 +716,38 @@ public final class Nx {
 цілих на нуль у нативно скомпільованій програмі завершує весь застосунок; рядки Java приходять як modified
 UTF-8: символ U+0000 — байти `C0 80` (для nx це некоректний UTF-8), решта — як у UTF-8. `.so` в APK — без
 стиснення й вирівняна на 16 КБ (`zip -0`, `zipalign -P 16`), тож вантажиться прямо з APK. APK без Gradle і перевірка на емуляторі — `tests/android/apk_test.sh`.
+
+### Системний режим: чужі бібліотеки ОС (`sys/dyn`, S10; Linux x86-64)
+Програма, зібрана `nxc` (статичний режим «як C»), може під час роботи завантажити системну `.so` і кликати її
+функції за C ABI - потрібно лише для драйвера відеокарти (OpenGL: `libGL.so.1`, вікно - `libX11.so.6`):
+
+```
+import "sys/dyn"
+var libm = dynOpen("libm.so.6")                  // 0 - не вдалося, причина - dynError()
+dynBegin(dynSym(libm, "pow"))                    // dynSym(h, ім'я) -> адреса, 0 - символу нема
+dynD(2.0)                                        // double в xmm; dynF(x) - float (32 біти!), dynInt(v) - ціле/вказівник
+dynD(10.0)
+dynRun()                                         // rax; дробова відповідь - dynRetD() / dynRetF()
+print(dynRetD())                                 // 1024
+dynCall(dynSymG("abs"), -5, 0, 0, 0, 0, 0)       // до 6 цілих/вказівників; dynSymG - символ із libc/уже завантажених
+```
+`dynCallSig(fn, "idf", args)` - те саме за описом сигнатури (`i` ціле, `d` double, `f` float; `args` - `ptr<int64>`,
+дробові - сирі біти `float64Bits(x)` / `dynBitsF(x)`). Цілі аргументи понад шість і дробові понад вісім ідуть у стек
+самі (до 32 слів), для variadic-функцій `al` виставлено. Адреси розширень GL - `glXGetProcAddressARB`.
+Як влаштовано: програма, що імпортує `sys/dyn`, збирається як ДИНАМІЧНИЙ ELF (`PT_INTERP /lib64/ld-linux-x86-64.so.2`,
+`DT_NEEDED libc.so.6`; потрібна glibc 2.34+) - ld.so запускає libc до `_start` і заповнює адреси `dlopen`/`dlsym`;
+усі інші програми `nxc` лишаються статичними. Аргументи обчислюйте ДО `dynBegin` (`dynCall`/`dynSym` усередині `dynBegin..dynRun` безпечні - мають власний блок, але другий `dynBegin` стирає перший). Нульова адреса функції, `dynInt` без `dynBegin` чи літера не з `i/d/f` у сигнатурі - діагностика й `exit(1)`; `args` у `dynCallSig` мусить мати не менше елементів, ніж літер. Збирається лише `nxc --elf` (з `--obj` - помилка). Сигнали з обробниками libc можуть потрапити в потік `spawn` (без TLS libc) - у такій програмі їх не вмикати. `tls()` разом із `sys/dyn` - помилка компіляції. Виклик C з потоку `spawn` - діагностика й `exit(1)`, не segfault. Вихід `nx` - прямий `exit_group`: перед ним (кінець `main` і `exit()`, не з потоків) `fflush(NULL)` скидає stdio libc (`dynFlush()` - вручну), тож `printf` з C з'являється після `print` nx, якщо stdout не термінал (буфер libc). `fork()` і C: дитина після fork має інший pid - у ній C не кликати. `exit()` з потоку `spawn` stdio libc не скидає (хук виходу працює лише з головного потоку). Пам'ять `alloc`/`free` nx і `malloc`/`free` libc НЕ змішувати. `dynError()` повертає копію. Обмеження: функції C - лише з головного потоку (потоки `spawn` без
+TLS libc), без колбеків із C у NyxilumLang, без структур за значенням, `tls()` у такій програмі не вживати.
+Приклад - `tests/systems/gl_triangle.nx` (запуск лише у віртуальному екрані: `bash tests/systems/gl_triangle.sh`).
+
+### Звук у системному режимі (`sys/sound`, S10; Linux x86-64)
+`import "sys/sound"` - вивід PCM через `libasound.so.2` (ALSA; PipeWire і PulseAudio працюють через нього - плагіни
+`pipewire-alsa`/`pulse`; сирий `/dev/snd` програма відібрала б у PipeWire). Формат: 16 біт зі знаком, interleaved, 1-2 канали.
+`soundOpen(частота, канали, затримкаМс) -> h` (0 - не вдалося, `soundError()` - причина; пристрій `"default"`),
+`soundOpenDev("пристрій", ...)` (`"null"` - без звуку, для тестів), `soundWrite(h, ptr<int16>, кадрів) -> записано`
+(блокує, поки є місце; underrun `-EPIPE` відновлюється `snd_pcm_recover`; кадр = по відліку на канал),
+`soundAvail(h)`, `soundDrain(h)` (дограє й готує пристрій до нового запису), `soundClose(h)` (спершу дограє буфер; повторний виклик і `soundClose(0)` безпечні), `soundAvailable()` (є libasound?). При збої `soundWrite` повертає від'ємний код (текст - `soundError()`), а вже записані кадри цього виклику не враховуються; `h == 0` і закритий дескриптор - код -22. Затримка 1..10000 мс. Правила `sys/dyn` ті самі
+(головний потік). Тест - `tests/systems/46_sys_sound.nx` лише на пристрої `null`.
 
 ## Як запустити
 Після встановлення (див. INSTALL.md) команда `nx` доступна на будь-якій

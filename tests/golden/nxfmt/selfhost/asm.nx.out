@@ -50,6 +50,8 @@ var as_localDefs: ptr<Map> = null // "1" -> скільки разів визна
 var as_listing: ptr<StrBuf> = null
 var as_winDll: ptr<Vec> = null    // .nxwinimport: бібліотека й функція (для PE)
 var as_winFn: ptr<Vec> = null
+var as_elfDyn = false               // .nxelfdyn: динамічний ELF (S10) - PT_INTERP, DT_NEEDED libc.so.6
+var as_elfImp: ptr<Vec> = null      // .nxelfimport ім'я: символ libc; слот GOT - мітка __nx_imp_ім'я
 
 // поточна інструкція (збирається тут, потім у секцію)
 var as_ib: ptr<uint8> = null
@@ -1282,6 +1284,22 @@ func directive(s: ptr<uint8>, n: int64) {
         as_sec = AS_DATA
         return
     }
+    if strEq(name, ".nxelfdyn") {
+        as_elfDyn = true
+        return
+    }
+    if strEq(name, ".nxelfimport") {
+        var t3 = args
+        while t3[0] == 32 {
+            t3 = t3 + 1
+        }
+        var l3: int64 = 0
+        while l3 < an && t3[l3] != 0 && t3[l3] != 32 && t3[l3] != 10 && t3[l3] != 13 {
+            l3 = l3 + 1
+        }
+        as_elfImp.pushPtr(strNDup(t3, l3))
+        return
+    }
     if strEq(name, ".nxwinimport") {
         // .nxwinimport kernel32.dll Функція - імпорт для PE; мітка __imp_Функція - її слот IAT
         var t2 = args
@@ -1617,6 +1635,8 @@ func asmPass(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) {
     as_line = 0
     as_winDll = vecNew()
     as_winFn = vecNew()
+    as_elfDyn = false
+    as_elfImp = vecNew()
     var st: int64 = 0
     var i: int64 = 0
     while i <= n {
@@ -1655,7 +1675,36 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
     var tx: ptr<StrBuf> = asptr(as_secs.get(AS_TEXT))
     var ro: ptr<StrBuf> = asptr(as_secs.get(AS_RODATA))
     var da: ptr<StrBuf> = asptr(as_secs.get(AS_DATA))
-    var hdr: int64 = 64 + 56 * 3
+    var dyn = as_elfDyn
+    var nph: int64 = 3
+    if dyn {
+        nph = 6
+    }
+    var hdr: int64 = 64 + 56 * nph
+    // S10: динамічний ELF - після заголовків: рядок інтерпретатора, .dynstr, .dynsym, .hash, .rela
+    var interp = "/lib64/ld-linux-x86-64.so.2"
+    var nimp: int64 = 0
+    var strOff: int64 = 0
+    var strSz: int64 = 0
+    var symOff: int64 = 0
+    var hashOff: int64 = 0
+    var relaOff: int64 = 0
+    var nsym: int64 = 0
+    if dyn {
+        nimp = as_elfImp.len
+        nsym = nimp + 1
+        strOff = hdr + strLen(interp) + 1
+        strSz = 1 + 10          // "\0libc.so.6\0"
+        var q: int64 = 0
+        while q < nimp {
+            strSz = strSz + strLen(asptr(as_elfImp.get(q))) + 1
+            q = q + 1
+        }
+        symOff = (strOff + strSz + 7) / 8 * 8
+        hashOff = symOff + 24 * nsym
+        relaOff = (hashOff + 4 * (3 + nsym) + 7) / 8 * 8
+        hdr = relaOff + 24 * nimp
+    }
     var textOff = hdr
     var roOff = (textOff + tx.len + 15) / 16 * 16
     var end1 = roOff + ro.len
@@ -1673,6 +1722,12 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
     as_base[AS_DATA] = dataVaddr
     asmFixups()
     var entry = labelAddr("_start", 0)
+    var dynOff: int64 = (da.len + 15) / 16 * 16    // .dynamic - у кінці сегмента даних (ld.so пише в нього DT_DEBUG)
+    var dynSz: int64 = 16 * 13
+    var dataFile = da.len
+    if dyn {
+        dataFile = dynOff + dynSz
+    }
     var out = strBufNew()
     // ELF-заголовок
     out.byte(127)
@@ -1694,13 +1749,80 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
     put32(out, 0)
     put16(out, 64)
     put16(out, 56)
-    put16(out, 3)
+    put16(out, nph)
     put16(out, 64)
     put16(out, 0)
     put16(out, 0)
+    if dyn {
+        phdr(out, 6 | (4 << 32), 64, base + 64, 56 * nph, 8)                  // PT_PHDR
+        phdr(out, 3 | (4 << 32), 64 + 56 * nph, base + 64 + 56 * nph, strLen(interp) + 1, 1)   // PT_INTERP
+    }
     phdr(out, 1 | (5 << 32), 0, base, end1, 4096)
-    phdr(out, 1 | (6 << 32), dataOff, dataVaddr, da.len, 4096)
+    phdr(out, 1 | (6 << 32), dataOff, dataVaddr, dataFile, 4096)
+    if dyn {
+        phdr(out, 2 | (6 << 32), dataOff + dynOff, dataVaddr + dynOff, dynSz, 8)   // PT_DYNAMIC
+    }
     phdr(out, 1685382481 | (6 << 32), 0, 0, 0, 16)   // PT_GNU_STACK: стек без виконання
+    if dyn {
+        out.add(interp)
+        out.byte(0)
+        // .dynstr
+        out.byte(0)
+        out.add("libc.so.6")
+        out.byte(0)
+        var nameOff = asptr(alloc(8 * (nimp + 1)))
+        var no: ptr<int64> = asptr(nameOff)
+        var cur: int64 = 11
+        var a: int64 = 0
+        while a < nimp {
+            var nm = asptr(as_elfImp.get(a))
+            no[a] = cur
+            out.add(nm)
+            out.byte(0)
+            cur = cur + strLen(nm) + 1
+            a = a + 1
+        }
+        while out.len < symOff {
+            out.byte(0)
+        }
+        // .dynsym: нульовий символ і по одному невизначеному глобальному на імпорт
+        var b: int64 = 0
+        while b < 24 {
+            out.byte(0)
+            b = b + 1
+        }
+        a = 0
+        while a < nimp {
+            put32(out, no[a])
+            out.byte(18)         // STB_GLOBAL | STT_FUNC
+            out.byte(0)
+            put16(out, 0)        // SHN_UNDEF
+            put64(out, 0)
+            put64(out, 0)
+            a = a + 1
+        }
+        // .hash: одна корзина, порожні ланцюжки (ld.so потребує таблицю, щоб лічити символи)
+        put32(out, 1)
+        put32(out, nsym)
+        put32(out, 0)
+        a = 0
+        while a < nsym {
+            put32(out, 0)
+            a = a + 1
+        }
+        while out.len < relaOff {
+            out.byte(0)
+        }
+        // .rela.dyn: R_X86_64_GLOB_DAT у слот __nx_imp_ім'я
+        a = 0
+        while a < nimp {
+            var slot = labelAddr(cat("__nx_imp_", asptr(as_elfImp.get(a))), 0)
+            put64(out, slot)
+            put64(out, ((a + 1) << 32) | 6)
+            put64(out, 0)
+            a = a + 1
+        }
+    }
     out.addBuf(tx)
     while out.len < roOff {
         out.byte(0)
@@ -1710,6 +1832,38 @@ func assembleElf(text: ptr<uint8>, n: int64, listing: ptr<StrBuf>) -> ptr<StrBuf
         out.byte(0)
     }
     out.addBuf(da)
+    if dyn {
+        while out.len < dataOff + dynOff {
+            out.byte(0)
+        }
+        var base2: int64 = base
+        put64(out, 1)
+        put64(out, 1)                              // DT_NEEDED "libc.so.6"
+        put64(out, 4)
+        put64(out, base2 + hashOff)                // DT_HASH
+        put64(out, 5)
+        put64(out, base2 + strOff)                 // DT_STRTAB
+        put64(out, 6)
+        put64(out, base2 + symOff)                 // DT_SYMTAB
+        put64(out, 10)
+        put64(out, strSz)                          // DT_STRSZ
+        put64(out, 11)
+        put64(out, 24)                             // DT_SYMENT
+        put64(out, 7)
+        put64(out, base2 + relaOff)                // DT_RELA
+        put64(out, 8)
+        put64(out, 24 * nimp)                      // DT_RELASZ
+        put64(out, 9)
+        put64(out, 24)                             // DT_RELAENT
+        put64(out, 21)
+        put64(out, 0)                              // DT_DEBUG
+        put64(out, 24)
+        put64(out, 0)                              // DT_BIND_NOW
+        put64(out, 0)
+        put64(out, 0)                              // DT_NULL
+        put64(out, 0)
+        put64(out, 0)
+    }
     return out
 }
 

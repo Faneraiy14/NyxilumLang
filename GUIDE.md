@@ -314,6 +314,7 @@ A selective `import "lib/x.nx" { a, b }` merges the listed names together with e
 - **`lib/set.nx`** — sets of numbers/strings/bools: `setNew()`, `setOf(arr)`, `setAdd`, `setRemove`, `setHas`, `setSize`, `setValues`, `setUnion`, `setIntersect`, `setDiff`, `setIsSubset`, `setEquals`, `setClear`.
 - **`lib/pqueue.nx`** — priority queue (binary heap, smallest priority first, FIFO on ties): `pqNew()`, `pqPush(q, item, priority)`, `pqPop(q)`, `pqPeek(q)`, `pqPeekPriority(q)`, `pqSize(q)`, `pqEmpty(q)`.
 - **`lib/uuid.nx`** — `uuid4()` (random, from a cryptographic source), `uuidIsValid(s)`, `uuidNil()`.
+- **`lib/open.nx`** — open a link in the system browser or a file/folder in the default app: `openUrl(url)` (only `http://`, `https://`, `mailto:` without `attach`; printable ASCII only, no spaces or `" < > | ^ \` { }` — percent-encode non-ASCII; otherwise an error), `openPath(absDir)` (an existing absolute FOLDER only, not an app bundle such as `.app` — a file or bundle opened "in its default app" could run). Returns `true` if the program was started (does not wait for it), `false` if it could not be (no `xdg-open`, sandbox). Linux/BSD — `xdg-open`, macOS — `open`, Windows — `rundll32 url.dll,FileProtocolHandler` (no `cmd.exe`, the address is a single argument). On Android use `openUrl` from `lib/android.nx`.
 - **`lib/gzip.nx`** — compression written in NyxilumLang itself, bytes as arrays 0..255: `gzipCompress(bytes)`/`gzipDecompress(bytes)` (multi-member, CRC and size checked), `zlibCompress`/`zlibDecompress` (the stream inside PNG; Adler-32 checked), `deflateRaw`/`inflateRaw`, `crc32(bytes)`, `crc32Update(crc, bytes, from, to)`, `adler32(bytes)`. Corrupt or truncated data, trailing bytes after the stream and bytes outside 0..255 throw; decompressed output is capped at 64 MB by default (`gzipSetMaxOutput(n)`) so a tiny "zip bomb" cannot eat gigabytes. Ratio is about zlib level 6; in the interpreter ~90–180 KB/s compressing, ~0.3–0.7 MB/s decompressing (measured on text).
 - **`lib/png.nx`** — PNG read/write in NyxilumLang itself (on top of `gzip`): `pngDecode(bytes)`/`pngLoad(path)` -> `Image { width, height, pixels }` (pixels: flat RGBA, 4 numbers 0..255 per pixel, top to bottom) for any standard PNG — gray/RGB/palette, with or without alpha, 1–16 bits (16 -> high byte), interlaced, `tRNS`; `pngEncode(img)`/`pngSave(path, img)` (RGBA, or RGB when fully opaque; best filter per row); `imageNew(w, h)`, `imageGet(img, x, y)` -> `[r, g, b, a]`, `imageSet(img, x, y, r, g, b, a)`. Up to 16M pixels. Encoding is slow in the interpreter: ~10–25 s for 512x512 (decoding ~2–4 s). Corrupt files (CRC, truncated, unknown critical chunk) throw.
 - **`lib/wav.nx`** — WAV read/write: `wavDecode(bytes)`/`wavLoad(path)` -> `Sound { rate, channels, bits, isFloat, samples }` (samples: numbers -1..1, channels interleaved) for PCM 8/16/24/32, float 32/64 and `WAVE_FORMAT_EXTENSIBLE`; `wavEncode(snd)`/`wavSave(path, snd)` by `bits`/`isFloat` (integers round half-to-even, clipped to -1..1); `soundNew(rate, channels, frames)` (silence, 16 bit). Integer <-> number is `v / 2^(bits-1)`, so round trips are lossless.
@@ -703,6 +704,39 @@ func main() {
 - Proxy (`nx` only): environment variable `NX_SOCKS5=host:port` routes `httpFetch` and `tcpConnect` through a SOCKS5 proxy (no password; the target name goes to the proxy, which does DNS; an unreachable proxy is an error, never a direct connection). At run time - `extern func netSetProxy(v)`: `netSetProxy("127.0.0.1:1080")` - via the proxy, `netSetProxy("")` - direct (whatever `NX_SOCKS5` says), `netSetProxy(null)` - back to `NX_SOCKS5`; a bad format throws and leaves the state unchanged; applies to new connections (open ones stay as they were); forbidden under `NX_SANDBOX=1`; `wsConnect` does NOT use the proxy yet (neither `NX_SOCKS5` nor `netSetProxy`) - it connects directly. This is how the Zaslin browser toggles "via Zaslin" without a restart
 - `httpServer` listens on `localhost` only; `NX_HTTP_HOST=0.0.0.0` in the environment - all interfaces (needed in Docker / on hosts like Render)
 - ⚠️ `substring(s, start, length)` - the third argument is a LENGTH (like C#), while `slice(arr, start, end)` takes an END index
+
+### System mode: calling the OS's foreign libraries (`sys/dyn`, S10; Linux x86-64)
+A program built by `nxc` (the static "like C" mode) can load a system `.so` at run time and call its functions
+through the C ABI - needed only for the graphics driver (OpenGL: `libGL.so.1`, window - `libX11.so.6`):
+
+```
+import "sys/dyn"
+var libm = dynOpen("libm.so.6")                  // 0 - failed, the reason is dynError()
+dynBegin(dynSym(libm, "pow"))                    // dynSym(h, name) -> address, 0 - no such symbol
+dynD(2.0)                                        // double in xmm; dynF(x) - float (32 bit!), dynInt(v) - integer/pointer
+dynD(10.0)
+dynRun()                                         // rax; a floating-point result - dynRetD() / dynRetF()
+print(dynRetD())                                 // 1024
+dynCall(dynSymG("abs"), -5, 0, 0, 0, 0, 0)       // up to 6 integers/pointers; dynSymG - a symbol from libc/already loaded libs
+```
+`dynCallSig(fn, "idf", args)` - the same with a signature string (`i` integer, `d` double, `f` float; `args` is a
+`ptr<int64>`, floating-point values as raw bits `float64Bits(x)` / `dynBitsF(x)`). Integer arguments beyond six and
+floating-point ones beyond eight go to the stack by themselves (up to 32 words); `al` is set for variadic functions.
+Extension addresses for GL come from `glXGetProcAddressARB`. How it works: a program that imports `sys/dyn` is built as
+a DYNAMIC ELF (`PT_INTERP /lib64/ld-linux-x86-64.so.2`, `DT_NEEDED libc.so.6`; glibc 2.34+ required) - ld.so starts
+libc before `_start` and fills in the addresses of `dlopen`/`dlsym`; every other `nxc` program stays static.
+Evaluate arguments BEFORE `dynBegin` (`dynCall`/`dynSym` inside `dynBegin..dynRun` are safe - they have their own block - but a second `dynBegin` wipes the first). A null function address, `dynInt` without `dynBegin`, or a signature letter other than `i/d/f` prints a diagnostic and `exit(1)`; `args` of `dynCallSig` must have at least as many elements as letters. Only `nxc --elf` builds it (`--obj` is an error). Signals with libc handlers may land on a `spawn` thread (no libc TLS) - do not enable them in such a program. `tls()` together with `sys/dyn` is a compile error. A C call from a `spawn` thread prints a diagnostic and `exit(1)` instead of crashing. `nx` exits via a plain `exit_group`: before it (end of `main` and `exit()`, not from threads) `fflush(NULL)` flushes libc stdio (`dynFlush()` by hand), so C `printf` shows up after nx `print` when stdout is not a terminal (libc buffer). `fork()` and C: the child has another pid - do not call C there. `exit()` from a `spawn` thread does not flush libc stdio (the exit hook runs only on the main thread). Do NOT mix nx `alloc`/`free` with libc `malloc`/`free`. `dynError()` returns a copy. Limits: C functions only from the main thread (`spawn` threads have no libc TLS), no callbacks from C into
+NyxilumLang, no structs by value, don't use `tls()` in such a program. Example - `tests/systems/gl_triangle.nx`
+(run it only in a virtual screen: `bash tests/systems/gl_triangle.sh`).
+
+### Sound in system mode (`sys/sound`, S10; Linux x86-64)
+`import "sys/sound"` - PCM output through `libasound.so.2` (ALSA; PipeWire and PulseAudio work through it via the
+`pipewire-alsa`/`pulse` plugins; raw `/dev/snd` would take the device away from PipeWire). Format: signed 16-bit,
+interleaved, 1-2 channels. `soundOpen(rate, channels, latencyMs) -> h` (0 - failed, `soundError()` gives the reason;
+device `"default"`), `soundOpenDev("device", ...)` (`"null"` - silent, for tests), `soundWrite(h, ptr<int16>, frames) -> written`
+(blocks while the buffer is full; an `-EPIPE` underrun is repaired with `snd_pcm_recover`; a frame = one sample per channel),
+`soundAvail(h)`, `soundDrain(h)` (plays out and re-arms the device for new writes), `soundClose(h)` (plays out the buffer first; a second call and `soundClose(0)` are safe), `soundAvailable()` (is libasound there?). On failure `soundWrite` returns a negative code (text - `soundError()`) and the frames already written by that call are not counted; `h == 0` and a closed handle give -22. Latency 1..10000 ms. The `sys/dyn` rules apply
+(main thread only). Test - `tests/systems/46_sys_sound.nx`, on the `null` device only.
 
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any
