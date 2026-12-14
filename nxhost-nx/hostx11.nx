@@ -40,6 +40,29 @@ struct XWin {
     aMaxH: int64
     aChangeState: int64
     aWmCheck: int64
+    // перетягування файлів у вікно (XDND v5): атоми, стан поточного перетягування
+    dndAtoms: bool
+    aDndAware: int64
+    aDndEnter: int64
+    aDndPos: int64
+    aDndStatus: int64
+    aDndLeave: int64
+    aDndDrop: int64
+    aDndFinished: int64
+    aDndSel: int64
+    aDndCopy: int64
+    aDndTypeList: int64
+    aUriList: int64
+    aDndProp: int64
+    aIncr: int64
+    dndSrc: int64       // вікно-джерело, 0 - перетягування нема
+    dndVer: int64
+    dndOk: bool         // джерело пропонує text/uri-list
+    dndEntered: bool    // dragenter уже подано програмі
+    dndPending: bool    // ConvertSelection надіслано, чекаємо SelectionNotify
+    dndDeadline: int64
+    dndX: int64
+    dndY: int64
 }
 
 func xwWmAtoms(xw: ptr<XWin>) {
@@ -222,6 +245,7 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
         x11ChangeProperty(x, xw.wid, xw.atomProtocols, 4, 32, d, 1)
     }
     xwSetTitle(xw, title)
+    xwDndAware(xw)
     x11EnableXkb(x)
     xwLoadKeymap(xw)
     x11MapWindow(x, xw.wid)
@@ -716,6 +740,393 @@ func xwResize(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, w: int64, h: int64) {
     xwBlit(xw)
 }
 
+// ---------- перетягування файлів з файлового менеджера (XDND v5) ----------
+// Протокол: джерело шле нашому вікну ClientMessage XdndEnter/Position/Leave/Drop; ми відповідаємо
+// XdndStatus (приймаємо copy) і після Drop просимо вибірку XdndSelection у форматі text/uri-list
+// (ConvertSelection -> SelectionNotify -> GetProperty), далі XdndFinished. Події програмі:
+// dragenter/dragover (x, y - у вікні), dragleave, drop (paths - шляхи file://, urls - решта URI, x, y).
+// Межі: вибірка до 1 МБ, без INCR; чужі URI - тільки file:// (локальний хост) іде у paths.
+
+var DND_MAX_BYTES: int64 = 1048576
+var DND_MAX_ITEMS: int64 = 4096
+
+func xwDndAtoms(xw: ptr<XWin>) {
+    if xw.dndAtoms {
+        return
+    }
+    xw.dndAtoms = true
+    xw.aDndAware = x11InternAtom(xw.x, "XdndAware")
+    xw.aDndEnter = x11InternAtom(xw.x, "XdndEnter")
+    xw.aDndPos = x11InternAtom(xw.x, "XdndPosition")
+    xw.aDndStatus = x11InternAtom(xw.x, "XdndStatus")
+    xw.aDndLeave = x11InternAtom(xw.x, "XdndLeave")
+    xw.aDndDrop = x11InternAtom(xw.x, "XdndDrop")
+    xw.aDndFinished = x11InternAtom(xw.x, "XdndFinished")
+    xw.aDndSel = x11InternAtom(xw.x, "XdndSelection")
+    xw.aDndCopy = x11InternAtom(xw.x, "XdndActionCopy")
+    xw.aDndTypeList = x11InternAtom(xw.x, "XdndTypeList")
+    xw.aUriList = x11InternAtom(xw.x, "text/uri-list")
+    xw.aDndProp = x11InternAtom(xw.x, "NX_DND_DATA")
+    xw.aIncr = x11InternAtom(xw.x, "INCR")
+}
+
+// XdndAware = 5 на вікні: джерела починають слати нам повідомлення
+func xwDndAware(xw: ptr<XWin>) {
+    xwDndAtoms(xw)
+    if xw.aDndAware != 0 {
+        var d: ptr<uint8> = asptr(stackbuf(8))
+        d[0] = 5
+        d[1] = 0
+        d[2] = 0
+        d[3] = 0
+        x11ChangeProperty(xw.x, xw.wid, xw.aDndAware, 4, 32, d, 1)
+    }
+}
+
+// SendEvent ClientMessage (формат 32) вікну dest без маски: звичайне повідомлення клієнтові-власнику
+func xwSendCM(xw: ptr<XWin>, dest: int64, typ: int64, d0: int64, d1: int64, d2: int64, d3: int64, d4: int64) {
+    var b = strBufNew()
+    x11P8(b, 25)
+    x11P8(b, 0)
+    x11P16(b, 11)
+    x11P32(b, dest)
+    x11P32(b, 0)
+    x11P8(b, 33)
+    x11P8(b, 32)
+    x11P16(b, 0)
+    x11P32(b, dest)
+    x11P32(b, typ)
+    x11P32(b, d0 & 4294967295)
+    x11P32(b, d1 & 4294967295)
+    x11P32(b, d2 & 4294967295)
+    x11P32(b, d3 & 4294967295)
+    x11P32(b, d4 & 4294967295)
+    x11SendBuf(xw.x, b)
+}
+
+// координати кореня -> вікно (TranslateCoordinates); false - не вдалося
+func xwDndLocal(xw: ptr<XWin>, rx: int64, ry: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 40)
+    x11P8(b, 0)
+    x11P16(b, 4)
+    x11P32(b, xw.x.root)
+    x11P32(b, xw.wid)
+    x11P16(b, rx)
+    x11P16(b, ry)
+    var r = x11RequestBuf(xw.x, b)
+    if r == null {
+        return false
+    }
+    xw.dndX = x11S16(r, 12)
+    xw.dndY = x11S16(r, 14)
+    free(r)
+    return true
+}
+
+func xwDndReset(xw: ptr<XWin>) {
+    xw.dndSrc = 0
+    xw.dndOk = false
+    xw.dndEntered = false
+    xw.dndPending = false
+}
+
+func xwDndStatus(xw: ptr<XWin>, ok: bool) {
+    var act: int64 = 0
+    var acc: int64 = 0
+    if ok {
+        acc = 1
+        act = xw.aDndCopy
+    }
+    xwSendCM(xw, xw.dndSrc, xw.aDndStatus, xw.wid, acc, 0, 0, act)
+}
+
+func xwDndFinish(xw: ptr<XWin>, ok: bool) {
+    if xw.dndSrc != 0 && xw.dndVer >= 2 {
+        var act: int64 = 0
+        var acc: int64 = 0
+        if ok {
+            acc = 1
+            act = xw.aDndCopy
+        }
+        xwSendCM(xw, xw.dndSrc, xw.aDndFinished, xw.wid, acc, act, 0, 0)
+    }
+}
+
+func xwHex(c: int64) -> int64 {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return -1
+}
+
+func xwLower1(c: int64) -> int64 {
+    if c >= 65 && c <= 90 {
+        return c + 32
+    }
+    return c
+}
+
+// початок рядка line (довжина n) збігається з префіксом pre без урахування регістру
+func xwHasPrefixI(line: ptr<uint8>, n: int64, pre: ptr<uint8>) -> bool {
+    var m = strLen(pre)
+    if n < m {
+        return false
+    }
+    for i in 0..m {
+        if xwLower1(int64(line[i])) != int64(pre[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// file:// URI -> шлях (alloc) із %XX-розкодуванням; null - не локальний file://, порожній чи з NUL (%00)
+func xwFileUri(u: ptr<uint8>, n: int64) -> ptr<uint8> {
+    var i: int64 = 0
+    if xwHasPrefixI(u, n, "file://") {
+        i = 7
+        var h = i
+        while h < n && u[h] != 47 {
+            h = h + 1
+        }
+        var hl = h - i
+        if hl != 0 {
+            if !(hl == 9 && xwHasPrefixI(u + i, hl, "localhost")) {
+                return asptr(0)    // чужий вузол
+            }
+        }
+        i = h
+    } else if xwHasPrefixI(u, n, "file:/") {
+        i = 5
+    } else {
+        return asptr(0)
+    }
+    if i >= n || u[i] != 47 {
+        return asptr(0)
+    }
+    var b = strBufNew()
+    while i < n {
+        var c = int64(u[i])
+        if c == 37 && i + 2 < n && xwHex(int64(u[i + 1])) >= 0 && xwHex(int64(u[i + 2])) >= 0 {
+            c = xwHex(int64(u[i + 1])) * 16 + xwHex(int64(u[i + 2]))
+            i = i + 2
+        }
+        if c == 0 {
+            b.release()
+            return asptr(0)
+        }
+        b.byte(c)
+        i = i + 1
+    }
+    var r = b.dup()
+    b.release()
+    return r
+}
+
+// «схема:...» - чи схоже на URI (літери, потім двокрапка)
+func xwLooksUri(u: ptr<uint8>, n: int64) -> bool {
+    var i: int64 = 0
+    while i < n {
+        var c = xwLower1(int64(u[i]))
+        if c == 58 {
+            return i >= 2
+        }
+        if !(c >= 97 && c <= 122) && !(i > 0 && ((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46)) {
+            return false
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// text/uri-list (рядки через CRLF, # - коментар) -> масиви paths і urls
+func xwDndParse(vm: ptr<VM>, d: ptr<uint8>, n: int64, paths: int64, urls: int64) -> int64 {
+    var i: int64 = 0
+    var cnt: int64 = 0
+    var added: int64 = 0
+    while i < n && cnt < DND_MAX_ITEMS {
+        var j = i
+        while j < n && d[j] != 10 && d[j] != 13 {
+            j = j + 1
+        }
+        var s = i
+        var e = j
+        while s < e && (d[s] == 32 || d[s] == 9) {
+            s = s + 1
+        }
+        while e > s && (d[e - 1] == 32 || d[e - 1] == 9 || d[e - 1] == 0) {
+            e = e - 1
+        }
+        i = j + 1
+        if e <= s || d[s] == 35 {
+            continue
+        }
+        cnt = cnt + 1
+        var p = xwFileUri(d + s, e - s)
+        if p != null {
+            nyx_array_push(vm, paths, hString(vm, p))
+            free(p)
+            added = added + 1
+        } else if xwLooksUri(d + s, e - s) && !xwHasPrefixI(d + s, e - s, "file:") && (e - s) <= 4096 {
+            var u = strNDup(d + s, e - s)
+            nyx_array_push(vm, urls, hString(vm, u))
+            free(u)
+            added = added + 1
+        }
+    }
+    return added
+}
+
+// SelectionNotify на наш запит після Drop: прочитати вибірку, подати drop, завершити перетягування
+func xwDndSelection(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, p: ptr<uint8>) {
+    if !xw.dndPending || x11U32(p, 8) != xw.wid || x11U32(p, 12) != xw.aDndSel {
+        return
+    }
+    var prop = x11U32(p, 20)
+    var ok = false
+    if prop != 0 {
+        var b = strBufNew()
+        x11P8(b, 20)
+        x11P8(b, 1)             // delete
+        x11P16(b, 6)
+        x11P32(b, xw.wid)
+        x11P32(b, prop)
+        x11P32(b, 0)
+        x11P32(b, 0)
+        x11P32(b, DND_MAX_BYTES / 4 + 1)
+        var r = x11RequestBuf(xw.x, b)
+        if r != null {
+            var typ = x11U32(r, 8)
+            var after = x11U32(r, 12)
+            var n = x11U32(r, 16)
+            if int64(r[1]) == 8 && typ != xw.aIncr && after == 0 && n <= DND_MAX_BYTES {
+                var paths = nyx_array_new(vm)
+                var urls = nyx_array_new(vm)
+                if xwDndParse(vm, r + 32, n, paths, urls) > 0 {
+                    var e = xwEvent(vm, "drop")
+                    nyx_field_set(vm, e, "paths", paths)
+                    nyx_field_set(vm, e, "urls", urls)
+                    nyx_field_set(vm, e, "x", nyx_number(float64(xw.dndX)))
+                    nyx_field_set(vm, e, "y", nyx_number(float64(xw.dndY)))
+                    sfPost(vm, s, e)
+                    ok = true
+                }
+            }
+            free(r)
+        }
+    }
+    if !ok && xw.dndEntered {
+        sfPost(vm, s, xwEvent(vm, "dragleave"))
+    }
+    xwDndFinish(xw, ok)
+    xwDndReset(xw)
+}
+
+// ClientMessage XDND
+func xwDndMessage(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, p: ptr<uint8>) {
+    if int64(p[1]) != 32 {
+        return
+    }
+    var mt = x11U32(p, 8)
+    var src = x11U32(p, 12)
+    var l1 = x11U32(p, 16)
+    var l2 = x11U32(p, 20)
+    xwDndExpire(vm, s, xw)
+    if mt == xw.aDndEnter {
+        if xw.dndPending && src == xw.dndSrc {
+            return    // те саме перетягування ще дочитується
+        }
+        // новий Enter посеред попереднього (чи від іншого джерела): закрити попереднє
+        if xw.dndEntered {
+            sfPost(vm, s, xwEvent(vm, "dragleave"))
+        }
+        xwDndReset(xw)
+        xw.dndSrc = src
+        xw.dndVer = (l1 >> 24) & 255
+        if xw.dndVer > 5 {
+            xw.dndVer = 5
+        }
+        var ok = false
+        if (l1 & 1) != 0 {
+            ok = x11PropertyHasAtom(xw.x, src, xw.aDndTypeList, xw.aUriList)
+        } else {
+            for k in 0..3 {
+                if x11U32(p, 20 + k * 4) == xw.aUriList {
+                    ok = true
+                }
+            }
+        }
+        xw.dndOk = ok
+    } else if mt == xw.aDndPos {
+        if src != xw.dndSrc || xw.dndSrc == 0 || xw.dndPending {
+            return
+        }
+        if xw.dndOk {
+            if xwDndLocal(xw, (l2 >> 16) & 65535, l2 & 65535) {
+                if !xw.dndEntered {
+                    xw.dndEntered = true
+                    var en = xwEvent(vm, "dragenter")
+                    nyx_field_set(vm, en, "x", nyx_number(float64(xw.dndX)))
+                    nyx_field_set(vm, en, "y", nyx_number(float64(xw.dndY)))
+                    sfPost(vm, s, en)
+                }
+                var ov = xwEvent(vm, "dragover")
+                nyx_field_set(vm, ov, "x", nyx_number(float64(xw.dndX)))
+                nyx_field_set(vm, ov, "y", nyx_number(float64(xw.dndY)))
+                sfPost(vm, s, ov)
+            }
+        }
+        xwDndStatus(xw, xw.dndOk)
+    } else if mt == xw.aDndLeave {
+        if src != xw.dndSrc || xw.dndSrc == 0 || xw.dndPending {
+            return
+        }
+        if xw.dndEntered {
+            sfPost(vm, s, xwEvent(vm, "dragleave"))
+        }
+        xwDndReset(xw)
+    } else if mt == xw.aDndDrop {
+        if src != xw.dndSrc || xw.dndSrc == 0 || xw.dndPending {
+            return
+        }
+        if !xw.dndOk {
+            xwDndFinish(xw, false)
+            xwDndReset(xw)
+            return
+        }
+        // l2 - мітка часу (версія 1+)
+        var cs = strBufNew()
+        x11P8(cs, 24)
+        x11P8(cs, 0)
+        x11P16(cs, 6)
+        x11P32(cs, xw.wid)
+        x11P32(cs, xw.aDndSel)
+        x11P32(cs, xw.aUriList)
+        x11P32(cs, xw.aDndProp)
+        x11P32(cs, l2)
+        x11SendBuf(xw.x, cs)
+        xw.dndPending = true
+        xw.dndDeadline = monoNanos() / 1000000 + 5000
+    }
+}
+
+// джерело мовчить після Drop - не чекати вічно
+func xwDndExpire(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>) {
+    if xw.dndPending && monoNanos() / 1000000 > xw.dndDeadline {
+        if xw.dndEntered {
+            sfPost(vm, s, xwEvent(vm, "dragleave"))
+        }
+        xwDndReset(xw)
+    }
+}
+
 // розібрати події X-сервера в чергу полотна; ms - скільки чекати першої (0 - лише готові)
 func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
     var wait = ms
@@ -728,6 +1139,7 @@ func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
         }
         var p = x11NextEvent(xw.x, wait)
         if p == null {
+            xwDndExpire(vm, s, xw)
             return
         }
         wait = 0
@@ -775,7 +1187,11 @@ func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
         } else if code == 33 {
             if win == xw.wid && x11U32(p, 8) == xw.atomProtocols && x11U32(p, 12) == xw.atomDelete {
                 sfPost(vm, s, xwEvent(vm, "close"))
+            } else if win == xw.wid {
+                xwDndMessage(vm, s, xw, p)
             }
+        } else if code == 31 {
+            xwDndSelection(vm, s, xw, p)
         } else if code == 34 {
             // GNOME/Wayland перемикає розкладку для X11-клієнтів, підміняючи карту клавіш
             xwLoadKeymap(xw)
