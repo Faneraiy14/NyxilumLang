@@ -1,0 +1,2881 @@
+// sys/webp - розбір WebP (RFC 9649; VP8 - RFC 6386) у пікселі ARGB: свій код за специфікаціями, без бібліотек.
+//   VP8L (без втрат): Хаффман з мета-кодами, LZ77 з 2D-відстанями, кеш кольорів, усі чотири перетворення;
+//   VP8 (з втратами): ключовий кадр - булів декодер, внутрішнє передбачення, ДКП/WHT, цикловий фільтр
+//     (звичайний і простий), сегменти; кольори YUV->RGB і «fancy» підвибірка як у libwebp (тож піксель-у-піксель);
+//   ALPH (сире або VP8L-стиснене, фільтри none/horizontal/vertical/gradient), VP8X, анімований - перший кадр
+//     (на полотні VP8X; кадр кладеться на прозоре полотно).
+//
+//   var err = webpDecode(data, n, addr(w), addr(h), addr(px))   // px - ptr<uint32> 0xAARRGGBB (вільнити free)
+//   err: 0 - гаразд, 1 - зіпсовано, 2 - не підтримано, 3 - завелике, 4 - бракує пам'яті (як IMG_* в image.nx)
+//
+// Захист від недовірених даних: розміри й зсуви перевіряються; читання біт за кінцем буфера дає нулі й
+// прапорець eos (потім помилка); коди Хаффмана - лише повні; пам'ять під коди обмежена; відстані LZ77 і довжини
+// не виходять за зображення; кількість пікселів - до 40 млн, сторона - до 16384.
+import "vp8data.nx"
+
+var _WP_MAXPIX: int64 = 40000000
+var _WP_MAXHMEM: int64 = 268435456
+
+// ---------- читач бітів VP8L (молодші біти першими) ----------
+struct _WL {
+    d: ptr<uint8>
+    n: int64
+    pos: int64
+    val: int64
+    nb: int64
+    eos: bool
+    err: int64
+    hmem: int64          // скільки байтів уже віддано під таблиці Хаффмана
+}
+
+func _wlFill(L: ptr<_WL>) {
+    while L.nb <= 48 && L.pos < L.n {
+        L.val = L.val | (int64(L.d[L.pos]) << L.nb)
+        L.pos = L.pos + 1
+        L.nb = L.nb + 8
+    }
+}
+
+func _wlBits(L: ptr<_WL>, n: int64) -> int64 {
+    if n == 0 {
+        return 0
+    }
+    if L.nb < n {
+        _wlFill(L)
+        if L.nb < n {
+            L.eos = true
+            L.val = 0
+            L.nb = 0
+            return 0
+        }
+    }
+    var r = L.val & ((int64(1) << n) - 1)
+    L.val = L.val >> n
+    L.nb = L.nb - n
+    return r
+}
+
+func _wlFail(L: ptr<_WL>, e: int64) {
+    if L.err == 0 {
+        L.err = e
+    }
+}
+
+// ---------- коди Хаффмана ----------
+struct _WH {
+    tbl: ptr<int32>      // 1<<tb записів: (довжина<<16)|символ, 0 - довгий код (повільний шлях)
+    tb: int64
+    cnt: ptr<int32>      // кількість кодів довжини 1..15
+    syms: ptr<int32>     // символи за зростанням (довжина, символ)
+    single: int64        // >=0: єдиний символ, код без бітів
+}
+
+func _whFree(h: ptr<_WH>) {
+    if h.tbl != null {
+        free(h.tbl)
+    }
+    if h.cnt != null {
+        free(h.cnt)
+    }
+    if h.syms != null {
+        free(h.syms)
+    }
+    h.tbl = null
+    h.cnt = null
+    h.syms = null
+}
+
+// lens[0..n) -> код. false - нечинний (переповнений, неповний чи порожній) або бракує пам'яті
+func _whBuild(L: ptr<_WL>, h: ptr<_WH>, lens: ptr<uint8>, n: int64) -> bool {
+    h.tbl = null
+    h.cnt = null
+    h.syms = null
+    h.single = -1
+    h.tb = 0
+    var cnt: ptr<int32> = asptr(alloc(16 * 4))
+    if cnt == null {
+        _wlFail(L, 4)
+        return false
+    }
+    memset(cnt, 0, 64)
+    var nz: int64 = 0
+    var last: int64 = 0
+    var maxl: int64 = 0
+    for i in 0..n {
+        var l = int64(lens[i])
+        if l != 0 {
+            cnt[l] = cnt[l] + 1
+            nz = nz + 1
+            last = i
+            if l > maxl {
+                maxl = l
+            }
+        }
+    }
+    if nz == 0 {
+        free(cnt)
+        return false
+    }
+    if nz == 1 {
+        free(cnt)
+        h.single = last
+        return true
+    }
+    var left: int64 = 1
+    for l2 in 1..16 {
+        left = (left << 1) - int64(cnt[l2])
+        if left < 0 {
+            free(cnt)
+            return false
+        }
+    }
+    if left != 0 {
+        free(cnt)
+        return false
+    }
+    var tb = maxl
+    if tb > 8 {
+        tb = 8
+    }
+    var tsz = int64(1) << tb
+    var cost = tsz * 4 + nz * 4 + 64
+    L.hmem = L.hmem + cost
+    if L.hmem > _WP_MAXHMEM {
+        free(cnt)
+        _wlFail(L, 3)
+        return false
+    }
+    var tbl: ptr<int32> = asptr(alloc(tsz * 4))
+    var syms: ptr<int32> = asptr(alloc(nz * 4))
+    if tbl == null || syms == null {
+        free(cnt)
+        if tbl != null {
+            free(tbl)
+        }
+        if syms != null {
+            free(syms)
+        }
+        _wlFail(L, 4)
+        return false
+    }
+    memset(tbl, 0, tsz * 4)
+    var offs: ptr<int32> = asptr(alloc(17 * 4))
+    if offs == null {
+        free(cnt)
+        free(tbl)
+        free(syms)
+        _wlFail(L, 4)
+        return false
+    }
+    offs[1] = 0
+    for l3 in 1..16 {
+        offs[l3 + 1] = offs[l3] + cnt[l3]
+    }
+    for s in 0..n {
+        var l4 = int64(lens[s])
+        if l4 != 0 {
+            syms[offs[l4]] = int32(s)
+            offs[l4] = offs[l4] + 1
+        }
+    }
+    // таблиця швидкого пошуку: канонічні коди, біти - у зворотному порядку (читач бере молодші біти першими)
+    var code: int64 = 0
+    var idx: int64 = 0
+    for l5 in 1..16 {
+        var c = int64(cnt[l5])
+        for k in 0..c {
+            if l5 <= tb {
+                var rev: int64 = 0
+                var cc = code
+                for b in 0..l5 {
+                    rev = (rev << 1) | (cc & 1)
+                    cc = cc >> 1
+                }
+                var step = int64(1) << l5
+                var e = rev
+                while e < tsz {
+                    tbl[e] = int32((l5 << 16) | int64(syms[idx]))
+                    e = e + step
+                }
+            }
+            code = code + 1
+            idx = idx + 1
+        }
+        code = code << 1
+    }
+    free(offs)
+    h.tbl = tbl
+    h.tb = tb
+    h.cnt = cnt
+    h.syms = syms
+    return true
+}
+
+func _whRead(L: ptr<_WL>, h: ptr<_WH>) -> int64 {
+    if h.single >= 0 {
+        return h.single
+    }
+    if L.nb < 16 {
+        _wlFill(L)
+    }
+    var v = L.val
+    var e = int64(h.tbl[v & ((int64(1) << h.tb) - 1)])
+    if e != 0 {
+        var ln = e >> 16
+        if ln > L.nb {
+            L.eos = true
+            L.val = 0
+            L.nb = 0
+            return 0
+        }
+        L.val = v >> ln
+        L.nb = L.nb - ln
+        return e & 65535
+    }
+    // повільний шлях: канонічний розбір біт за бітом (код довший за таблицю)
+    var code: int64 = 0
+    var first: int64 = 0
+    var index: int64 = 0
+    for ln2 in 1..16 {
+        code = code | ((v >> (ln2 - 1)) & 1)
+        var c = int64(h.cnt[ln2])
+        if code - c < first {
+            if ln2 > L.nb {
+                L.eos = true
+                L.val = 0
+                L.nb = 0
+                return 0
+            }
+            L.val = v >> ln2
+            L.nb = L.nb - ln2
+            return int64(h.syms[index + (code - first)])
+        }
+        index = index + c
+        first = (first + c) << 1
+        code = code << 1
+    }
+    _wlFail(L, 1)
+    return 0
+}
+
+var _WP_CLORD: ptr<uint8> = null
+var _WP_DMAP: ptr<int32> = null
+
+func _wpTables() {
+    if atomicLoad(addr(_WP_DMAP)) != null {
+        return
+    }
+    // порядок довжин кодів довжин (17 18 0 1 2 3 4 5 16 6 7 8 9 10 11 12 13 14 15), символ = 'A' + значення
+    var ord: ptr<uint8> = asptr(alloc(19))
+    var ov = "RSABCDEFQGHIJKLMNOP"
+    for i in 0..19 {
+        ord[i] = uint8(int64(ov[i]) - 65)
+    }
+    // відстані 1..120 -> (x, y), символ = 'a' + 8 + значення
+    var dm: ptr<int32> = asptr(alloc(240 * 4))
+    var s = "ijjijjhjikkijkhkkjgjkkgkillijlhlljfjklgllkfkimmijmhmmjejllflkmgmmkekinlmfmmlelnijnhnnjdjkngnnkdkmmemlnfnnldliooijohoojcjkogookckmnennmdmlofoolclippijphpnndnpjbjmoeoomcmkpgppkbklpfpplblnodooncnqimpeppmbmqjqkoocoqlnpdppnbnqmopcppoboqnppbpqoqp"
+    for k in 0..240 {
+        dm[k] = int32(int64(s[k]) - 105)
+    }
+    atomicStore(addr(_WP_CLORD), ord)
+    atomicStore(addr(_WP_DMAP), dm)
+}
+
+// прочитати один код (довжини кодів -> таблиця); alpha - розмір алфавіту
+func _wlReadCode(L: ptr<_WL>, h: ptr<_WH>, alpha: int64) -> bool {
+    var lens: ptr<uint8> = asptr(alloc(alpha + 1))
+    if lens == null {
+        _wlFail(L, 4)
+        return false
+    }
+    memset(lens, 0, alpha + 1)
+    var ok = true
+    if _wlBits(L, 1) == 1 {
+        var ns = _wlBits(L, 1) + 1
+        var f8 = _wlBits(L, 1)
+        var s0 = _wlBits(L, 1 + 7 * f8)
+        if s0 >= alpha {
+            ok = false
+        } else {
+            lens[s0] = 1
+        }
+        if ns == 2 {
+            var s1 = _wlBits(L, 8)
+            if s1 >= alpha {
+                ok = false
+            } else {
+                lens[s1] = 1
+            }
+        }
+    } else {
+        var ncl = 4 + _wlBits(L, 4)
+        var cl: ptr<uint8> = asptr(alloc(20))
+        if cl == null {
+            free(lens)
+            _wlFail(L, 4)
+            return false
+        }
+        memset(cl, 0, 20)
+        for i in 0..ncl {
+            cl[int64(_WP_CLORD[i])] = uint8(_wlBits(L, 3))
+        }
+        var clh = new(_WH)
+        if !_whBuild(L, clh, cl, 19) {
+            free(cl)
+            free(clh)
+            free(lens)
+            _wlFail(L, 1)
+            return false
+        }
+        free(cl)
+        var maxsym = alpha
+        if _wlBits(L, 1) == 1 {
+            var lnb = 2 + 2 * _wlBits(L, 3)
+            maxsym = 2 + _wlBits(L, lnb)
+            if maxsym > alpha {
+                ok = false
+            }
+        }
+        var sym: int64 = 0
+        var prev: int64 = 8
+        while ok && sym < alpha && !L.eos {
+            if maxsym == 0 {
+                break
+            }
+            maxsym = maxsym - 1
+            var cv = _whRead(L, clh)
+            if cv < 16 {
+                lens[sym] = uint8(cv)
+                sym = sym + 1
+                if cv != 0 {
+                    prev = cv
+                }
+            } else {
+                var rep: int64 = 0
+                var val: int64 = 0
+                if cv == 16 {
+                    rep = 3 + _wlBits(L, 2)
+                    val = prev
+                } else if cv == 17 {
+                    rep = 3 + _wlBits(L, 3)
+                } else {
+                    rep = 11 + _wlBits(L, 7)
+                }
+                if sym + rep > alpha {
+                    ok = false
+                } else {
+                    for r in 0..rep {
+                        lens[sym] = uint8(val)
+                        sym = sym + 1
+                    }
+                }
+            }
+        }
+        _whFree(clh)
+        free(clh)
+    }
+    if L.eos || L.err != 0 {
+        ok = false
+    }
+    if ok {
+        ok = _whBuild(L, h, lens, alpha)
+        if !ok {
+            _wlFail(L, 1)
+        }
+    } else {
+        _wlFail(L, 1)
+    }
+    free(lens)
+    return ok
+}
+
+func _wCacheIdx(px: int64, bits: int64) -> int64 {
+    return ((px * 506832829) & 4294967295) >> (32 - bits)
+}
+
+// префікс LZ77 -> значення
+func _wlLz(L: ptr<_WL>, p: int64) -> int64 {
+    if p < 4 {
+        return p + 1
+    }
+    var eb = (p - 2) >> 1
+    var off = (2 + (p & 1)) << eb
+    return off + _wlBits(L, eb) + 1
+}
+
+// зображення з ентропійним кодуванням: xs*ys пікселів ARGB; isArgb - основне (мета-коди); null - помилка (L.err)
+func _wlImage(L: ptr<_WL>, xs: int64, ys: int64, isArgb: bool) -> ptr<uint32> {
+    var cbits: int64 = 0
+    if _wlBits(L, 1) == 1 {
+        cbits = _wlBits(L, 4)
+        if cbits < 1 || cbits > 11 {
+            _wlFail(L, 1)
+            return null
+        }
+    }
+    var mbits: int64 = 0
+    var mw: int64 = 0
+    var meta: ptr<uint32> = null
+    var ngroups: int64 = 1
+    var used: ptr<uint8> = null
+    if isArgb {
+        if _wlBits(L, 1) == 1 {
+            mbits = _wlBits(L, 3) + 2
+            mw = (xs + (int64(1) << mbits) - 1) >> mbits
+            var mh = (ys + (int64(1) << mbits) - 1) >> mbits
+            meta = _wlImage(L, mw, mh, false)
+            if meta == null {
+                return null
+            }
+            var mx: int64 = 0
+            for i in 0..(mw * mh) {
+                var g = (int64(meta[i]) >> 8) & 65535
+                if g > mx {
+                    mx = g
+                }
+            }
+            ngroups = mx + 1
+        }
+    }
+    used = asptr(alloc(ngroups + 1))
+    if used == null {
+        if meta != null {
+            free(meta)
+        }
+        _wlFail(L, 4)
+        return null
+    }
+    memset(used, 0, ngroups + 1)
+    if meta != null {
+        for i2 in 0..(mw * ((ys + (int64(1) << mbits) - 1) >> mbits)) {
+            used[(int64(meta[i2]) >> 8) & 65535] = 1
+        }
+    } else {
+        used[0] = 1
+    }
+    var csize: int64 = 0
+    if cbits > 0 {
+        csize = int64(1) << cbits
+    }
+    var galpha = 280 + csize
+    var groups: ptr<_WH> = asptr(alloc(ngroups * 5 * sizeof(_WH)))
+    if groups == null {
+        free(used)
+        if meta != null {
+            free(meta)
+        }
+        _wlFail(L, 4)
+        return null
+    }
+    memset(groups, 0, ngroups * 5 * sizeof(_WH))
+    var ok = true
+    for g2 in 0..ngroups {
+        for c in 0..5 {
+            var hh: ptr<_WH> = groups + (g2 * 5 + c)
+            var al: int64 = 256
+            if c == 0 {
+                al = galpha
+            } else if c == 4 {
+                al = 40
+            }
+            if !_wlReadCode(L, hh, al) {
+                ok = false
+                break
+            }
+            if used[g2] == 0 {
+                _whFree(hh)
+            }
+        }
+        if !ok {
+            break
+        }
+    }
+    var out: ptr<uint32> = null
+    var cache: ptr<uint32> = null
+    var total = xs * ys
+    if ok {
+        out = asptr(alloc(total * 4))
+        if out == null {
+            _wlFail(L, 4)
+            ok = false
+        }
+    }
+    if ok && csize > 0 {
+        cache = asptr(alloc(csize * 4))
+        if cache == null {
+            _wlFail(L, 4)
+            ok = false
+        } else {
+            memset(cache, 0, csize * 4)
+        }
+    }
+    if ok {
+        var dm = _WP_DMAP
+        var pos: int64 = 0
+        var x: int64 = 0
+        var y: int64 = 0
+        var mask: int64 = -1
+        if mbits > 0 {
+            mask = (int64(1) << mbits) - 1
+        }
+        var cur: ptr<_WH> = groups
+        var need = true
+        while pos < total {
+            if L.eos || L.err != 0 {
+                ok = false
+                break
+            }
+            if need || (x & mask) == 0 {
+                var gi: int64 = 0
+                if meta != null {
+                    gi = (int64(meta[(y >> mbits) * mw + (x >> mbits)]) >> 8) & 65535
+                }
+                cur = groups + gi * 5
+                need = false
+            }
+            var s = _whRead(L, cur)
+            if s < 256 {
+                var r = _whRead(L, cur + 1)
+                var b = _whRead(L, cur + 2)
+                var a = _whRead(L, cur + 3)
+                var px = (a << 24) | (r << 16) | (s << 8) | b
+                out[pos] = uint32(px)
+                if cache != null {
+                    cache[_wCacheIdx(px, cbits)] = uint32(px)
+                }
+                pos = pos + 1
+                x = x + 1
+                if x == xs {
+                    x = 0
+                    y = y + 1
+                }
+            } else if s < 280 {
+                var ln = _wlLz(L, s - 256)
+                var dp = _whRead(L, cur + 4)
+                var dc = _wlLz(L, dp)
+                var dist: int64 = 0
+                if dc > 120 {
+                    dist = dc - 120
+                } else {
+                    dist = int64(dm[(dc - 1) * 2]) + int64(dm[(dc - 1) * 2 + 1]) * xs
+                    if dist < 1 {
+                        dist = 1
+                    }
+                }
+                if L.eos || dist > pos || ln > total - pos {
+                    _wlFail(L, 1)
+                    ok = false
+                    break
+                }
+                for k in 0..ln {
+                    var pv = out[pos + k - dist]
+                    out[pos + k] = pv
+                    if cache != null {
+                        cache[_wCacheIdx(int64(pv), cbits)] = pv
+                    }
+                }
+                pos = pos + ln
+                x = x + ln
+                while x >= xs {
+                    x = x - xs
+                    y = y + 1
+                }
+                need = true
+            } else {
+                var ci = s - 280
+                if cache == null || ci >= csize {
+                    _wlFail(L, 1)
+                    ok = false
+                    break
+                }
+                var pc = cache[ci]
+                out[pos] = pc
+                cache[_wCacheIdx(int64(pc), cbits)] = pc
+                pos = pos + 1
+                x = x + 1
+                if x == xs {
+                    x = 0
+                    y = y + 1
+                }
+            }
+        }
+        if ok && (L.eos || L.err != 0) {
+            ok = false
+        }
+    }
+    for g3 in 0..ngroups {
+        for c3 in 0..5 {
+            var h3: ptr<_WH> = groups + (g3 * 5 + c3)
+            _whFree(h3)
+        }
+    }
+    free(groups)
+    free(used)
+    if meta != null {
+        free(meta)
+    }
+    if cache != null {
+        free(cache)
+    }
+    if !ok {
+        if out != null {
+            free(out)
+        }
+        _wlFail(L, 1)
+        return null
+    }
+    return out
+}
+
+// ---------- обернені перетворення ----------
+func _wAdd(a: int64, b: int64) -> int64 {
+    var ag = ((a & 4278255360) + (b & 4278255360)) & 4278255360
+    var rb = ((a & 16711935) + (b & 16711935)) & 16711935
+    return ag | rb
+}
+
+func _wAvg(a: int64, b: int64) -> int64 {
+    return (((a ^ b) & 4278124286) >> 1) + (a & b)
+}
+
+func _wClamp(v: int64) -> int64 {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v
+}
+
+func _wSelect(l: int64, t: int64, tl: int64) -> int64 {
+    var pl: int64 = 0
+    var pt: int64 = 0
+    for s in 0..4 {
+        var sh = s * 8
+        var lc = (l >> sh) & 255
+        var tc = (t >> sh) & 255
+        var tlc = (tl >> sh) & 255
+        var p = lc + tc - tlc
+        var d1 = p - lc
+        if d1 < 0 {
+            d1 = 0 - d1
+        }
+        var d2 = p - tc
+        if d2 < 0 {
+            d2 = 0 - d2
+        }
+        pl = pl + d1
+        pt = pt + d2
+    }
+    if pl < pt {
+        return l
+    }
+    return t
+}
+
+func _wClampAddFull(l: int64, t: int64, tl: int64) -> int64 {
+    var r: int64 = 0
+    for s in 0..4 {
+        var sh = s * 8
+        r = r | (_wClamp(((l >> sh) & 255) + ((t >> sh) & 255) - ((tl >> sh) & 255)) << sh)
+    }
+    return r
+}
+
+func _wClampAddHalf(a: int64, b: int64) -> int64 {
+    var r: int64 = 0
+    for s in 0..4 {
+        var sh = s * 8
+        var ac = (a >> sh) & 255
+        var bc = (b >> sh) & 255
+        r = r | (_wClamp(ac + (ac - bc) / 2) << sh)
+    }
+    return r
+}
+
+func _wPredict(mode: int64, l: int64, t: int64, tr: int64, tl: int64) -> int64 {
+    if mode == 1 {
+        return l
+    }
+    if mode == 2 {
+        return t
+    }
+    if mode == 3 {
+        return tr
+    }
+    if mode == 4 {
+        return tl
+    }
+    if mode == 5 {
+        return _wAvg(_wAvg(l, tr), t)
+    }
+    if mode == 6 {
+        return _wAvg(l, tl)
+    }
+    if mode == 7 {
+        return _wAvg(l, t)
+    }
+    if mode == 8 {
+        return _wAvg(tl, t)
+    }
+    if mode == 9 {
+        return _wAvg(t, tr)
+    }
+    if mode == 10 {
+        return _wAvg(_wAvg(l, tl), _wAvg(t, tr))
+    }
+    if mode == 11 {
+        return _wSelect(l, t, tl)
+    }
+    if mode == 12 {
+        return _wClampAddFull(l, t, tl)
+    }
+    if mode == 13 {
+        return _wClampAddHalf(_wAvg(l, t), tl)
+    }
+    return 4278190080
+}
+
+func _wPredInv(img: ptr<uint32>, xs: int64, ys: int64, bits: int64, tile: ptr<uint32>) {
+    var tw = (xs + (int64(1) << bits) - 1) >> bits
+    img[0] = uint32(_wAdd(int64(img[0]), 4278190080))
+    for x in 1..xs {
+        img[x] = uint32(_wAdd(int64(img[x]), int64(img[x - 1])))
+    }
+    for y in 1..ys {
+        var row = y * xs
+        img[row] = uint32(_wAdd(int64(img[row]), int64(img[row - xs])))
+        var trow = (y >> bits) * tw
+        for x2 in 1..xs {
+            var mode = (int64(tile[trow + (x2 >> bits)]) >> 8) & 15
+            var i = row + x2
+            var p = _wPredict(mode, int64(img[i - 1]), int64(img[i - xs]), int64(img[i - xs + 1]), int64(img[i - xs - 1]))
+            img[i] = uint32(_wAdd(int64(img[i]), p))
+        }
+    }
+}
+
+func _wCtDelta(t: int64, c: int64) -> int64 {
+    var ts = t
+    if ts >= 128 {
+        ts = ts - 256
+    }
+    var cs = c
+    if cs >= 128 {
+        cs = cs - 256
+    }
+    return (ts * cs) >> 5
+}
+
+func _wColorInv(img: ptr<uint32>, xs: int64, ys: int64, bits: int64, tile: ptr<uint32>) {
+    var tw = (xs + (int64(1) << bits) - 1) >> bits
+    for y in 0..ys {
+        var trow = (y >> bits) * tw
+        for x in 0..xs {
+            var te = int64(tile[trow + (x >> bits)])
+            var g2r = te & 255
+            var g2b = (te >> 8) & 255
+            var r2b = (te >> 16) & 255
+            var i = y * xs + x
+            var p = int64(img[i])
+            var g = (p >> 8) & 255
+            var r = (p >> 16) & 255
+            var b = p & 255
+            r = (r + _wCtDelta(g2r, g)) & 255
+            b = (b + _wCtDelta(g2b, g) + _wCtDelta(r2b, r)) & 255
+            img[i] = uint32((p & 4278255360) | (r << 16) | b)
+        }
+    }
+}
+
+func _wGreenInv(img: ptr<uint32>, n: int64) {
+    for i in 0..n {
+        var p = int64(img[i])
+        var g = (p >> 8) & 255
+        var r = (((p >> 16) & 255) + g) & 255
+        var b = ((p & 255) + g) & 255
+        img[i] = uint32((p & 4278255360) | (r << 16) | b)
+    }
+}
+
+// розпакування індексів кольорів: вхід - pw x ys (запаковано), вихід - w x ys
+func _wIndexInv(src: ptr<uint32>, pw: int64, w: int64, ys: int64, wb: int64, table: ptr<uint32>) -> ptr<uint32> {
+    var out: ptr<uint32> = asptr(alloc(w * ys * 4))
+    if out == null {
+        return null
+    }
+    var per = int64(1) << wb
+    var bpp = 8 >> wb
+    var msk = (int64(1) << bpp) - 1
+    for y in 0..ys {
+        for x in 0..w {
+            var pk = (int64(src[y * pw + (x >> wb)]) >> 8) & 255
+            var idx = (pk >> ((x & (per - 1)) * bpp)) & msk
+            out[y * w + x] = table[idx]
+        }
+    }
+    return out
+}
+
+// потік VP8L без заголовка (перетворення + зображення) -> w*h ARGB; null - помилка
+func _wlStream(L: ptr<_WL>, w: int64, h: int64) -> ptr<uint32> {
+    var xs = w
+    var ntr: int64 = 0
+    var ttype: ptr<int64> = asptr(alloc(4 * 8))
+    var tbits: ptr<int64> = asptr(alloc(4 * 8))
+    var txs: ptr<int64> = asptr(alloc(4 * 8))
+    var tdata: ptr<int64> = asptr(alloc(4 * 8))
+    var seen: int64 = 0
+    var ok = true
+    while ok && _wlBits(L, 1) == 1 {
+        var t = _wlBits(L, 2)
+        if (seen & (1 << t)) != 0 || ntr >= 4 {
+            _wlFail(L, 1)
+            ok = false
+            break
+        }
+        seen = seen | (1 << t)
+        ttype[ntr] = t
+        txs[ntr] = xs
+        tbits[ntr] = 0
+        tdata[ntr] = 0
+        if t == 0 || t == 1 {
+            var sb = _wlBits(L, 3) + 2
+            var tw = (xs + (int64(1) << sb) - 1) >> sb
+            var th = (h + (int64(1) << sb) - 1) >> sb
+            var td = _wlImage(L, tw, th, false)
+            if td == null {
+                ok = false
+                break
+            }
+            tbits[ntr] = sb
+            tdata[ntr] = int64(td)
+        } else if t == 3 {
+            var nc = _wlBits(L, 8) + 1
+            var ct = _wlImage(L, nc, 1, false)
+            if ct == null {
+                ok = false
+                break
+            }
+            var tab: ptr<uint32> = asptr(alloc(256 * 4))
+            if tab == null {
+                free(ct)
+                _wlFail(L, 4)
+                ok = false
+                break
+            }
+            memset(tab, 0, 1024)
+            var acc: int64 = 0
+            for i in 0..nc {
+                acc = _wAdd(acc, int64(ct[i]))
+                tab[i] = uint32(acc)
+            }
+            free(ct)
+            var wb: int64 = 0
+            if nc <= 2 {
+                wb = 3
+            } else if nc <= 4 {
+                wb = 2
+            } else if nc <= 16 {
+                wb = 1
+            }
+            tbits[ntr] = wb
+            tdata[ntr] = int64(tab)
+            xs = (xs + (int64(1) << wb) - 1) >> wb
+        }
+        ntr = ntr + 1
+    }
+    var img: ptr<uint32> = null
+    if ok {
+        img = _wlImage(L, xs, h, true)
+        if img == null {
+            ok = false
+        }
+    }
+    var i2 = ntr - 1
+    while ok && i2 >= 0 {
+        var t2 = ttype[i2]
+        var tdp: ptr<uint32> = asptr(tdata[i2])
+        if t2 == 0 {
+            _wPredInv(img, txs[i2], h, tbits[i2], tdp)
+        } else if t2 == 1 {
+            _wColorInv(img, txs[i2], h, tbits[i2], tdp)
+        } else if t2 == 2 {
+            _wGreenInv(img, xs * h)
+        } else {
+            var ni = _wIndexInv(img, xs, txs[i2], h, tbits[i2], tdp)
+            free(img)
+            img = ni
+            xs = txs[i2]
+            if ni == null {
+                _wlFail(L, 4)
+                ok = false
+            }
+        }
+        i2 = i2 - 1
+    }
+    for k in 0..ntr {
+        if tdata[k] != 0 {
+            free(asptr(tdata[k]))
+        }
+    }
+    free(ttype)
+    free(tbits)
+    free(txs)
+    free(tdata)
+    if !ok {
+        if img != null {
+            free(img)
+        }
+        _wlFail(L, 1)
+        return null
+    }
+    return img
+}
+
+func _wlInit(L: ptr<_WL>, d: ptr<uint8>, n: int64) {
+    memset(L, 0, sizeof(_WL))
+    L.d = d
+    L.n = n
+}
+
+// VP8L: заголовок + потік. Повертає помилку; піксели - у *px (ARGB, альфа за прапорцем alpha_is_used)
+func _wlDecode(d: ptr<uint8>, n: int64, wo: ptr<int64>, ho: ptr<int64>, po: ptr<ptr<uint32>>) -> int64 {
+    if n < 5 || d[0] != 47 {
+        return 1
+    }
+    var L = new(_WL)
+    _wlInit(L, d + 1, n - 1)
+    var w = _wlBits(L, 14) + 1
+    var h = _wlBits(L, 14) + 1
+    var au = _wlBits(L, 1)
+    var ver = _wlBits(L, 3)
+    if ver != 0 {
+        free(L)
+        return 1
+    }
+    if w * h > _WP_MAXPIX {
+        free(L)
+        return 3
+    }
+    _wpTables()
+    var img = _wlStream(L, w, h)
+    var e = L.err
+    free(L)
+    if img == null {
+        if e == 0 {
+            e = 1
+        }
+        return e
+    }
+    if au == 0 {
+        for i in 0..(w * h) {
+            img[i] = img[i] | 4278190080
+        }
+    }
+    wo[0] = w
+    ho[0] = h
+    po[0] = img
+    return 0
+}
+
+// ---------- VP8 (з втратами): ключовий кадр, RFC 6386 ----------
+// булів декодер (розділ 7)
+struct _VB {
+    d: ptr<uint8>
+    n: int64
+    pos: int64
+    value: int64
+    range: int64
+    bitcnt: int64
+    over: int64          // скільки нульових байтів підставлено за кінцем даних
+}
+
+func _vbInit(b: ptr<_VB>, d: ptr<uint8>, n: int64) {
+    b.d = d
+    b.n = n
+    b.range = 255
+    b.bitcnt = 0
+    b.over = 0
+    b.value = 0
+    b.pos = 0
+    if n >= 2 {
+        b.value = (int64(d[0]) << 8) | int64(d[1])
+        b.pos = 2
+    } else {
+        b.over = 2
+        b.pos = n
+    }
+}
+
+func _vbGet(b: ptr<_VB>, prob: int64) -> int64 {
+    var split = 1 + (((b.range - 1) * prob) >> 8)
+    var sp = split << 8
+    var r: int64 = 0
+    if b.value >= sp {
+        r = 1
+        b.range = b.range - split
+        b.value = b.value - sp
+    } else {
+        b.range = split
+    }
+    while b.range < 128 {
+        b.value = b.value << 1
+        b.range = b.range << 1
+        b.bitcnt = b.bitcnt + 1
+        if b.bitcnt == 8 {
+            b.bitcnt = 0
+            if b.pos < b.n {
+                b.value = b.value | int64(b.d[b.pos])
+                b.pos = b.pos + 1
+            } else {
+                b.over = b.over + 1
+            }
+        }
+    }
+    return r
+}
+
+func _vbBit(b: ptr<_VB>) -> int64 {
+    return _vbGet(b, 128)
+}
+
+func _vbUint(b: ptr<_VB>, bits: int64) -> int64 {
+    var z: int64 = 0
+    var i = bits - 1
+    while i >= 0 {
+        z = z | (_vbBit(b) << i)
+        i = i - 1
+    }
+    return z
+}
+
+func _vbMaybeInt(b: ptr<_VB>, bits: int64) -> int64 {
+    if _vbBit(b) == 0 {
+        return 0
+    }
+    var z = _vbUint(b, bits)
+    if _vbBit(b) == 1 {
+        return 0 - z
+    }
+    return z
+}
+
+var _V8_COEF: ptr<uint8> = null
+var _V8_UPD: ptr<uint8> = null
+var _V8_BMODE: ptr<uint8> = null
+var _V8_DCQ: ptr<int32> = null
+var _V8_ACQ: ptr<int32> = null
+
+func _v8Hx(c: int64) -> int64 {
+    if c >= 97 {
+        return c - 87
+    }
+    return c - 48
+}
+
+func _v8Tables() {
+    if atomicLoad(addr(_V8_ACQ)) != null {
+        return
+    }
+    var coef: ptr<uint8> = asptr(alloc(1056))
+    var upd: ptr<uint8> = asptr(alloc(1056))
+    var bm: ptr<uint8> = asptr(alloc(900))
+    var dcq: ptr<int32> = asptr(alloc(128 * 4))
+    var acq: ptr<int32> = asptr(alloc(128 * 4))
+    var k: int64 = 0
+    var n: int64 = 0
+    var s: ptr<uint8> = null
+    k = 0
+    n = 0
+    while k < _v8NpCoef() {
+        s = _v8HexCoef(k)
+        var i: int64 = 0
+        while s[i] != 0 {
+            coef[n] = uint8(_v8Hx(int64(s[i])) * 16 + _v8Hx(int64(s[i + 1])))
+            n = n + 1
+            i = i + 2
+        }
+        k = k + 1
+    }
+    k = 0
+    n = 0
+    while k < _v8NpUpd() {
+        s = _v8HexUpd(k)
+        var i2: int64 = 0
+        while s[i2] != 0 {
+            upd[n] = uint8(_v8Hx(int64(s[i2])) * 16 + _v8Hx(int64(s[i2 + 1])))
+            n = n + 1
+            i2 = i2 + 2
+        }
+        k = k + 1
+    }
+    k = 0
+    n = 0
+    while k < _v8NpBMode() {
+        s = _v8HexBMode(k)
+        var i3: int64 = 0
+        while s[i3] != 0 {
+            bm[n] = uint8(_v8Hx(int64(s[i3])) * 16 + _v8Hx(int64(s[i3 + 1])))
+            n = n + 1
+            i3 = i3 + 2
+        }
+        k = k + 1
+    }
+    k = 0
+    n = 0
+    while k < _v8NpDcq() {
+        s = _v8HexDcq(k)
+        var i4: int64 = 0
+        while s[i4] != 0 {
+            dcq[n] = int32(_v8Hx(int64(s[i4])) * 4096 + _v8Hx(int64(s[i4 + 1])) * 256 + _v8Hx(int64(s[i4 + 2])) * 16 + _v8Hx(int64(s[i4 + 3])))
+            n = n + 1
+            i4 = i4 + 4
+        }
+        k = k + 1
+    }
+    k = 0
+    n = 0
+    while k < _v8NpAcq() {
+        s = _v8HexAcq(k)
+        var i5: int64 = 0
+        while s[i5] != 0 {
+            acq[n] = int32(_v8Hx(int64(s[i5])) * 4096 + _v8Hx(int64(s[i5 + 1])) * 256 + _v8Hx(int64(s[i5 + 2])) * 16 + _v8Hx(int64(s[i5 + 3])))
+            n = n + 1
+            i5 = i5 + 4
+        }
+        k = k + 1
+    }
+    atomicStore(addr(_V8_COEF), coef)
+    atomicStore(addr(_V8_UPD), upd)
+    atomicStore(addr(_V8_BMODE), bm)
+    atomicStore(addr(_V8_DCQ), dcq)
+    atomicStore(addr(_V8_ACQ), acq)
+}
+
+// kBands: індекс смуги за позицією (17 - ще й для n == 16)
+func _v8Band(n: int64) -> int64 {
+    if n == 0 {
+        return 0
+    }
+    if n == 1 {
+        return 1
+    }
+    if n == 2 {
+        return 2
+    }
+    if n == 3 {
+        return 3
+    }
+    if n == 4 {
+        return 6
+    }
+    if n == 5 {
+        return 4
+    }
+    if n == 6 {
+        return 5
+    }
+    if n == 15 || n == 16 {
+        return 7
+    }
+    return 6
+}
+
+func _v8Zz(n: int64) -> int64 {
+    if n == 0 {
+        return 0
+    }
+    if n == 1 {
+        return 1
+    }
+    if n == 2 {
+        return 4
+    }
+    if n == 3 {
+        return 8
+    }
+    if n == 4 {
+        return 5
+    }
+    if n == 5 {
+        return 2
+    }
+    if n == 6 {
+        return 3
+    }
+    if n == 7 {
+        return 6
+    }
+    if n == 8 {
+        return 9
+    }
+    if n == 9 {
+        return 12
+    }
+    if n == 10 {
+        return 13
+    }
+    if n == 11 {
+        return 10
+    }
+    if n == 12 {
+        return 7
+    }
+    if n == 13 {
+        return 11
+    }
+    if n == 14 {
+        return 14
+    }
+    return 15
+}
+
+// додаткові біти категорій 3..6 (ймовірності, від старшого)
+func _v8Cat(cat: int64, i: int64) -> int64 {
+    if cat == 0 {
+        if i == 0 {
+            return 173
+        }
+        if i == 1 {
+            return 148
+        }
+        if i == 2 {
+            return 140
+        }
+        return 0
+    }
+    if cat == 1 {
+        if i == 0 {
+            return 176
+        }
+        if i == 1 {
+            return 155
+        }
+        if i == 2 {
+            return 140
+        }
+        if i == 3 {
+            return 135
+        }
+        return 0
+    }
+    if cat == 2 {
+        if i == 0 {
+            return 180
+        }
+        if i == 1 {
+            return 157
+        }
+        if i == 2 {
+            return 141
+        }
+        if i == 3 {
+            return 134
+        }
+        if i == 4 {
+            return 130
+        }
+        return 0
+    }
+    if i == 0 {
+        return 254
+    }
+    if i == 1 {
+        return 254
+    }
+    if i == 2 {
+        return 243
+    }
+    if i == 3 {
+        return 230
+    }
+    if i == 4 {
+        return 196
+    }
+    if i == 5 {
+        return 177
+    }
+    if i == 6 {
+        return 153
+    }
+    if i == 7 {
+        return 140
+    }
+    if i == 8 {
+        return 133
+    }
+    if i == 9 {
+        return 130
+    }
+    if i == 10 {
+        return 129
+    }
+    return 0
+}
+
+// коефіцієнти одного блоку: probs - [8 смуг][3 контексти][11]; повертає позицію після останнього токена
+// (> first - були дані); значення множаться на dq (dcq - для позиції 0, acq - для решти)
+func _v8Coeffs(b: ptr<_VB>, probs: ptr<uint8>, ctx: int64, dcq: int64, acq: int64, first: int64, out: ptr<int32>) -> int64 {
+    var n = first
+    var p: ptr<uint8> = probs + (_v8Band(n) * 33 + ctx * 11)
+    while n < 16 {
+        if _vbGet(b, int64(p[0])) == 0 {
+            return n
+        }
+        while _vbGet(b, int64(p[1])) == 0 {
+            n = n + 1
+            if n == 16 {
+                return 16
+            }
+            p = probs + (_v8Band(n) * 33)
+        }
+        var v: int64 = 0
+        var nctx: int64 = 2
+        if _vbGet(b, int64(p[2])) == 0 {
+            v = 1
+            nctx = 1
+        } else {
+            if _vbGet(b, int64(p[3])) == 0 {
+                if _vbGet(b, int64(p[4])) == 0 {
+                    v = 2
+                } else {
+                    v = 3 + _vbGet(b, int64(p[5]))
+                }
+            } else {
+                if _vbGet(b, int64(p[6])) == 0 {
+                    if _vbGet(b, int64(p[7])) == 0 {
+                        v = 5 + _vbGet(b, 159)
+                    } else {
+                        v = 7 + 2 * _vbGet(b, 165)
+                        v = v + _vbGet(b, 145)
+                    }
+                } else {
+                    var bit1 = _vbGet(b, int64(p[8]))
+                    var bit0 = _vbGet(b, int64(p[9 + bit1]))
+                    var cat = 2 * bit1 + bit0
+                    v = 0
+                    var ci: int64 = 0
+                    while _v8Cat(cat, ci) != 0 {
+                        v = v + v + _vbGet(b, _v8Cat(cat, ci))
+                        ci = ci + 1
+                    }
+                    v = v + 3 + (8 << cat)
+                }
+            }
+        }
+        if _vbBit(b) == 1 {
+            v = 0 - v
+        }
+        var dq = acq
+        if n == 0 {
+            dq = dcq
+        }
+        out[_v8Zz(n)] = int32(v * dq)
+        n = n + 1
+        p = probs + (_v8Band(n) * 33 + nctx * 11)
+    }
+    return 16
+}
+
+func _v8Clip(v: int64) -> int64 {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v
+}
+
+// зворотне ДКП 4x4 з додаванням до dst (за dixie idct_add.c)
+func _v8Idct(dst: ptr<uint8>, stride: int64, c: ptr<int32>, tmp: ptr<int32>) {
+    for i in 0..4 {
+        var i0 = int64(c[i])
+        var i4 = int64(c[i + 4])
+        var i8 = int64(c[i + 8])
+        var i12 = int64(c[i + 12])
+        var a1 = i0 + i8
+        var b1 = i0 - i8
+        var t1 = (i4 * 35468) >> 16
+        var t2 = i12 + ((i12 * 20091) >> 16)
+        var c1 = t1 - t2
+        t1 = i4 + ((i4 * 20091) >> 16)
+        t2 = (i12 * 35468) >> 16
+        var d1 = t1 + t2
+        tmp[i] = int32(a1 + d1)
+        tmp[i + 12] = int32(a1 - d1)
+        tmp[i + 4] = int32(b1 + c1)
+        tmp[i + 8] = int32(b1 - c1)
+    }
+    for j in 0..4 {
+        var r0 = int64(tmp[j * 4])
+        var r1 = int64(tmp[j * 4 + 1])
+        var r2 = int64(tmp[j * 4 + 2])
+        var r3 = int64(tmp[j * 4 + 3])
+        var a2 = r0 + r2
+        var b2 = r0 - r2
+        var u1 = (r1 * 35468) >> 16
+        var u2 = r3 + ((r3 * 20091) >> 16)
+        var c2 = u1 - u2
+        u1 = r1 + ((r1 * 20091) >> 16)
+        u2 = (r3 * 35468) >> 16
+        var d2 = u1 + u2
+        var o: ptr<uint8> = dst + j * stride
+        o[0] = uint8(_v8Clip(int64(o[0]) + ((a2 + d2 + 4) >> 3)))
+        o[3] = uint8(_v8Clip(int64(o[3]) + ((a2 - d2 + 4) >> 3)))
+        o[1] = uint8(_v8Clip(int64(o[1]) + ((b2 + c2 + 4) >> 3)))
+        o[2] = uint8(_v8Clip(int64(o[2]) + ((b2 - c2 + 4) >> 3)))
+    }
+}
+
+// Уолша-Адамара: вхід 16 (блок Y2), вихід - DC шістнадцяти блоків Y
+func _v8Wht(inp: ptr<int32>, out: ptr<int32>, tmp: ptr<int32>) {
+    for i in 0..4 {
+        var a1 = int64(inp[i]) + int64(inp[i + 12])
+        var b1 = int64(inp[i + 4]) + int64(inp[i + 8])
+        var c1 = int64(inp[i + 4]) - int64(inp[i + 8])
+        var d1 = int64(inp[i]) - int64(inp[i + 12])
+        tmp[i] = int32(a1 + b1)
+        tmp[i + 4] = int32(c1 + d1)
+        tmp[i + 8] = int32(a1 - b1)
+        tmp[i + 12] = int32(d1 - c1)
+    }
+    for j in 0..4 {
+        var a3 = int64(tmp[j * 4]) + int64(tmp[j * 4 + 3])
+        var b3 = int64(tmp[j * 4 + 1]) + int64(tmp[j * 4 + 2])
+        var c3 = int64(tmp[j * 4 + 1]) - int64(tmp[j * 4 + 2])
+        var d3 = int64(tmp[j * 4]) - int64(tmp[j * 4 + 3])
+        out[j * 4] = int32((a3 + b3 + 3) >> 3)
+        out[j * 4 + 1] = int32((c3 + d3 + 3) >> 3)
+        out[j * 4 + 2] = int32((a3 - b3 + 3) >> 3)
+        out[j * 4 + 3] = int32((d3 - c3 + 3) >> 3)
+    }
+}
+
+// ---------- внутрішнє передбачення (розділ 12), у робочому буфері зі кроком 32 ----------
+func _v8PredBlock(p: ptr<uint8>, n: int64, mode: int64, haveTop: bool, haveLeft: bool) {
+    // mode: 0 DC, 1 V, 2 H, 3 TM; p - перший піксель, зверху p[-32+x], зліва p[y*32-1]
+    if mode == 0 {
+        var s: int64 = 0
+        var cntv: int64 = 0
+        if haveTop {
+            for x in 0..n {
+                s = s + int64(p[x - 32])
+            }
+            cntv = cntv + n
+        }
+        if haveLeft {
+            for y in 0..n {
+                s = s + int64(p[y * 32 - 1])
+            }
+            cntv = cntv + n
+        }
+        var dc: int64 = 128
+        if cntv == 2 * n {
+            dc = (s + n) / (2 * n)
+        } else if cntv == n {
+            dc = (s + n / 2) / n
+        }
+        for y2 in 0..n {
+            for x2 in 0..n {
+                p[y2 * 32 + x2] = uint8(dc)
+            }
+        }
+    } else if mode == 1 {
+        for y3 in 0..n {
+            for x3 in 0..n {
+                p[y3 * 32 + x3] = p[x3 - 32]
+            }
+        }
+    } else if mode == 2 {
+        for y4 in 0..n {
+            var lv = p[y4 * 32 - 1]
+            for x4 in 0..n {
+                p[y4 * 32 + x4] = lv
+            }
+        }
+    } else {
+        var tl = int64(p[-33])
+        for y5 in 0..n {
+            var lv2 = int64(p[y5 * 32 - 1])
+            for x5 in 0..n {
+                p[y5 * 32 + x5] = uint8(_v8Clip(lv2 + int64(p[x5 - 32]) - tl))
+            }
+        }
+    }
+}
+
+// підблок 4x4: режими B_DC=0 TM=1 VE=2 HE=3 LD=4 RD=5 VR=6 VL=7 HD=8 HU=9
+func _v8Pred4(p: ptr<uint8>, mode: int64) {
+    var A: ptr<uint8> = p - 32      // зверху: A[-1]=лівий верхній, A[0..7]
+    var tl = int64(A[-1])
+    var a0 = int64(A[0])
+    var a1 = int64(A[1])
+    var a2 = int64(A[2])
+    var a3 = int64(A[3])
+    var a4 = int64(A[4])
+    var a5 = int64(A[5])
+    var a6 = int64(A[6])
+    var a7 = int64(A[7])
+    var l0 = int64(p[-1])
+    var l1 = int64(p[31])
+    var l2 = int64(p[63])
+    var l3 = int64(p[95])
+    if mode == 0 {
+        var dc = (a0 + a1 + a2 + a3 + l0 + l1 + l2 + l3 + 4) >> 3
+        for y in 0..4 {
+            for x in 0..4 {
+                p[y * 32 + x] = uint8(dc)
+            }
+        }
+    } else if mode == 1 {
+        var ls: ptr<int64> = asptr(stackbuf(32))
+        ls[0] = l0
+        ls[1] = l1
+        ls[2] = l2
+        ls[3] = l3
+        for y2 in 0..4 {
+            for x2 in 0..4 {
+                p[y2 * 32 + x2] = uint8(_v8Clip(ls[y2] + int64(A[x2]) - tl))
+            }
+        }
+    } else if mode == 2 {
+        var v0 = (tl + 2 * a0 + a1 + 2) >> 2
+        var v1 = (a0 + 2 * a1 + a2 + 2) >> 2
+        var v2 = (a1 + 2 * a2 + a3 + 2) >> 2
+        var v3 = (a2 + 2 * a3 + a4 + 2) >> 2
+        for y3 in 0..4 {
+            p[y3 * 32] = uint8(v0)
+            p[y3 * 32 + 1] = uint8(v1)
+            p[y3 * 32 + 2] = uint8(v2)
+            p[y3 * 32 + 3] = uint8(v3)
+        }
+    } else if mode == 3 {
+        var h0 = (tl + 2 * l0 + l1 + 2) >> 2
+        var h1 = (l0 + 2 * l1 + l2 + 2) >> 2
+        var h2 = (l1 + 2 * l2 + l3 + 2) >> 2
+        var h3 = (l2 + 2 * l3 + l3 + 2) >> 2
+        for x3 in 0..4 {
+            p[x3] = uint8(h0)
+            p[32 + x3] = uint8(h1)
+            p[64 + x3] = uint8(h2)
+            p[96 + x3] = uint8(h3)
+        }
+    } else if mode == 4 {
+        var q0 = (a0 + 2 * a1 + a2 + 2) >> 2
+        var q1 = (a1 + 2 * a2 + a3 + 2) >> 2
+        var q2 = (a2 + 2 * a3 + a4 + 2) >> 2
+        var q3 = (a3 + 2 * a4 + a5 + 2) >> 2
+        var q4 = (a4 + 2 * a5 + a6 + 2) >> 2
+        var q5 = (a5 + 2 * a6 + a7 + 2) >> 2
+        var q6 = (a6 + 2 * a7 + a7 + 2) >> 2
+        p[0] = uint8(q0)
+        p[1] = uint8(q1)
+        p[2] = uint8(q2)
+        p[3] = uint8(q3)
+        p[32] = uint8(q1)
+        p[33] = uint8(q2)
+        p[34] = uint8(q3)
+        p[35] = uint8(q4)
+        p[64] = uint8(q2)
+        p[65] = uint8(q3)
+        p[66] = uint8(q4)
+        p[67] = uint8(q5)
+        p[96] = uint8(q3)
+        p[97] = uint8(q4)
+        p[98] = uint8(q5)
+        p[99] = uint8(q6)
+    } else if mode == 5 {
+        var r0 = (l0 + 2 * tl + a0 + 2) >> 2
+        var r1 = (tl + 2 * a0 + a1 + 2) >> 2
+        var r2 = (a0 + 2 * a1 + a2 + 2) >> 2
+        var r3 = (a1 + 2 * a2 + a3 + 2) >> 2
+        var r4 = (l1 + 2 * l0 + tl + 2) >> 2
+        var r5 = (l2 + 2 * l1 + l0 + 2) >> 2
+        var r6 = (l3 + 2 * l2 + l1 + 2) >> 2
+        p[0] = uint8(r0)
+        p[1] = uint8(r1)
+        p[2] = uint8(r2)
+        p[3] = uint8(r3)
+        p[32] = uint8(r4)
+        p[33] = uint8(r0)
+        p[34] = uint8(r1)
+        p[35] = uint8(r2)
+        p[64] = uint8(r5)
+        p[65] = uint8(r4)
+        p[66] = uint8(r0)
+        p[67] = uint8(r1)
+        p[96] = uint8(r6)
+        p[97] = uint8(r5)
+        p[98] = uint8(r4)
+        p[99] = uint8(r0)
+    } else if mode == 6 {
+        var s0 = (tl + a0 + 1) >> 1
+        var s1 = (a0 + a1 + 1) >> 1
+        var s2 = (a1 + a2 + 1) >> 1
+        var s3 = (a2 + a3 + 1) >> 1
+        var s4 = (l0 + 2 * tl + a0 + 2) >> 2
+        var s5 = (tl + 2 * a0 + a1 + 2) >> 2
+        var s6 = (a0 + 2 * a1 + a2 + 2) >> 2
+        var s7 = (a1 + 2 * a2 + a3 + 2) >> 2
+        var s8 = (l1 + 2 * l0 + tl + 2) >> 2
+        var s9 = (l2 + 2 * l1 + l0 + 2) >> 2
+        p[0] = uint8(s0)
+        p[1] = uint8(s1)
+        p[2] = uint8(s2)
+        p[3] = uint8(s3)
+        p[32] = uint8(s4)
+        p[33] = uint8(s5)
+        p[34] = uint8(s6)
+        p[35] = uint8(s7)
+        p[64] = uint8(s8)
+        p[65] = uint8(s0)
+        p[66] = uint8(s1)
+        p[67] = uint8(s2)
+        p[96] = uint8(s9)
+        p[97] = uint8(s4)
+        p[98] = uint8(s5)
+        p[99] = uint8(s6)
+    } else if mode == 7 {
+        var w0 = (a0 + a1 + 1) >> 1
+        var w1 = (a1 + a2 + 1) >> 1
+        var w2 = (a2 + a3 + 1) >> 1
+        var w3 = (a3 + a4 + 1) >> 1
+        var w4 = (a0 + 2 * a1 + a2 + 2) >> 2
+        var w5 = (a1 + 2 * a2 + a3 + 2) >> 2
+        var w6 = (a2 + 2 * a3 + a4 + 2) >> 2
+        var w7 = (a3 + 2 * a4 + a5 + 2) >> 2
+        var w8 = (a4 + 2 * a5 + a6 + 2) >> 2
+        var w9 = (a5 + 2 * a6 + a7 + 2) >> 2
+        p[0] = uint8(w0)
+        p[1] = uint8(w1)
+        p[2] = uint8(w2)
+        p[3] = uint8(w3)
+        p[32] = uint8(w4)
+        p[33] = uint8(w5)
+        p[34] = uint8(w6)
+        p[35] = uint8(w7)
+        p[64] = uint8(w1)
+        p[65] = uint8(w2)
+        p[66] = uint8(w3)
+        p[67] = uint8(w8)
+        p[96] = uint8(w5)
+        p[97] = uint8(w6)
+        p[98] = uint8(w7)
+        p[99] = uint8(w9)
+    } else if mode == 8 {
+        var e0 = (l0 + tl + 1) >> 1
+        var e1 = (l0 + 2 * tl + a0 + 2) >> 2
+        var e2 = (tl + 2 * a0 + a1 + 2) >> 2
+        var e3 = (a0 + 2 * a1 + a2 + 2) >> 2
+        var e4 = (l1 + l0 + 1) >> 1
+        var e5 = (l1 + 2 * l0 + tl + 2) >> 2
+        var e6 = (l2 + l1 + 1) >> 1
+        var e7 = (l2 + 2 * l1 + l0 + 2) >> 2
+        var e8 = (l3 + l2 + 1) >> 1
+        var e9 = (l3 + 2 * l2 + l1 + 2) >> 2
+        p[0] = uint8(e0)
+        p[1] = uint8(e1)
+        p[2] = uint8(e2)
+        p[3] = uint8(e3)
+        p[32] = uint8(e4)
+        p[33] = uint8(e5)
+        p[34] = uint8(e0)
+        p[35] = uint8(e1)
+        p[64] = uint8(e6)
+        p[65] = uint8(e7)
+        p[66] = uint8(e4)
+        p[67] = uint8(e5)
+        p[96] = uint8(e8)
+        p[97] = uint8(e9)
+        p[98] = uint8(e6)
+        p[99] = uint8(e7)
+    } else {
+        var f0 = (l0 + l1 + 1) >> 1
+        var f1 = (l0 + 2 * l1 + l2 + 2) >> 2
+        var f2 = (l1 + l2 + 1) >> 1
+        var f3 = (l1 + 2 * l2 + l3 + 2) >> 2
+        var f4 = (l2 + l3 + 1) >> 1
+        var f5 = (l2 + 2 * l3 + l3 + 2) >> 2
+        p[0] = uint8(f0)
+        p[1] = uint8(f1)
+        p[2] = uint8(f2)
+        p[3] = uint8(f3)
+        p[32] = uint8(f2)
+        p[33] = uint8(f3)
+        p[34] = uint8(f4)
+        p[35] = uint8(f5)
+        p[64] = uint8(f4)
+        p[65] = uint8(f5)
+        p[66] = uint8(l3)
+        p[67] = uint8(l3)
+        p[96] = uint8(l3)
+        p[97] = uint8(l3)
+        p[98] = uint8(l3)
+        p[99] = uint8(l3)
+    }
+}
+
+// ---------- цикловий фільтр (розділ 15) ----------
+func _v8Abs(x: int64) -> int64 {
+    if x < 0 {
+        return 0 - x
+    }
+    return x
+}
+
+func _v8S8(x: int64) -> int64 {
+    if x < -128 {
+        return -128
+    }
+    if x > 127 {
+        return 127
+    }
+    return x
+}
+
+// px - вказівник на q0, st - крок між p/q (1 - вертикальне ребро, stride - горизонтальне)
+func _v8Common(px: ptr<uint8>, st: int64, outer: bool) {
+    var p1 = int64(px[-2 * st])
+    var p0 = int64(px[-st])
+    var q0 = int64(px[0])
+    var q1 = int64(px[st])
+    var a = 3 * (q0 - p0)
+    if outer {
+        a = a + _v8S8(p1 - q1)
+    }
+    a = _v8S8(a)
+    var f1 = a + 4
+    if f1 > 127 {
+        f1 = 127
+    }
+    f1 = f1 >> 3
+    var f2 = a + 3
+    if f2 > 127 {
+        f2 = 127
+    }
+    f2 = f2 >> 3
+    px[-st] = uint8(_v8Clip(p0 + f2))
+    px[0] = uint8(_v8Clip(q0 - f1))
+    if !outer {
+        var a2 = (f1 + 1) >> 1
+        px[-2 * st] = uint8(_v8Clip(p1 + a2))
+        px[st] = uint8(_v8Clip(q1 - a2))
+    }
+}
+
+func _v8MbEdge(px: ptr<uint8>, st: int64) {
+    var p2 = int64(px[-3 * st])
+    var p1 = int64(px[-2 * st])
+    var p0 = int64(px[-st])
+    var q0 = int64(px[0])
+    var q1 = int64(px[st])
+    var q2 = int64(px[2 * st])
+    var w = _v8S8(_v8S8(p1 - q1) + 3 * (q0 - p0))
+    var a = (27 * w + 63) >> 7
+    px[-st] = uint8(_v8Clip(p0 + a))
+    px[0] = uint8(_v8Clip(q0 - a))
+    a = (18 * w + 63) >> 7
+    px[-2 * st] = uint8(_v8Clip(p1 + a))
+    px[st] = uint8(_v8Clip(q1 - a))
+    a = (9 * w + 63) >> 7
+    px[-3 * st] = uint8(_v8Clip(p2 + a))
+    px[2 * st] = uint8(_v8Clip(q2 - a))
+}
+
+func _v8Simple(px: ptr<uint8>, st: int64, lim: int64) -> bool {
+    var p1 = int64(px[-2 * st])
+    var p0 = int64(px[-st])
+    var q0 = int64(px[0])
+    var q1 = int64(px[st])
+    return _v8Abs(p0 - q0) * 2 + (_v8Abs(p1 - q1) >> 1) <= lim
+}
+
+func _v8Normal(px: ptr<uint8>, st: int64, e: int64, i: int64) -> bool {
+    if !_v8Simple(px, st, 2 * e + i) {
+        return false
+    }
+    var p3 = int64(px[-4 * st])
+    var p2 = int64(px[-3 * st])
+    var p1 = int64(px[-2 * st])
+    var p0 = int64(px[-st])
+    var q0 = int64(px[0])
+    var q1 = int64(px[st])
+    var q2 = int64(px[2 * st])
+    var q3 = int64(px[3 * st])
+    return _v8Abs(p3 - p2) <= i && _v8Abs(p2 - p1) <= i && _v8Abs(p1 - p0) <= i && _v8Abs(q3 - q2) <= i && _v8Abs(q2 - q1) <= i && _v8Abs(q1 - q0) <= i
+}
+
+func _v8Hev(px: ptr<uint8>, st: int64, t: int64) -> bool {
+    return _v8Abs(int64(px[-2 * st]) - int64(px[-st])) > t || _v8Abs(int64(px[st]) - int64(px[0])) > t
+}
+
+// ребро довжини len вздовж (step - крок вздовж ребра, st - крок упоперек); mb - ребро макроблока
+func _v8Edge(px: ptr<uint8>, step: int64, st: int64, len: int64, e: int64, il: int64, hev: int64, mb: bool) {
+    var p = px
+    for k in 0..len {
+        if _v8Normal(p, st, e, il) {
+            if _v8Hev(p, st, hev) {
+                _v8Common(p, st, true)
+            } else if mb {
+                _v8MbEdge(p, st)
+            } else {
+                _v8Common(p, st, false)
+            }
+        }
+        p = p + step
+    }
+}
+
+func _v8EdgeSimple(px: ptr<uint8>, step: int64, st: int64, lim: int64) {
+    var p = px
+    for k in 0..16 {
+        if _v8Simple(p, st, lim) {
+            _v8Common(p, st, true)
+        }
+        p = p + step
+    }
+}
+
+// ---------- кадр VP8 ----------
+struct _V8Out {
+    y: ptr<uint8>
+    u: ptr<uint8>
+    v: ptr<uint8>
+    ys: int64            // крок площини Y (mbw * 16)
+    uvs: int64           // крок U і V (mbw * 8)
+    w: int64
+    h: int64
+}
+
+func _v8Free(o: ptr<_V8Out>) {
+    if o.y != null {
+        free(o.y)
+    }
+    if o.u != null {
+        free(o.u)
+    }
+    if o.v != null {
+        free(o.v)
+    }
+    free(o)
+}
+
+func _v8Le(p: ptr<uint8>, n: int64) -> int64 {
+    var r: int64 = 0
+    for i in 0..n {
+        r = r | (int64(p[i]) << (8 * i))
+    }
+    return r
+}
+
+// параметри фільтра макроблока -> (level, interior, hev) у out[0..3); level == 0 - не фільтрувати
+func _v8FilterParams(level0: int64, sharp: int64, seg: int64, segOn: bool, segAbs: bool, segLf: ptr<int64>, deltaOn: bool, refd0: int64, mode0: int64, isB: bool, out: ptr<int64>) {
+    var lv = level0
+    if segOn {
+        if !segAbs {
+            lv = lv + segLf[seg]
+        } else {
+            lv = segLf[seg]
+        }
+    }
+    if lv > 63 {
+        lv = 63
+    } else if lv < 0 {
+        lv = 0
+    }
+    if deltaOn {
+        lv = lv + refd0
+        if isB {
+            lv = lv + mode0
+        }
+    }
+    if lv > 63 {
+        lv = 63
+    } else if lv < 0 {
+        lv = 0
+    }
+    var il = lv
+    if sharp != 0 {
+        if sharp > 4 {
+            il = il >> 2
+        } else {
+            il = il >> 1
+        }
+        if il > 9 - sharp {
+            il = 9 - sharp
+        }
+    }
+    if il < 1 {
+        il = 1
+    }
+    var hev: int64 = 0
+    if lv >= 15 {
+        hev = 1
+    }
+    if lv >= 40 {
+        hev = 2
+    }
+    out[0] = lv
+    out[1] = il
+    out[2] = hev
+}
+
+// розбір ключового кадру VP8. 0 - гаразд; 1 - зіпсовано; 2 - не підтримано; 3 - завелике; 4 - пам'ять
+func _v8Decode(d: ptr<uint8>, n: int64, res: ptr<ptr<_V8Out>>) -> int64 {
+    if n < 10 {
+        return 1
+    }
+    var tag = _v8Le(d, 3)
+    if (tag & 1) != 0 {
+        return 2             // не ключовий кадр
+    }
+    var ver = (tag >> 1) & 7
+    var part0 = tag >> 5
+    if ver > 3 {
+        return 2
+    }
+    if d[3] != 157 || d[4] != 1 || d[5] != 42 {
+        return 1
+    }
+    var w = _v8Le(d + 6, 2) & 16383
+    var h = _v8Le(d + 8, 2) & 16383
+    if w == 0 || h == 0 {
+        return 1
+    }
+    if w * h > _WP_MAXPIX {
+        return 3
+    }
+    if part0 + 10 > n {
+        return 1
+    }
+    _v8Tables()
+    var mbw = (w + 15) >> 4
+    var mbh = (h + 15) >> 4
+    var br = new(_VB)
+    _vbInit(br, d + 10, part0)
+    var err: int64 = 0
+    // заголовок
+    _vbUint(br, 2)           // колірний простір, обрізання - ігноруємо
+    var segOn = _vbBit(br) == 1
+    var updMap = false
+    var segAbs = false
+    var segQ: ptr<int64> = asptr(alloc(4 * 8))
+    var segLf: ptr<int64> = asptr(alloc(4 * 8))
+    var segP: ptr<int64> = asptr(alloc(3 * 8))
+    for i in 0..4 {
+        segQ[i] = 0
+        segLf[i] = 0
+    }
+    for i2 in 0..3 {
+        segP[i2] = 255
+    }
+    if segOn {
+        updMap = _vbBit(br) == 1
+        var updData = _vbBit(br) == 1
+        if updData {
+            segAbs = _vbBit(br) == 1
+            for i3 in 0..4 {
+                segQ[i3] = _vbMaybeInt(br, 7)
+            }
+            for i4 in 0..4 {
+                segLf[i4] = _vbMaybeInt(br, 6)
+            }
+        }
+        if updMap {
+            for i5 in 0..3 {
+                if _vbBit(br) == 1 {
+                    segP[i5] = _vbUint(br, 8)
+                }
+            }
+        }
+    }
+    var simple = _vbBit(br) == 1
+    var lfLevel = _vbUint(br, 6)
+    var sharp = _vbUint(br, 3)
+    var lfDelta = _vbBit(br) == 1
+    var refD: ptr<int64> = asptr(alloc(4 * 8))
+    var modeD: ptr<int64> = asptr(alloc(4 * 8))
+    for i6 in 0..4 {
+        refD[i6] = 0
+        modeD[i6] = 0
+    }
+    if lfDelta {
+        if _vbBit(br) == 1 {
+            for i7 in 0..4 {
+                refD[i7] = _vbMaybeInt(br, 6)
+            }
+            for i8 in 0..4 {
+                modeD[i8] = _vbMaybeInt(br, 6)
+            }
+        }
+    }
+    var nparts = int64(1) << _vbUint(br, 2)
+    // квантування
+    var qIdx = _vbUint(br, 7)
+    var y1dcD = _vbMaybeInt(br, 4)
+    var y2dcD = _vbMaybeInt(br, 4)
+    var y2acD = _vbMaybeInt(br, 4)
+    var uvdcD = _vbMaybeInt(br, 4)
+    var uvacD = _vbMaybeInt(br, 4)
+    _vbBit(br)               // refresh_entropy_probs
+    var probs: ptr<uint8> = asptr(alloc(1056))
+    memcpy(probs, _V8_COEF, 1056)
+    for t in 0..1056 {
+        if _vbGet(br, int64(_V8_UPD[t])) == 1 {
+            probs[t] = uint8(_vbUint(br, 8))
+        }
+    }
+    var useSkip = _vbBit(br) == 1
+    var skipProb: int64 = 0
+    if useSkip {
+        skipProb = _vbUint(br, 8)
+    }
+    if br.over > 2 {
+        err = 1
+    }
+    // розділи токенів
+    var pbase = 10 + part0
+    var tsz = 3 * (nparts - 1)
+    if pbase + tsz > n {
+        err = 1
+    }
+    var pbr: ptr<_VB> = asptr(alloc(nparts * sizeof(_VB)))
+    if pbr == null {
+        err = 4
+    }
+    if err == 0 {
+        var pstart = pbase + tsz
+        for pi in 0..nparts {
+            var psz: int64 = 0
+            if pi < nparts - 1 {
+                psz = _v8Le(d + pbase + pi * 3, 3)
+            } else {
+                psz = n - pstart
+            }
+            if pstart + psz > n {
+                psz = n - pstart
+            }
+            if pstart > n || psz < 0 {
+                err = 1
+                break
+            }
+            _vbInit(pbr + pi, d + pstart, psz)
+            pstart = pstart + psz
+        }
+    }
+    // квантувальники за сегментами: [seg*6 + 0..5] y1dc y1ac y2dc y2ac uvdc uvac
+    var dq: ptr<int64> = asptr(alloc(4 * 6 * 8))
+    for s in 0..4 {
+        var q = qIdx
+        if segOn {
+            if segAbs {
+                q = segQ[s]
+            } else {
+                q = q + segQ[s]
+            }
+        }
+        var c1 = q + y1dcD
+        var c2 = q
+        var c3 = q + y2dcD
+        var c4 = q + y2acD
+        var c5 = q + uvdcD
+        var c6 = q + uvacD
+        if c1 < 0 {
+            c1 = 0
+        }
+        if c1 > 127 {
+            c1 = 127
+        }
+        if c2 < 0 {
+            c2 = 0
+        }
+        if c2 > 127 {
+            c2 = 127
+        }
+        if c3 < 0 {
+            c3 = 0
+        }
+        if c3 > 127 {
+            c3 = 127
+        }
+        if c4 < 0 {
+            c4 = 0
+        }
+        if c4 > 127 {
+            c4 = 127
+        }
+        if c5 < 0 {
+            c5 = 0
+        }
+        if c5 > 127 {
+            c5 = 127
+        }
+        if c6 < 0 {
+            c6 = 0
+        }
+        if c6 > 127 {
+            c6 = 127
+        }
+        dq[s * 6] = int64(_V8_DCQ[c1])
+        dq[s * 6 + 1] = int64(_V8_ACQ[c2])
+        dq[s * 6 + 2] = int64(_V8_DCQ[c3]) * 2
+        var y2ac = int64(_V8_ACQ[c4]) * 155 / 100
+        if y2ac < 8 {
+            y2ac = 8
+        }
+        dq[s * 6 + 3] = y2ac
+        var uvdc = int64(_V8_DCQ[c5])
+        if uvdc > 132 {
+            uvdc = 132
+        }
+        dq[s * 6 + 4] = uvdc
+        dq[s * 6 + 5] = int64(_V8_ACQ[c6])
+    }
+    var ys = mbw * 16
+    var uvs = mbw * 8
+    var o = new(_V8Out)
+    o.w = w
+    o.h = h
+    o.ys = ys
+    o.uvs = uvs
+    var pY: ptr<uint8> = null
+    var pU: ptr<uint8> = null
+    var pV: ptr<uint8> = null
+    var mbInfo: ptr<uint8> = null
+    var aboveNz: ptr<uint8> = null
+    var aboveM: ptr<uint8> = null
+    var coef: ptr<int32> = null
+    var wy: ptr<uint8> = null
+    var wu: ptr<uint8> = null
+    var wv: ptr<uint8> = null
+    var scr: ptr<int32> = null
+    if err == 0 {
+        pY = asptr(alloc(ys * mbh * 16))
+        pU = asptr(alloc(uvs * mbh * 8))
+        pV = asptr(alloc(uvs * mbh * 8))
+        mbInfo = asptr(alloc(mbw * mbh * 4))
+        aboveNz = asptr(alloc(mbw * 9))
+        aboveM = asptr(alloc(mbw * 4))
+        coef = asptr(alloc(400 * 4))
+        wy = asptr(alloc(32 * 18))
+        wu = asptr(alloc(32 * 10))
+        wv = asptr(alloc(32 * 10))
+        scr = asptr(alloc(64 * 4))
+        if pY == null || pU == null || pV == null || mbInfo == null || aboveNz == null || aboveM == null || coef == null || wy == null || wu == null || wv == null || scr == null {
+            err = 4
+        }
+    }
+    o.y = pY
+    o.u = pU
+    o.v = pV
+    if err == 0 {
+        memset(aboveNz, 0, mbw * 9)
+        memset(aboveM, 0, mbw * 4)
+        memset(mbInfo, 0, mbw * mbh * 4)
+        var leftNz: ptr<uint8> = asptr(stackbuf(16))
+        var leftM: ptr<uint8> = asptr(stackbuf(8))
+        var modes: ptr<uint8> = asptr(stackbuf(32))
+        var kfb = _V8_BMODE
+        for my in 0..mbh {
+            memset(leftNz, 0, 9)
+            memset(leftM, 0, 4)
+            var tb: ptr<_VB> = pbr + (my & (nparts - 1))
+            for mx in 0..mbw {
+                // --- режим макроблока (перший розділ)
+                var seg: int64 = 0
+                if updMap {
+                    if _vbGet(br, segP[0]) == 1 {
+                        seg = 2 + _vbGet(br, segP[2])
+                    } else {
+                        seg = _vbGet(br, segP[1])
+                    }
+                }
+                var skip: int64 = 0
+                if useSkip {
+                    skip = _vbGet(br, skipProb)
+                }
+                var ymode: int64 = 4         // 0 DC, 1 V, 2 H, 3 TM, 4 B_PRED
+                if _vbGet(br, 145) == 1 {
+                    if _vbGet(br, 156) == 0 {
+                        if _vbGet(br, 163) == 0 {
+                            ymode = 0
+                        } else {
+                            ymode = 1
+                        }
+                    } else {
+                        if _vbGet(br, 128) == 0 {
+                            ymode = 2
+                        } else {
+                            ymode = 3
+                        }
+                    }
+                }
+                if ymode == 4 {
+                    for bi in 0..16 {
+                        var am: int64 = 0
+                        if bi < 4 {
+                            am = int64(aboveM[mx * 4 + bi])
+                        } else {
+                            am = int64(modes[bi - 4])
+                        }
+                        var lm: int64 = 0
+                        if (bi & 3) == 0 {
+                            lm = int64(leftM[bi >> 2])
+                        } else {
+                            lm = int64(modes[bi - 1])
+                        }
+                        var kp: ptr<uint8> = kfb + ((am * 10 + lm) * 9)
+                        var bm: int64 = 0
+                        if _vbGet(br, int64(kp[0])) == 0 {
+                            bm = 0
+                        } else if _vbGet(br, int64(kp[1])) == 0 {
+                            bm = 1
+                        } else if _vbGet(br, int64(kp[2])) == 0 {
+                            bm = 2
+                        } else if _vbGet(br, int64(kp[3])) == 0 {
+                            if _vbGet(br, int64(kp[4])) == 0 {
+                                bm = 3
+                            } else if _vbGet(br, int64(kp[5])) == 0 {
+                                bm = 5
+                            } else {
+                                bm = 6
+                            }
+                        } else {
+                            if _vbGet(br, int64(kp[6])) == 0 {
+                                bm = 4
+                            } else if _vbGet(br, int64(kp[7])) == 0 {
+                                bm = 7
+                            } else if _vbGet(br, int64(kp[8])) == 0 {
+                                bm = 8
+                            } else {
+                                bm = 9
+                            }
+                        }
+                        modes[bi] = uint8(bm)
+                    }
+                } else {
+                    var im: int64 = 0           // B_DC
+                    if ymode == 1 {
+                        im = 2                  // B_VE
+                    } else if ymode == 2 {
+                        im = 3                  // B_HE
+                    } else if ymode == 3 {
+                        im = 1                  // B_TM
+                    }
+                    for bj in 0..16 {
+                        modes[bj] = uint8(im)
+                    }
+                }
+                var uvmode: int64 = 0
+                if _vbGet(br, 142) == 1 {
+                    if _vbGet(br, 114) == 0 {
+                        uvmode = 1
+                    } else if _vbGet(br, 183) == 0 {
+                        uvmode = 2
+                    } else {
+                        uvmode = 3
+                    }
+                }
+                for k in 0..4 {
+                    aboveM[mx * 4 + k] = modes[12 + k]
+                    leftM[k] = modes[k * 4 + 3]
+                }
+                // --- токени
+                memset(coef, 0, 1600)
+                var an: ptr<uint8> = aboveNz + mx * 9
+                var anyNz: int64 = 0
+                var sq: ptr<int64> = dq + seg * 6
+                if skip == 1 {
+                    memset(leftNz, 0, 8)
+                    memset(an, 0, 8)
+                    if ymode != 4 {
+                        leftNz[8] = 0
+                        an[8] = 0
+                    }
+                } else {
+                    var first: int64 = 0
+                    var ytype: int64 = 3
+                    if ymode != 4 {
+                        var c0 = int64(leftNz[8]) + int64(an[8])
+                        var nz = _v8Coeffs(tb, probs + 1 * 264, c0, sq[2], sq[3], 0, coef + 24 * 16)
+                        var f: int64 = 0
+                        if nz > 0 {
+                            f = 1
+                        }
+                        leftNz[8] = uint8(f)
+                        an[8] = uint8(f)
+                        anyNz = anyNz | f
+                        first = 1
+                        ytype = 0
+                    }
+                    for by in 0..4 {
+                        for bx in 0..4 {
+                            var cx = int64(leftNz[by]) + int64(an[bx])
+                            var nzb = _v8Coeffs(tb, probs + ytype * 264, cx, sq[0], sq[1], first, coef + (by * 4 + bx) * 16)
+                            var fb: int64 = 0
+                            if nzb > first {
+                                fb = 1
+                            }
+                            leftNz[by] = uint8(fb)
+                            an[bx] = uint8(fb)
+                            anyNz = anyNz | fb
+                        }
+                    }
+                    for pl in 0..2 {
+                        for cy in 0..2 {
+                            for cx2 in 0..2 {
+                                var li = 4 + pl * 2 + cy
+                                var ai = 4 + pl * 2 + cx2
+                                var cc = int64(leftNz[li]) + int64(an[ai])
+                                var nzc = _v8Coeffs(tb, probs + 2 * 264, cc, sq[4], sq[5], 0, coef + (16 + pl * 4 + cy * 2 + cx2) * 16)
+                                var fc: int64 = 0
+                                if nzc > 0 {
+                                    fc = 1
+                                }
+                                leftNz[li] = uint8(fc)
+                                an[ai] = uint8(fc)
+                                anyNz = anyNz | fc
+                            }
+                        }
+                    }
+                    if tb.over > 2 {
+                        err = 1
+                        break
+                    }
+                }
+                var mi: ptr<uint8> = mbInfo + (my * mbw + mx) * 4
+                mi[0] = uint8(seg)
+                mi[1] = uint8(anyNz)
+                if ymode == 4 {
+                    mi[2] = 1
+                }
+                // --- реконструкція у робочих буферах
+                var x0 = mx * 16
+                var y0 = my * 16
+                var yo: ptr<uint8> = wy + 40
+                var uo: ptr<uint8> = wu + 40
+                var vo: ptr<uint8> = wv + 40
+                // верх
+                if my > 0 {
+                    memcpy(yo - 32, pY + ((y0 - 1) * ys + x0), 16)
+                    memcpy(uo - 32, pU + ((my * 8 - 1) * uvs + mx * 8), 8)
+                    memcpy(vo - 32, pV + ((my * 8 - 1) * uvs + mx * 8), 8)
+                } else {
+                    memset(yo - 33, 127, 21)
+                    memset(uo - 33, 127, 9)
+                    memset(vo - 33, 127, 9)
+                }
+                // ліворуч і лівий верхній
+                if mx > 0 {
+                    for j in 0..16 {
+                        yo[j * 32 - 1] = pY[(y0 + j) * ys + x0 - 1]
+                    }
+                    for j2 in 0..8 {
+                        uo[j2 * 32 - 1] = pU[(my * 8 + j2) * uvs + mx * 8 - 1]
+                        vo[j2 * 32 - 1] = pV[(my * 8 + j2) * uvs + mx * 8 - 1]
+                    }
+                    if my > 0 {
+                        yo[-33] = pY[(y0 - 1) * ys + x0 - 1]
+                        uo[-33] = pU[(my * 8 - 1) * uvs + mx * 8 - 1]
+                        vo[-33] = pV[(my * 8 - 1) * uvs + mx * 8 - 1]
+                    } else {
+                        yo[-33] = 127
+                        uo[-33] = 127
+                        vo[-33] = 127
+                    }
+                } else {
+                    for j3 in 0..16 {
+                        yo[j3 * 32 - 1] = 129
+                    }
+                    for j4 in 0..8 {
+                        uo[j4 * 32 - 1] = 129
+                        vo[j4 * 32 - 1] = 129
+                    }
+                    if my > 0 {
+                        yo[-33] = 129
+                        uo[-33] = 129
+                        vo[-33] = 129
+                    } else {
+                        yo[-33] = 127
+                        uo[-33] = 127
+                        vo[-33] = 127
+                    }
+                }
+                if ymode == 4 {
+                    // праворуч угорі (4 пікселі) для підблоків, і копія в рядки 4, 8, 12
+                    var trp: ptr<uint8> = yo - 32 + 16
+                    if my == 0 {
+                        memset(trp, 127, 4)
+                    } else if mx >= mbw - 1 {
+                        memset(trp, int64(pY[(y0 - 1) * ys + x0 + 15]), 4)
+                    } else {
+                        memcpy(trp, pY + ((y0 - 1) * ys + x0 + 16), 4)
+                    }
+                    for rr in 1..4 {
+                        memcpy(yo + (rr * 4 - 1) * 32 + 16, trp, 4)
+                    }
+                    for bi2 in 0..16 {
+                        var bp: ptr<uint8> = yo + ((bi2 >> 2) * 4 * 32 + (bi2 & 3) * 4)
+                        _v8Pred4(bp, int64(modes[bi2]))
+                        _v8Idct(bp, 32, coef + bi2 * 16, scr)
+                    }
+                } else {
+                    _v8PredBlock(yo, 16, ymode, my > 0, mx > 0)
+                    // Y2 -> DC блоків Y
+                    var dcs: ptr<int32> = scr + 16
+                    _v8Wht(coef + 24 * 16, dcs, scr)
+                    for bi3 in 0..16 {
+                        coef[bi3 * 16] = dcs[bi3]
+                        var bp2: ptr<uint8> = yo + ((bi3 >> 2) * 4 * 32 + (bi3 & 3) * 4)
+                        _v8Idct(bp2, 32, coef + bi3 * 16, scr)
+                    }
+                }
+                _v8PredBlock(uo, 8, uvmode, my > 0, mx > 0)
+                _v8PredBlock(vo, 8, uvmode, my > 0, mx > 0)
+                for ci in 0..4 {
+                    var cp: ptr<uint8> = uo + ((ci >> 1) * 4 * 32 + (ci & 1) * 4)
+                    _v8Idct(cp, 32, coef + (16 + ci) * 16, scr)
+                    var cq: ptr<uint8> = vo + ((ci >> 1) * 4 * 32 + (ci & 1) * 4)
+                    _v8Idct(cq, 32, coef + (20 + ci) * 16, scr)
+                }
+                for r in 0..16 {
+                    memcpy(pY + ((y0 + r) * ys + x0), yo + r * 32, 16)
+                }
+                for r2 in 0..8 {
+                    memcpy(pU + ((my * 8 + r2) * uvs + mx * 8), uo + r2 * 32, 8)
+                    memcpy(pV + ((my * 8 + r2) * uvs + mx * 8), vo + r2 * 32, 8)
+                }
+                if br.over > 2 {
+                    err = 1
+                    break
+                }
+            }
+            if err != 0 {
+                break
+            }
+        }
+        // --- цикловий фільтр по всьому кадру (передбачення вже виконане по нефільтрованих пікселях)
+        if err == 0 && lfLevel != 0 {
+            var fp: ptr<int64> = asptr(stackbuf(32))
+            for fy in 0..mbh {
+                for fx in 0..mbw {
+                    var fi: ptr<uint8> = mbInfo + (fy * mbw + fx) * 4
+                    var isB = fi[2] == 1
+                    _v8FilterParams(lfLevel, sharp, int64(fi[0]), segOn, segAbs, segLf, lfDelta, refD[0], modeD[0], isB, fp)
+                    var lvl = fp[0]
+                    if lvl == 0 {
+                        continue
+                    }
+                    var il = fp[1]
+                    var hv = fp[2]
+                    var inner = fi[1] == 1 || isB
+                    var yp: ptr<uint8> = pY + (fy * 16 * ys + fx * 16)
+                    var up: ptr<uint8> = pU + (fy * 8 * uvs + fx * 8)
+                    var vp: ptr<uint8> = pV + (fy * 8 * uvs + fx * 8)
+                    if simple {
+                        var mbl = (lvl + 2) * 2 + il
+                        var bl = lvl * 2 + il
+                        if fx > 0 {
+                            _v8EdgeSimple(yp, ys, 1, mbl)
+                        }
+                        if inner {
+                            _v8EdgeSimple(yp + 4, ys, 1, bl)
+                            _v8EdgeSimple(yp + 8, ys, 1, bl)
+                            _v8EdgeSimple(yp + 12, ys, 1, bl)
+                        }
+                        if fy > 0 {
+                            _v8EdgeSimple(yp, 1, ys, mbl)
+                        }
+                        if inner {
+                            _v8EdgeSimple(yp + 4 * ys, 1, ys, bl)
+                            _v8EdgeSimple(yp + 8 * ys, 1, ys, bl)
+                            _v8EdgeSimple(yp + 12 * ys, 1, ys, bl)
+                        }
+                    } else {
+                        if fx > 0 {
+                            _v8Edge(yp, ys, 1, 16, lvl + 2, il, hv, true)
+                            _v8Edge(up, uvs, 1, 8, lvl + 2, il, hv, true)
+                            _v8Edge(vp, uvs, 1, 8, lvl + 2, il, hv, true)
+                        }
+                        if inner {
+                            _v8Edge(yp + 4, ys, 1, 16, lvl, il, hv, false)
+                            _v8Edge(yp + 8, ys, 1, 16, lvl, il, hv, false)
+                            _v8Edge(yp + 12, ys, 1, 16, lvl, il, hv, false)
+                            _v8Edge(up + 4, uvs, 1, 8, lvl, il, hv, false)
+                            _v8Edge(vp + 4, uvs, 1, 8, lvl, il, hv, false)
+                        }
+                        if fy > 0 {
+                            _v8Edge(yp, 1, ys, 16, lvl + 2, il, hv, true)
+                            _v8Edge(up, 1, uvs, 8, lvl + 2, il, hv, true)
+                            _v8Edge(vp, 1, uvs, 8, lvl + 2, il, hv, true)
+                        }
+                        if inner {
+                            _v8Edge(yp + 4 * ys, 1, ys, 16, lvl, il, hv, false)
+                            _v8Edge(yp + 8 * ys, 1, ys, 16, lvl, il, hv, false)
+                            _v8Edge(yp + 12 * ys, 1, ys, 16, lvl, il, hv, false)
+                            _v8Edge(up + 4 * uvs, 1, uvs, 8, lvl, il, hv, false)
+                            _v8Edge(vp + 4 * uvs, 1, uvs, 8, lvl, il, hv, false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(br)
+    free(segQ)
+    free(segLf)
+    free(segP)
+    free(refD)
+    free(modeD)
+    free(probs)
+    free(dq)
+    if pbr != null {
+        free(pbr)
+    }
+    if mbInfo != null {
+        free(mbInfo)
+    }
+    if aboveNz != null {
+        free(aboveNz)
+    }
+    if aboveM != null {
+        free(aboveM)
+    }
+    if coef != null {
+        free(coef)
+    }
+    if wy != null {
+        free(wy)
+    }
+    if wu != null {
+        free(wu)
+    }
+    if wv != null {
+        free(wv)
+    }
+    if scr != null {
+        free(scr)
+    }
+    if err != 0 {
+        _v8Free(o)
+        return err
+    }
+    res[0] = o
+    return 0
+}
+
+// ---------- YUV -> ARGB (як libwebp: цілі коефіцієнти й «fancy» підвибірка кольору) ----------
+func _v8Mh(v: int64, c: int64) -> int64 {
+    return (v * c) >> 8
+}
+
+func _v8C8(v: int64) -> int64 {
+    if v < 0 {
+        return 0
+    }
+    var r = v >> 6
+    if r > 255 {
+        return 255
+    }
+    return r
+}
+
+// рядок кольору: near/far - рядки U (або V) півроздільності; out - w значень
+func _v8UpRow(nr: ptr<uint8>, fr: ptr<uint8>, w: int64, out: ptr<uint8>) {
+    out[0] = uint8((3 * int64(nr[0]) + int64(fr[0]) + 2) >> 2)
+    var lpp = (w - 1) >> 1
+    for k in 1..(lpp + 1) {
+        var a = int64(nr[k - 1])
+        var b = int64(nr[k])
+        var c = int64(fr[k - 1])
+        var dd = int64(fr[k])
+        var avg = a + b + c + dd + 8
+        var da = (avg + 2 * (b + c)) >> 3
+        var db = (avg + 2 * (a + dd)) >> 3
+        out[2 * k - 1] = uint8((da + a) >> 1)
+        out[2 * k] = uint8((db + b) >> 1)
+    }
+    if (w & 1) == 0 {
+        var m = w / 2 - 1
+        out[w - 1] = uint8((3 * int64(nr[m]) + int64(fr[m]) + 2) >> 2)
+    }
+}
+
+// px (w*h, ARGB); alpha - w*h байтів або null
+func _v8ToArgb(o: ptr<_V8Out>, alpha: ptr<uint8>, px: ptr<uint32>) -> bool {
+    var w = o.w
+    var h = o.h
+    var ur: ptr<uint8> = asptr(alloc(w + 8))
+    var vr: ptr<uint8> = asptr(alloc(w + 8))
+    if ur == null || vr == null {
+        if ur != null {
+            free(ur)
+        }
+        if vr != null {
+            free(vr)
+        }
+        return false
+    }
+    var uvh = (h + 1) >> 1
+    for r in 0..h {
+        var nn = r >> 1
+        var ff = nn - 1
+        if (r & 1) == 1 {
+            ff = nn + 1
+        }
+        if ff < 0 {
+            ff = 0
+        }
+        if ff > uvh - 1 {
+            ff = uvh - 1
+        }
+        _v8UpRow(o.u + nn * o.uvs, o.u + ff * o.uvs, w, ur)
+        _v8UpRow(o.v + nn * o.uvs, o.v + ff * o.uvs, w, vr)
+        var yr: ptr<uint8> = o.y + r * o.ys
+        for x in 0..w {
+            var yy = _v8Mh(int64(yr[x]), 19077)
+            var u = int64(ur[x])
+            var v = int64(vr[x])
+            var rr = _v8C8(yy + _v8Mh(v, 26149) - 14234)
+            var gg = _v8C8(yy - _v8Mh(u, 6419) - _v8Mh(v, 13320) + 8708)
+            var bb = _v8C8(yy + _v8Mh(u, 33050) - 17685)
+            var a: int64 = 255
+            if alpha != null {
+                a = int64(alpha[r * w + x])
+            }
+            px[r * w + x] = uint32((a << 24) | (rr << 16) | (gg << 8) | bb)
+        }
+    }
+    free(ur)
+    free(vr)
+    return true
+}
+
+// ---------- ALPH ----------
+func _wAlphaDecode(a: ptr<uint8>, an: int64, w: int64, h: int64) -> ptr<uint8> {
+    if an < 1 {
+        return null
+    }
+    var hdr = int64(a[0])
+    var comp = hdr & 3
+    var filt = (hdr >> 2) & 3
+    var out: ptr<uint8> = asptr(alloc(w * h + 1))
+    if out == null {
+        return null
+    }
+    if comp == 0 {
+        if an - 1 < w * h {
+            free(out)
+            return null
+        }
+        memcpy(out, a + 1, w * h)
+    } else if comp == 1 {
+        _wpTables()
+        var L = new(_WL)
+        _wlInit(L, a + 1, an - 1)
+        var img = _wlStream(L, w, h)
+        free(L)
+        if img == null {
+            free(out)
+            return null
+        }
+        for i in 0..(w * h) {
+            out[i] = uint8((int64(img[i]) >> 8) & 255)
+        }
+        free(img)
+    } else {
+        free(out)
+        return null
+    }
+    if filt != 0 {
+        for y in 0..h {
+            var row: ptr<uint8> = out + y * w
+            var prev: ptr<uint8> = null
+            if y > 0 {
+                prev = out + (y - 1) * w
+            }
+            if filt == 1 || prev == null {
+                var pred: int64 = 0
+                if prev != null {
+                    pred = int64(prev[0])
+                }
+                for x in 0..w {
+                    pred = (pred + int64(row[x])) & 255
+                    row[x] = uint8(pred)
+                }
+            } else if filt == 2 {
+                for x2 in 0..w {
+                    row[x2] = uint8((int64(row[x2]) + int64(prev[x2])) & 255)
+                }
+            } else {
+                var top = int64(prev[0])
+                var tl = top
+                var left = top
+                for x3 in 0..w {
+                    top = int64(prev[x3])
+                    var p = _wClamp(left + top - tl)
+                    left = (int64(row[x3]) + p) & 255
+                    tl = top
+                    row[x3] = uint8(left)
+                }
+            }
+        }
+    }
+    return out
+}
+
+// ---------- контейнер RIFF ----------
+func _wTag(p: ptr<uint8>, a: int64, b: int64, c: int64, d: int64) -> bool {
+    return int64(p[0]) == a && int64(p[1]) == b && int64(p[2]) == c && int64(p[3]) == d
+}
+
+// послідовність підчанків [start, end): [ALPH] VP8 | VP8L -> зображення w*h ARGB
+func _wFrame(d: ptr<uint8>, start: int64, end: int64, wo: ptr<int64>, ho: ptr<int64>, po: ptr<ptr<uint32>>) -> int64 {
+    var pos = start
+    var alph: int64 = -1
+    var alphn: int64 = 0
+    while pos + 8 <= end {
+        var sz = _v8Le(d + pos + 4, 4)
+        var body = pos + 8
+        if sz > end - body {
+            return 1
+        }
+        if _wTag(d + pos, 65, 76, 80, 72) {                  // ALPH
+            if alph < 0 {
+                alph = body
+                alphn = sz
+            }
+        } else if _wTag(d + pos, 86, 80, 56, 76) {           // VP8L
+            return _wlDecode(d + body, sz, wo, ho, po)
+        } else if _wTag(d + pos, 86, 80, 56, 32) {           // VP8
+            var res: ptr<_V8Out> = null
+            var e = _v8Decode(d + body, sz, addr(res))
+            if e != 0 {
+                return e
+            }
+            var w = res.w
+            var h = res.h
+            var px: ptr<uint32> = asptr(alloc(w * h * 4))
+            if px == null {
+                _v8Free(res)
+                return 4
+            }
+            var al: ptr<uint8> = null
+            if alph >= 0 {
+                al = _wAlphaDecode(d + alph, alphn, w, h)
+                if al == null {
+                    free(px)
+                    _v8Free(res)
+                    return 1
+                }
+            }
+            var ok = _v8ToArgb(res, al, px)
+            if al != null {
+                free(al)
+            }
+            _v8Free(res)
+            if !ok {
+                free(px)
+                return 4
+            }
+            wo[0] = w
+            ho[0] = h
+            po[0] = px
+            return 0
+        }
+        pos = body + sz + (sz & 1)
+    }
+    return 1
+}
+
+func webpDecode(d: ptr<uint8>, n: int64, wo: ptr<int64>, ho: ptr<int64>, po: ptr<ptr<uint32>>) -> int64 {
+    if n < 20 || !_wTag(d, 82, 73, 70, 70) || !_wTag(d + 8, 87, 69, 66, 80) {
+        return 2
+    }
+    var end = _v8Le(d + 4, 4) + 8
+    if end > n {
+        end = n
+    }
+    if end < 20 {
+        return 1
+    }
+    var pos: int64 = 12
+    var cw: int64 = 0
+    var ch: int64 = 0
+    var vp8x = false
+    while pos + 8 <= end {
+        var sz = _v8Le(d + pos + 4, 4)
+        var body = pos + 8
+        if _wTag(d + pos, 86, 80, 56, 88) {                   // VP8X
+            if sz < 10 || body + 10 > end {
+                return 1
+            }
+            vp8x = true
+            cw = _v8Le(d + body + 4, 3) + 1
+            ch = _v8Le(d + body + 7, 3) + 1
+            if cw * ch > _WP_MAXPIX {
+                return 3
+            }
+        } else if _wTag(d + pos, 65, 78, 77, 70) {            // ANMF - перший кадр анімації
+            if !vp8x || sz < 16 || sz > end - body {
+                return 1
+            }
+            var fx = _v8Le(d + body, 3) * 2
+            var fy = _v8Le(d + body + 3, 3) * 2
+            var fw = _v8Le(d + body + 6, 3) + 1
+            var fh = _v8Le(d + body + 9, 3) + 1
+            if fx + fw > cw || fy + fh > ch {
+                return 1
+            }
+            var iw: int64 = 0
+            var ih: int64 = 0
+            var ip: ptr<uint32> = null
+            var e = _wFrame(d, body + 16, body + sz, addr(iw), addr(ih), addr(ip))
+            if e != 0 {
+                return e
+            }
+            if iw != fw || ih != fh {
+                free(ip)
+                return 1
+            }
+            var cv: ptr<uint32> = asptr(alloc(cw * ch * 4))
+            if cv == null {
+                free(ip)
+                return 4
+            }
+            memset(cv, 0, cw * ch * 4)
+            for y in 0..fh {
+                memcpy(cv + ((fy + y) * cw + fx), ip + y * fw, fw * 4)
+            }
+            free(ip)
+            wo[0] = cw
+            ho[0] = ch
+            po[0] = cv
+            return 0
+        } else if _wTag(d + pos, 65, 76, 80, 72) || _wTag(d + pos, 86, 80, 56, 32) || _wTag(d + pos, 86, 80, 56, 76) {
+            var iw2: int64 = 0
+            var ih2: int64 = 0
+            var ip2: ptr<uint32> = null
+            var e2 = _wFrame(d, pos, end, addr(iw2), addr(ih2), addr(ip2))
+            if e2 != 0 {
+                return e2
+            }
+            if vp8x && (iw2 != cw || ih2 != ch) {
+                free(ip2)
+                return 1
+            }
+            wo[0] = iw2
+            ho[0] = ih2
+            po[0] = ip2
+            return 0
+        }
+        if sz > end - body {
+            return 1
+        }
+        pos = body + sz + (sz & 1)
+    }
+    return 1
+}

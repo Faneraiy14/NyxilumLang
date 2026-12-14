@@ -1,0 +1,532 @@
+// sys/jpegenc - кодування JPEG (ITU T.81, базовий послідовний Хаффман, 8 біт, JFIF): свій код.
+//   Колір YCbCr за JFIF; підвибірка кольору 4:2:0 (усереднення 2x2) або 4:4:4; якість 1..100 - як у libjpeg
+//   (стандартні таблиці квантування з додатка K, масштаб 5000/q чи 200-2q); стандартні таблиці Хаффмана.
+//   Прозорість зливається з білим тлом. ДКП - дійсне, відокремлене.
+//
+//   var n: int64 = 0
+//   var buf = jpegEncode(px, w, h, quality, false, addr(n))   // px - ARGB (ptr<uint32>); buf - n байтів (вільнити free)
+//   null - помилка (розмір чи пам'ять)
+
+struct _JeOut {
+    buf: ptr<uint8>
+    len: int64
+    cap: int64
+    acc: int64           // накопичувач бітів
+    nb: int64
+    bad: bool
+}
+
+func _jeByte(o: ptr<_JeOut>, b: int64) {
+    if o.len >= o.cap {
+        var nc = o.cap * 2
+        var nbuf: ptr<uint8> = asptr(realloc(o.buf, nc))
+        if nbuf == null {
+            o.bad = true
+            return
+        }
+        o.buf = nbuf
+        o.cap = nc
+    }
+    o.buf[o.len] = uint8(b)
+    o.len = o.len + 1
+}
+
+func _jeW16(o: ptr<_JeOut>, v: int64) {
+    _jeByte(o, (v >> 8) & 255)
+    _jeByte(o, v & 255)
+}
+
+func _jeBits(o: ptr<_JeOut>, code: int64, n: int64) {
+    if n == 0 {
+        return
+    }
+    o.acc = (o.acc << n) | (code & ((int64(1) << n) - 1))
+    o.nb = o.nb + n
+    while o.nb >= 8 {
+        var b = (o.acc >> (o.nb - 8)) & 255
+        _jeByte(o, b)
+        if b == 255 {
+            _jeByte(o, 0)
+        }
+        o.nb = o.nb - 8
+    }
+    o.acc = o.acc & ((int64(1) << o.nb) - 1)
+}
+
+func _jeFlush(o: ptr<_JeOut>) {
+    if o.nb > 0 {
+        _jeBits(o, 127, 8 - o.nb)
+    }
+}
+
+func _jeHx(c: int64) -> int64 {
+    if c >= 97 {
+        return c - 87
+    }
+    return c - 48
+}
+
+// байти з рядка шістнадцяткових цифр
+func _jeHex(s: ptr<uint8>, dst: ptr<uint8>) -> int64 {
+    var n: int64 = 0
+    var i: int64 = 0
+    while s[i] != 0 {
+        dst[n] = uint8(_jeHx(int64(s[i])) * 16 + _jeHx(int64(s[i + 1])))
+        n = n + 1
+        i = i + 2
+    }
+    return n
+}
+
+// стандартні таблиці (додаток K): кількості кодів за довжинами (16) і символи
+func _jeStdBits(k: int64) -> ptr<uint8> {
+    if k == 0 {
+        return "00010501010101010100000000000000"      // DC яскравості
+    }
+    if k == 1 {
+        return "00030101010101010101010000000000"      // DC кольору
+    }
+    if k == 2 {
+        return "0002010303020403050504040000017d"      // AC яскравості
+    }
+    return "00020102040403040705040400010277"          // AC кольору
+}
+
+func _jeStdVals(k: int64) -> ptr<uint8> {
+    if k == 0 || k == 1 {
+        return "000102030405060708090a0b"
+    }
+    if k == 2 {
+        return "01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+    }
+    return "000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+}
+
+// базові таблиці квантування (природний порядок рядками): 0 - яскравість, 1 - колір
+func _jeQBase(k: int64) -> ptr<uint8> {
+    if k == 0 {
+        return "100b0a101828333d0c0c0e131a3a3c370e0d1018283945380e11161d3357503e12162538446d674d182337405168715c31404e5767797865485c5f6270646763"
+    }
+    return "1112182f6363636312151a4263636363181a3863636363632f426363636363636363636363636363636363636363636363636363636363636363636363636363"
+}
+
+struct _JeHuff {
+    code: ptr<int32>      // за символом
+    len: ptr<uint8>
+}
+
+func _jeBuildHuff(k: int64, h: ptr<_JeHuff>, bits: ptr<uint8>, vals: ptr<uint8>, nv: int64) {
+    h.code = asptr(alloc(256 * 4))
+    h.len = asptr(alloc(256))
+    memset(h.code, 0, 1024)
+    memset(h.len, 0, 256)
+    var code: int64 = 0
+    var idx: int64 = 0
+    for l in 1..17 {
+        var c = int64(bits[l - 1])
+        for i in 0..c {
+            var sym = int64(vals[idx])
+            h.code[sym] = int32(code)
+            h.len[sym] = uint8(l)
+            code = code + 1
+            idx = idx + 1
+        }
+        code = code << 1
+    }
+}
+
+var _JE_ZZ: ptr<int32> = null
+var _JE_COS: ptr<float64> = null
+
+func _jeTables() {
+    if atomicLoad(addr(_JE_ZZ)) != null {
+        return
+    }
+    var zz: ptr<int32> = asptr(alloc(64 * 4))
+    var zx: int64 = 0
+    var zy: int64 = 0
+    for k0 in 0..64 {
+        zz[k0] = int32(zy * 8 + zx)
+        if (zx + zy) % 2 == 0 {
+            if zx == 7 {
+                zy = zy + 1
+            } else if zy == 0 {
+                zx = zx + 1
+            } else {
+                zx = zx + 1
+                zy = zy - 1
+            }
+        } else {
+            if zy == 7 {
+                zx = zx + 1
+            } else if zx == 0 {
+                zy = zy + 1
+            } else {
+                zx = zx - 1
+                zy = zy + 1
+            }
+        }
+    }
+    // c[u*8+x] = C(u)/2 * cos((2x+1)u*pi/16); cos - за рядом Тейлора з приведенням аргументу
+    var c: ptr<float64> = asptr(alloc(64 * 8))
+    for u in 0..8 {
+        for x in 0..8 {
+            var a = float64((2 * x + 1) * u) * 0.19634954084936207
+            // приведення до [-pi, pi]
+            while a > 3.141592653589793 {
+                a = a - 6.283185307179586
+            }
+            var a2 = a * a
+            var term = 1.0
+            var sum = 1.0
+            for t in 1..14 {
+                term = term * (0.0 - a2) / float64((2 * t - 1) * (2 * t))
+                sum = sum + term
+            }
+            var v = sum * 0.5
+            if u == 0 {
+                v = v * 0.7071067811865476
+            }
+            c[u * 8 + x] = v
+        }
+    }
+    atomicStore(addr(_JE_COS), c)
+    atomicStore(addr(_JE_ZZ), zz)
+}
+
+// один блок 8x8 (вже зсунутий на -128) -> квантовані коефіцієнти в порядку зигзагу
+func _jeFdct(blk: ptr<float64>, q: ptr<int32>, out: ptr<int32>, tmp: ptr<float64>) {
+    var c = _JE_COS
+    // за рядками: tmp[y*8+u] = sum_x blk[y*8+x] * c[u*8+x]
+    for y in 0..8 {
+        for u in 0..8 {
+            var s = 0.0
+            for x in 0..8 {
+                s = s + blk[y * 8 + x] * c[u * 8 + x]
+            }
+            tmp[y * 8 + u] = s
+        }
+    }
+    for v in 0..8 {
+        for u2 in 0..8 {
+            var s2 = 0.0
+            for y2 in 0..8 {
+                s2 = s2 + tmp[y2 * 8 + u2] * c[v * 8 + y2]
+            }
+            // s2 - коефіцієнт (v, u2)
+            var qv = float64(q[v * 8 + u2])
+            var r = s2 / qv
+            var ri: int64 = 0
+            if r >= 0.0 {
+                ri = int64(r + 0.5)
+            } else {
+                ri = 0 - int64(0.5 - r)
+            }
+            out[v * 8 + u2] = int32(ri)
+        }
+    }
+}
+
+func _jeCat(v: int64) -> int64 {
+    var a = v
+    if a < 0 {
+        a = 0 - a
+    }
+    var n: int64 = 0
+    while a > 0 {
+        n = n + 1
+        a = a >> 1
+    }
+    return n
+}
+
+func _jeBlock(o: ptr<_JeOut>, coef: ptr<int32>, zz: ptr<int32>, dcH: ptr<_JeHuff>, acH: ptr<_JeHuff>, pred: ptr<int64>) {
+    var dc = int64(coef[0])
+    var diff = dc - pred[0]
+    pred[0] = dc
+    var cat = _jeCat(diff)
+    _jeBits(o, int64(dcH.code[cat]), int64(dcH.len[cat]))
+    if cat > 0 {
+        var bitsv = diff
+        if diff < 0 {
+            bitsv = diff - 1
+        }
+        _jeBits(o, bitsv, cat)
+    }
+    var run: int64 = 0
+    for k in 1..64 {
+        var v = int64(coef[int64(zz[k])])
+        if v == 0 {
+            run = run + 1
+        } else {
+            while run > 15 {
+                _jeBits(o, int64(acH.code[240]), int64(acH.len[240]))
+                run = run - 16
+            }
+            var c2 = _jeCat(v)
+            var sym = run * 16 + c2
+            _jeBits(o, int64(acH.code[sym]), int64(acH.len[sym]))
+            var b2 = v
+            if v < 0 {
+                b2 = v - 1
+            }
+            _jeBits(o, b2, c2)
+            run = 0
+        }
+    }
+    if run > 0 {
+        _jeBits(o, int64(acH.code[0]), int64(acH.len[0]))
+    }
+}
+
+func _jeDht(o: ptr<_JeOut>, cls: int64, id: int64, bits: ptr<uint8>, vals: ptr<uint8>, nv: int64) {
+    _jeW16(o, 65476)
+    _jeW16(o, 2 + 1 + 16 + nv)
+    _jeByte(o, cls * 16 + id)
+    for i in 0..16 {
+        _jeByte(o, int64(bits[i]))
+    }
+    for j in 0..nv {
+        _jeByte(o, int64(vals[j]))
+    }
+}
+
+// px: w*h ARGB; quality 1..100; s444 - без проріджування кольору. Повертає байти (n - довжина) чи null
+func jpegEncode(px: ptr<uint32>, w: int64, h: int64, quality: int64, s444: bool, outLen: ptr<int64>) -> ptr<uint8> {
+    if w < 1 || h < 1 || w > 65535 || h > 65535 || w * h > 40000000 {
+        return null
+    }
+    var q = quality
+    if q < 1 {
+        q = 1
+    }
+    if q > 100 {
+        q = 100
+    }
+    _jeTables()
+    var zz = _JE_ZZ
+    // таблиці квантування (природний порядок)
+    var qt: ptr<int32> = asptr(alloc(2 * 64 * 4))
+    var base: ptr<uint8> = asptr(alloc(64))
+    var scale: int64 = 0
+    if q < 50 {
+        scale = 5000 / q
+    } else {
+        scale = 200 - 2 * q
+    }
+    for t in 0..2 {
+        _jeHex(_jeQBase(t), base)
+        for i in 0..64 {
+            var v = (int64(base[i]) * scale + 50) / 100
+            if v < 1 {
+                v = 1
+            }
+            if v > 255 {
+                v = 255
+            }
+            qt[t * 64 + i] = int32(v)
+        }
+    }
+    var hf: ptr<_JeHuff> = asptr(alloc(4 * sizeof(_JeHuff)))
+    var hb: ptr<uint8> = asptr(alloc(16))
+    var hv: ptr<uint8> = asptr(alloc(256))
+    var hnv: ptr<int64> = asptr(alloc(4 * 8))
+    var hbits: ptr<uint8> = asptr(alloc(4 * 16))
+    var hvals: ptr<uint8> = asptr(alloc(4 * 256))
+    for k in 0..4 {
+        _jeHex(_jeStdBits(k), hbits + k * 16)
+        hnv[k] = _jeHex(_jeStdVals(k), hvals + k * 256)
+        _jeBuildHuff(k, hf + k, hbits + k * 16, hvals + k * 256, hnv[k])
+    }
+    var o = new(_JeOut)
+    o.cap = 65536
+    o.len = 0
+    o.buf = asptr(alloc(o.cap))
+    o.acc = 0
+    o.nb = 0
+    o.bad = o.buf == null
+    var hs: int64 = 2
+    if s444 {
+        hs = 1
+    }
+    // площини Y, Cb, Cr у розмірі, кратному MCU
+    var mw = 8 * hs
+    var mcux = (w + mw - 1) / mw
+    var mcuy = (h + mw - 1) / mw
+    var pw = mcux * mw
+    var ph = mcuy * mw
+    var yp: ptr<float64> = asptr(alloc(pw * ph * 8))
+    var cbp: ptr<float64> = asptr(alloc(pw * ph * 8))
+    var crp: ptr<float64> = asptr(alloc(pw * ph * 8))
+    var blk: ptr<float64> = asptr(alloc(64 * 8))
+    var tmp: ptr<float64> = asptr(alloc(64 * 8))
+    var co: ptr<int32> = asptr(alloc(64 * 4))
+    if o.bad || yp == null || cbp == null || crp == null || blk == null || tmp == null || co == null || qt == null {
+        if o.buf != null {
+            free(o.buf)
+        }
+        free(o)
+        return null
+    }
+    for y in 0..ph {
+        var sy = y
+        if sy >= h {
+            sy = h - 1
+        }
+        for x in 0..pw {
+            var sx = x
+            if sx >= w {
+                sx = w - 1
+            }
+            var p = int64(px[sy * w + sx])
+            var a = (p >> 24) & 255
+            var r = (p >> 16) & 255
+            var g = (p >> 8) & 255
+            var b = p & 255
+            if a != 255 {
+                r = (r * a + 255 * (255 - a) + 127) / 255
+                g = (g * a + 255 * (255 - a) + 127) / 255
+                b = (b * a + 255 * (255 - a) + 127) / 255
+            }
+            var fr = float64(r)
+            var fg = float64(g)
+            var fb = float64(b)
+            yp[y * pw + x] = 0.299 * fr + 0.587 * fg + 0.114 * fb - 128.0
+            cbp[y * pw + x] = 0.0 - 0.168736 * fr - 0.331264 * fg + 0.5 * fb
+            crp[y * pw + x] = 0.5 * fr - 0.418688 * fg - 0.081312 * fb
+        }
+    }
+    // заголовок
+    _jeW16(o, 65496)                     // SOI
+    _jeW16(o, 65504)                     // APP0 JFIF
+    _jeW16(o, 16)
+    _jeByte(o, 74)
+    _jeByte(o, 70)
+    _jeByte(o, 73)
+    _jeByte(o, 70)
+    _jeByte(o, 0)
+    _jeW16(o, 257)
+    _jeByte(o, 0)
+    _jeW16(o, 1)
+    _jeW16(o, 1)
+    _jeByte(o, 0)
+    _jeByte(o, 0)
+    for t2 in 0..2 {                     // DQT (зигзаг)
+        _jeW16(o, 65499)
+        _jeW16(o, 67)
+        _jeByte(o, t2)
+        for i2 in 0..64 {
+            _jeByte(o, int64(qt[t2 * 64 + int64(zz[i2])]))
+        }
+    }
+    _jeW16(o, 65472)                     // SOF0
+    _jeW16(o, 17)
+    _jeByte(o, 8)
+    _jeW16(o, h)
+    _jeW16(o, w)
+    _jeByte(o, 3)
+    _jeByte(o, 1)
+    _jeByte(o, hs * 16 + hs)
+    _jeByte(o, 0)
+    _jeByte(o, 2)
+    _jeByte(o, 17)
+    _jeByte(o, 1)
+    _jeByte(o, 3)
+    _jeByte(o, 17)
+    _jeByte(o, 1)
+    _jeDht(o, 0, 0, hbits, hvals, hnv[0])
+    _jeDht(o, 1, 0, hbits + 32, hvals + 512, hnv[2])
+    _jeDht(o, 0, 1, hbits + 16, hvals + 256, hnv[1])
+    _jeDht(o, 1, 1, hbits + 48, hvals + 768, hnv[3])
+    _jeW16(o, 65498)                     // SOS
+    _jeW16(o, 12)
+    _jeByte(o, 3)
+    _jeByte(o, 1)
+    _jeByte(o, 0)
+    _jeByte(o, 2)
+    _jeByte(o, 17)
+    _jeByte(o, 3)
+    _jeByte(o, 17)
+    _jeByte(o, 0)
+    _jeByte(o, 63)
+    _jeByte(o, 0)
+    var pred: ptr<int64> = asptr(alloc(3 * 8))
+    pred[0] = 0
+    pred[1] = 0
+    pred[2] = 0
+    var pr1: ptr<int64> = pred + 1
+    var pr2: ptr<int64> = pred + 2
+    for my in 0..mcuy {
+        for mx in 0..mcux {
+            // яскравість: hs x hs блоків
+            for by in 0..hs {
+                for bx in 0..hs {
+                    var ox = (mx * hs + bx) * 8
+                    var oy = (my * hs + by) * 8
+                    for yy in 0..8 {
+                        for xx in 0..8 {
+                            blk[yy * 8 + xx] = yp[(oy + yy) * pw + ox + xx]
+                        }
+                    }
+                    _jeFdct(blk, qt, co, tmp)
+                    _jeBlock(o, co, zz, hf, hf + 2, pred)
+                }
+            }
+            // колір
+            for pl in 0..2 {
+                var src = cbp
+                if pl == 1 {
+                    src = crp
+                }
+                var ox2 = mx * mw
+                var oy2 = my * mw
+                for yy2 in 0..8 {
+                    for xx2 in 0..8 {
+                        if hs == 1 {
+                            blk[yy2 * 8 + xx2] = src[(oy2 + yy2) * pw + ox2 + xx2]
+                        } else {
+                            var i0 = (oy2 + yy2 * 2) * pw + ox2 + xx2 * 2
+                            blk[yy2 * 8 + xx2] = (src[i0] + src[i0 + 1] + src[i0 + pw] + src[i0 + pw + 1]) * 0.25
+                        }
+                    }
+                }
+                _jeFdct(blk, qt + 64, co, tmp)
+                if pl == 0 {
+                    _jeBlock(o, co, zz, hf + 1, hf + 3, pr1)
+                } else {
+                    _jeBlock(o, co, zz, hf + 1, hf + 3, pr2)
+                }
+            }
+        }
+    }
+    _jeFlush(o)
+    _jeW16(o, 65497)                     // EOI
+    free(yp)
+    free(cbp)
+    free(crp)
+    free(blk)
+    free(tmp)
+    free(co)
+    free(pred)
+    free(qt)
+    free(base)
+    free(hb)
+    free(hv)
+    free(hnv)
+    free(hbits)
+    free(hvals)
+    for k2 in 0..4 {
+        free(hf[k2].code)
+        free(hf[k2].len)
+    }
+    free(hf)
+    var res = o.buf
+    var bad = o.bad
+    outLen[0] = o.len
+    free(o)
+    if bad {
+        free(res)
+        return null
+    }
+    return res
+}
