@@ -733,7 +733,7 @@ public final class Nx {
 UTF-8: символ U+0000 — байти `C0 80` (для nx це некоректний UTF-8), решта — як у UTF-8. `.so` в APK — без
 стиснення й вирівняна на 16 КБ (`zip -0`, `zipalign -P 16`), тож вантажиться прямо з APK. APK без Gradle і перевірка на емуляторі — `tests/android/apk_test.sh`.
 
-### Системний режим: чужі бібліотеки ОС (`sys/dyn`, S10; Linux x86-64)
+### Системний режим: чужі бібліотеки ОС (`sys/dyn`, S10; Linux x86-64 і Windows x64)
 Програма, зібрана `nxc` (статичний режим «як C»), може під час роботи завантажити системну `.so` і кликати її
 функції за C ABI - потрібно лише для драйвера відеокарти (OpenGL: `libGL.so.1`, вікно - `libX11.so.6`):
 
@@ -756,7 +756,14 @@ dynCall(dynSymG("abs"), -5, 0, 0, 0, 0, 0)       // до 6 цілих/вказі
 TLS libc), без колбеків із C у NyxilumLang, без структур за значенням, `tls()` у такій програмі не вживати.
 Приклад - `tests/systems/gl_triangle.nx` (запуск лише у віртуальному екрані: `bash tests/systems/gl_triangle.sh`).
 
-### Звук у системному режимі (`sys/sound`, S10; Linux x86-64)
+**Windows** (`nxc --pe --target windows-x64`): той самий API. `dynOpen` = `LoadLibraryW` (шлях UTF-8), `dynSym` = `GetProcAddress`,
+`dynError` = «код N: текст ОС», `dynSymG` шукає в kernel32, msvcrt і відкритих `dynOpen` (RTLD_DEFAULT немає). Win64 ABI:
+аргумент за ПОЗИЦІЄЮ йде в rcx/rdx/r8/r9 або xmm0..3 (`dynInt`/`dynD`/`dynF` рахують усі аргументи разом), решта - у стек
+(32 байти тіньового місця додає трамплін), перші чотири дублюються в обидва регістри (variadic). OpenGL: `opengl32.dll` +
+`wglGetProcAddress` для GL > 1.1 (приклад - `tests/systems/win_gl.nx`, перевірка `win_gl.sh` під wine в Xvfb).
+Звук на Windows - waveOut (`winmm.dll`, кільце з 4 буферів); пристрій `"null"` - віртуальний (тести), `"0"`, `"1"` - номер.
+
+### Звук у системному режимі (`sys/sound`, S10; Linux x86-64 і Windows x64)
 `import "sys/sound"` - вивід PCM через `libasound.so.2` (ALSA; PipeWire і PulseAudio працюють через нього - плагіни
 `pipewire-alsa`/`pulse`; сирий `/dev/snd` програма відібрала б у PipeWire). Формат: 16 біт зі знаком, interleaved, 1-2 канали.
 `soundOpen(частота, канали, затримкаМс) -> h` (0 - не вдалося, `soundError()` - причина; пристрій `"default"`),
