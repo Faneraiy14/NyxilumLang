@@ -28,6 +28,17 @@ def start_xvfb():
     os.close(wfd)
     num = os.read(rfd, 32).decode().strip()
     os.close(rfd)
+    # дочекатися, поки сервер справді приймає з'єднання (після попереднього Xvfb той самий номер дисплея)
+    try:
+        from Xlib import display as _d
+        for _ in range(100):
+            try:
+                _d.Display(":" + num).close()
+                break
+            except Exception:
+                time.sleep(0.05)
+    except ImportError:
+        pass
     return xv, ":" + num
 
 def png_rgba(w, h, pix):
@@ -124,6 +135,8 @@ def dnd_part():
             while time.time() < t_end:
                 while d.pending_events():
                     ev = d.next_event()
+                    if ev.type == X.SelectionRequest and not state.get("serve", True):
+                        continue    # «мовчазне» джерело: запит лишається без відповіді
                     if ev.type == X.SelectionRequest:
                         ok = ev.target == uri_atom and state["data"] is not None
                         if ok:
@@ -144,12 +157,14 @@ def dnd_part():
             win.send_event(event.ClientMessage(window=win, client_type=A(name), data=(32, data)), event_mask=0)
             d.flush()
 
-        def enter(types):
-            ts = [A(t) for t in types] + [0, 0, 0]
-            cm("XdndEnter", [src.id, 5 << 24, ts[0], ts[1], ts[2]])
+        src2 = root.create_window(0, 0, 10, 10, 0, d.screen().root_depth, override_redirect=1)
 
-        def position(x, y):
-            cm("XdndPosition", [src.id, 0, ((ox + x) << 16) | (oy + y), 0, A("XdndActionCopy")])
+        def enter(types, s=src):
+            ts = [A(t) for t in types] + [0, 0, 0]
+            cm("XdndEnter", [s.id, 5 << 24, ts[0], ts[1], ts[2]])
+
+        def position(x, y, s=src):
+            cm("XdndPosition", [s.id, 0, ((ox + x) << 16) | (oy + y), 0, A("XdndActionCopy")])
             return pump("XdndStatus")
 
         src.set_selection_owner(sel, X.CurrentTime)
@@ -188,6 +203,39 @@ def dnd_part():
         big = ["file:///tmp/" + "x" * 200 + str(i) for i in range(6000)]
         r = drag(big)
         check("Finished: завелика вибірка не прийнята", r["finished"] and r["finished"][1] & 1, 0)
+        # 5б. новий Enter посеред перетягування (без Leave): спершу dragleave, далі все приймається
+        state["data"] = b""
+        enter(["text/uri-list"])
+        position(1, 2)
+        enter(["text/uri-list"])
+        position(3, 4)
+        cm("XdndLeave", [src.id, 0, 0, 0, 0])
+        time.sleep(0.2)
+        # 5в. мовчазне джерело: Drop без відповіді на вибірку; Enter від ІНШОГО джерела приймається одразу
+        state["serve"] = False
+        enter(["text/uri-list"])
+        position(5, 6)
+        cm("XdndDrop", [src.id, 0, X.CurrentTime, 0, 0])
+        time.sleep(0.3)
+        enter(["text/uri-list"], src2)
+        r = position(7, 8, src2)
+        check("Status від другого джерела при завислому першому", r and r[1] & 1, 1)
+        cm("XdndLeave", [src2.id, 0, 0, 0, 0])
+        time.sleep(0.2)
+        # те саме джерело після тайм-ауту (5 с): нове перетягування приймається
+        enter(["text/uri-list"])
+        position(9, 9)
+        cm("XdndDrop", [src.id, 0, X.CurrentTime, 0, 0])
+        time.sleep(5.5)
+        state["serve"] = True
+        d.flush()
+        while d.pending_events():
+            d.next_event()
+        enter(["text/uri-list"])
+        r = position(10, 11)
+        check("Status після тайм-ауту мовчазного джерела", r and r[1] & 1, 1)
+        cm("XdndLeave", [src.id, 0, 0, 0, 0])
+        time.sleep(0.2)
         # 6. кінець
         drag(["file:///tmp/QUIT"])
         out = app.communicate(timeout=20)[0]
@@ -218,12 +266,18 @@ path /tmp/QUIT""".split("\n")
         # у п.5 dragenter+dragover є (позиція прийнята), drop - ні, тому dragleave
         got = out.strip().split("\n")
         # вставити очікувані події п.5 перед QUIT-блоком
-        want = want[:-4] + ["dragenter 50 30", "dragover 50 30", "dragleave"] + want[-4:]
+        want = want[:-4] + ["dragenter 50 30", "dragover 50 30", "dragleave"] + [
+            # 5б
+            "dragenter 1 2", "dragover 1 2", "dragleave", "dragenter 3 4", "dragover 3 4", "dragleave",
+            # 5в: зависле перше джерело скинуте новим Enter другого (dragleave), далі друге, потім тайм-аут
+            "dragenter 5 6", "dragover 5 6", "dragleave", "dragenter 7 8", "dragover 7 8", "dragleave",
+            "dragenter 9 9", "dragover 9 9", "dragleave", "dragenter 10 11", "dragover 10 11", "dragleave",
+        ] + want[-4:]
         check("події програми", got, want)
     finally:
         if app is not None:
             app.kill()
-        xv.kill()
+        xv.terminate()
         xv.wait()
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -242,6 +296,16 @@ def clip_part():
         png = png_rgba(W, H, pix)
         pf = os.path.join(tmp, "in.png")
         open(pf, "wb").write(png)
+        def get_png():
+            # новий власник буфера займає вибірку за мить після виходу nx - кілька спроб
+            r = None
+            for _ in range(10):
+                r = subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True, env=env, timeout=10)
+                if r.stdout[:4] == b"\x89PNG":
+                    break
+                time.sleep(0.2)
+            return r
+
         def run_nx(mode):
             e = dict(env, CLIP_MODE=mode, IMG_FILE=pf)
             return subprocess.run([NX, os.path.join(HERE, "clip.nx")], capture_output=True, text=True, env=e, timeout=60).stdout.strip().split("\n")
@@ -257,7 +321,7 @@ def clip_part():
         # запис: nx кладе картинку, xclip -o віддає PNG з тими самими пікселями
         subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=b"x", env=env, timeout=10)
         check("запис: clipboardSetImage", run_nx("set"), ["set True"])
-        r = subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True, env=env, timeout=10)
+        r = get_png()
         try:
             w, h, px = png_decode_rgba(r.stdout)
         except Exception as ex:
@@ -270,11 +334,11 @@ def clip_part():
         pix2 = [(10, 20, 30, 128), (200, 100, 50, 0)]
         open(pf, "wb").write(png_rgba(2, 1, pix2))
         check("запис з альфою", run_nx("set"), ["set True"])
-        r = subprocess.run(["xclip", "-selection", "clipboard", "-t", "image/png", "-o"], capture_output=True, env=env, timeout=10)
+        r = get_png()
         check("PNG з альфою", png_decode_rgba(r.stdout)[2], pix2)
     finally:
         subprocess.run(["pkill", "-f", "xclip.*" + dpy], check=False)
-        xv.kill()
+        xv.terminate()
         xv.wait()
         shutil.rmtree(tmp, ignore_errors=True)
 

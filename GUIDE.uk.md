@@ -632,7 +632,7 @@ func main() {
   `paths` (масив шляхів `file://`, розкодованих: пробіли, кирилиця, `%20`), `urls` (решта URI, напр. посилання
   з браузера), `x`, `y` (точка у вікні). Для підсвітки на X11 ще `dragenter` / `dragover` (`x`, `y`) і `dragleave`
   (курсор пішов або перетягування скасовано; перед `drop` його нема). На Windows приходить лише `drop`
-  (WM_DROPFILES). X11: протокол XDND v5, вибірка `text/uri-list` до 1 МБ, лише локальні `file://`, `%00` відкидається.
+  (WM_DROPFILES). X11: протокол XDND v5, вибірка `text/uri-list` до 1 МБ, лише локальні `file://`: `%XX` розкодовується (`%2F` дає `/`), `%00` відкидається, `file://чужий-хост/...` відкидається.
   У Рамі - `ramaOn(вузол, "drop", ...)`.
 - Опитування (для ігор): `surfaceMouseX/Y(s)`, `surfaceMouseDown(s)`, `surfaceKeyDown(s, "Left")`.
 - Інше: `surfaceWidth/Height(s)`, `surfaceTitle(s, назва)`, `surfaceGetPixel(s, x, y)`,
