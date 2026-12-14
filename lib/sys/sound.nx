@@ -26,7 +26,6 @@
 // до наступної помилки. soundOpen: затримка 1..10000 мс.
 // Цілі відповіді функцій C (int) беруться як int32 (старші 32 біти rax - сміття).
 
-import "sys/std"
 import "sys/dyn"
 
 struct SoundDev {
@@ -49,7 +48,9 @@ var __snd_drain: int64 = 0
 var __snd_close: int64 = 0
 var __snd_strerror: int64 = 0
 var __snd_err: ptr<uint8> = ""
-var __snd_sb: ptr<StrBuf> = null     // один буфер тексту помилки на процес (не росте з кожною помилкою)
+var __snd_eb: ptr<uint8> = null      // один буфер тексту помилки на процес (фіксований, не росте з кожною помилкою)
+var __snd_el: int64 = 0              // скільки байтів уже в __snd_eb
+var __snd_ef: bool = false           // текст обрізано - далі нічого не додається
 var __snd_prepare: int64 = 0
 var __snd_wprep: int64 = 0
 var __snd_wunprep: int64 = 0
@@ -122,6 +123,40 @@ func soundError() -> ptr<uint8> {
     return __snd_err
 }
 
+// ---------- текст помилки: власний буфер без sys/std (щоб гра могла мати свій std з тими самими іменами) ----------
+
+func __snd_ebBegin() {
+    if __snd_eb == null {
+        __snd_eb = asptr(alloc(600))
+    }
+    __snd_el = 0
+    __snd_ef = false
+    __snd_eb[0] = 0
+}
+
+// дописати рядок s; при нестачі місця (до 599 байтів + нуль) обрізає по межі символу UTF-8 й закриває буфер
+func __snd_ebAdd(s: ptr<uint8>) {
+    var n: int64 = 0
+    while !__snd_ef && s[n] != 0 {
+        if __snd_el + n >= 599 {
+            // обріз: не лишати половину багатобайтового символу
+            while n > 0 && (s[n] & 192) == 128 {
+                n = n - 1
+            }
+            __snd_ef = true
+            break
+        }
+        n = n + 1
+    }
+    var i: int64 = 0
+    while i < n {
+        __snd_eb[__snd_el + i] = s[i]
+        i = i + 1
+    }
+    __snd_el = __snd_el + n
+    __snd_eb[__snd_el] = 0
+}
+
 func soundFail(what: ptr<uint8>, code: int64) {
     var msg: ptr<uint8> = "помилка ALSA"
     if __snd_strerror != 0 && code < 0 {
@@ -130,16 +165,11 @@ func soundFail(what: ptr<uint8>, code: int64) {
             msg = e
         }
     }
-    if __snd_sb == null {
-        __snd_sb = strBufNew()
-    }
-    var sb = __snd_sb
-    sb.len = 0
-    sb.data[0] = 0
-    sb.add(what)
-    sb.add(": ")
-    sb.add(msg)
-    __snd_err = sb.data
+    __snd_ebBegin()
+    __snd_ebAdd(what)
+    __snd_ebAdd(": ")
+    __snd_ebAdd(msg)
+    __snd_err = __snd_eb
 }
 
 // ---------- Windows: waveOut ----------
@@ -155,14 +185,9 @@ func soundWinFail(what: ptr<uint8>, code: int64) {
         dynCall(__snd_wtext, code, int64(wide), 256, 0, 0, 0)
         dynWideToUtf8(wide, m, 540)
     }
-    if __snd_sb == null {
-        __snd_sb = strBufNew()
-    }
-    var sb = __snd_sb
-    sb.len = 0
-    sb.data[0] = 0
-    sb.add(what)
-    sb.add(": код ")
+    __snd_ebBegin()
+    __snd_ebAdd(what)
+    __snd_ebAdd(": код ")
     var digits = stackbuf(24)
     var dg: ptr<uint8> = asptr(digits)
     var n: int64 = 0
@@ -176,15 +201,20 @@ func soundWinFail(what: ptr<uint8>, code: int64) {
         n = n + 1
         t = t / 10
     }
+    var num: ptr<uint8> = asptr(stackbuf(24))
+    var k: int64 = 0
     while n > 0 {
         n = n - 1
-        sb.byte(int64(dg[n]))
+        num[k] = dg[n]
+        k = k + 1
     }
+    num[k] = 0
+    __snd_ebAdd(num)
     if m[0] != 0 {
-        sb.add(": ")
-        sb.add(m)
+        __snd_ebAdd(": ")
+        __snd_ebAdd(m)
     }
-    __snd_err = sb.data
+    __snd_err = __snd_eb
 }
 
 func soundWinFlags(hdr: ptr<uint8>) -> int64 {

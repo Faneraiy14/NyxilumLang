@@ -38,6 +38,11 @@ for f in [0-9]*.nx; do
     else ok "$n"; fi
 done
 
+# sys/sound не тягне sys/std: програма зі СВОЇМ std.nx (ті самі імена StrBuf...) компілюється й грає на "null"
+if out=$(nxc_elf snd_ownstd/main.nx "$W/snd_ownstd" 2>&1); then
+    if res=$("$W/snd_ownstd" 2>/dev/null) && [ "$res" = "$(cat snd_ownstd/main.expected)" ]; then ok "snd_ownstd (sys/sound + власний std)"; else bad "snd_ownstd" "$res"; fi
+else bad "snd_ownstd" "$out"; fi
+
 # Q2: ті самі програми з -O (оптимізації кодогенерації) - вивід і код виходу не мають змінитися
 for f in [0-9]*.nx learn/*.nx; do
     n="${f%.nx}"; [ -f "c/$(basename "$n").c" ] && continue
