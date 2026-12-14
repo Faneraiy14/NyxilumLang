@@ -34,7 +34,8 @@ SLOW="test_postgres.nx"
 TIMEOUT_SEC="${WIN_TIMEOUT:-60}"
 SLOW_TIMEOUT_SEC=180
 
-export NX_NO_CACHE=1 NX_HEADLESS=1 TZ=UTC
+# C# кольорових емодзі не має (на Windows є seguiemj.ttf): як у run_compare.sh, порівнюємо без них
+export NX_NO_CACHE=1 NX_HEADLESS=1 TZ=UTC NX_EMOJI_FONT=none
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/pristine" "$WORK/r"
