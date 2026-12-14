@@ -56,6 +56,10 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
     cg_strCount = 0
     cg_label = 0
     cg_winImports = asptr(0)
+    cg_dyn = false
+    cg_usesTls = false
+    cg_dynImps = asptr(0)
+    cg_startTls = -1
     cg_usedRegs = asptr(alloc(5 * 8))
 
     var all = vecNew()
@@ -239,6 +243,7 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         } else {
             T(cat3("    mov %rsp, ", globalGet("__nx_args").label, "(%rip)"))
             T("    and $-16, %rsp")
+            cg_startTls = cg_text.len
             T(cat("    call ", funcGet("__nx_tls_init").label))
             T(cat("    call ", main.label))
             if cg_check {
@@ -248,6 +253,11 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
                 T("    add $8, %rsp")
                 T("    pop %rax")
             }
+            T("    push %rax")
+            T("    sub $8, %rsp")
+            T(cat("    call ", funcGet("__nx_run_exit_hook").label))
+            T("    add $8, %rsp")
+            T("    pop %rax")
             if inReg(main.ret) {
                 T("    mov %rax, %rdi")
             } else {
@@ -310,6 +320,15 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         i = i + 1
     }
 
+    if cg_dyn {
+        if cg_usesTls {
+            cgFail("tls() несумісний із sys/dyn (FS належить libc)")
+        }
+        if objectOnly {
+            cgFail("sys/dyn несумісний з --obj (динамічний ELF збирає лише nxc --elf)")
+        }
+        dynEpilogue()
+    }
     var o = strBufNew()
     o.addBuf(cg_text)
     if cg_rodata.len > 0 {
@@ -334,6 +353,78 @@ func compileProgram(prelude: ptr<Vec>, program: ptr<Vec>, objectOnly: bool) -> p
         o.add(".section .note.GNU-stack,\"\",@progbits\n")
     }
     return o
+}
+
+// S10: динамічний ELF. ld.so уже виставив FS (TLS libc) і ініціалізував libc, тож власний arch_prctl
+// прелюдії (__nx_tls_init) у _start стираємо; потоки spawn() і далі мають свій блок TLS без libc
+// (функції C - лише з головного потоку). Блок виклику __nx_ccall_asm (int64):
+//   [0] адреса, [1..6] rdi rsi rdx rcx r8 r9, [7..14] xmm0..7 (сирі 64 біти), [15] n - слів у стеку,
+//   вихід [16] rax, [17] xmm0, [18] rdx; [20..] слова стеку (до 32)
+func dynEpilogue() {
+    if cg_startTls >= 0 {
+        var q = cg_startTls
+        while cg_text.data[q] != 10 {
+            cg_text.data[q] = 32
+            q = q + 1
+        }
+    }
+    T("__nx_ccall_asm:")
+    T("    push %rbp")
+    T("    mov %rsp, %rbp")
+    T("    push %rbx")
+    T("    push %r12")
+    T("    mov %rdi, %rbx")
+    T("    mov 120(%rbx), %rcx")
+    T("    mov %rcx, %rax")
+    T("    shl $3, %rax")
+    T("    add $15, %rax")
+    T("    and $-16, %rax")
+    T("    sub %rax, %rsp")
+    T("    and $-16, %rsp")
+    T("    mov $0, %r12")
+    T("2:  cmp %rcx, %r12")
+    T("    jge 3f")
+    T("    mov 160(%rbx,%r12,8), %rax")
+    T("    mov %rax, (%rsp,%r12,8)")
+    T("    add $1, %r12")
+    T("    jmp 2b")
+    T("3:  movsd 56(%rbx), %xmm0")
+    T("    movsd 64(%rbx), %xmm1")
+    T("    movsd 72(%rbx), %xmm2")
+    T("    movsd 80(%rbx), %xmm3")
+    T("    movsd 88(%rbx), %xmm4")
+    T("    movsd 96(%rbx), %xmm5")
+    T("    movsd 104(%rbx), %xmm6")
+    T("    movsd 112(%rbx), %xmm7")
+    T("    mov 8(%rbx), %rdi")
+    T("    mov 16(%rbx), %rsi")
+    T("    mov 24(%rbx), %rdx")
+    T("    mov 32(%rbx), %rcx")
+    T("    mov 40(%rbx), %r8")
+    T("    mov 48(%rbx), %r9")
+    T("    mov (%rbx), %r11")
+    T("    mov $8, %eax")
+    T("    call *%r11")
+    T("    mov %rax, 128(%rbx)")
+    T("    movsd %xmm0, 136(%rbx)")
+    T("    mov %rdx, 144(%rbx)")
+    T("    lea -16(%rbp), %rsp")
+    T("    pop %r12")
+    T("    pop %rbx")
+    T("    pop %rbp")
+    T("    ret")
+    cg_text.add(".nxelfdyn\n")
+    var k: int64 = 0
+    while cg_dynImps != null && k < cg_dynImps.len {
+        var nm = asptr(cg_dynImps.get(k))
+        cg_data.add("    .balign 8\n__nx_imp_")
+        cg_data.add(nm)
+        cg_data.add(": .quad 0\n")
+        cg_text.add(".nxelfimport ")
+        cg_text.add(nm)
+        cg_text.byte(10)
+        k = k + 1
+    }
 }
 
 // тека з виконуваним файлом або null
@@ -605,6 +696,10 @@ func main() -> int32 {
     }
     __parse_file = 0
     var out = compileProgram(prelude, program, objOnly)
+    if cg_dyn && (macho || so || pe || arm64) {
+        fdWriteStr(2, "nxc: sys/dyn (динамічний ELF) - лише Linux x86-64 (--elf)\n")
+        return 1
+    }
     if macho && x64 {
         // macOS на Intel: x86-текст лишається x86 - syscall, %fs:0 і вхід перекладає x86_mac.nx
         // --elf поруч із --macho ігнорується, як на ARM (тести на Маку дописують --macho до команд із --elf)

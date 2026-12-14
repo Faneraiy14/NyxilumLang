@@ -15,6 +15,7 @@ P=selfhost/prelude/X64Prelude.nx
 for f in tests/systems/[0-9][0-9]_*.nx; do
     b=$(basename "$f" .nx)
     [ -f tests/systems/c/$b.c ] && continue   # лінкується з C
+    grep -q '^// only-linux-x64' "$f" && continue   # sys/dyn, sys/sound - лише Linux x86-64
     "$NXC" "$f" -o "$OUT/$b" --elf --arch arm64 --prelude $P --lib lib
     cp tests/systems/$b.expected "$OUT/"
     # ще й з -O (вбудовування, peephole): на справжньому ARM64 - слабкий порядок пам'яті, якого нема в qemu
