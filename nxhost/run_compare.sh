@@ -42,6 +42,8 @@ TIMEOUT_SEC=25
 SLOW_TIMEOUT_SEC=180
 
 export NX_NO_CACHE=1 NX_HEADLESS=1
+# C# кольорових емодзі не має: нове nx порівнюємо без них (NX_EMOJI_FONT=none), інакше сцени з 😀 розходяться
+export NX_EMOJI_FONT=none
 # золото не має залежати від поясу машини (test_date: local -> epoch)
 export TZ=UTC
 WORK="$(mktemp -d)"
