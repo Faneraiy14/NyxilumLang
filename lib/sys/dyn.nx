@@ -23,10 +23,14 @@
 // (RTLD_DEFAULT на Windows немає). Трамплін __nx_ccall_asm - за Win64 ABI: аргумент за ПОЗИЦІЄЮ йде в rcx, rdx,
 // r8, r9 або xmm0..3 (dynInt/dynD/dynF рахують усі аргументи разом, а не окремо цілі й дробові), решта - у стеку
 // після 32 байтів тіньового місця; кожен із перших чотирьох кладеться в ОБИДВА регістри (variadic-функції:
-// double у xmm і в цілому регістрі). Дробові понад 4 - теж у стек. Потоки spawn() обмежень не мають.
+// double у xmm і в цілому регістрі). Дробові понад 4 - теж у стек. Як і на Linux, C кликати лише з ГОЛОВНОГО
+// потоку (блок виклику й стан - глобальні, без замка): GetCurrentThreadId порівнюється з id потоку, що першим
+// викликав dyn (це має бути головний потік, ДО першого spawn - інакше діагностика й exit(1)). Системні winmm і
+// opengl32 вантажаться з System32 (LOAD_LIBRARY_SEARCH_SYSTEM32), користувацькі шляхи dynOpen - як є.
 //
 // ЦІЛІ й вказівники - int64 (вказівник: int64(p)); float64 - double у xmm; float32 - float у xmm (старші 32
 // біт не вживаються): glClearColor, glUniform1f беруть float - передавати через dynF, а не dynD.
+// (в variadic-функціях C float підвищується до double: там float32 передавати як dynD(float64(x))).
 //
 //   Прості виклики (до шести цілих аргументів):    dynCall(fn, a, b, c, d, e, f) -> int64
 //   Довільні (цілі, double, float вперемішку):
@@ -54,6 +58,10 @@ var __dyn_wmod: int64 = 0            // Windows: GetModuleHandleA
 var __dyn_wbyte: int64 = 0           // Windows: MultiByteToWideChar
 var __dyn_wwide: int64 = 0           // Windows: WideCharToMultiByte
 var __dyn_werr: int64 = 0            // Windows: код останньої помилки dynOpen/dynSym (0 - нема)
+var __dyn_blk3: ptr<int64> = null    // Windows: блок для GetCurrentThreadId (без dynMain, інакше рекурсія)
+var __dyn_wtid: int64 = 0            // Windows: GetCurrentThreadId
+var __dyn_wmain: int64 = 0           // Windows: id головного потоку (того, що першим ініціалізував dyn)
+var __dyn_wopenx: int64 = 0          // Windows: LoadLibraryExW
 var __dyn_whs: ptr<int64> = null     // Windows: відкриті бібліотеки для dynSymG (до 64; [0] - кількість)
 
 func dynFail(msg: ptr<uint8>) {
@@ -66,6 +74,7 @@ func dynInit() {
     if __dyn_blk == null {
         __dyn_blk = asptr(alloc(8 * 52))
         __dyn_blk2 = asptr(alloc(8 * 52))
+        __dyn_blk3 = asptr(alloc(8 * 52))
         if isWindows() {
             __dyn_dlopen = __nx_dynimp("LoadLibraryW")
             __dyn_dlsym = __nx_dynimp("GetProcAddress")
@@ -74,6 +83,12 @@ func dynInit() {
             __dyn_wmod = __nx_dynimp("GetModuleHandleA")
             __dyn_wbyte = __nx_dynimp("MultiByteToWideChar")
             __dyn_wwide = __nx_dynimp("WideCharToMultiByte")
+            __dyn_wtid = __nx_dynimp("GetCurrentThreadId")
+            __dyn_wopenx = __nx_dynimp("LoadLibraryExW")
+            if __nx_threaded {
+                dynFail("dyn: перший виклик sys/dyn має бути з головного потоку до spawn()")
+            }
+            __dyn_wmain = dynTid()
             __dyn_whs = asptr(alloc(8 * 65))
             memset(__dyn_whs, 0, 8 * 65)
         } else {
@@ -86,19 +101,27 @@ func dynInit() {
     }
 }
 
-// C лише з головного потоку: потоки spawn() мають %fs на свій блок без TLS libc - виклик закінчився б SIGSEGV
+// C лише з головного потоку: Linux - потоки spawn() мають %fs на свій блок без TLS libc (SIGSEGV); Windows - спільний
+// блок виклику й стан без замка (гонка)
 func dynMain() {
-    if !isWindows() {
-        if __nx_threaded && syscall(186) != __dyn_pid {
-            dynFail("dyn: виклик C лише з головного потоку")
-        }
+    if !dynOnMain() {
+        dynFail("dyn: виклик C лише з головного потоку")
     }
+}
+
+// Windows: id поточного потоку (власний блок: працює й усередині dynMain)
+func dynTid() -> int64 {
+    var k = __dyn_blk3
+    memset(k, 0, 8 * 52)
+    k[0] = __dyn_wtid
+    __nx_ccall(k)
+    return k[16] & 4294967295
 }
 
 // чи це не потік spawn (на Windows - завжди так: потоки мають нормальний TLS)
 func dynOnMain() -> bool {
     if isWindows() {
-        return true
+        return !__nx_threaded || dynTid() == __dyn_wmain
     } else {
         return !(__nx_threaded && syscall(186) != __dyn_pid)
     }
@@ -219,6 +242,7 @@ func dynD(x: float64) {
     dynBits(float64Bits(x))
 }
 
+// float32 у variadic-функцію (printf-подібну) передавати як dynD(float64(x)): C підвищує float до double
 func dynF(x: float32) {
     dynBits(dynBitsF(x))
 }
@@ -323,6 +347,30 @@ func dynWideToUtf8(w: ptr<uint16>, out: ptr<uint8>, cap: int64) -> int64 {
     if n > 0 {
         return n - 1
     }
+    // буфер замалий: обрізати по символах (зменшуємо вхід, поки не влізе)
+    var wl: int64 = 0
+    while w[wl] != 0 {
+        wl = wl + 1
+    }
+    while wl > 0 && n == 0 {
+        wl = wl - 1
+        var save = w[wl]
+        w[wl] = 0
+        dynBegin(__dyn_wwide)
+        dynInt(65001)
+        dynInt(0)
+        dynInt(int64(w))
+        dynInt(-1)
+        dynInt(int64(out))
+        dynInt(cap)
+        dynInt(0)
+        dynInt(0)
+        n = dynRun() & 4294967295
+        w[wl] = save
+    }
+    if n > 0 {
+        return n - 1
+    }
     out[0] = 0
     return 0
 }
@@ -352,14 +400,50 @@ func dynOpen(path: ptr<uint8>) -> int64 {
             dynWinFail()
             return 0
         }
-        var hs = __dyn_whs
-        if hs[0] < 64 {
-            hs[1 + hs[0]] = h
-            hs[0] = hs[0] + 1
-        }
-        return h
+        return dynWinRemember(h)
     }
     return dynCall(__dyn_dlopen, int64(path), 258, 0, 0, 0, 0)
+}
+
+// Windows: запам'ятати бібліотеку для dynSymG (без дубля; понад 64 - помилка, 0)
+func dynWinRemember(h: int64) -> int64 {
+    var hs = __dyn_whs
+    var i: int64 = 0
+    while i < hs[0] {
+        if hs[1 + i] == h {
+            return h
+        }
+        i = i + 1
+    }
+    if hs[0] >= 64 {
+        __dyn_werr = 8         // ERROR_NOT_ENOUGH_MEMORY: забагато бібліотек для dynSymG
+        return 0
+    }
+    hs[1 + hs[0]] = h
+    hs[0] = hs[0] + 1
+    return h
+}
+
+// системна бібліотека (winmm, opengl32...): Windows - лише з System32 (LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800),
+// проти підміни DLL поруч із програмою; Linux - як dynOpen. Ім'я - без шляху
+func dynOpenSys(name: ptr<uint8>) -> int64 {
+    dynInit()
+    if isWindows() {
+        var n = strLen(name)
+        var w: ptr<uint16> = asptr(alloc(2 * (n + 1)))
+        var r = dynCall(__dyn_wbyte, 65001, 0, int64(name), -1, int64(w), n + 1) & 4294967295
+        if r == 0 {
+            __dyn_werr = 1113
+            return 0
+        }
+        var h = dynCall(__dyn_wopenx, int64(w), 0, 2048, 0, 0, 0)
+        if h == 0 {
+            dynWinFail()
+            return 0
+        }
+        return dynWinRemember(h)
+    }
+    return dynOpen(name)
 }
 
 // dlsym(h, ім'я) / GetProcAddress; 0 - символу нема
