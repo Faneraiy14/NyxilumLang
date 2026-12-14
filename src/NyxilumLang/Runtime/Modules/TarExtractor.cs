@@ -109,7 +109,8 @@ internal sealed class TarExtractor
             while ((k = fs.Read(buf, 0, buf.Length)) > 0)
                 if (Feed(buf, k)) break;
         }
-        if (_state != St.End) throw Fail("архів обрізано");
+        // чистий кінець: після кінцевих блоків або на межі запису (як GNU tar)
+        if (_state != St.End && !(_state == St.Hdr && _hn == 0)) throw Fail("архів обрізано");
     }
 
     // ---------- числа ----------
@@ -153,6 +154,7 @@ internal sealed class TarExtractor
         if (name[0] == '/') return null;
         if (name.Length >= 2 && name[1] == ':' && IsAlpha(name[0])) return null;
         var sb = new StringBuilder();
+        int comps = 0;
         foreach (var comp in name.Split('/'))
         {
             if (comp.IndexOf('\\') >= 0) return null;
@@ -161,8 +163,9 @@ internal sealed class TarExtractor
             if (comp == "..") return null;
             if (sb.Length > 0) sb.Append('/');
             sb.Append(comp);
+            if (++comps > 128) return null;
         }
-        return sb.Length > 3800 ? null : sb.ToString();
+        return sb.Length > 2048 ? null : sb.ToString();
     }
 
     static bool LinkOk(string rel, string target)
@@ -202,14 +205,28 @@ internal sealed class TarExtractor
         catch (DirectoryNotFoundException) { return 0; }
     }
 
+    // індекс першої неперевіреної складової rel щодо уже перевіреної теки ld (порівняння порядкове, не
+    // культурне: "e"+U+0301 і "é" - різні теки); > rel.Length - усе перевірено
+    static int Common(string rel, string ld)
+    {
+        int j = 0, from = 0;
+        while (j < rel.Length && j < ld.Length && rel[j] == ld[j])
+        {
+            if (rel[j] == '/') from = j + 1;
+            j++;
+        }
+        if (j == rel.Length && (j == ld.Length || ld[j] == '/')) return j + 1;
+        if (j == ld.Length && rel[j] == '/') return j + 1;
+        return from;
+    }
+
     void Walk(string rel, bool create, bool includeLast)
     {
         int n = rel.Length, from = 0;
         if (_lastDir != null && create)
         {
-            if (includeLast && rel == _lastDir) return;
-            if (_lastDir.Length > 0 && rel.StartsWith(_lastDir) && rel.Length > _lastDir.Length && rel[_lastDir.Length] == '/')
-                from = _lastDir.Length + 1;
+            from = Common(rel, _lastDir);
+            if (from > n) return;       // усе вже перевірено
         }
         int i = from;
         while (i < n)
@@ -242,14 +259,12 @@ internal sealed class TarExtractor
         int k = Lstat(full);
         if (k == 0) return;
         if (k == 2) throw Fail("'", rel, "' - тека, а в архіві не тека");
-        if (forFile && k == 1) return;
         File.Delete(full);
     }
 
     FileStream Create(string full)
     {
         // CreateNew = O_EXCL: не йде за посиланням; наявний звичайний файл прибрано заздалегідь
-        if (File.Exists(full) && Lstat(full) == 1) File.Delete(full);
         return new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None);
     }
 
@@ -261,6 +276,16 @@ internal sealed class TarExtractor
     }
 
     // ---------- автомат ----------
+
+    long _namesBytes;
+
+    // ім'я в список tarEntries; бюджет пам'яті на імена - 64 МБ
+    void AddName(string rel)
+    {
+        _namesBytes += rel.Length + 16;
+        if (_namesBytes > 67108864) throw Fail("імена файлів перевищують 64 МБ");
+        _names.Add(rel);
+    }
 
     void Limit(long size)
     {
@@ -360,6 +385,7 @@ internal sealed class TarExtractor
             if (ke >= end - 1) throw Fail("неправильний pax-запис");
             int vs = ke + 1, vl = (int)end - 1 - vs;
             var key = Encoding.ASCII.GetString(d, ks, ke - ks);
+            if (key.StartsWith("GNU.sparse", StringComparison.Ordinal)) throw Fail("розріджені файли не підтримуються");
             if (key == "path" || key == "linkpath")
             {
                 if (Array.IndexOf(d, (byte)0, vs, vl) >= 0) throw Fail("нуль-байт в імені pax");
@@ -425,6 +451,7 @@ internal sealed class TarExtractor
             Begin(St.Meta, size);
             return;
         }
+        if (tf == 'S') throw Fail("розріджені файли не підтримуються");
         if (tf == 'g') { Limit(size); Skip(size); return; }
         if (++_entries > MaxFiles) throw Fail("забагато записів (більше 200000)");
         string nm;
@@ -440,6 +467,8 @@ internal sealed class TarExtractor
         if (_paxLink != null) { lk = _paxLink; _paxLink = null; }
         else if (_longLink != null) { lk = _longLink; _longLink = null; }
         else lk = CStr(h, 157, 100);
+        // ім'я з L/K/pax діє лише на цей запис, хто б його не дав
+        _paxPath = _longName = _paxLink = _longLink = null;
         if (_paxSize >= 0) size = _paxSize;
         _paxSize = -1;
         long mode = Oct(h, 100, 8);
@@ -468,7 +497,7 @@ internal sealed class TarExtractor
                 _out = Create(full);
                 _curPath = full; _curExec = exec;
             }
-            else _names.Add(rel);
+            else AddName(rel);
             Begin(St.Data, size);
             return;
         }
@@ -496,8 +525,8 @@ internal sealed class TarExtractor
         }
         var src = Norm(lk) ?? throw Unsafe(lk);
         if (rel.Length == 0 || src.Length == 0) throw Fail("неправильне жорстке посилання '", nm, "'");
-        if (_extract) { Copy(src, rel, exec); _count++; }
-        else { _names.Add(rel); _count++; }
+        if (_extract) { if (rel != src) Copy(src, rel, exec); _count++; }
+        else { AddName(rel); _count++; }
     }
 
     void Copy(string srcRel, string rel, bool exec)

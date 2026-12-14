@@ -50,7 +50,7 @@ typedef struct {
     int state;
     unsigned char hdr[512];
     int hn, zeros;
-    long long remain, pad, total, entries, count;
+    long long remain, pad, total, entries, count, names_bytes;
     char **names;
     size_t nnames, capnames;
     int meta_kind;
@@ -156,6 +156,7 @@ static char *norm(const char *name)
     char *out = malloc(n + 1);
     size_t on = 0;
     size_t i = 0;
+    int comps = 0;
     while (i < n) {
         if (name[i] == '/') { i++; continue; }
         size_t st = i;
@@ -172,9 +173,10 @@ static char *norm(const char *name)
         if (on) out[on++] = '/';
         memcpy(out + on, name + st, l);
         on += l;
+        if (++comps > 128) { free(out); return NULL; }
     }
     out[on] = 0;
-    if (on > 3800) { free(out); return NULL; }
+    if (on > 2048) { free(out); return NULL; }
     return out;
 }
 
@@ -232,13 +234,25 @@ static int lst(const char *p)
 #endif
 }
 
+/* індекс першої неперевіреної складової rel щодо уже перевіреної теки ld; > strlen(rel) - усе перевірено */
+static size_t common_prefix(const char *rel, const char *ld)
+{
+    size_t j = 0, from = 0;
+    while (rel[j] && rel[j] == ld[j]) {
+        if (rel[j] == '/') from = j + 1;
+        j++;
+    }
+    if (!rel[j] && (!ld[j] || ld[j] == '/')) return j + 1;
+    if (!ld[j] && rel[j] == '/') return j + 1;
+    return from;
+}
+
 static int walk(Tar *t, const char *rel, int create, int include_last)
 {
     size_t n = strlen(rel), from = 0;
     if (t->last_dir && create) {
-        size_t ld = strlen(t->last_dir);
-        if (include_last && !strcmp(rel, t->last_dir)) return 0;
-        if (ld > 0 && !strncmp(rel, t->last_dir, ld) && rel[ld] == '/') from = ld + 1;
+        from = common_prefix(rel, t->last_dir);
+        if (from > n) return 0;       /* усе вже перевірено */
     }
     char *full = join(t->dest, rel);
     size_t base = strlen(full) - n;
@@ -284,13 +298,12 @@ static int walk(Tar *t, const char *rel, int create, int include_last)
 }
 
 /* на місці файлу/посилання (не теки) звільнити шлях */
-static int clear_path(Tar *t, const char *full, const char *rel, int for_file)
+static int clear_path(Tar *t, const char *full, const char *rel)
 {
     int k = lst(full);
     if (k == 0) return 0;
     if (k < 0) return fail_os(t, full, errno, 0);
     if (k == 2) return fail(t, "'", rel, "' - тека, а в архіві не тека");
-    if (for_file && k == 1) return 0;
     char *e = nxh_delete_file(full);
     if (e) { fail(t, "", e, ""); free(e); return -1; }
     return 0;
@@ -315,7 +328,7 @@ static int out_create(Tar *t, const char *full, int *fd, NxhFile **f)
     if (!*f) { fail(t, "", err, ""); free(err); return -1; }
     return 0;
 #else
-    int o = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW;
+    int o = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW;
 #ifdef O_CLOEXEC
     o |= O_CLOEXEC;
 #endif
@@ -377,6 +390,7 @@ static int pax(Tar *t)
         while (ke < (size_t)end - 1 && d[ke] != '=') ke++;
         if (ke >= (size_t)end - 1) return fail(t, "неправильний pax-запис", "", "");
         size_t vs = ke + 1, vl = (size_t)end - 1 - vs, kl = ke - ks;
+        if (kl >= 10 && !memcmp(d + ks, "GNU.sparse", 10)) return fail(t, "розріджені файли не підтримуються", "", "");
         if ((kl == 4 && !memcmp(d + ks, "path", 4)) || (kl == 8 && !memcmp(d + ks, "linkpath", 8))) {
             char *v = dupn((const char *)d + vs, vl);
             if (strlen(v) != vl) { free(v); return fail(t, "нуль-байт в імені pax", "", ""); }
@@ -493,7 +507,7 @@ static int copy_hard(Tar *t, const char *src_rel, const char *rel, int exec)
     int rc = 0;
     int fd = -1;
     NxhFile *of = NULL;
-    if (walk(t, rel, 1, 0) || clear_path(t, full, rel, 1) || out_create(t, full, &fd, &of)) rc = -1;
+    if (walk(t, rel, 1, 0) || clear_path(t, full, rel) || out_create(t, full, &fd, &of)) rc = -1;
     if (!rc) {
         unsigned char *buf = malloc(65536);
         for (;;) {
@@ -512,13 +526,16 @@ static int copy_hard(Tar *t, const char *src_rel, const char *rel, int exec)
     return rc;
 }
 
-static void add_name(Tar *t, const char *rel)
+static int add_name(Tar *t, const char *rel)
 {
+    t->names_bytes += (long long)strlen(rel) + 16;
+    if (t->names_bytes > 67108864LL) return fail(t, "імена файлів перевищують 64 МБ", "", "");
     if (t->nnames == t->capnames) {
         t->capnames = t->capnames ? t->capnames * 2 : 64;
         t->names = realloc(t->names, t->capnames * sizeof(char *));
     }
     t->names[t->nnames++] = dups(rel);
+    return 0;
 }
 
 static int entry(Tar *t, int tf, const char *nm, const char *lk, long long size, int exec)
@@ -542,7 +559,7 @@ static int entry(Tar *t, int tf, const char *nm, const char *lk, long long size,
         if (limit(t, size)) { free(rel); return -1; }
         if (t->extract) {
             char *full = join(t->dest, rel);
-            if (walk(t, rel, 1, 0) || clear_path(t, full, rel, 1) || out_create(t, full, &t->out_fd, &t->out_f)) {
+            if (walk(t, rel, 1, 0) || clear_path(t, full, rel) || out_create(t, full, &t->out_fd, &t->out_f)) {
                 free(full);
                 free(rel);
                 return -1;
@@ -550,7 +567,7 @@ static int entry(Tar *t, int tf, const char *nm, const char *lk, long long size,
             t->out_open = 1;
             t->cur_path = full;
             t->cur_exec = exec;
-        } else add_name(t, rel);
+        } else if (add_name(t, rel)) { free(rel); return -1; }
         free(rel);
         return begin(t, S_DATA, size);
     }
@@ -571,7 +588,7 @@ static int entry(Tar *t, int tf, const char *nm, const char *lk, long long size,
 #ifndef _WIN32
         if (t->extract) {
             char *full = join(t->dest, rel);
-            if (walk(t, rel, 1, 0) || clear_path(t, full, rel, 0)) rc = -1;
+            if (walk(t, rel, 1, 0) || clear_path(t, full, rel)) rc = -1;
             else if (symlink(lk, full) != 0) rc = fail_os(t, full, errno, 0);
             free(full);
         }
@@ -588,10 +605,10 @@ static int entry(Tar *t, int tf, const char *nm, const char *lk, long long size,
         return fail(t, "неправильне жорстке посилання '", nm, "'");
     }
     if (t->extract) {
-        rc = copy_hard(t, src, rel, exec);
+        if (strcmp(rel, src)) rc = copy_hard(t, src, rel, exec);
         if (!rc) t->count++;
     } else {
-        add_name(t, rel);
+        rc = add_name(t, rel);
         t->count++;
     }
     free(rel);
@@ -631,6 +648,7 @@ static int header(Tar *t)
         t->meta.n = 0;
         return begin(t, S_META, size);
     }
+    if (tf == 'S') return fail(t, "розріджені файли не підтримуються", "", "");
     if (tf == 'g') {
         if (limit(t, size)) return -1;
         return skip(t, size);
@@ -653,6 +671,11 @@ static int header(Tar *t)
     if (t->pax_link) { lk = t->pax_link; t->pax_link = NULL; }
     else if (t->long_link) { lk = t->long_link; t->long_link = NULL; }
     else lk = dupn((const char *)h + 157, cstr_len(h + 157, 100));
+    /* ім'я з L/K/pax діє лише на цей запис, хто б його не дав */
+    free(t->pax_path); t->pax_path = NULL;
+    free(t->long_name); t->long_name = NULL;
+    free(t->pax_link); t->pax_link = NULL;
+    free(t->long_link); t->long_link = NULL;
     if (t->pax_size >= 0) size = t->pax_size;
     t->pax_size = -1;
     long long mode = oct(h + 100, 8);
@@ -727,57 +750,75 @@ static int in_write(void *ctx, const unsigned char *d, size_t n)
 
 static int read_n(NxhFile *f, unsigned char *b, size_t n) { return nxh_fread(f, b, n) == (long)n ? 0 : -1; }
 
-/* gzip: заголовок (10 байтів + FEXTRA, FNAME, FCOMMENT, FHCRC), потік deflate, хвіст CRC32 + ISIZE */
+/* чистий кінець: після кінцевих блоків або на межі запису (як GNU tar) */
+static int clean_end(const Tar *t) { return t->state == S_END || (t->state == S_HDR && t->hn == 0); }
+
+/* gzip: члени один за одним (заголовок 10 байтів + FEXTRA, FNAME, FCOMMENT, FHCRC, потік deflate, хвіст
+ * CRC32 + ISIZE); далі - наступний член, якщо за хвостом знову 1f 8b, інакше решту ігноруємо */
 static int run_gz(Tar *t, In *x, NxhFile *f, const char *path, unsigned char *b, long n)
 {
-    if (n < 10 || b[2] != 8) return fail(t, "непідтримуваний або обрізаний заголовок gzip", "", "");
-    int fl = b[3];
-    long hl = 10;
-    int bad = 0;
-    if (fl & 4) {
-        if (read_n(f, b, 2)) bad = 1;
-        else {
-            long xl = b[0] + b[1] * 256L;
-            hl += 2 + xl;
-            while (xl > 0 && !bad) {
-                long k = xl > 512 ? 512 : xl;
-                if (read_n(f, b, (size_t)k)) bad = 1;
-                xl -= k;
-            }
-        }
-    }
-    for (int z = 0; z < 2 && !bad; z++) {
-        if (fl & (8 << z)) {
-            for (;;) {
-                hl++;
-                if (read_n(f, b, 1)) { bad = 1; break; }
-                if (b[0] == 0) break;
-            }
-        }
-    }
-    if (!bad && (fl & 2)) {
-        hl += 2;
-        if (read_n(f, b, 2)) bad = 1;
-    }
-    if (bad) return fail(t, "архів обрізано", "", "");
-    size_t used = 0;
-    int ir = deflate_inflate_used(0, in_read, in_write, x, &used);
-    if (!t->err) {
-        if (ir == INF_EOF) fail(t, "архів обрізано", "", "");
-        else if (ir == INF_DATA) fail(t, "пошкоджені дані gzip", "", "");
-        else if (ir == INF_MEM) fail(t, "не вистачає пам'яті", "", "");
-        else if (ir == INF_IO) fail_os(t, path, EIO, 0);
-        else if (ir == INF_OK && t->state == S_END && x->post <= 1048576) {
-            /* хвіст gzip: CRC32 і довжина (за модулем 2^32) усього розпакованого */
-            if (nxh_fseek(f, (int64_t)hl + (int64_t)used) != 0 || nxh_fread(f, b, 8) != 8) fail(t, "архів обрізано", "", "");
+    long long pos = 0;
+    int first = 1;
+    for (;;) {
+        if (!first) {
+            if (nxh_fseek(f, pos) != 0) break;
+            n = nxh_fread(f, b, 10);
+            if (n < 10 || b[0] != 0x1f || b[1] != 0x8b || b[2] != 8) break;
+        } else if (n < 10 || b[2] != 8) return fail(t, "непідтримуваний або обрізаний заголовок gzip", "", "");
+        first = 0;
+        int fl = b[3];
+        long hl = 10;
+        int bad = 0;
+        if (fl & 4) {
+            if (read_n(f, b, 2)) bad = 1;
             else {
-                uint32_t wc = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-                uint32_t wl = (uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
-                if (wc != x->crc || wl != (uint32_t)x->isize) fail(t, "пошкоджені дані gzip", "", "");
+                long xl = b[0] + b[1] * 256L;
+                hl += 2 + xl;
+                while (xl > 0 && !bad) {
+                    long k = xl > 512 ? 512 : xl;
+                    if (read_n(f, b, (size_t)k)) bad = 1;
+                    xl -= k;
+                }
             }
         }
+        for (int z = 0; z < 2 && !bad; z++) {
+            if (fl & (8 << z)) {
+                for (;;) {
+                    hl++;
+                    if (read_n(f, b, 1)) { bad = 1; break; }
+                    if (b[0] == 0) break;
+                }
+            }
+        }
+        if (!bad && (fl & 2)) {
+            hl += 2;
+            if (read_n(f, b, 2)) bad = 1;
+        }
+        if (bad) return fail(t, "архів обрізано", "", "");
+        x->crc = 0;
+        x->isize = 0;
+        size_t used = 0;
+        int ir = deflate_inflate_used(0, in_read, in_write, x, &used);
+        if (!t->err) {
+            if (ir == INF_EOF) fail(t, "архів обрізано", "", "");
+            else if (ir == INF_DATA) fail(t, "пошкоджені дані gzip", "", "");
+            else if (ir == INF_MEM) fail(t, "не вистачає пам'яті", "", "");
+            else if (ir == INF_IO) fail_os(t, path, EIO, 0);
+            else if (ir == INF_OK) {
+                /* хвіст gzip: CRC32 і довжина (за модулем 2^32) розпакованого цим членом */
+                if (nxh_fseek(f, pos + hl + (long long)used) != 0 || nxh_fread(f, b, 8) != 8) fail(t, "архів обрізано", "", "");
+                else {
+                    uint32_t wc = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+                    uint32_t wl = (uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
+                    if (wc != x->crc || wl != (uint32_t)x->isize) fail(t, "пошкоджені дані gzip", "", "");
+                }
+            }
+        }
+        if (t->err) return -1;
+        if (ir != INF_OK) break;
+        pos += hl + (long long)used + 8;
     }
-    return t->err ? -1 : 0;
+    return 0;
 }
 
 static int run(Tar *t, const char *path)
@@ -811,7 +852,7 @@ static int run(Tar *t, const char *path)
         }
     }
     nxh_fclose(f);
-    if (!rc && !t->err && t->state != S_END) fail(t, "архів обрізано", "", "");
+    if (!rc && !t->err && !clean_end(t)) fail(t, "архів обрізано", "", "");
     return t->err ? -1 : 0;
 }
 

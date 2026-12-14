@@ -36,9 +36,9 @@ fi
 run() {   # run <cs|nn|sy> <архів> <тека> [ліміт]
     local who="$1"; shift
     case $who in
-        cs) if nx_have_cs; then (cd "$W" && "$NX" "$HERE/tar_read.nx" "$@" 2>&1); else (cd "$W" && "$NEXT" "$HERE/tar_read.nx" "$@" 2>&1); fi ;;
-        nn) (cd "$W" && "$NEXT" "$HERE/tar_read.nx" "$@" 2>&1) ;;
-        sy) (cd "$W" && "$W/sy_tar_read" "$@" 2>&1) ;;
+        cs) if nx_have_cs; then (cd "$W" && timeout 300 "$NX" "$HERE/tar_read.nx" "$@" 2>&1); else (cd "$W" && timeout 300 "$NEXT" "$HERE/tar_read.nx" "$@" 2>&1); fi ;;
+        nn) (cd "$W" && timeout 300 "$NEXT" "$HERE/tar_read.nx" "$@" 2>&1) ;;
+        sy) (cd "$W" && timeout 300 "$W/sy_tar_read" "$@" 2>&1) ;;
     esac | sed -E "s#$W#W#g; s/рядок [0-9]+: //"
 }
 ok() { pass=$((pass + 1)); echo "  OK    $1"; }
@@ -136,9 +136,11 @@ while IFS=$'\t' read -r a kw lim flag; do
     for who in $ROLES; do
         rm -rf "$W/box/dest_$who"
         run $who "$W/evil/$a" "$W/box/dest_$who" $([ "$lim" != 0 ] && echo "$lim") > "$W/bo_${who}"
+        # ent: лише рядок entries (extract за такого архіву впирається в обмеження ОС на довжину імені)
+        if [ "$flag" = ent ]; then grep '^entries' "$W/bo_${who}" > "$W/bo_${who}.t"; mv "$W/bo_${who}.t" "$W/bo_${who}"; pfx=entries; cls=tarEntries; else pfx=extract; cls=tarExtract; fi
         # nocs: C#-nx (справжній) може не відхилити - тоді його вивід не перевіряємо й не порівнюємо
         if [ "$flag" = nocs ] && [ "$who" = cs ] && nx_have_cs; then continue; fi
-        if ! grep -q "^extract ПОМИЛКА: .*tarExtract: .*$kw" "$W/bo_${who}"; then bad "$a: $who не відхилив з '$kw': $(grep '^extract' "$W/bo_${who}" | head -c 200)"; good=0; fi
+        if ! grep -q "^$pfx ПОМИЛКА: .*$cls: .*$kw" "$W/bo_${who}"; then bad "$a: $who не відхилив з '$kw': $(grep "^$pfx" "$W/bo_${who}" | head -c 200)"; good=0; fi
         if [ "$flag" = any ]; then continue; fi
         if [ -z "$first" ]; then first=$who; else
             if ! cmp -s "$W/bo_$first" "$W/bo_$who"; then bad "$a: вивід $who != $first"; diff "$W/bo_$first" "$W/bo_$who" | head -6; good=0; fi
@@ -151,6 +153,30 @@ while IFS=$'\t' read -r a kw lim flag; do
     fi
     [ $good = 1 ] && ok "$a"
 done < "$W/evil/cases.txt"
+# архіви, які мають бути прийняті (чистий EOF на межі запису, кілька gzip-членів, hard t -> t, швидкість)
+while IFS=$'\t' read -r a ents ext; do
+    first=; good=1
+    for who in $ROLES; do
+        rm -rf "$W/box" && mkdir -p "$W/box"
+        run $who "$W/evil/$a" "$W/box/dest" > "$W/ok_$who"
+        if { [ "$ents" != "*" ] && [ "$(grep '^entries' "$W/ok_$who")" != "$ents" ]; } || [ "$(grep '^extract' "$W/ok_$who")" != "$ext" ]; then bad "$a: $who: $(head -c 300 "$W/ok_$who")"; good=0; fi
+        if [ -z "$first" ]; then first=$who; else cmp -s "$W/ok_$first" "$W/ok_$who" || { bad "$a: вивід $who != $first"; good=0; }; fi
+    done
+    [ $good = 1 ] && ok "прийнято: $a"
+done < "$W/evil/ok.txt"
+for who in $ROLES; do
+    rm -rf "$W/box" && mkdir -p "$W/box"; run $who "$W/evil/hard_same.tar" "$W/box/dest" >/dev/null
+    if [ "$(cat "$W/box/dest/t")" = hello ]; then ok "hard t -> t не обнуляє файл ($who)"; else bad "hard t -> t: вміст '$(cat "$W/box/dest/t")' ($who)"; fi
+done
+# наявне в destDir жорстке посилання на чужий файл не перезаписує чужий файл; файл 0444 і запущений-подібний замінюються
+for who in $ROLES; do
+    rm -rf "$W/box" && mkdir -p "$W/box/dest"
+    printf KEEP > "$W/box/foreign"; ln "$W/box/foreign" "$W/box/dest/f"
+    printf OLD > "$W/box/dest/g"; chmod 444 "$W/box/dest/g"
+    printf '#!/bin/sh\n' > "$W/box/dest/x.sh"; chmod 755 "$W/box/dest/x.sh"
+    run $who "$W/evil/over.tar" "$W/box/dest" > "$W/over_$who"
+    if [ "$(cat "$W/box/foreign")" = KEEP ] && [ "$(cat "$W/box/dest/f")" = new_f ] && [ "$(cat "$W/box/dest/g")" = new_g ] && [ "$(cat "$W/box/dest/x.sh")" = new_x ]; then ok "перезапис: чужий hardlink, 0444, виконуваний ($who)"; else bad "перезапис ($who): foreign=$(cat "$W/box/foreign") f=$(cat "$W/box/dest/f") g=$(cat "$W/box/dest/g") $(head -c 200 "$W/over_$who")"; fi
+done
 # наявне посилання назовні в теці призначення: файл крізь нього - відхилити, ціль не чіпати
 for who in $ROLES; do
     rm -rf "$W/box" "$W/outside_t" && mkdir -p "$W/box/dest" "$W/outside_t" && ln -s "$W/outside_t" "$W/box/dest/a"

@@ -119,8 +119,6 @@ put("bad_checksum", bytes(bad), "контрольна сума")
 good = entry("f.txt", b"hello" * 1000) + entry("g.txt", b"world" * 1000) + END
 put("truncated_tar_in_data", good[:512 + 2000], "обрізано")
 put("truncated_tar_in_header", good[:512 * 12 + 100], "обрізано")
-put("no_end_blocks", entry("f.txt", b"hello"), "обрізано")
-put("one_zero_block", entry("f.txt", b"hello") + b"\0" * 512, "обрізано")
 gzfull = gzip.compress(good + b"\0" * 20000, 6, mtime=0)
 open(os.path.join(out, "truncated_gz.tar.gz"), "wb").write(gzfull[:len(gzfull) // 2])
 cases.append(("truncated_gz.tar.gz", "обрізано", 0, ""))
@@ -154,14 +152,58 @@ putgz("gz_trailer_missing", g6[:-8], "обрізано", "nocs")
 putgz("gz_deflate_flipped", flip(g6, len(g6) // 2, 20), ".", "any")
 open(os.path.join(out, "garbage.tar"), "wb").write(os.urandom(5000))
 cases.append(("garbage.tar", "контрольна сума", 0, ""))
-open(os.path.join(out, "empty.tar"), "wb").write(b"")
-cases.append(("empty.tar", "обрізано", 0, ""))
 open(os.path.join(out, "tiny.tar"), "wb").write(b"abc")
 cases.append(("tiny.tar", "обрізано", 0, ""))
 
 # pre.tar: не в cases.txt - tar_cross.sh кладе в теку призначення посилання "a" назовні й розпаковує його
 open(os.path.join(out, "pre.tar"), "wb").write(entry("a/passwd", b"pwned") + header("a/d/", typ=b"5") + END)
 
+# --- прийняті (ok.txt: архів, очікуваний рядок entries, очікуваний рядок extract) ---
+oks = []
+
+
+def ok(fn, blob, names, count, gz=False):
+    if gz:
+        blob = gzip.compress(blob, 6, mtime=0)
+    open(os.path.join(out, fn), "wb").write(blob)
+    # names None - рядок entries не звіряється з еталоном (toString обрізає довгі масиви), лише між виконавцями
+    oks.append((fn, "*" if names is None else "entries: [" + ", ".join(names) + "]", "extract: %d" % count))
+
+
+ok("empty.tar", b"", [], 0)
+ok("no_end_blocks.tar", entry("f.txt", b"hello"), ["f.txt"], 1)
+ok("no_end_blocks.tar.gz", entry("f.txt", b"hello"), ["f.txt"], 1, gz=True)
+ok("one_zero_block.tar", entry("f.txt", b"hello") + b"\0" * 512, ["f.txt"], 1)
+# жорстке посилання t -> t (tar cf a t t): файл не має обнулитись
+ok("hard_same.tar", entry("t", b"hello") + header("t", typ=b"1", link="t") + END, ["t", "t"], 2)
+# ім'я з L, перекрите pax path, не має переходити на наступний запис
+ok("long_pending.tar", entry("././@LongLink", b"A.txt\0", typ=b"L") + entry("p", pax({"path": "B.txt"}), typ=b"x")
+   + entry("ignored", b"1") + entry("c.txt", b"2") + END, ["B.txt", "c.txt"], 2)
+# кілька gzip-членів
+two = entry("f1", b"one" * 300) + entry("f2", b"two" * 300) + END
+cut = 512 + 1024
+ok("two_members.tar.gz", b"", ["f1", "f2"], 2)
+open(os.path.join(out, "two_members.tar.gz"), "wb").write(gzip.compress(two[:cut], 6, mtime=0) + gzip.compress(two[cut:], 6, mtime=0))
+# два шляхи на чергування гілок завглибшки 100 (час: квадратична перевірка шляху)
+da = "/".join("a%d" % i for i in range(100))
+db = "/".join("b%d" % i for i in range(100))
+alt = b"".join(entry(("%s/f%d" % (da if i % 2 == 0 else db, i)), b"x") for i in range(3000)) + END
+ok("deep_alternate.tar.gz", alt, None, 3000, gz=True)
+open(os.path.join(out, "over.tar"), "wb").write(entry("f", b"new_f") + entry("g", b"new_g") + entry("x.sh", b"new_x", mode=0o755) + END)
+# E: NFD "e"+U+0301 проти "é": не порівнювати за культурою
+nfd = "e\u0301e\u0301"
+nfc = "\u00e9\u00e9ab"
+put("culture_prefix", header(nfc, typ=b"2", link=".") + header(nfd + "/", typ=b"5") + entry(nfc + "/x", b"x") + END, THRU)
+put("too_deep", entry("././@LongLink", ("/".join("d%d" % i for i in range(129)) + "/f").encode() + b"\0", typ=b"L") + entry("x", b"x") + END, PATH)
+put("sparse_type", header("sp", 100, typ=b"S") + b"\0" * 512 + END, "розріджені")
+put("sparse_pax", entry("p", pax({"GNU.sparse.major": "1", "GNU.sparse.minor": "0"}), typ=b"x") + entry("f", b"x") + END, "розріджені")
+# забагато імен для tarEntries (бюджет 64 МБ): прапорець ent - лише рядок entries
+longnames = b"".join(entry("././@LongLink", ("/".join(("n%d_" % i + "a" * 296) if k == 0 else "b" * 190 for k in range(10))).encode() + b"\0", typ=b"L") + header("x", 0) for i in range(40000)) + END
+put("names_budget", longnames, "перевищують", flag="ent")
+
+with open(os.path.join(out, "ok.txt"), "w") as f:
+    for c in oks:
+        f.write("%s\t%s\t%s\n" % c)
 with open(os.path.join(out, "cases.txt"), "w") as f:
     for c in cases:
         f.write("%s\t%s\t%d\t%s\n" % c)
