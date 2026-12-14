@@ -307,25 +307,31 @@ func _tarJoin(dest: ptr<uint8>, rel: ptr<uint8>) -> ptr<uint8> {
 // режим lstat (без розкриття посилань); -errno
 func _tarLstat(p: ptr<uint8>, mode: ptr<int64>) -> int64 {
     if isWindows() {
-        var fi: FileInfo
-        var r = fileInfo(p, fi)
-        if r != 0 {
+        // GetFileAttributesW не розкриває посилань: reparse point (0x400) - як символічне посилання
+        var w = __nx_wpath(p)
+        var at = wincall("GetFileAttributesW", w) & 4294967295
+        free(w)
+        if at == 4294967295 {
             return 0 - 2
         }
-        if fi.isDir {
+        if (at & 1024) != 0 {
+            mode[0] = 40960
+        } else if (at & 16) != 0 {
             mode[0] = 16384
         } else {
             mode[0] = 32768
         }
         return 0
+    } else {
+        var st: ptr<uint8> = stackbuf(144)
+        var r2 = syscall(6, p, st)
+        if r2 < 0 {
+            return r2
+        }
+        var m: ptr<uint32> = asptr(st + 24)
+        mode[0] = int64(m[0])
+        return 0
     }
-    var st: ptr<uint8> = stackbuf(144)
-    var r2 = syscall(6, p, st)
-    if r2 < 0 {
-        return r2
-    }
-    var m: ptr<uint32> = asptr(st + 24)
-    mode[0] = int64(m[0])
     return 0
 }
 
@@ -426,24 +432,26 @@ func _tarWalk(t: ptr<Tar>, rel: ptr<uint8>, create: bool, includeLast: bool) -> 
 func _tarCreate(t: ptr<Tar>, full: ptr<uint8>, exec: bool) -> ptr<ZFile> {
     var err: ptr<uint8> = asptr(0)
     if isWindows() {
-        var wf = _zipOpen(full, _ZF_WRITE, _ZF_CREATE, _ZF_SHARE_NONE, 0, addr(err))
+        var wf = _zipOpen(full, _ZF_WRITE, _ZF_CREATE_NEW, _ZF_SHARE_NONE, 0, addr(err))
         if wf == null {
             _tarFail(t, "", err, "")
             free(err)
         }
         return wf
+    } else {
+        var fd = syscall(2, full, 524288 | 131072 | 1 | 64 | 128, 420)
+        if fd < 0 {
+            var s = _zipIoErr(full, 0 - fd, false)
+            _tarFail(t, "", s, "")
+            free(s)
+            return asptr(0)
+        }
+        var f = new(ZFile)
+        f.fd = fd
+        f.path = _zipFullPath(full)
+        return f
     }
-    var fd = syscall(2, full, 524288 | 131072 | 1 | 64 | 128, 420)
-    if fd < 0 {
-        var s = _zipIoErr(full, 0 - fd, false)
-        _tarFail(t, "", s, "")
-        free(s)
-        return asptr(0)
-    }
-    var f = new(ZFile)
-    f.fd = fd
-    f.path = _zipFullPath(full)
-    return f
+    return asptr(0)
 }
 
 // на місці файлу/посилання (не теки) звільнити шлях; -1 - це тека чи помилка
@@ -480,12 +488,35 @@ func _tarClear(t: ptr<Tar>, full: ptr<uint8>, rel: ptr<uint8>, forFile: bool) ->
 func _tarChmod(full: ptr<uint8>, exec: bool) {
     if isWindows() {
         return
+    } else {
+        var m: int64 = 420
+        if exec {
+            m = 493
+        }
+        syscall(90, full, m)
     }
-    var m: int64 = 420
-    if exec {
-        m = 493
+}
+
+// символічне посилання з архіву; на Windows пропускається (не пишемо крізь reparse point)
+func _tarSymlink(t: ptr<Tar>, rel: ptr<uint8>, lk: ptr<uint8>) -> int64 {
+    var rc: int64 = 0
+    if isWindows() {
+        return 0
+    } else {
+        var full2 = _tarJoin(t.dest, rel)
+        if _tarWalk(t, rel, true, false) != 0 || _tarClear(t, full2, rel, false) != 0 {
+            rc = 0 - 1
+        } else {
+            var sr = syscall(88, lk, full2)
+            if sr < 0 {
+                var s = _zipIoErr(full2, 0 - sr, false)
+                rc = _tarFail(t, "", s, "")
+                free(s)
+            }
+        }
+        free(full2)
     }
-    syscall(90, full, m)
+    return rc
 }
 
 // ---------- службові записи ----------
@@ -996,19 +1027,8 @@ func _tarEntry(t: ptr<Tar>, tf: int64, nm: ptr<uint8>, lk: ptr<uint8>, size0: in
             free(rel)
             return 0 - 1
         }
-        if t.extract && !isWindows() {
-            var full2 = _tarJoin(t.dest, rel)
-            if _tarWalk(t, rel, true, false) != 0 || _tarClear(t, full2, rel, false) != 0 {
-                rc = 0 - 1
-            } else {
-                var sr = syscall(88, lk, full2)
-                if sr < 0 {
-                    var s = _zipIoErr(full2, 0 - sr, false)
-                    rc = _tarFail(t, "", s, "")
-                    free(s)
-                }
-            }
-            free(full2)
+        if t.extract {
+            rc = _tarSymlink(t, rel, lk)
         }
         free(rel)
         if rc != 0 {
