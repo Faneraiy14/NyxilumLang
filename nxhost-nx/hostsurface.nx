@@ -1108,9 +1108,11 @@ struct Surf {
     onTop: bool         // острівець (surfaceOnTop, surfaceSkipTaskbar, surfaceAllDesktops, surfaceRoundCorners):
     skipTb: bool        // стан, щоб без вікна було що повернути через surfaceWindowState
     allDesk: bool
-    round: int64
-    bx: int64           // останнє surfaceSetBounds (без вікна - лише запам'ятовується)
-    by: int64
+    round: float64      // логічні значення, як їх передала програма (surfaceWindowState)
+    bx: float64         // останнє surfaceSetBounds
+    by: float64
+    pw: int64           // розмір з останнього surfaceSetBounds без вікна (фізичні пікселі; 0 - не було)
+    ph: int64
 }
 
 // події вікна (якщо є) - у чергу; ms - скільки чекати першої
@@ -1850,6 +1852,18 @@ func n_surfaceSetBounds(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int
     if s == null {
         return 2
     }
+    for k in 1..5 {
+        if nyx_type(argv[k]) != T_NUMBER {
+            return hRaise(vm, "surfaceSetBounds: x, y, ширина й висота - числа")
+        }
+    }
+    var lx = nyx_to_number(argv[1])
+    var ly = nyx_to_number(argv[2])
+    var lw = nyx_to_number(argv[3])
+    var lh = nyx_to_number(argv[4])
+    if !(lw >= 1.0 && lh >= 1.0 && lw <= 32767.0 && lh <= 32767.0 && lx >= -32768.0 && lx <= 32767.0 && ly >= -32768.0 && ly <= 32767.0) {
+        return hRaise(vm, "surfaceSetBounds: ширина й висота - від 1 до 32767, x і y - від -32768 до 32767")
+    }
     var x: int64 = 0
     var y: int64 = 0
     var w: int64 = 0
@@ -1857,11 +1871,13 @@ func n_surfaceSetBounds(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int
     if !sfX(vm, argv[1], addr(x)) || !sfX(vm, argv[2], addr(y)) || !sfX(vm, argv[3], addr(w)) || !sfX(vm, argv[4], addr(h)) {
         return 2
     }
-    if w < 1 || h < 1 || w > 32767 || h > 32767 || x < -32768 || x > 32767 || y < -32768 || y > 32767 {
-        return hRaise(vm, "surfaceSetBounds: ширина й висота - від 1 до 32767, x і y - від -32768 до 32767")
-    }
-    s.bx = x
-    s.by = y
+    // з масштабом фізичні пікселі можуть вийти за межі протоколу X11 / Win32
+    w = imin(imax(w, 1), 32767)
+    h = imin(imax(h, 1), 32767)
+    x = imin(imax(x, -32768), 32767)
+    y = imin(imax(y, -32768), 32767)
+    s.bx = lx
+    s.by = ly
     ret[0] = nyx_null()
     if s.closed {
         return 0
@@ -1870,13 +1886,24 @@ func n_surfaceSetBounds(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int
         xwSetBounds(s.xw, x, y, w, h)
     } else if s.ww != null {
         wwSetBounds(s.ww, x, y, w, h)
-    } else if s.mw == null && (w != s.cv.w || h != s.cv.h) {
-        // без вікна: розмір міняє та сама подія resize, що й у вікна
-        var e = nyx_struct_new(vm)
-        nyx_field_set(vm, e, "type", hString(vm, "resize"))
-        nyx_field_set(vm, e, "width", nyx_number(float64(w)))
-        nyx_field_set(vm, e, "height", nyx_number(float64(h)))
-        sfPost(vm, s, e)
+    } else if s.mw == null {
+        // без вікна: розмір міняє та сама подія resize, що й у вікна; порівнюється з останнім запитаним
+        // (попередня подія могла ще не дійти до полотна)
+        var cw = s.cv.w
+        var ch = s.cv.h
+        if s.pw > 0 {
+            cw = s.pw
+            ch = s.ph
+        }
+        if w != cw || h != ch {
+            s.pw = w
+            s.ph = h
+            var e = nyx_struct_new(vm)
+            nyx_field_set(vm, e, "type", hString(vm, "resize"))
+            nyx_field_set(vm, e, "width", nyx_number(float64(w)))
+            nyx_field_set(vm, e, "height", nyx_number(float64(h)))
+            sfPost(vm, s, e)
+        }
     }
     return 0
 }
@@ -1891,18 +1918,17 @@ func n_surfaceScreenSize(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<in
         return 2
     }
     var wh: ptr<int64> = asptr(stackbuf(16))
-    wh[0] = 1920
-    wh[1] = 1080
+    var a = nyx_array_new(vm)
     if s.xw != null && !s.closed {
-        wh[0] = s.xw.x.rootW
-        wh[1] = s.xw.x.rootH
+        xwScreenSize(s.xw, wh)
     } else if s.ww != null && !s.closed {
         wwScreenSize(wh)
-    } else if SF_SCALE != 1.0 {
-        wh[0] = cint(mRint(float64(wh[0]) * SF_SCALE))
-        wh[1] = cint(mRint(float64(wh[1]) * SF_SCALE))
+    } else {
+        nyx_array_push(vm, a, nyx_number(1920.0))
+        nyx_array_push(vm, a, nyx_number(1080.0))
+        ret[0] = a
+        return 0
     }
-    var a = nyx_array_new(vm)
     nyx_array_push(vm, a, nyx_number(mFloor(float64(wh[0]) / SF_SCALE)))
     nyx_array_push(vm, a, nyx_number(mFloor(float64(wh[1]) / SF_SCALE)))
     ret[0] = a
@@ -1984,14 +2010,18 @@ func n_surfaceRoundCorners(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<
     if s == null {
         return 2
     }
-    var r: int64 = 0
-    if nyx_type(argv[1]) != T_NUMBER || !sfX(vm, argv[1], addr(r)) {
+    if nyx_type(argv[1]) != T_NUMBER {
         return hRaise(vm, "surfaceRoundCorners: другий аргумент - радіус (число, 0 - прямі кути)")
     }
-    if r < 0 || r > 4096 {
+    var lr = nyx_to_number(argv[1])
+    if !(lr >= 0.0 && lr <= 4096.0) {
         return hRaise(vm, "surfaceRoundCorners: радіус - від 0 до 4096")
     }
-    s.round = r
+    var r: int64 = 0
+    if !sfX(vm, argv[1], addr(r)) {
+        return 2
+    }
+    s.round = lr
     if s.xw != null && !s.closed {
         xwSetRound(s.xw, r)
     }
@@ -2012,12 +2042,12 @@ func n_surfaceWindowState(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<i
         return 2
     }
     var e = nyx_struct_new(vm)
-    nyx_field_set(vm, e, "x", nyx_number(mFloor(float64(s.bx) / SF_SCALE)))
-    nyx_field_set(vm, e, "y", nyx_number(mFloor(float64(s.by) / SF_SCALE)))
+    nyx_field_set(vm, e, "x", nyx_number(s.bx))
+    nyx_field_set(vm, e, "y", nyx_number(s.by))
     nyx_field_set(vm, e, "onTop", nyx_bool(int32(s.onTop)))
     nyx_field_set(vm, e, "skipTaskbar", nyx_bool(int32(s.skipTb)))
     nyx_field_set(vm, e, "allDesktops", nyx_bool(int32(s.allDesk)))
-    nyx_field_set(vm, e, "round", nyx_number(mFloor(float64(s.round) / SF_SCALE)))
+    nyx_field_set(vm, e, "round", nyx_number(s.round))
     ret[0] = e
     return 0
 }

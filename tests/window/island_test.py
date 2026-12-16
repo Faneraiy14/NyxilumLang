@@ -25,7 +25,7 @@ env = dict(os.environ, NX_HEADLESS="1", NX_NO_CACHE="1")
 r = subprocess.run([NX, os.path.join(HERE, "island_headless.nx")], capture_output=True, text=True, env=env, timeout=60)
 check("без вікна: стан, resize, помилки", r.stdout.splitlines(), [
     "1920x1080", "False False False 0", "760 8 True True True 20", "200x40", "resize 400x120", "400x120",
-    "True", "False 0", "10"])
+    "True", "False 0", "10", "400x120", "400x120", "3 1 1 1920x1080"])
 
 def x11_part():
     if not shutil.which("Xvfb"):
