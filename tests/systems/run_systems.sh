@@ -138,7 +138,7 @@ cmp_cs() {
 if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude "$PRE" >/dev/null 2>&1; then
   if ! nx_have_cs; then echo "⚠️  C#-nx нема - «.s nxc = C#» пропущено (свідомо: після заморозки еталон .s - сам nxc, H8_AUDIT §5 крок 7)"
   else
-    cbad=""; cn=0
+    cbad=""; cn=0; cskip=""
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*; + nyxvm на Nyx (H6)
     # і multi_test (кілька VM nyxvm-nx у потоках, H6 крок 3a), і api.nx - C API бібліотекою (--obj, крок 3b)
     for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx sha3_cross.nx mlkem_cross.nx mldsa_cross.nx ed_sign_cross.nx ec_sign_cross.nx argon2_cross.nx x509_dump.nx rsa_cross.nx tls_get.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx ../../nyxvm-nx/nyxvm.nx ../../nyxvm-nx/multi_test.nx ../../nyxvm-nx/api.nx; do
@@ -146,6 +146,9 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         case "$f" in */nyxvm-nx/api.nx) o="--obj" ;; esac
         "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 $o >/dev/null 2>&1
         "$W/nxc" "$f" -o "$W/nx_$n.s" $o --prelude "$PRE" >/dev/null 2>&1
+        # C# не збирає тест (sys/dyn - динамічний ELF, з'явився після cs-final), а nxc зібрав: не провал,
+        # а «C# не вміє»; список видно в рядку OK. Якщо не зібрав і nxc - це провал, як раніше
+        if [ ! -s "$W/cs_$n.s" ] && [ -s "$W/nx_$n.s" ]; then cskip="$cskip $n"; continue; fi
         cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
     for f in errors/*.nx; do
@@ -160,7 +163,7 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         "$W/nxc" "$f" -o "$W/nx_$n.s" --prelude "$PRE" >/dev/null 2>&1
         cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
-    if [ -z "$cbad" ]; then ok "компілятор на Nx = C# ($cn файлів: .s і тексти помилок)"; else bad "компілятор на Nx" "$cbad
+    if [ -z "$cbad" ]; then ok "компілятор на Nx = C# ($cn файлів: .s і тексти помилок${cskip:+; C# не збирає, новіше за cs-final:$cskip})"; else bad "компілятор на Nx" "$cbad
 $cdiff"; fi
   fi
     mkdir -p "$W/b2" "$W/b3"
