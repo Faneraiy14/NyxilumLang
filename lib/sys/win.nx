@@ -1,0 +1,653 @@
+// sys/win - обгортки Windows API поверх sys/dyn: рядки UTF-16, реєстр, служби, права адміністратора.
+// import "sys/win". Лише для програм, зібраних nxc --pe --target windows-x64 (як і sys/dyn); на інших ОС
+// кожна функція повертає «не вдалося» (0, false, null), а winLastError() - 50 (ERROR_NOT_SUPPORTED).
+// Як і sys/dyn - лише з ГОЛОВНОГО потоку.
+//
+// Рядки:
+//   winWide(s) -> ptr<uint16>       UTF-8 -> UTF-16 з нулем у кінці (alloc; free)
+//   winUtf8(w) -> ptr<uint8>        UTF-16 з нулем -> UTF-8 (alloc; free)
+//   winWideLen(w) -> int64          довжина UTF-16 в одиницях (без нуля); null - 0
+//
+// Реєстр (root: WIN_HKCU, WIN_HKLM, WIN_HKCR, WIN_HKU; шлях - "Software\\Щось"; вигляд завжди 64-бітний):
+//   winRegType(root, path, name) -> тип значення (WIN_REG_SZ, WIN_REG_DWORD...) або -1, якщо значення чи ключа нема
+//   winRegGetDword(root, path, name, def) -> int64     def - якщо нема або тип не DWORD
+//   winRegGetStr(root, path, name) -> ptr<uint8>       REG_SZ / REG_EXPAND_SZ (без розгортання); null - нема
+//   winRegSetDword(root, path, name, v) -> bool        ключ створюється, якщо його нема
+//   winRegSetStr(root, path, name, s) -> bool          REG_SZ
+//   winRegDeleteValue(root, path, name) -> bool        значення, якого вже нема, - теж true
+//   winRegKeyExists(root, path) -> bool
+// name = "" - значення ключа «(За замовчуванням)». Для «скасувати одним кліком» спершу читай winRegType і старе
+// значення, потім пиши; відкат - записати старе або winRegDeleteValue, якщо тип був -1.
+//
+// Служби (ім'я служби - коротке, як у sc.exe: "SysMain", "WSearch"):
+//   winSvcState(name) -> WIN_SVC_STOPPED / WIN_SVC_RUNNING / ... ; 0 - не вдалося (winLastError: 1060 - нема служби)
+//   winSvcStartType(name) -> WIN_SVC_AUTO / WIN_SVC_DEMAND / WIN_SVC_DISABLED / ... ; -1 - не вдалося
+//   winSvcSetStartType(name, t) -> bool       потрібні права адміністратора
+//   winSvcStart(name) -> bool;  winSvcStop(name) -> bool   (лише надсилають команду, не чекають на зупинку)
+//
+// Адміністратор:
+//   winIsAdmin() -> bool                       процес має права адміністратора (піднятий через UAC)
+//   winRunAsAdmin(exe, args) -> bool           запуск через UAC (ShellExecuteW "runas"); false - відмовили чи помилка
+//
+// Помилки: winLastError() - код Win32 останньої невдалої функції цього модуля (0 - не було),
+//          winErrorText(code) -> ptr<uint8> - текст ОС (alloc; free).
+
+import "sys/dyn"
+
+// корені реєстру: HKEY - вказівник, тож на x64 значення розширені знаком (0x80000001 -> 0xFFFFFFFF80000001)
+var WIN_HKCR: int64 = -2147483648
+var WIN_HKCU: int64 = -2147483647
+var WIN_HKLM: int64 = -2147483646
+var WIN_HKU: int64 = -2147483645
+
+var WIN_REG_SZ: int64 = 1
+var WIN_REG_EXPAND_SZ: int64 = 2
+var WIN_REG_BINARY: int64 = 3
+var WIN_REG_DWORD: int64 = 4
+var WIN_REG_MULTI_SZ: int64 = 7
+var WIN_REG_QWORD: int64 = 11
+
+var WIN_SVC_STOPPED: int64 = 1
+var WIN_SVC_START_PENDING: int64 = 2
+var WIN_SVC_STOP_PENDING: int64 = 3
+var WIN_SVC_RUNNING: int64 = 4
+var WIN_SVC_PAUSED: int64 = 7
+
+var WIN_SVC_BOOT: int64 = 0
+var WIN_SVC_SYSTEM: int64 = 1
+var WIN_SVC_AUTO: int64 = 2
+var WIN_SVC_DEMAND: int64 = 3
+var WIN_SVC_DISABLED: int64 = 4
+
+var __win_err: int64 = 0
+var __win_ready: bool = false
+var __win_m2w: int64 = 0       // MultiByteToWideChar
+var __win_w2m: int64 = 0       // WideCharToMultiByte
+var __win_fmt: int64 = 0       // FormatMessageW
+var __win_lfree: int64 = 0     // LocalFree
+var __win_gle: int64 = 0       // GetLastError
+var __win_regOpen: int64 = 0
+var __win_regCreate: int64 = 0
+var __win_regQuery: int64 = 0
+var __win_regSet: int64 = 0
+var __win_regDelV: int64 = 0
+var __win_regClose: int64 = 0
+var __win_scm: int64 = 0       // OpenSCManagerW
+var __win_svcOpen: int64 = 0
+var __win_svcClose: int64 = 0
+var __win_svcStatus: int64 = 0 // QueryServiceStatus
+var __win_svcConfig: int64 = 0 // QueryServiceConfigW
+var __win_svcChange: int64 = 0 // ChangeServiceConfigW
+var __win_svcStart: int64 = 0  // StartServiceW
+var __win_svcCtl: int64 = 0    // ControlService
+var __win_isAdmin: int64 = 0   // IsUserAnAdmin
+var __win_shellEx: int64 = 0   // ShellExecuteW
+
+func winLastError() -> int64 {
+    return __win_err
+}
+
+// чи модуль може працювати (Windows і всі функції знайдено); інакше __win_err = 50
+func winReady() -> bool {
+    if !isWindows() {
+        __win_err = 50         // ERROR_NOT_SUPPORTED
+        return false
+    }
+    if __win_ready {
+        return true
+    }
+    var k32 = dynOpenSys("kernel32.dll")
+    var adv = dynOpenSys("advapi32.dll")
+    var sh = dynOpenSys("shell32.dll")
+    if k32 == 0 || adv == 0 || sh == 0 {
+        __win_err = 126        // ERROR_MOD_NOT_FOUND
+        return false
+    }
+    __win_m2w = dynSym(k32, "MultiByteToWideChar")
+    __win_w2m = dynSym(k32, "WideCharToMultiByte")
+    __win_fmt = dynSym(k32, "FormatMessageW")
+    __win_lfree = dynSym(k32, "LocalFree")
+    __win_gle = dynSym(k32, "GetLastError")
+    __win_regOpen = dynSym(adv, "RegOpenKeyExW")
+    __win_regCreate = dynSym(adv, "RegCreateKeyExW")
+    __win_regQuery = dynSym(adv, "RegQueryValueExW")
+    __win_regSet = dynSym(adv, "RegSetValueExW")
+    __win_regDelV = dynSym(adv, "RegDeleteValueW")
+    __win_regClose = dynSym(adv, "RegCloseKey")
+    __win_scm = dynSym(adv, "OpenSCManagerW")
+    __win_svcOpen = dynSym(adv, "OpenServiceW")
+    __win_svcClose = dynSym(adv, "CloseServiceHandle")
+    __win_svcStatus = dynSym(adv, "QueryServiceStatus")
+    __win_svcConfig = dynSym(adv, "QueryServiceConfigW")
+    __win_svcChange = dynSym(adv, "ChangeServiceConfigW")
+    __win_svcStart = dynSym(adv, "StartServiceW")
+    __win_svcCtl = dynSym(adv, "ControlService")
+    __win_isAdmin = dynSym(sh, "IsUserAnAdmin")
+    __win_shellEx = dynSym(sh, "ShellExecuteW")
+    if __win_m2w == 0 || __win_w2m == 0 || __win_gle == 0 || __win_fmt == 0 || __win_regOpen == 0 || __win_regCreate == 0 || __win_regQuery == 0 || __win_regSet == 0 || __win_regDelV == 0 || __win_regClose == 0 || __win_scm == 0 || __win_svcOpen == 0 || __win_svcClose == 0 || __win_svcStatus == 0 || __win_svcConfig == 0 || __win_svcChange == 0 || __win_svcStart == 0 || __win_svcCtl == 0 || __win_shellEx == 0 {
+        __win_err = 127        // ERROR_PROC_NOT_FOUND
+        return false
+    }
+    __win_ready = true
+    return true
+}
+
+// код GetLastError після невдалого виклику, що його не повертає сам: кликати ОДРАЗУ після нього, до інших функцій ОС
+func winGetLastError() -> int64 {
+    var e = dynCall(__win_gle, 0, 0, 0, 0, 0, 0) & 4294967295
+    if e == 0 {
+        e = 1168               // ERROR_NOT_FOUND
+    }
+    return e
+}
+
+// ---------- рядки UTF-8 <-> UTF-16 ----------
+
+func winWideLen(w: ptr<uint16>) -> int64 {
+    if w == null {
+        return 0
+    }
+    var n: int64 = 0
+    while w[n] != 0 {
+        n = n + 1
+    }
+    return n
+}
+
+// UTF-8 -> UTF-16 з нулем (alloc). null - не Windows або неправильний UTF-8 (__win_err = 1113)
+func winWide(s: ptr<uint8>) -> ptr<uint16> {
+    if !winReady() {
+        return asptr(0)
+    }
+    // MB_ERR_INVALID_CHARS = 8: неправильний UTF-8 - помилка, а не тихі «�»
+    var n = dynCall(__win_m2w, 65001, 8, int64(s), -1, 0, 0) & 4294967295
+    if n == 0 {
+        __win_err = winGetLastError()
+        return asptr(0)
+    }
+    var w: ptr<uint16> = asptr(alloc(2 * n))
+    var r = dynCall(__win_m2w, 65001, 8, int64(s), -1, int64(w), n) & 4294967295
+    if r == 0 {
+        __win_err = winGetLastError()
+        free(w)
+        return asptr(0)
+    }
+    return w
+}
+
+// UTF-16 з нулем -> UTF-8 (alloc). null - не Windows або помилка
+func winUtf8(w: ptr<uint16>) -> ptr<uint8> {
+    if w == null || !winReady() {
+        return asptr(0)
+    }
+    dynBegin(__win_w2m)
+    dynInt(65001)
+    dynInt(0)
+    dynInt(int64(w))
+    dynInt(-1)
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    var n = dynRun() & 4294967295
+    if n == 0 {
+        __win_err = winGetLastError()
+        return asptr(0)
+    }
+    var out: ptr<uint8> = asptr(alloc(n))
+    dynBegin(__win_w2m)
+    dynInt(65001)
+    dynInt(0)
+    dynInt(int64(w))
+    dynInt(-1)
+    dynInt(int64(out))
+    dynInt(n)
+    dynInt(0)
+    dynInt(0)
+    if (dynRun() & 4294967295) == 0 {
+        __win_err = winGetLastError()
+        free(out)
+        return asptr(0)
+    }
+    return out
+}
+
+// текст помилки ОС (alloc; free); без перекладу рядка в кінці
+func winErrorText(code: int64) -> ptr<uint8> {
+    if !winReady() {
+        var s: ptr<uint8> = asptr(alloc(1))
+        s[0] = 0
+        return s
+    }
+    // FORMAT_MESSAGE_ALLOCATE_BUFFER | FROM_SYSTEM | IGNORE_INSERTS
+    var pbuf: ptr<int64> = asptr(alloc(8))
+    pbuf[0] = 0
+    dynBegin(__win_fmt)
+    dynInt(0x1300)
+    dynInt(0)
+    dynInt(code)
+    dynInt(0)
+    dynInt(int64(pbuf))
+    dynInt(0)
+    dynInt(0)
+    var nw = dynRun() & 4294967295
+    var res: ptr<uint8> = asptr(0)
+    if nw > 0 && pbuf[0] != 0 {
+        res = winUtf8(asptr(pbuf[0]))
+        dynCall(__win_lfree, pbuf[0], 0, 0, 0, 0, 0)
+    }
+    free(pbuf)
+    if res == null {
+        res = asptr(alloc(1))
+        res[0] = 0
+        return res
+    }
+    var n = strLen(res)
+    while n > 0 && (res[n - 1] == 10 || res[n - 1] == 13 || res[n - 1] == 32 || res[n - 1] == 46) {
+        n = n - 1
+    }
+    res[n] = 0
+    return res
+}
+
+// ---------- реєстр ----------
+
+// KEY_WOW64_64KEY - той самий вигляд реєстру, що й у regedit, хоч би якою була програма
+var __WIN_KEY_READ: int64 = 0x20119       // KEY_READ | KEY_WOW64_64KEY
+var __WIN_KEY_ALL: int64 = 0x2011F        // KEY_READ | KEY_WRITE | KEY_WOW64_64KEY
+
+// відкрити ключ; 0 - не вдалося (__win_err - код)
+func winRegOpenKey(root: int64, path: ptr<uint8>, access: int64) -> int64 {
+    if !winReady() {
+        return 0
+    }
+    var wp = winWide(path)
+    if wp == null {
+        return 0
+    }
+    var ph: ptr<int64> = asptr(alloc(8))
+    ph[0] = 0
+    var r = dynCall(__win_regOpen, root, int64(wp), 0, access, int64(ph), 0) & 4294967295
+    free(wp)
+    var h = ph[0]
+    free(ph)
+    if r != 0 {
+        __win_err = r
+        return 0
+    }
+    return h
+}
+
+// відкрити або створити ключ для запису; 0 - не вдалося
+func winRegCreateKey(root: int64, path: ptr<uint8>) -> int64 {
+    if !winReady() {
+        return 0
+    }
+    var wp = winWide(path)
+    if wp == null {
+        return 0
+    }
+    var ph: ptr<int64> = asptr(alloc(8))
+    ph[0] = 0
+    // RegCreateKeyExW(root, path, 0, NULL, REG_OPTION_NON_VOLATILE, sam, NULL, &h, NULL)
+    dynBegin(__win_regCreate)
+    dynInt(root)
+    dynInt(int64(wp))
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    dynInt(__WIN_KEY_ALL)
+    dynInt(0)
+    dynInt(int64(ph))
+    dynInt(0)
+    var r = dynRun() & 4294967295
+    free(wp)
+    var h = ph[0]
+    free(ph)
+    if r != 0 {
+        __win_err = r
+        return 0
+    }
+    return h
+}
+
+func winRegCloseKey(h: int64) {
+    if h != 0 && winReady() {
+        dynCall(__win_regClose, h, 0, 0, 0, 0, 0)
+    }
+}
+
+func winRegKeyExists(root: int64, path: ptr<uint8>) -> bool {
+    var h = winRegOpenKey(root, path, __WIN_KEY_READ)
+    if h == 0 {
+        return false
+    }
+    winRegCloseKey(h)
+    return true
+}
+
+// прочитати значення в новий буфер: [0] тип, [1] розмір у байтах, [2] адреса даних (alloc). null - нема
+func winRegRead(root: int64, path: ptr<uint8>, name: ptr<uint8>) -> ptr<int64> {
+    var h = winRegOpenKey(root, path, __WIN_KEY_READ)
+    if h == 0 {
+        return asptr(0)
+    }
+    var wn = winWide(name)
+    if wn == null {
+        winRegCloseKey(h)
+        return asptr(0)
+    }
+    var io: ptr<int64> = asptr(alloc(16))   // [0] тип, [1] розмір (DWORD у молодших 32 бітах)
+    io[0] = 0
+    io[1] = 0
+    var res: ptr<int64> = asptr(0)
+    // спершу розмір; значення могло вирости між двома викликами - тоді ще раз (ERROR_MORE_DATA = 234)
+    var tries: int64 = 0
+    while tries < 4 {
+        io[1] = 0
+        var r = dynCall(__win_regQuery, h, int64(wn), 0, int64(io), 0, int64(io) + 8) & 4294967295
+        if r != 0 {
+            __win_err = r
+            break
+        }
+        var size = io[1] & 4294967295
+        var data: ptr<uint8> = asptr(alloc(size + 4))
+        memset(data, 0, size + 4)            // + 4: рядок без нуля в кінці все одно закінчиться нулем
+        io[1] = size
+        r = dynCall(__win_regQuery, h, int64(wn), 0, int64(io), int64(data), int64(io) + 8) & 4294967295
+        if r == 0 {
+            res = asptr(alloc(24))
+            res[0] = io[0] & 4294967295
+            res[1] = io[1] & 4294967295
+            res[2] = int64(data)
+            break
+        }
+        free(data)
+        if r != 234 {
+            __win_err = r
+            break
+        }
+        tries = tries + 1
+    }
+    free(io)
+    free(wn)
+    winRegCloseKey(h)
+    return res
+}
+
+func winRegFree(v: ptr<int64>) {
+    if v != null {
+        free(asptr(v[2]))
+        free(v)
+    }
+}
+
+func winRegType(root: int64, path: ptr<uint8>, name: ptr<uint8>) -> int64 {
+    var v = winRegRead(root, path, name)
+    if v == null {
+        return -1
+    }
+    var t = v[0]
+    winRegFree(v)
+    return t
+}
+
+func winRegGetDword(root: int64, path: ptr<uint8>, name: ptr<uint8>, def: int64) -> int64 {
+    var v = winRegRead(root, path, name)
+    if v == null {
+        return def
+    }
+    var res = def
+    if v[0] == 4 && v[1] >= 4 {
+        var d: ptr<uint8> = asptr(v[2])
+        res = int64(d[0]) | (int64(d[1]) << 8) | (int64(d[2]) << 16) | (int64(d[3]) << 24)
+    } else {
+        __win_err = 1630       // ERROR_UNSUPPORTED_TYPE
+    }
+    winRegFree(v)
+    return res
+}
+
+func winRegGetStr(root: int64, path: ptr<uint8>, name: ptr<uint8>) -> ptr<uint8> {
+    var v = winRegRead(root, path, name)
+    if v == null {
+        return asptr(0)
+    }
+    var res: ptr<uint8> = asptr(0)
+    if v[0] == 1 || v[0] == 2 {
+        res = winUtf8(asptr(v[2]))
+    } else {
+        __win_err = 1630
+    }
+    winRegFree(v)
+    return res
+}
+
+// записати сирі байти значення
+func winRegWrite(root: int64, path: ptr<uint8>, name: ptr<uint8>, kind: int64, data: ptr<uint8>, size: int64) -> bool {
+    var h = winRegCreateKey(root, path)
+    if h == 0 {
+        return false
+    }
+    var wn = winWide(name)
+    if wn == null {
+        winRegCloseKey(h)
+        return false
+    }
+    var r = dynCall(__win_regSet, h, int64(wn), 0, kind, int64(data), size) & 4294967295
+    free(wn)
+    winRegCloseKey(h)
+    if r != 0 {
+        __win_err = r
+        return false
+    }
+    return true
+}
+
+func winRegSetDword(root: int64, path: ptr<uint8>, name: ptr<uint8>, v: int64) -> bool {
+    var d: ptr<uint8> = asptr(alloc(4))
+    d[0] = uint8(v & 255)
+    d[1] = uint8((v >> 8) & 255)
+    d[2] = uint8((v >> 16) & 255)
+    d[3] = uint8((v >> 24) & 255)
+    var ok = winRegWrite(root, path, name, 4, d, 4)
+    free(d)
+    return ok
+}
+
+func winRegSetStr(root: int64, path: ptr<uint8>, name: ptr<uint8>, s: ptr<uint8>) -> bool {
+    var w = winWide(s)
+    if w == null {
+        return false
+    }
+    var ok = winRegWrite(root, path, name, 1, asptr(int64(w)), 2 * (winWideLen(w) + 1))
+    free(w)
+    return ok
+}
+
+func winRegDeleteValue(root: int64, path: ptr<uint8>, name: ptr<uint8>) -> bool {
+    var h = winRegOpenKey(root, path, __WIN_KEY_ALL)
+    if h == 0 {
+        if __win_err == 2 {
+            return true        // ключа нема - значення теж
+        }
+        return false
+    }
+    var wn = winWide(name)
+    if wn == null {
+        winRegCloseKey(h)
+        return false
+    }
+    var r = dynCall(__win_regDelV, h, int64(wn), 0, 0, 0, 0) & 4294967295
+    free(wn)
+    winRegCloseKey(h)
+    if r != 0 && r != 2 {
+        __win_err = r
+        return false
+    }
+    return true
+}
+
+// ---------- служби ----------
+
+// відкрити службу з правами access; 0 - не вдалося. scm закривається тут же (служба живе й без нього)
+func winSvcOpen(name: ptr<uint8>, access: int64) -> int64 {
+    if !winReady() {
+        return 0
+    }
+    var scm = dynCall(__win_scm, 0, 0, 1, 0, 0, 0)     // SC_MANAGER_CONNECT
+    if scm == 0 {
+        __win_err = winGetLastError()
+        return 0
+    }
+    var wn = winWide(name)
+    if wn == null {
+        dynCall(__win_svcClose, scm, 0, 0, 0, 0, 0)
+        return 0
+    }
+    var s = dynCall(__win_svcOpen, scm, int64(wn), access, 0, 0, 0)
+    if s == 0 {
+        __win_err = winGetLastError()
+    }
+    free(wn)
+    dynCall(__win_svcClose, scm, 0, 0, 0, 0, 0)
+    return s
+}
+
+func winSvcState(name: ptr<uint8>) -> int64 {
+    var s = winSvcOpen(name, 4)                         // SERVICE_QUERY_STATUS
+    if s == 0 {
+        return 0
+    }
+    // SERVICE_STATUS - 7 DWORD; dwCurrentState - другий
+    var st: ptr<uint8> = asptr(alloc(32))
+    memset(st, 0, 32)
+    var ok = dynCall(__win_svcStatus, s, int64(st), 0, 0, 0, 0) & 4294967295
+    var state: int64 = 0
+    if ok != 0 {
+        state = int64(st[4]) | (int64(st[5]) << 8) | (int64(st[6]) << 16) | (int64(st[7]) << 24)
+    } else {
+        __win_err = winGetLastError()
+    }
+    free(st)
+    dynCall(__win_svcClose, s, 0, 0, 0, 0, 0)
+    return state
+}
+
+func winSvcStartType(name: ptr<uint8>) -> int64 {
+    var s = winSvcOpen(name, 1)                         // SERVICE_QUERY_CONFIG
+    if s == 0 {
+        return -1
+    }
+    var need: ptr<int64> = asptr(alloc(8))
+    need[0] = 0
+    // спершу розмір (ERROR_INSUFFICIENT_BUFFER), потім сама QUERY_SERVICE_CONFIGW: dwStartType - другий DWORD
+    dynCall(__win_svcConfig, s, 0, 0, int64(need), 0, 0)
+    var size = need[0] & 4294967295
+    var res: int64 = -1
+    if size > 0 {
+        var buf: ptr<uint8> = asptr(alloc(size))
+        memset(buf, 0, size)
+        var ok = dynCall(__win_svcConfig, s, int64(buf), size, int64(need), 0, 0) & 4294967295
+        if ok != 0 {
+            res = int64(buf[4]) | (int64(buf[5]) << 8) | (int64(buf[6]) << 16) | (int64(buf[7]) << 24)
+        } else {
+            __win_err = winGetLastError()
+        }
+        free(buf)
+    } else {
+        __win_err = winGetLastError()
+    }
+    free(need)
+    dynCall(__win_svcClose, s, 0, 0, 0, 0, 0)
+    return res
+}
+
+func winSvcSetStartType(name: ptr<uint8>, t: int64) -> bool {
+    var s = winSvcOpen(name, 2)                         // SERVICE_CHANGE_CONFIG
+    if s == 0 {
+        return false
+    }
+    // ChangeServiceConfigW(s, SERVICE_NO_CHANGE, t, SERVICE_NO_CHANGE, NULL x7)
+    dynBegin(__win_svcChange)
+    dynInt(s)
+    dynInt(4294967295)
+    dynInt(t)
+    dynInt(4294967295)
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    dynInt(0)
+    var ok = dynRun() & 4294967295
+    if ok == 0 {
+        __win_err = winGetLastError()
+    }
+    dynCall(__win_svcClose, s, 0, 0, 0, 0, 0)
+    return ok != 0
+}
+
+func winSvcStart(name: ptr<uint8>) -> bool {
+    var s = winSvcOpen(name, 16)                        // SERVICE_START
+    if s == 0 {
+        return false
+    }
+    var ok = dynCall(__win_svcStart, s, 0, 0, 0, 0, 0) & 4294967295
+    if ok == 0 {
+        __win_err = winGetLastError()
+    }
+    dynCall(__win_svcClose, s, 0, 0, 0, 0, 0)
+    return ok != 0
+}
+
+func winSvcStop(name: ptr<uint8>) -> bool {
+    var s = winSvcOpen(name, 32)                        // SERVICE_STOP
+    if s == 0 {
+        return false
+    }
+    var st: ptr<uint8> = asptr(alloc(32))
+    memset(st, 0, 32)
+    var ok = dynCall(__win_svcCtl, s, 1, int64(st), 0, 0, 0) & 4294967295   // SERVICE_CONTROL_STOP
+    if ok == 0 {
+        __win_err = winGetLastError()
+    }
+    free(st)
+    dynCall(__win_svcClose, s, 0, 0, 0, 0, 0)
+    return ok != 0
+}
+
+// ---------- адміністратор ----------
+
+func winIsAdmin() -> bool {
+    if !winReady() || __win_isAdmin == 0 {
+        return false
+    }
+    return (dynCall(__win_isAdmin, 0, 0, 0, 0, 0, 0) & 4294967295) != 0
+}
+
+// запустити exe з правами адміністратора (вікно UAC); args - рядок аргументів або "" ; true - запущено
+func winRunAsAdmin(exe: ptr<uint8>, args: ptr<uint8>) -> bool {
+    if !winReady() {
+        return false
+    }
+    var wverb = winWide("runas")
+    var wexe = winWide(exe)
+    var wargs = winWide(args)
+    if wverb == null || wexe == null || wargs == null {
+        free(wverb)
+        free(wexe)
+        free(wargs)
+        return false
+    }
+    // ShellExecuteW(NULL, "runas", exe, args, NULL, SW_SHOWNORMAL) - понад 32: запущено
+    var r = dynCall(__win_shellEx, 0, int64(wverb), int64(wexe), int64(wargs), 0, 1)
+    if r <= 32 {
+        __win_err = winGetLastError()
+    }
+    free(wverb)
+    free(wexe)
+    free(wargs)
+    return r > 32
+}
