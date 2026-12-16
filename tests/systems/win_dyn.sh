@@ -1,5 +1,5 @@
 #!/bin/bash
-# S9/S10: sys/dyn на Windows під wine (win_dyn.nx; вікон нема) і sys/win (win_reg.nx: реєстр, служби). Вивід порівнюється з win_dyn.expected.
+# S9/S10: sys/dyn на Windows під wine (win_dyn.nx; вікон нема) і sys/win (win_reg.nx: реєстр, служби). Вивід кожної програми порівнюється з tests/systems/<ім'я>.expected.
 #   bash tests/systems/win_dyn.sh      (NXC=... - інший nxc; WINEPREFIX - інакше тимчасовий)
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 ROOT="$(cd ../.. && pwd)"

@@ -16,6 +16,7 @@
 //   winRegSetStr(root, path, name, s) -> bool          REG_SZ
 //   winRegDeleteValue(root, path, name) -> bool        значення, якого вже нема, - теж true
 //   winRegKeyExists(root, path) -> bool
+//   winRegDeleteKey(root, path) -> bool           лише порожній ключ (без підключів); ключа, якого нема, - теж true
 // name = "" - значення ключа «(За замовчуванням)». Для «скасувати одним кліком» спершу читай winRegType і старе
 // значення, потім пиши; відкат - записати старе або winRegDeleteValue, якщо тип був -1.
 //
@@ -30,7 +31,8 @@
 //   winRunAsAdmin(exe, args) -> bool           запуск через UAC (ShellExecuteW "runas"); false - відмовили чи помилка
 //
 // Помилки: winLastError() - код Win32 останньої невдалої функції цього модуля (0 - не було),
-//          winErrorText(code) -> ptr<uint8> - текст ОС (alloc; free).
+//          winErrorText(code) -> ptr<uint8> - текст ОС без крапки й переводу рядка в кінці (alloc; free).
+// shell32 і ole32 вантажаться лише для winIsAdmin / winRunAsAdmin.
 
 import "sys/dyn"
 
@@ -72,6 +74,7 @@ var __win_regQuery: int64 = 0
 var __win_regSet: int64 = 0
 var __win_regDelV: int64 = 0
 var __win_regClose: int64 = 0
+var __win_regDelK: int64 = 0   // RegDeleteKeyExW
 var __win_scm: int64 = 0       // OpenSCManagerW
 var __win_svcOpen: int64 = 0
 var __win_svcClose: int64 = 0
@@ -82,6 +85,7 @@ var __win_svcStart: int64 = 0  // StartServiceW
 var __win_svcCtl: int64 = 0    // ControlService
 var __win_isAdmin: int64 = 0   // IsUserAnAdmin
 var __win_shellEx: int64 = 0   // ShellExecuteW
+var __win_shellReady: bool = false
 
 func winLastError() -> int64 {
     return __win_err
@@ -98,8 +102,7 @@ func winReady() -> bool {
     }
     var k32 = dynOpenSys("kernel32.dll")
     var adv = dynOpenSys("advapi32.dll")
-    var sh = dynOpenSys("shell32.dll")
-    if k32 == 0 || adv == 0 || sh == 0 {
+    if k32 == 0 || adv == 0 {
         __win_err = 126        // ERROR_MOD_NOT_FOUND
         return false
     }
@@ -114,6 +117,7 @@ func winReady() -> bool {
     __win_regSet = dynSym(adv, "RegSetValueExW")
     __win_regDelV = dynSym(adv, "RegDeleteValueW")
     __win_regClose = dynSym(adv, "RegCloseKey")
+    __win_regDelK = dynSym(adv, "RegDeleteKeyExW")
     __win_scm = dynSym(adv, "OpenSCManagerW")
     __win_svcOpen = dynSym(adv, "OpenServiceW")
     __win_svcClose = dynSym(adv, "CloseServiceHandle")
@@ -122,9 +126,7 @@ func winReady() -> bool {
     __win_svcChange = dynSym(adv, "ChangeServiceConfigW")
     __win_svcStart = dynSym(adv, "StartServiceW")
     __win_svcCtl = dynSym(adv, "ControlService")
-    __win_isAdmin = dynSym(sh, "IsUserAnAdmin")
-    __win_shellEx = dynSym(sh, "ShellExecuteW")
-    if __win_m2w == 0 || __win_w2m == 0 || __win_gle == 0 || __win_fmt == 0 || __win_regOpen == 0 || __win_regCreate == 0 || __win_regQuery == 0 || __win_regSet == 0 || __win_regDelV == 0 || __win_regClose == 0 || __win_scm == 0 || __win_svcOpen == 0 || __win_svcClose == 0 || __win_svcStatus == 0 || __win_svcConfig == 0 || __win_svcChange == 0 || __win_svcStart == 0 || __win_svcCtl == 0 || __win_shellEx == 0 {
+    if __win_m2w == 0 || __win_w2m == 0 || __win_gle == 0 || __win_fmt == 0 || __win_lfree == 0 || __win_regOpen == 0 || __win_regCreate == 0 || __win_regQuery == 0 || __win_regSet == 0 || __win_regDelV == 0 || __win_regClose == 0 || __win_regDelK == 0 || __win_scm == 0 || __win_svcOpen == 0 || __win_svcClose == 0 || __win_svcStatus == 0 || __win_svcConfig == 0 || __win_svcChange == 0 || __win_svcStart == 0 || __win_svcCtl == 0 {
         __win_err = 127        // ERROR_PROC_NOT_FOUND
         return false
     }
@@ -212,7 +214,7 @@ func winUtf8(w: ptr<uint16>) -> ptr<uint8> {
     return out
 }
 
-// текст помилки ОС (alloc; free); без перекладу рядка в кінці
+// текст помилки ОС (alloc; free); без крапки, пробілів і переводу рядка в кінці
 func winErrorText(code: int64) -> ptr<uint8> {
     if !winReady() {
         var s: ptr<uint8> = asptr(alloc(1))
@@ -369,6 +371,9 @@ func winRegRead(root: int64, path: ptr<uint8>, name: ptr<uint8>) -> ptr<int64> {
         }
         tries = tries + 1
     }
+    if tries >= 4 {
+        __win_err = 234        // ERROR_MORE_DATA: значення весь час росло
+    }
     free(io)
     free(wn)
     winRegCloseKey(h)
@@ -466,10 +471,12 @@ func winRegSetStr(root: int64, path: ptr<uint8>, name: ptr<uint8>, s: ptr<uint8>
 }
 
 func winRegDeleteValue(root: int64, path: ptr<uint8>, name: ptr<uint8>) -> bool {
+    var prev = __win_err
     var h = winRegOpenKey(root, path, __WIN_KEY_ALL)
     if h == 0 {
         if __win_err == 2 {
-            return true        // ключа нема - значення теж
+            __win_err = prev   // ключа нема - значення теж; це не помилка
+            return true
         }
         return false
     }
@@ -481,6 +488,24 @@ func winRegDeleteValue(root: int64, path: ptr<uint8>, name: ptr<uint8>) -> bool 
     var r = dynCall(__win_regDelV, h, int64(wn), 0, 0, 0, 0) & 4294967295
     free(wn)
     winRegCloseKey(h)
+    if r != 0 && r != 2 {
+        __win_err = r
+        return false
+    }
+    return true
+}
+
+// порожній ключ (з підключами - помилка 5, як у RegDeleteKeyExW); ключа нема - true
+func winRegDeleteKey(root: int64, path: ptr<uint8>) -> bool {
+    if !winReady() {
+        return false
+    }
+    var wp = winWide(path)
+    if wp == null {
+        return false
+    }
+    var r = dynCall(__win_regDelK, root, int64(wp), 0x100, 0, 0, 0) & 4294967295   // KEY_WOW64_64KEY
+    free(wp)
     if r != 0 && r != 2 {
         __win_err = r
         return false
@@ -620,8 +645,35 @@ func winSvcStop(name: ptr<uint8>) -> bool {
 
 // ---------- адміністратор ----------
 
+// shell32 (IsUserAnAdmin, ShellExecuteW) і COM для ShellExecuteW - лише коли треба
+func winShellReady() -> bool {
+    if !winReady() {
+        return false
+    }
+    if __win_shellReady {
+        return true
+    }
+    var sh = dynOpenSys("shell32.dll")
+    var ole = dynOpenSys("ole32.dll")
+    if sh == 0 || ole == 0 {
+        __win_err = 126
+        return false
+    }
+    __win_isAdmin = dynSym(sh, "IsUserAnAdmin")
+    __win_shellEx = dynSym(sh, "ShellExecuteW")
+    var coInit = dynSym(ole, "CoInitializeEx")
+    if __win_shellEx == 0 || coInit == 0 {
+        __win_err = 127
+        return false
+    }
+    // так радить документація ShellExecuteW: COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE; S_FALSE (уже) - теж добре
+    dynCall(coInit, 0, 6, 0, 0, 0, 0)
+    __win_shellReady = true
+    return true
+}
+
 func winIsAdmin() -> bool {
-    if !winReady() || __win_isAdmin == 0 {
+    if !winShellReady() || __win_isAdmin == 0 {
         return false
     }
     return (dynCall(__win_isAdmin, 0, 0, 0, 0, 0, 0) & 4294967295) != 0
@@ -629,7 +681,7 @@ func winIsAdmin() -> bool {
 
 // запустити exe з правами адміністратора (вікно UAC); args - рядок аргументів або "" ; true - запущено
 func winRunAsAdmin(exe: ptr<uint8>, args: ptr<uint8>) -> bool {
-    if !winReady() {
+    if !winShellReady() {
         return false
     }
     var wverb = winWide("runas")
