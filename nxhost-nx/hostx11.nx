@@ -40,6 +40,19 @@ struct XWin {
     aMaxH: int64
     aChangeState: int64
     aWmCheck: int64
+    // острівець (поверх усіх, без панелі задач, на всіх робочих столах, круглі кути): стан і атоми
+    aAbove: int64
+    aSkipTb: int64
+    aSkipPager: int64
+    aSticky: int64
+    aDesktop: int64
+    aCurDesktop: int64
+    aWmState: int64
+    onTop: bool
+    skipTb: bool
+    sticky: bool
+    round: int64        // радіус кутів (surfaceRoundCorners), 0 - прямокутне
+    shapeOp: int64      // код розширення SHAPE: -1 - ще не питали, 0 - сервер його не має
     // перетягування файлів у вікно (XDND v5): атоми, стан поточного перетягування
     dndAtoms: bool
     aDndAware: int64
@@ -76,6 +89,190 @@ func xwWmAtoms(xw: ptr<XWin>) {
     xw.aChangeState = x11InternAtom(xw.x, "WM_CHANGE_STATE")
     xw.aWmCheck = x11InternAtom(xw.x, "_NET_SUPPORTING_WM_CHECK")
     xw.aState = x11InternAtom(xw.x, "_NET_WM_STATE")
+}
+
+func xwIslandAtoms(xw: ptr<XWin>) {
+    xwWmAtoms(xw)
+    if xw.aAbove != 0 {
+        return
+    }
+    xw.aAbove = x11InternAtom(xw.x, "_NET_WM_STATE_ABOVE")
+    xw.aSkipTb = x11InternAtom(xw.x, "_NET_WM_STATE_SKIP_TASKBAR")
+    xw.aSkipPager = x11InternAtom(xw.x, "_NET_WM_STATE_SKIP_PAGER")
+    xw.aSticky = x11InternAtom(xw.x, "_NET_WM_STATE_STICKY")
+    xw.aDesktop = x11InternAtom(xw.x, "_NET_WM_DESKTOP")
+    xw.aCurDesktop = x11InternAtom(xw.x, "_NET_CURRENT_DESKTOP")
+    xw.aWmState = x11InternAtom(xw.x, "WM_STATE")
+}
+
+// менеджер вікон уже веде вікно (ICCCM: він ставить WM_STATE). Поки не веде - запити _NET_WM_STATE він
+// ще не прийме, тож стан пишеться прямо у властивість вікна: менеджер прочитає її, коли візьме вікно
+func xwManaged(xw: ptr<XWin>) -> bool {
+    return xw.aWmState != 0 && x11PropertyExists(xw.x, xw.wid, xw.aWmState)
+}
+
+// _NET_WM_STATE: додати (on) чи прибрати атоми a1, a2 (0 - нема); без менеджера вікон - лише властивість
+func xwSetState(xw: ptr<XWin>, a1: int64, a2: int64, on: bool) {
+    if xw.aState == 0 || a1 == 0 {
+        return
+    }
+    if xwManaged(xw) {
+        var act = 0
+        if on {
+            act = 1
+        }
+        x11SendClientMessage(xw.x, xw.wid, xw.aState, act, a1, a2, 1, 0)
+        return
+    }
+    var d: ptr<uint8> = asptr(stackbuf(40))
+    var n: int64 = 0
+    var all: ptr<int64> = asptr(stackbuf(64))
+    all[0] = 0
+    all[1] = 0
+    all[2] = 0
+    all[3] = 0
+    all[4] = 0
+    all[5] = 0
+    if xw.onTop {
+        all[0] = xw.aAbove
+    }
+    if xw.skipTb {
+        all[1] = xw.aSkipTb
+        all[2] = xw.aSkipPager
+    }
+    if xw.sticky {
+        all[3] = xw.aSticky
+    }
+    if xw.maxed {
+        all[4] = xw.aMaxV
+        all[5] = xw.aMaxH
+    }
+    for i in 0..6 {
+        var a = all[i]
+        if a != 0 {
+            d[n * 4] = uint8(a & 255)
+            d[n * 4 + 1] = uint8((a >> 8) & 255)
+            d[n * 4 + 2] = uint8((a >> 16) & 255)
+            d[n * 4 + 3] = uint8((a >> 24) & 255)
+            n = n + 1
+        }
+    }
+    x11ChangeProperty(xw.x, xw.wid, xw.aState, 4, 32, d, n)
+}
+
+func xwSetOnTop(xw: ptr<XWin>, on: bool) {
+    xwIslandAtoms(xw)
+    xw.onTop = on
+    xwSetState(xw, xw.aAbove, 0, on)
+}
+
+func xwSetSkipTaskbar(xw: ptr<XWin>, on: bool) {
+    xwIslandAtoms(xw)
+    xw.skipTb = on
+    xwSetState(xw, xw.aSkipTb, xw.aSkipPager, on)
+}
+
+// на всіх робочих столах: _NET_WM_STATE_STICKY і _NET_WM_DESKTOP = 0xFFFFFFFF (вимкнути - поточний стіл)
+func xwSetAllDesktops(xw: ptr<XWin>, on: bool) {
+    xwIslandAtoms(xw)
+    xw.sticky = on
+    xwSetState(xw, xw.aSticky, 0, on)
+    if xw.aDesktop == 0 {
+        return
+    }
+    var desk: int64 = 4294967295
+    if !on {
+        desk = x11PropertyU32(xw.x, xw.x.root, xw.aCurDesktop, 0)
+    }
+    if xwManaged(xw) {
+        x11SendClientMessage(xw.x, xw.wid, xw.aDesktop, desk, 1, 0, 0, 0)
+    } else {
+        var d: ptr<uint8> = asptr(stackbuf(8))
+        d[0] = uint8(desk & 255)
+        d[1] = uint8((desk >> 8) & 255)
+        d[2] = uint8((desk >> 16) & 255)
+        d[3] = uint8((desk >> 24) & 255)
+        x11ChangeProperty(xw.x, xw.wid, xw.aDesktop, 6, 32, d, 1)
+    }
+}
+
+// місце й розмір вікна на екрані (клієнтська область). WM_NORMAL_HINTS з USPosition|USSize - щоб менеджер
+// вікон не ставив вікно на свій розсуд, а ConfigureWindow - саме переміщення (менеджер вікон отримає його
+// як ConfigureRequest); новий розмір прийде звичайною подією resize
+func xwSetBounds(xw: ptr<XWin>, x: int64, y: int64, w: int64, h: int64) {
+    var hints: ptr<uint8> = asptr(stackbuf(72))
+    memset(hints, 0, 72)
+    var hv: ptr<int64> = asptr(stackbuf(40))
+    hv[0] = 1 | 2 | 4 | 8
+    hv[1] = x
+    hv[2] = y
+    hv[3] = w
+    hv[4] = h
+    for i in 0..5 {
+        var v = hv[i] & 4294967295
+        hints[i * 4] = uint8(v & 255)
+        hints[i * 4 + 1] = uint8((v >> 8) & 255)
+        hints[i * 4 + 2] = uint8((v >> 16) & 255)
+        hints[i * 4 + 3] = uint8((v >> 24) & 255)
+    }
+    x11ChangeProperty(xw.x, xw.wid, 40, 41, 32, hints, 18)
+    var vals: ptr<int64> = asptr(stackbuf(32))
+    vals[0] = x
+    vals[1] = y
+    vals[2] = w
+    vals[3] = h
+    x11ConfigureWindow(xw.x, xw.wid, 1 | 2 | 4 | 8, vals, 4)
+}
+
+// круглі кути: форма вікна (SHAPE) - прямокутники рядків; без розширення SHAPE вікно лишається прямокутним
+func xwApplyRound(xw: ptr<XWin>) {
+    if xw.shapeOp < 0 {
+        xw.shapeOp = x11QueryExtension(xw.x, "SHAPE")
+    }
+    if xw.shapeOp == 0 {
+        return
+    }
+    var r = xw.round
+    if r * 2 > xw.w {
+        r = xw.w / 2
+    }
+    if r * 2 > xw.h {
+        r = xw.h / 2
+    }
+    if r <= 0 {
+        x11ShapeRects(xw.x, xw.shapeOp, xw.wid, asptr(0), 0)
+        return
+    }
+    var n = 2 * r + 1
+    var rects: ptr<int64> = asptr(alloc(n * 4 * 8))
+    for y in 0..r {
+        // відступ рядка y від краю: коло радіуса r з центром (r, r), середина пікселя
+        var dy = float64(r) - float64(y) - 0.5
+        var dx = float64(r) - sqrt(float64(r * r) - dy * dy)
+        var inset = int64(mRint(dx))
+        var top = y * 4
+        rects[top] = inset
+        rects[top + 1] = y
+        rects[top + 2] = xw.w - 2 * inset
+        rects[top + 3] = 1
+        var bot = (r + y) * 4
+        rects[bot] = inset
+        rects[bot + 1] = xw.h - 1 - y
+        rects[bot + 2] = xw.w - 2 * inset
+        rects[bot + 3] = 1
+    }
+    var mid = 2 * r * 4
+    rects[mid] = 0
+    rects[mid + 1] = r
+    rects[mid + 2] = xw.w
+    rects[mid + 3] = xw.h - 2 * r
+    x11ShapeRects(xw.x, xw.shapeOp, xw.wid, rects, n)
+    free(rects)
+}
+
+func xwSetRound(xw: ptr<XWin>, r: int64) {
+    xw.round = r
+    xwApplyRound(xw)
 }
 
 // ---------- вікно без рамки (Рама, етап 5) ----------
@@ -228,6 +425,7 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
     xw.w = ww
     xw.h = hh
     xw.forceFull = true
+    xw.shapeOp = -1
     // Exposure | StructureNotify | ButtonPress | ButtonRelease | KeyPress | PointerMotion | KeyRelease
     var mask = 32768 | 131072 | 4 | 8 | 1 | 64 | 2
     x11CreateWindow(x, xw.wid, ww, hh, 0, mask)
@@ -737,6 +935,9 @@ func xwResize(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, w: int64, h: int64) {
     nyx_field_set(vm, e, "height", nyx_number(float64(h)))
     sfPost(vm, s, e)
     x11FreePixmap(xw.x, old)
+    if xw.round > 0 {
+        xwApplyRound(xw)
+    }
     xwBlit(xw)
 }
 

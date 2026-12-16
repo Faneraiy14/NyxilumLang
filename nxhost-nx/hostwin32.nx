@@ -21,6 +21,7 @@ struct WWin {
     alive: bool         // false - вікно знищене (WM_DESTROY)
     hiSur: int64        // старша половина сурогатної пари з WM_CHAR, 0 - нема
     drops: ptr<Vec>     // кинуті файли (WM_DROPFILES): по рядку на подію, шляхи UTF-8 через \n
+    round: int64        // радіус кутів (surfaceRoundCorners), 0 - прямокутне
 }
 
 var WW_CLASS_DONE = false
@@ -221,6 +222,9 @@ func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 
                     w.w = cw
                     w.h = ch
                     wwQueue(w, WE_RESIZE, cw, ch, 0, 0)
+                    if w.round > 0 {
+                        wwApplyRound(w)
+                    }
                 }
                 return 0
             }
@@ -468,6 +472,115 @@ func wwSetFrameless(ww: ptr<WWin>, on: bool) {
         wincall("user32.dll!SetWindowLongPtrW", ww.hwnd, -16, style | keep)
         // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE
         wincall("user32.dll!SetWindowPos", ww.hwnd, 0, 0, 0, 0, 0, 1 | 2 | 4 | 32 | 16)
+    }
+}
+
+// місце й розмір клієнтської області на екрані: зовнішній прямокутник - за поточним стилем вікна (з рамкою
+// чи без); новий розмір прийде подією resize (WM_SIZE)
+func wwSetBounds(ww: ptr<WWin>, x: int64, y: int64, w: int64, h: int64) {
+    if !ww.alive {
+        return
+    }
+    if isWindows() {
+        var style = wincall("user32.dll!GetWindowLongPtrW", ww.hwnd, -16) & 4294967295
+        var ex = wincall("user32.dll!GetWindowLongPtrW", ww.hwnd, -20) & 4294967295
+        var rc: ptr<int32> = asptr(stackbuf(16))
+        rc[0] = int32(x)
+        rc[1] = int32(y)
+        rc[2] = int32(x + w)
+        rc[3] = int32(y + h)
+        wincall("user32.dll!AdjustWindowRectEx", rc, style, 0, ex)
+        var ox = int64(rc[0])
+        var oy = int64(rc[1])
+        // SWP_NOZORDER | SWP_NOACTIVATE
+        wincall("user32.dll!SetWindowPos", ww.hwnd, 0, ox, oy, int64(rc[2]) - ox, int64(rc[3]) - oy, 4 | 16)
+    }
+}
+
+// поверх усіх вікон: HWND_TOPMOST (-1) чи HWND_NOTOPMOST (-2), без зміни місця, розміру й фокуса
+func wwSetOnTop(ww: ptr<WWin>, on: bool) {
+    if !ww.alive {
+        return
+    }
+    if isWindows() {
+        var after: int64 = -2
+        if on {
+            after = -1
+        }
+        wincall("user32.dll!SetWindowPos", ww.hwnd, after, 0, 0, 0, 0, 1 | 2 | 16)
+    }
+}
+
+// без кнопки на панелі задач і в Alt+Tab: WS_EX_TOOLWINDOW (0x80) замість WS_EX_APPWINDOW (0x40000).
+// Панель задач перечитує стиль, лише коли вікно показують, тож видиме вікно ховається й показується знову
+func wwSetSkipTaskbar(ww: ptr<WWin>, on: bool) {
+    if !ww.alive {
+        return
+    }
+    if isWindows() {
+        var ex = wincall("user32.dll!GetWindowLongPtrW", ww.hwnd, -20) & 4294967295
+        var ns = ex & (4294967295 - 128 - 262144)
+        if on {
+            ns = ns | 128
+        }
+        if ns == ex {
+            return
+        }
+        var vis = wincall("user32.dll!IsWindowVisible", ww.hwnd) != 0
+        if vis {
+            wincall("user32.dll!ShowWindow", ww.hwnd, 0)
+        }
+        wincall("user32.dll!SetWindowLongPtrW", ww.hwnd, -20, ns)
+        // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        wincall("user32.dll!SetWindowPos", ww.hwnd, 0, 0, 0, 0, 0, 1 | 2 | 4 | 16 | 32)
+        if vis {
+            wincall("user32.dll!ShowWindow", ww.hwnd, 4)   // SW_SHOWNOACTIVATE
+        }
+    }
+}
+
+// круглі кути: область вікна - клієнтська область з закругленими кутами (CreateRoundRectRgn у координатах
+// вікна; рамка, якщо є, лишається поза областю й не видна). Область переходить системі
+func wwApplyRound(ww: ptr<WWin>) {
+    if !ww.alive {
+        return
+    }
+    if isWindows() {
+        if ww.round <= 0 {
+            wincall("user32.dll!SetWindowRgn", ww.hwnd, 0, 1)
+            return
+        }
+        var rc: ptr<int32> = asptr(stackbuf(16))
+        var cr: ptr<int32> = asptr(stackbuf(16))
+        var pt: ptr<int32> = asptr(stackbuf(8))
+        pt[0] = 0
+        pt[1] = 0
+        if (wincall("user32.dll!GetWindowRect", ww.hwnd, rc) & 4294967295) == 0 || (wincall("user32.dll!GetClientRect", ww.hwnd, cr) & 4294967295) == 0 {
+            return
+        }
+        wincall("user32.dll!ClientToScreen", ww.hwnd, pt)
+        var ox = int64(pt[0]) - int64(rc[0])
+        var oy = int64(pt[1]) - int64(rc[1])
+        var d = ww.round * 2
+        var rgn = wincall("gdi32.dll!CreateRoundRectRgn", ox, oy, ox + int64(cr[2]) + 1, oy + int64(cr[3]) + 1, d, d)
+        if rgn != 0 && wincall("user32.dll!SetWindowRgn", ww.hwnd, rgn, 1) == 0 {
+            wincall("gdi32.dll!DeleteObject", rgn)
+        }
+    }
+}
+
+func wwSetRound(ww: ptr<WWin>, r: int64) {
+    ww.round = r
+    wwApplyRound(ww)
+}
+
+// розмір основного екрана (SM_CXSCREEN, SM_CYSCREEN)
+func wwScreenSize(out: ptr<int64>) {
+    out[0] = 0
+    out[1] = 0
+    if isWindows() {
+        out[0] = wincall("user32.dll!GetSystemMetrics", 0) & 4294967295
+        out[1] = wincall("user32.dll!GetSystemMetrics", 1) & 4294967295
     }
 }
 
