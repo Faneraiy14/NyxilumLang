@@ -430,7 +430,7 @@ func n_fileModified(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
 }
 
 // {size, isDir, isLink, modified} шляху БЕЗ переходу за посиланням (lstat; Windows - GetFileAttributesExW,
-// посилання - reparse point); null - нема. size - байти (у теки й посилання - як дає система), modified -
+// посилання - символічне чи junction); null - нема. Посилання на теку: isLink true, isDir false. size - байти (у теки й посилання - як дає система), modified -
 // мс від 1970 (UTC). Для обходу диска: посилання видно, тож обхід не піде в чужу теку і не зациклиться
 func n_pathInfo(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     if !hNeed(vm, argc, 1) {
@@ -439,7 +439,8 @@ func n_pathInfo(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
     var p0 = hStr(vm, argv[0])
     // без кінцевих роздільників: lstat("посилання/") іде за посиланням
     var pl = strLen(p0)
-    while pl > 1 && hIsSep(p0[pl - 1]) && !(pl == 3 && p0[1] == 58) {
+    // корінь диска Windows ("C:\\", "/C:/") лишається як є: "C:" - це поточна тека на диску
+    while pl > 1 && hIsSep(p0[pl - 1]) && !(isWindows() && ((pl == 3 && p0[1] == 58) || (pl == 4 && p0[0] == 47 && p0[2] == 58))) {
         pl = pl - 1
     }
     var p = hSub(p0, 0, pl)
@@ -464,7 +465,20 @@ func n_pathInfo(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
             var attrs: ptr<uint32> = asptr(d)
             var a = int64(attrs[0])
             isDir = (a & 16) != 0
-            isLink = (a & 1024) != 0
+            if (a & 1024) != 0 {
+                // reparse point - посилання лише символічне чи junction (як lstat у CPython); OneDrive,
+                // дедуплікація, AppExecLink - звичайні файли й теки. Тег - dwReserved0 (зсув 36) у FindFirstFileW
+                var fd = stackbuf(600)
+                var w2 = __nx_wpath(p)
+                var h = wincall("FindFirstFileW", w2, fd)
+                free(w2)
+                if h != 0 - 1 && h != 0 {
+                    wincall("FindClose", h)
+                    var tg: ptr<uint32> = asptr(fd + 36)
+                    var tag = int64(tg[0])
+                    isLink = tag == 2684354572 || tag == 2684354563   // 0xA000000C SYMLINK, 0xA0000003 MOUNT_POINT
+                }
+            }
             var ft: ptr<int64> = asptr(d + 20)
             ms = float64((ft[0] - 116444736000000000) / 10000)
             var hi: ptr<uint32> = asptr(d + 28)
@@ -486,6 +500,9 @@ func n_pathInfo(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud:
     free(p)
     if !found {
         return 0
+    }
+    if isLink {
+        isDir = false   // посилання на теку - не тека (на Windows атрибут теки в нього є): однаково всюди
     }
     var e = nyx_struct_new(vm)
     nyx_field_set(vm, e, "size", nyx_number(float64(size)))
