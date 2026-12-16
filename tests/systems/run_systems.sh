@@ -111,8 +111,26 @@ if nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
 else bad "лексер/парсер на Nx" "selfhost/dump_*.nx не скомпілювались"; fi
 
 # .s від C# проти nxc: рядок «    # acquire» (мітка atomicLoad для перекладу в ARM64 ldar, крок 3.20) -
-# лише коментар, якого заморожений C# не пише; порівнюємо без нього
-cmp_cs() { cmp -s "$1" <(grep -vx '    # acquire' "$2"); }
+# лише коментар, якого заморожений C# не пише; порівнюємо без нього.
+# Так само прибираємо виклик __nx_run_exit_hook після main у точці входу Linux (5 рядків:
+# push/sub/call/add/pop, S10 - скидання stdio libc для sys/dyn): його додали в nxc після заморозки,
+# C# його не пише. Решта .s мусить збігатися як раніше.
+# через тимчасовий файл, а не <(grep ...): cmp -s виходить на першій різниці, і grep сипав «Broken pipe»;
+# перша різниця (diff, 6 рядків) іде в $cdiff - у звіті видно, що саме розійшлось, а не лише імена
+cdiff=""
+cmp_cs() {
+    grep -vx '    # acquire' "$2" 2>/dev/null | awk '
+        { b[n++] = $0 }
+        n == 5 {
+            if (b[0] == "    push %rax" && b[1] == "    sub $8, %rsp" && b[2] == "    call __nx_run_exit_hook" &&
+                b[3] == "    add $8, %rsp" && b[4] == "    pop %rax") { n = 0; next }
+            print b[0]; for (i = 1; i < 5; i++) b[i - 1] = b[i]; n = 4
+        }
+        END { for (i = 0; i < n; i++) print b[i] }' > "$W/cmp_nx.s"
+    cmp -s "$1" "$W/cmp_nx.s" && return 0
+    [ -n "$cdiff" ] || cdiff="$(basename "$1") / $(basename "$2"): $(diff "$1" "$W/cmp_nx.s" 2>&1 | head -6)"
+    return 1
+}
 
 # S8 крок 5: компілятор на Nx (selfhost/nxc.nx) дає побайтово той самий .s, що C#, на всіх тестах;
 # розкрутка: nxc (з насіння, tests/common.sh) збирає себе -> стадія 2, вона знову себе -> стадія 3; .s однакові
@@ -120,7 +138,7 @@ cmp_cs() { cmp -s "$1" <(grep -vx '    # acquire' "$2"); }
 if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude "$PRE" >/dev/null 2>&1; then
   if ! nx_have_cs; then echo "⚠️  C#-nx нема - «.s nxc = C#» пропущено (свідомо: після заморозки еталон .s - сам nxc, H8_AUDIT §5 крок 7)"
   else
-    cbad=""; cn=0
+    cbad=""; cn=0; cskip=""
     # + драйвери перехресних тестів lib/sys (H4): там уживаються всі модулі sys/*; + nyxvm на Nyx (H6)
     # і multi_test (кілька VM nyxvm-nx у потоках, H6 крок 3a), і api.nx - C API бібліотекою (--obj, крок 3b)
     for f in [0-9]*.nx http_server.nx json_cross.nx regex_cross.nx aead_cross.nx sha2_cross.nx sha3_cross.nx mlkem_cross.nx mldsa_cross.nx ed_sign_cross.nx ec_sign_cross.nx argon2_cross.nx x509_dump.nx rsa_cross.nx tls_get.nx zip/zip_make.nx zip/zip_read.nx net/sys_server.nx net/sys_client.nx net/dns_lookup.nx ../../nyxvm-nx/nyxvm.nx ../../nyxvm-nx/multi_test.nx ../../nyxvm-nx/api.nx; do
@@ -128,12 +146,15 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         case "$f" in */nyxvm-nx/api.nx) o="--obj" ;; esac
         "$NX" compile-native "$f" -o "$W/cs_$n" --target linux-x64 $o >/dev/null 2>&1
         "$W/nxc" "$f" -o "$W/nx_$n.s" $o --prelude "$PRE" >/dev/null 2>&1
+        # C# не збирає тест (sys/dyn - динамічний ELF, з'явився після cs-final), а nxc зібрав: не провал,
+        # а «C# не вміє»; список видно в рядку OK. Якщо не зібрав і nxc - це провал, як раніше
+        if [ ! -s "$W/cs_$n.s" ] && [ -s "$W/nx_$n.s" ]; then cskip="$cskip $n"; continue; fi
         cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
     for f in errors/*.nx; do
         grep -q '^// friendly-only' "$f" && continue
         c=$("$NX" compile-native "$f" -o "$W/ce" --target linux-x64 2>&1); n=$(NX_DIAG_PLAIN=1 "$W/nxc" "$f" -o "$W/ne.s" --prelude "$PRE" 2>&1)
-        cn=$((cn + 1)); [ "$c" = "$n" ] || cbad="$cbad $f"
+        cn=$((cn + 1)); [ "$c" = "$n" ] || { cbad="$cbad $f"; [ -n "$cdiff" ] || cdiff="$f: C# «$(printf '%s' "$c" | head -2)» / nxc «$(printf '%s' "$n" | head -2)»"; }
     done
     # H7: інструменти на Nyx (tools/: форматер, лінтер, менеджер пакетів, REPL) - .s від nxc = C#
     for f in ../../tools/nxfmt.nx ../../tools/nxlint.nx ../../tools/nxpkg.nx ../../tools/nxrepl.nx; do
@@ -142,7 +163,8 @@ if cp "$NXC" "$W/nxc" && "$W/nxc" ../../selfhost/nxc.nx -o "$W/nxc.s" --prelude 
         "$W/nxc" "$f" -o "$W/nx_$n.s" --prelude "$PRE" >/dev/null 2>&1
         cn=$((cn + 1)); cmp_cs "$W/cs_$n.s" "$W/nx_$n.s" || cbad="$cbad $n"
     done
-    if [ -z "$cbad" ]; then ok "компілятор на Nx = C# ($cn файлів: .s і тексти помилок)"; else bad "компілятор на Nx" "$cbad"; fi
+    if [ -z "$cbad" ]; then ok "компілятор на Nx = C# ($cn файлів: .s і тексти помилок${cskip:+; C# не збирає, новіше за cs-final:$cskip})"; else bad "компілятор на Nx" "$cbad
+$cdiff"; fi
   fi
     mkdir -p "$W/b2" "$W/b3"
     if "$W/nxc" ../../selfhost/nxc.nx -o "$W/b2/nxc.s" --prelude "$PRE" && (cd "$W/b2" && as --64 nxc.s -o nxc.o && ld -m elf_x86_64 nxc.o -o nxc) &&
@@ -180,7 +202,7 @@ fi
 python3 gen_arith.py "$W/a.nx" "$W/a.c"
 if gcc -O0 -w "$W/a.c" -o "$W/a_c" && "$W/a_c" > "$W/a_c.out" && nxc_elf "$W/a.nx" "$W/a_nx" >/dev/null 2>&1 && "$W/a_nx" > "$W/a_nx.out" && cmp -s "$W/a_c.out" "$W/a_nx.out"; then
     ok "арифметика проти C ($(wc -l < "$W/a_c.out") результатів)"
-    if nx_have_cs; then "$NX" compile-native "$W/a.nx" -o "$W/a_cs" --target linux-x64 >/dev/null 2>&1; "$NXC" "$W/a.nx" -o "$W/a_n.s" --prelude "$PRE" >/dev/null 2>&1; cmp_cs "$W/a_cs.s" "$W/a_n.s" && ok "арифметика: nxc = C# (.s)" || bad "арифметика: nxc != C# (.s)"; fi
+    if nx_have_cs; then "$NX" compile-native "$W/a.nx" -o "$W/a_cs" --target linux-x64 >/dev/null 2>&1; "$NXC" "$W/a.nx" -o "$W/a_n.s" --prelude "$PRE" >/dev/null 2>&1; cdiff=""; cmp_cs "$W/a_cs.s" "$W/a_n.s" && ok "арифметика: nxc = C# (.s)" || bad "арифметика: nxc != C# (.s)" "$cdiff"; fi
 else bad "арифметика проти C" "$(diff "$W/a_c.out" "$W/a_nx.out" 2>&1 | head -5)"; fi
 
 for seed in 1 2; do
