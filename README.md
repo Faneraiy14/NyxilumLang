@@ -3,7 +3,7 @@
 *[Українською](README.uk.md)*
 
 A programming language built from scratch: a bytecode compiler, a stack-based
-virtual machine, and a standard library of 170 built-in functions — everything
+virtual machine, and a standard library of more than 200 built-in functions — everything
 from math and strings to HTTP, graphics, and keyboard input.
 
 **The language is self-hosted**: `selfhosted/` contains an interpreter for
@@ -69,8 +69,10 @@ everywhere):
 bash install-nx.sh
 ```
 
-Both scripts automatically locate the built binary in
-`src/NyxilumLang/bin/.../publish/` and register the global `nx` command.
+Both scripts first look for the `Nx` binary next to them (as in a release
+archive), then for a C# build in `src/NyxilumLang/bin/...`, and register the
+global `nx` command. They don't pick up the from-source `nxhost/build/nx-next`;
+run that one by its path, as above.
 After that — open a new terminal window and run:
 
 ```bash
@@ -163,14 +165,15 @@ a modpack).
 
 ### Memory and GC
 
-NyxilumLang values are boxed CLR objects, so garbage collection (including
-reference cycles in structs) is already correctly handled by the .NET CLR
-itself. Instead of duplicating that, the runtime gives NyxilumLang scripts
+The new `nx` (the C VM `nyxvm`) has its own garbage collector
+(`nyxvm/src/gc.c`, see [nyxvm/README.md](nyxvm/README.md)). In the frozen C#
+implementation values are boxed CLR objects, and the .NET CLR collects them
+(including reference cycles in structs). Both give NyxilumLang scripts
 their own allocation accounting (arrays/structs/maps) and an optional limit,
 so a runaway allocation loop can't take down the host process:
 
 - `gc_stats()` → returns the struct `{ allocated, limit, bytesEstimate }`
-- `gc_collect()` → forces `GC.Collect()` and refreshes the memory estimate
+- `gc_collect()` → asks for a full collection (in `nyxvm` it runs at the next safe point; in C# it is `GC.Collect()`)
 - `gc_limit(n)` → sets the allocation-count limit for the current run; exceeding it throws an error that can be caught with `try/catch`
 
 The limit can also be set externally without changing the code:
@@ -178,7 +181,8 @@ The limit can also be set externally without changing the code:
 
 ### Hot-Loop Optimization (JIT)
 
-NyxilumLang values are boxed CLR objects, so "real" compilation to machine
+This section is about the frozen C# implementation. There NyxilumLang
+values are boxed CLR objects, so "real" compilation to machine
 code would only win on switch dispatch, not on the boxing and dictionary
 lookups that actually dominate the cost — meaning it's not worth the
 complexity and risk for a language without static value types. Instead, the
@@ -264,7 +268,7 @@ src/NyxilumLang/
   Core/       Lexer.cs, Parser.cs, Token.cs
   AST/        tree nodes
   Compiler/   Compiler.cs, Bytecode.cs
-  VM/         VirtualMachine.cs — execution + 170 built-in functions
+  VM/         VirtualMachine.cs — execution + the built-in functions
   Runtime/    NxMap, NxJson, NxFunctionRef, Http/Os/Graphics/Regex/WebSocket modules
   Tools/      Formatter.cs, Linter.cs
 
