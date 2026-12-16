@@ -111,12 +111,22 @@ if nxc_elf ../../selfhost/dump_tokens.nx "$W/dt" >/dev/null 2>&1 &&
 else bad "лексер/парсер на Nx" "selfhost/dump_*.nx не скомпілювались"; fi
 
 # .s від C# проти nxc: рядок «    # acquire» (мітка atomicLoad для перекладу в ARM64 ldar, крок 3.20) -
-# лише коментар, якого заморожений C# не пише; порівнюємо без нього
+# лише коментар, якого заморожений C# не пише; порівнюємо без нього.
+# Так само прибираємо виклик __nx_run_exit_hook після main у точці входу Linux (5 рядків:
+# push/sub/call/add/pop, S10 - скидання stdio libc для sys/dyn): його додали в nxc після заморозки,
+# C# його не пише. Решта .s мусить збігатися як раніше.
 # через тимчасовий файл, а не <(grep ...): cmp -s виходить на першій різниці, і grep сипав «Broken pipe»;
 # перша різниця (diff, 6 рядків) іде в $cdiff - у звіті видно, що саме розійшлось, а не лише імена
 cdiff=""
 cmp_cs() {
-    grep -vx '    # acquire' "$2" > "$W/cmp_nx.s" 2>/dev/null
+    grep -vx '    # acquire' "$2" 2>/dev/null | awk '
+        { b[n++] = $0 }
+        n == 5 {
+            if (b[0] == "    push %rax" && b[1] == "    sub $8, %rsp" && b[2] == "    call __nx_run_exit_hook" &&
+                b[3] == "    add $8, %rsp" && b[4] == "    pop %rax") { n = 0; next }
+            print b[0]; for (i = 1; i < 5; i++) b[i - 1] = b[i]; n = 4
+        }
+        END { for (i = 0; i < n; i++) print b[i] }' > "$W/cmp_nx.s"
     cmp -s "$1" "$W/cmp_nx.s" && return 0
     [ -n "$cdiff" ] || cdiff="$(basename "$1") / $(basename "$2"): $(diff "$1" "$W/cmp_nx.s" 2>&1 | head -6)"
     return 1
