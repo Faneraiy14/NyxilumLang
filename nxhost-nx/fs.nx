@@ -1,5 +1,5 @@
 // nxhost-nx: файли й теки (nxhost/fs.c): makeDir, dirExists, deleteDir, listDir,
-// movePath, copyFile, fileModified. Тексти помилок - як у .NET (і в C-версії).
+// movePath, copyFile, fileModified, pathInfo. Тексти помилок - як у .NET (і в C-версії).
 // Windows: гілки if isWindows() (прелюдія: makeDir/removeFile/renamePath; решта - wincall).
 
 func fsNotFoundPart(vm: ptr<VM>, p: ptr<uint8>) -> int32 {
@@ -429,6 +429,73 @@ func n_fileModified(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     return 0
 }
 
+// {size, isDir, isLink, modified} шляху БЕЗ переходу за посиланням (lstat; Windows - GetFileAttributesExW,
+// посилання - reparse point); null - нема. size - байти (у теки й посилання - як дає система), modified -
+// мс від 1970 (UTC). Для обходу диска: посилання видно, тож обхід не піде в чужу теку і не зациклиться
+func n_pathInfo(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var p0 = hStr(vm, argv[0])
+    // без кінцевих роздільників: lstat("посилання/") іде за посиланням
+    var pl = strLen(p0)
+    while pl > 1 && hIsSep(p0[pl - 1]) && !(pl == 3 && p0[1] == 58) {
+        pl = pl - 1
+    }
+    var p = hSub(p0, 0, pl)
+    free(p0)
+    ret[0] = nyx_null()
+    if p[0] == 0 {
+        free(p)
+        return 0
+    }
+    var found = false
+    var size: int64 = 0
+    var isDir = false
+    var isLink = false
+    var ms: float64 = 0.0
+    if isWindows() {
+        var d = stackbuf(40)
+        var w = __nx_wpath(p)
+        var ok = wincall("GetFileAttributesExW", w, 0, d) & 4294967295
+        free(w)
+        if ok != 0 {
+            found = true
+            var attrs: ptr<uint32> = asptr(d)
+            var a = int64(attrs[0])
+            isDir = (a & 16) != 0
+            isLink = (a & 1024) != 0
+            var ft: ptr<int64> = asptr(d + 20)
+            ms = float64((ft[0] - 116444736000000000) / 10000)
+            var hi: ptr<uint32> = asptr(d + 28)
+            var lo: ptr<uint32> = asptr(d + 32)
+            size = (int64(hi[0]) << 32) | int64(lo[0])
+        }
+    } else {
+        var st: ptr<int64> = asptr(stackbuf(144))
+        if syscall(6, p, st) == 0 {
+            found = true
+            var m: ptr<uint32> = asptr(asptr(st) + 24)
+            var kind = int64(m[0]) & 61440
+            isDir = kind == 16384
+            isLink = kind == 40960
+            size = st[6]
+            ms = float64(st[11] * 1000 + st[12] / 1000000)
+        }
+    }
+    free(p)
+    if !found {
+        return 0
+    }
+    var e = nyx_struct_new(vm)
+    nyx_field_set(vm, e, "size", nyx_number(float64(size)))
+    nyx_field_set(vm, e, "isDir", nyx_bool(int32(isDir)))
+    nyx_field_set(vm, e, "isLink", nyx_bool(int32(isLink)))
+    nyx_field_set(vm, e, "modified", nyx_number(ms))
+    ret[0] = e
+    return 0
+}
+
 // ---------- двійкові файли (Етап 3, крок 3.8; nxhost/fs.c): readFileBytes, writeFileBytes, appendFileBytes ----------
 // Байти - масив чисел 0..255. Тексти помилок - свої, однакові з C і C#.
 var FS_BIN_MAX: int64 = 268435456   // 256 МБ
@@ -663,6 +730,7 @@ func registerFs(vm: ptr<VM>) {
     hReg(vm, "movePath", -1, funcaddr(n_movePath))
     hReg(vm, "copyFile", -1, funcaddr(n_copyFile))
     hReg(vm, "fileModified", -1, funcaddr(n_fileModified))
+    hReg(vm, "pathInfo", -1, funcaddr(n_pathInfo))
     hReg(vm, "readFileBytes", -1, funcaddr(n_readFileBytes))
     hReg(vm, "writeFileBytes", -1, funcaddr(n_writeFileBytes))
     hReg(vm, "appendFileBytes", -1, funcaddr(n_appendFileBytes))
