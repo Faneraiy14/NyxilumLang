@@ -35,6 +35,7 @@ for _ in $(seq 50); do [ -s "$WORK/port" ] && break; sleep 0.1; done
 PORT=$(cat "$WORK/port")
 cat > "$WORK/t.nx" <<EOF2
 extern func httpDownload(url, path, headers, timeoutS)
+extern func fileDigest(alg, path)
 func yn(v) {
     if v { return "так" }
     return "ні"
@@ -58,6 +59,9 @@ func main() {
         print("bad dir: помилка")
     }
     print("part: " + yn(fileExists("$WORK/out/big.bin.part")))
+    // SHA-1 файла потоково (звірка з маніфестами Minecraft) - з sha1sum нижче
+    print("sha1: " + fileDigest("SHA-1", "$WORK/out/big.bin"))
+    print("sha1-3: " + fileDigest("SHA-1", "$WORK/out/nul.bin"))
 }
 EOF2
 mkdir -p "$WORK/out"
@@ -67,7 +71,9 @@ nul: 200 3
 404: 404 0 ні
 hdr: fl-rama
 bad dir: помилка
-part: ні"
+part: ні
+sha1: $(sha1sum "$WORK/big.bin" | cut -c1-40)
+sha1-3: $(sha1sum "$WORK/nul.bin" | cut -c1-40)"
 fail=0
 [ "$got" = "$want" ] || { echo "ПРОВАЛ: вивід"; diff <(echo "$want") <(echo "$got"); fail=1; }
 cmp -s "$WORK/big.bin" "$WORK/out/big.bin" || { echo "ПРОВАЛ: big.bin не збігся"; fail=1; }
