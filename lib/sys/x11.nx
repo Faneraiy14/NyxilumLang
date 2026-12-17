@@ -36,6 +36,9 @@ struct X11 {
     closed: bool
     rootW: int64        // розмір першого екрана в пікселях (з відповіді на підключення)
     rootH: int64
+    errWatch: bool      // x11WatchErrors: запам'ятовувати помилки запитів без відповіді
+    errFrom: int64      // номер (16 біт) першого запиту, помилки якого ловимо
+    errHit: int64       // код останньої такої помилки (0 - не було; 10 - BadAccess)
 }
 
 func x11U16(p: ptr<uint8>, o: int64) -> int64 {
@@ -490,6 +493,9 @@ func x11Request(x: ptr<X11>, p: ptr<uint8>, n: int64) -> ptr<uint8> {
                     return asptr(0)
                 }
                 return pk
+            }
+            if t == 0 && x.errWatch && ((x11U16(pk, 2) - x.errFrom) & 65535) < 32768 {
+                x.errHit = int64(pk[1])
             }
             free(pk)   // помилка чи відповідь на інший запит (помилки запитів без відповіді) - пропустити
         } else {
@@ -975,6 +981,102 @@ func x11EnableXkb(x: ptr<X11>) -> bool {
         return false
     }
     var ok = r[1] != 0
+    free(r)
+    return ok
+}
+
+// ---------- гарячі клавіші й фокус ----------
+
+// почати ловити помилки запитів без відповіді (GrabKey...): далі x11WatchEnd дає код помилки чи 0
+func x11WatchErrors(x: ptr<X11>) {
+    x.errWatch = true
+    x.errFrom = (x.seq + 1) & 65535
+    x.errHit = 0
+}
+
+// закінчити: обмін з сервером (GetInputFocus), щоб усі помилки надісланих запитів уже дійшли; код останньої
+// помилки (10 - BadAccess: комбінацію вже взяла інша програма) чи 0; -1 - сервер не відповів
+func x11WatchEnd(x: ptr<X11>) -> int64 {
+    var r = x11InputFocusReply(x)
+    x.errWatch = false
+    if r == null {
+        return -1
+    }
+    free(r)
+    return x.errHit
+}
+
+// GrabKey: клавіша kc з модифікаторами mods на вікні win - події KeyPress/KeyRelease прийдуть цьому клієнтові,
+// куди б не був фокус (pointer і keyboard mode - Asynchronous)
+func x11GrabKey(x: ptr<X11>, win: int64, mods: int64, kc: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 33)
+    x11P8(b, 0)
+    x11P16(b, 4)
+    x11P32(b, win)
+    x11P16(b, mods)
+    x11P8(b, kc)
+    x11P8(b, 1)
+    x11P8(b, 1)
+    x11P8(b, 0)
+    x11P16(b, 0)
+    return x11SendBuf(x, b)
+}
+
+func x11UngrabKey(x: ptr<X11>, win: int64, mods: int64, kc: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 34)
+    x11P8(b, kc)
+    x11P16(b, 3)
+    x11P32(b, win)
+    x11P16(b, mods)
+    x11P16(b, 0)
+    return x11SendBuf(x, b)
+}
+
+// відповідь GetInputFocus (alloc) чи null
+func x11InputFocusReply(x: ptr<X11>) -> ptr<uint8> {
+    var b = strBufNew()
+    x11P8(b, 43)
+    x11P8(b, 0)
+    x11P16(b, 1)
+    return x11RequestBuf(x, b)
+}
+
+// вікно з фокусом клавіатури (0 - нема, 1 - PointerRoot)
+func x11GetInputFocus(x: ptr<X11>) -> int64 {
+    var r = x11InputFocusReply(x)
+    if r == null {
+        return 0
+    }
+    var w = x11U32(r, 8)
+    free(r)
+    return w
+}
+
+// SetInputFocus (revert-to Parent); time 0 - CurrentTime. Невидиме вікно - помилка BadMatch (пропускається)
+func x11SetInputFocus(x: ptr<X11>, wid: int64, time: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 42)
+    x11P8(b, 2)
+    x11P16(b, 3)
+    x11P32(b, wid)
+    x11P32(b, time & 4294967295)
+    return x11SendBuf(x, b)
+}
+
+// чи є ще вікно wid і чи воно показане (GetWindowAttributes: map-state Viewable)
+func x11WindowViewable(x: ptr<X11>, wid: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 3)
+    x11P8(b, 0)
+    x11P16(b, 2)
+    x11P32(b, wid)
+    var r = x11RequestBuf(x, b)
+    if r == null {
+        return false
+    }
+    var ok = int64(r[26]) == 2
     free(r)
     return ok
 }

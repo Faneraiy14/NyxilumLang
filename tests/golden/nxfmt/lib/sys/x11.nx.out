@@ -34,6 +34,11 @@ struct X11 {
     seq: int64          // номер останнього надісланого запиту (16 біт у пакетах)
     evq: ptr<Vec>       // події (ptr<uint8>, 32 байти), що прийшли під час очікування відповіді
     closed: bool
+    rootW: int64        // розмір першого екрана в пікселях (з відповіді на підключення)
+    rootH: int64
+    errWatch: bool      // x11WatchErrors: запам'ятовувати помилки запитів без відповіді
+    errFrom: int64      // номер (16 біт) першого запиту, помилки якого ловимо
+    errHit: int64       // код останньої такої помилки (0 - не було; 10 - BadAccess)
 }
 
 func x11U16(p: ptr<uint8>, o: int64) -> int64 {
@@ -428,6 +433,8 @@ func x11Connect(display: ptr<uint8>, err: ptr<ptr<uint8>>) -> ptr<X11> {
     x.root = x11U32(r, o)
     x.rootVisual = x11U32(r, o + 32)
     x.rootDepth = int64(r[o + 38])
+    x.rootW = x11U16(r, o + 20)
+    x.rootH = x11U16(r, o + 22)
     x.bpp = 0
     for f in 0..nFormats {
         if int64(r[fmtAt + f * 8]) == x.rootDepth {
@@ -486,6 +493,9 @@ func x11Request(x: ptr<X11>, p: ptr<uint8>, n: int64) -> ptr<uint8> {
                     return asptr(0)
                 }
                 return pk
+            }
+            if t == 0 && x.errWatch && ((x11U16(pk, 2) - x.errFrom) & 65535) < 32768 {
+                x.errHit = int64(pk[1])
             }
             free(pk)   // помилка чи відповідь на інший запит (помилки запитів без відповіді) - пропустити
         } else {
@@ -693,6 +703,91 @@ func x11PutImage(x: ptr<X11>, drawable: int64, gc: int64, w: int64, h: int64, dy
     return x11SendBuf(x, b)
 }
 
+// UngrabPointer (CurrentTime): віддати мишу менеджеру вікон (перед _NET_WM_MOVERESIZE)
+func x11UngrabPointer(x: ptr<X11>) -> bool {
+    var b = strBufNew()
+    x11P8(b, 27)
+    x11P8(b, 0)
+    x11P16(b, 2)
+    x11P32(b, 0)
+    return x11SendBuf(x, b)
+}
+
+// SendEvent ClientMessage (формат 32) кореневому вікну з SubstructureRedirect|SubstructureNotify - так
+// просять менеджер вікон (EWMH): перетягнути, розгорнути, згорнути вікно wid
+func x11SendClientMessage(x: ptr<X11>, wid: int64, typ: int64, d0: int64, d1: int64, d2: int64, d3: int64, d4: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 25)
+    x11P8(b, 0)
+    x11P16(b, 11)
+    x11P32(b, x.root)
+    x11P32(b, 1048576 | 524288)
+    x11P8(b, 33)
+    x11P8(b, 32)
+    x11P16(b, 0)
+    x11P32(b, wid)
+    x11P32(b, typ)
+    x11P32(b, d0 & 4294967295)
+    x11P32(b, d1 & 4294967295)
+    x11P32(b, d2 & 4294967295)
+    x11P32(b, d3 & 4294967295)
+    x11P32(b, d4 & 4294967295)
+    return x11SendBuf(x, b)
+}
+
+// чи є у вікна wid властивість prop (GetProperty довжини 0: тип відповіді не None)
+func x11PropertyExists(x: ptr<X11>, wid: int64, prop: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 20)
+    x11P8(b, 0)
+    x11P16(b, 6)
+    x11P32(b, wid)
+    x11P32(b, prop)
+    x11P32(b, 0)
+    x11P32(b, 0)
+    x11P32(b, 0)
+    var r = x11RequestBuf(x, b)
+    if r == null {
+        return false
+    }
+    var ok = x11U32(r, 8) != 0
+    free(r)
+    return ok
+}
+
+// GetProperty (будь-якого типу, до 256 слів): чи є в списку атомів властивості prop вікна wid атом a.
+// false - властивості нема, формат не 32 чи сервер не відповів
+func x11PropertyHasAtom(x: ptr<X11>, wid: int64, prop: int64, a: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 20)
+    x11P8(b, 0)
+    x11P16(b, 6)
+    x11P32(b, wid)
+    x11P32(b, prop)
+    x11P32(b, 0)
+    x11P32(b, 0)
+    x11P32(b, 256)
+    var r = x11RequestBuf(x, b)
+    if r == null {
+        return false
+    }
+    var found = false
+    if int64(r[1]) == 32 {
+        var n = x11U32(r, 16)
+        var words = x11U32(r, 4)
+        if n > words {
+            n = words
+        }
+        for i in 0..n {
+            if x11U32(r, 32 + i * 4) == a {
+                found = true
+            }
+        }
+    }
+    free(r)
+    return found
+}
+
 // ChangeProperty (Replace) format 8 чи 32; n - кількість одиниць формату
 func x11ChangeProperty(x: ptr<X11>, wid: int64, prop: int64, typ: int64, format: int64, data: ptr<uint8>, n0: int64) -> bool {
     // довжина запиту - 16 біт у словах: обрізати, щоб не порвати потік
@@ -715,6 +810,115 @@ func x11ChangeProperty(x: ptr<X11>, wid: int64, prop: int64, typ: int64, format:
     x11P32(b, n)
     b.addN(data, bytes)
     x11PadTo4(b)
+    return x11SendBuf(x, b)
+}
+
+// ConfigureWindow: value-mask (x 1, y 2, width 4, height 8, ...) і значення в порядку бітів
+func x11ConfigureWindow(x: ptr<X11>, wid: int64, mask: int64, vals: ptr<int64>, n: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 12)
+    x11P8(b, 0)
+    x11P16(b, 3 + n)
+    x11P32(b, wid)
+    x11P16(b, mask)
+    x11P16(b, 0)
+    for i in 0..n {
+        x11P32(b, vals[i] & 4294967295)
+    }
+    return x11SendBuf(x, b)
+}
+
+// GetGeometry: відповідь (alloc; ширина - x11U16(r, 16), висота - x11U16(r, 18)) чи null
+func x11Geometry(x: ptr<X11>, drawable: int64) -> ptr<uint8> {
+    var b = strBufNew()
+    x11P8(b, 14)
+    x11P8(b, 0)
+    x11P16(b, 2)
+    x11P32(b, drawable)
+    return x11RequestBuf(x, b)
+}
+
+// GetProperty: перше 32-бітне значення властивості prop вікна wid (CARDINAL, WINDOW...); def - нема
+func x11PropertyU32(x: ptr<X11>, wid: int64, prop: int64, def: int64) -> int64 {
+    var b = strBufNew()
+    x11P8(b, 20)
+    x11P8(b, 0)
+    x11P16(b, 6)
+    x11P32(b, wid)
+    x11P32(b, prop)
+    x11P32(b, 0)
+    x11P32(b, 0)
+    x11P32(b, 1)
+    var r = x11RequestBuf(x, b)
+    if r == null {
+        return def
+    }
+    var v = def
+    if int64(r[1]) == 32 && x11U32(r, 16) >= 1 {
+        v = x11U32(r, 32)
+    }
+    free(r)
+    return v
+}
+
+// QueryExtension: головний код операції розширення name (ASCII); 0 - сервер його не має
+func x11QueryExtension(x: ptr<X11>, name: ptr<uint8>) -> int64 {
+    var n = strLen(name)
+    var b = strBufNew()
+    x11P8(b, 98)
+    x11P8(b, 0)
+    x11P16(b, (8 + n + x11Pad(n)) / 4)
+    x11P16(b, n)
+    x11P16(b, 0)
+    b.addN(name, n)
+    x11PadTo4(b)
+    var q = x11RequestBuf(x, b)
+    if q == null {
+        return 0
+    }
+    var op: int64 = 0
+    if q[8] != 0 {
+        op = int64(q[9])
+    }
+    free(q)
+    return op
+}
+
+// SHAPE: межа вікна (Bounding) - набір прямокутників rects (по 4 int64: x, y, ширина, висота; n - скільки
+// прямокутників); n = 0 - прибрати форму (вікно знову прямокутне). op - код розширення (x11QueryExtension)
+func x11ShapeRects(x: ptr<X11>, op: int64, wid: int64, rects: ptr<int64>, n: int64) -> bool {
+    var b = strBufNew()
+    if n == 0 {
+        // ShapeMask (2) з pixmap None
+        x11P8(b, op)
+        x11P8(b, 2)
+        x11P16(b, 5)
+        x11P8(b, 0)
+        x11P8(b, 0)
+        x11P16(b, 0)
+        x11P32(b, wid)
+        x11P16(b, 0)
+        x11P16(b, 0)
+        x11P32(b, 0)
+        return x11SendBuf(x, b)
+    }
+    // ShapeRectangles (1): Set, Bounding, UnSorted
+    x11P8(b, op)
+    x11P8(b, 1)
+    x11P16(b, 4 + n * 2)
+    x11P8(b, 0)
+    x11P8(b, 0)
+    x11P8(b, 0)
+    x11P8(b, 0)
+    x11P32(b, wid)
+    x11P16(b, 0)
+    x11P16(b, 0)
+    for i in 0..n {
+        x11P16(b, rects[i * 4] & 65535)
+        x11P16(b, rects[i * 4 + 1] & 65535)
+        x11P16(b, rects[i * 4 + 2] & 65535)
+        x11P16(b, rects[i * 4 + 3] & 65535)
+    }
     return x11SendBuf(x, b)
 }
 
@@ -777,6 +981,102 @@ func x11EnableXkb(x: ptr<X11>) -> bool {
         return false
     }
     var ok = r[1] != 0
+    free(r)
+    return ok
+}
+
+// ---------- гарячі клавіші й фокус ----------
+
+// почати ловити помилки запитів без відповіді (GrabKey...): далі x11WatchEnd дає код помилки чи 0
+func x11WatchErrors(x: ptr<X11>) {
+    x.errWatch = true
+    x.errFrom = (x.seq + 1) & 65535
+    x.errHit = 0
+}
+
+// закінчити: обмін з сервером (GetInputFocus), щоб усі помилки надісланих запитів уже дійшли; код останньої
+// помилки (10 - BadAccess: комбінацію вже взяла інша програма) чи 0; -1 - сервер не відповів
+func x11WatchEnd(x: ptr<X11>) -> int64 {
+    var r = x11InputFocusReply(x)
+    x.errWatch = false
+    if r == null {
+        return -1
+    }
+    free(r)
+    return x.errHit
+}
+
+// GrabKey: клавіша kc з модифікаторами mods на вікні win - події KeyPress/KeyRelease прийдуть цьому клієнтові,
+// куди б не був фокус (pointer і keyboard mode - Asynchronous)
+func x11GrabKey(x: ptr<X11>, win: int64, mods: int64, kc: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 33)
+    x11P8(b, 0)
+    x11P16(b, 4)
+    x11P32(b, win)
+    x11P16(b, mods)
+    x11P8(b, kc)
+    x11P8(b, 1)
+    x11P8(b, 1)
+    x11P8(b, 0)
+    x11P16(b, 0)
+    return x11SendBuf(x, b)
+}
+
+func x11UngrabKey(x: ptr<X11>, win: int64, mods: int64, kc: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 34)
+    x11P8(b, kc)
+    x11P16(b, 3)
+    x11P32(b, win)
+    x11P16(b, mods)
+    x11P16(b, 0)
+    return x11SendBuf(x, b)
+}
+
+// відповідь GetInputFocus (alloc) чи null
+func x11InputFocusReply(x: ptr<X11>) -> ptr<uint8> {
+    var b = strBufNew()
+    x11P8(b, 43)
+    x11P8(b, 0)
+    x11P16(b, 1)
+    return x11RequestBuf(x, b)
+}
+
+// вікно з фокусом клавіатури (0 - нема, 1 - PointerRoot)
+func x11GetInputFocus(x: ptr<X11>) -> int64 {
+    var r = x11InputFocusReply(x)
+    if r == null {
+        return 0
+    }
+    var w = x11U32(r, 8)
+    free(r)
+    return w
+}
+
+// SetInputFocus (revert-to Parent); time 0 - CurrentTime. Невидиме вікно - помилка BadMatch (пропускається)
+func x11SetInputFocus(x: ptr<X11>, wid: int64, time: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 42)
+    x11P8(b, 2)
+    x11P16(b, 3)
+    x11P32(b, wid)
+    x11P32(b, time & 4294967295)
+    return x11SendBuf(x, b)
+}
+
+// чи є ще вікно wid і чи воно показане (GetWindowAttributes: map-state Viewable)
+func x11WindowViewable(x: ptr<X11>, wid: int64) -> bool {
+    var b = strBufNew()
+    x11P8(b, 3)
+    x11P8(b, 0)
+    x11P16(b, 2)
+    x11P32(b, wid)
+    var r = x11RequestBuf(x, b)
+    if r == null {
+        return false
+    }
+    var ok = int64(r[26]) == 2
     free(r)
     return ok
 }

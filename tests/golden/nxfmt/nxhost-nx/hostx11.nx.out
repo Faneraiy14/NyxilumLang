@@ -76,6 +76,9 @@ struct XWin {
     dndDeadline: int64
     dndX: int64
     dndY: int64
+    // гарячі клавіші й фокус (surfaceHotkey, surfaceFocus)
+    aActive: int64      // _NET_ACTIVE_WINDOW
+    lastTime: int64     // час X11 останньої події клавіатури чи миші (для запиту _NET_ACTIVE_WINDOW)
 }
 
 func xwWmAtoms(xw: ptr<XWin>) {
@@ -1345,6 +1348,201 @@ func xwDndExpire(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>) {
 }
 
 // розібрати події X-сервера в чергу полотна; ms - скільки чекати першої (0 - лише готові)
+// ---------- глобальні гарячі клавіші (GrabKey на кореневому вікні) і фокус (_NET_ACTIVE_WINDOW, SetInputFocus) ----------
+
+// модифікатори surfaceHotkey (1 shift, 2 ctrl, 4 alt, 8 super) -> маска X11 (Shift, Control, Mod1, Mod4)
+func xwHkMods(m: int64) -> int64 {
+    var r: int64 = 0
+    if (m & 1) != 0 {
+        r = r | 1
+    }
+    if (m & 2) != 0 {
+        r = r | 4
+    }
+    if (m & 4) != 0 {
+        r = r | 8
+    }
+    if (m & 8) != 0 {
+        r = r | 64
+    }
+    return r
+}
+
+// код клавіші з keysym sym: спершу рівні 0-1 першої групи (латиниця), потім будь-який рівень; 0 - нема
+func xwHkKeycode(xw: ptr<XWin>, sym: int64) -> int64 {
+    if xw.kmap == null {
+        xwLoadKeymap(xw)
+    }
+    if xw.kmap == null || xw.kper == 0 {
+        return 0
+    }
+    for pass in 0..2 {
+        var kc = xw.x.minKc
+        while kc <= xw.x.maxKc {
+            var lv = xw.kper
+            if pass == 0 {
+                lv = imin(2, xw.kper)
+            }
+            for i in 0..lv {
+                if xwSym(xw, kc, i) == sym {
+                    return kc
+                }
+            }
+            kc = kc + 1
+        }
+    }
+    return 0
+}
+
+// GrabKey з усіма варіантами Lock (2) і NumLock (Mod2, 16) - щоб CapsLock чи NumLock не заважали;
+// код помилки (10 - BadAccess: комбінацію вже взяла інша програма) чи 0
+func xwHkGrab(xw: ptr<XWin>, kc: int64, mods: int64) -> int64 {
+    x11WatchErrors(xw.x)
+    x11GrabKey(xw.x, xw.x.root, mods, kc)
+    x11GrabKey(xw.x, xw.x.root, mods | 2, kc)
+    x11GrabKey(xw.x, xw.x.root, mods | 16, kc)
+    x11GrabKey(xw.x, xw.x.root, mods | 18, kc)
+    return x11WatchEnd(xw.x)
+}
+
+func xwHkUngrab(xw: ptr<XWin>, kc: int64, mods: int64) {
+    x11UngrabKey(xw.x, xw.x.root, mods, kc)
+    x11UngrabKey(xw.x, xw.x.root, mods | 2, kc)
+    x11UngrabKey(xw.x, xw.x.root, mods | 16, kc)
+    x11UngrabKey(xw.x, xw.x.root, mods | 18, kc)
+}
+
+// false - на клавіатурі нема такої клавіші чи комбінацію вже взяла інша програма
+func xwHotkeyOn(xw: ptr<XWin>, h: ptr<SfHotkey>) -> bool {
+    var kc = xwHkKeycode(xw, h.sym)
+    if kc == 0 {
+        return false
+    }
+    var mods = xwHkMods(h.mods)
+    if xwHkGrab(xw, kc, mods) != 0 {
+        xwHkUngrab(xw, kc, mods)
+        x11GetInputFocus(xw.x)
+        return false
+    }
+    h.kc = kc
+    return true
+}
+
+func xwHotkeyOff(xw: ptr<XWin>, h: ptr<SfHotkey>) {
+    if h.kc != 0 {
+        xwHkUngrab(xw, h.kc, xwHkMods(h.mods))
+        h.kc = 0
+    }
+}
+
+// карта клавіш змінилась: клавіша з тим keysym (рівні 0-1) могла переїхати на інший код. Не знайшлась (розкладка
+// без латиниці) - лишається той самий код: фізична клавіша та сама
+func xwHotkeysRemap(s: ptr<Surf>, xw: ptr<XWin>) {
+    if s.hk == null {
+        return
+    }
+    for i in 0..s.hk.len {
+        var h: ptr<SfHotkey> = asptr(s.hk.data[i])
+        var kc: int64 = 0
+        var k = xw.x.minKc
+        while k <= xw.x.maxKc && kc == 0 {
+            if xwSym(xw, k, 0) == h.sym || xwSym(xw, k, 1) == h.sym {
+                kc = k
+            }
+            k = k + 1
+        }
+        if kc != 0 && kc != h.kc {
+            var mods = xwHkMods(h.mods)
+            if h.kc != 0 {
+                xwHkUngrab(xw, h.kc, mods)
+            }
+            if xwHkGrab(xw, kc, mods) == 0 {
+                h.kc = kc
+            } else {
+                xwHkUngrab(xw, kc, mods)
+                h.kc = 0
+            }
+        }
+    }
+}
+
+// KeyPress/KeyRelease на кореневому вікні - спрацювала узята комбінація. Автоповтор X11 - пари відпускання й
+// натискання з тим самим часом: їх пропускаємо (як MOD_NOREPEAT на Windows)
+func xwHotkeyEvent(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, p: ptr<uint8>, down: bool) {
+    if s.hk == null {
+        return
+    }
+    var kc = int64(p[1])
+    var st = x11U16(p, 28) & 77
+    var t = x11U32(p, 4)
+    for i in 0..s.hk.len {
+        var h: ptr<SfHotkey> = asptr(s.hk.data[i])
+        if h.kc == kc && xwHkMods(h.mods) == st {
+            if !down {
+                h.lastRel = t
+            } else if h.lastRel != 0 && h.lastRel == t {
+                h.lastRel = 0
+            } else {
+                sfHkPost(vm, s, h)
+            }
+            return
+        }
+    }
+}
+
+// чи є менеджер вікон (EWMH: _NET_SUPPORTING_WM_CHECK на кореневому вікні)
+func xwHasWm(xw: ptr<XWin>) -> bool {
+    xwWmAtoms(xw)
+    if xw.aActive == 0 {
+        xw.aActive = x11InternAtom(xw.x, "_NET_ACTIVE_WINDOW")
+    }
+    return x11PropertyU32(xw.x, xw.x.root, xw.aWmCheck, 0) != 0
+}
+
+// вікно з фокусом зараз: _NET_ACTIVE_WINDOW (з менеджером вікон), інакше GetInputFocus; 0 - нема
+func xwActiveWindow(xw: ptr<XWin>) -> int64 {
+    if xwHasWm(xw) {
+        var a = x11PropertyU32(xw.x, xw.x.root, xw.aActive, 0)
+        if a != 0 {
+            return a
+        }
+    }
+    var f = x11GetInputFocus(xw.x)
+    if f <= 1 || f == xw.x.root {
+        return 0
+    }
+    return f
+}
+
+// дати фокус вікну wid: запит менеджеру вікон _NET_ACTIVE_WINDOW (джерело 2 - як від панелі задач: так
+// захист від крадіжки фокуса його не відкидає) і SetInputFocus (без менеджера вікон - лише він)
+func xwActivate(xw: ptr<XWin>, wid: int64, cur: int64) {
+    if xwHasWm(xw) {
+        x11SendClientMessage(xw.x, wid, xw.aActive, 2, xw.lastTime, cur, 0, 0)
+    }
+    x11SetInputFocus(xw.x, wid, 0)
+    x11GetInputFocus(xw.x)
+}
+
+// фокус - вікну xw; повертає вікно, що мало фокус до того (0 - нема чи це саме xw)
+func xwFocus(xw: ptr<XWin>) -> int64 {
+    var prev = xwActiveWindow(xw)
+    if prev == xw.wid {
+        prev = 0
+    }
+    xwActivate(xw, xw.wid, prev)
+    return prev
+}
+
+// повернути фокус вікну prev, якщо воно ще є й показане
+func xwFocusReturn(xw: ptr<XWin>, prev: int64) -> bool {
+    if prev == xw.wid || prev > 4294967295 || !x11WindowViewable(xw.x, prev) {
+        return false
+    }
+    xwActivate(xw, prev, xw.wid)
+    return true
+}
+
 func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
     var wait = ms
     while true {
@@ -1363,7 +1561,12 @@ func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
         var code = int64(p[0]) & 127
         var win = x11U32(p, 4)
         var evWin = x11U32(p, 12)
-        if code == 2 || code == 3 {
+        if code >= 2 && code <= 6 {
+            xw.lastTime = x11U32(p, 4)
+        }
+        if (code == 2 || code == 3) && evWin == xw.x.root && evWin != xw.wid {
+            xwHotkeyEvent(vm, s, xw, p, code == 2)
+        } else if code == 2 || code == 3 {
             if evWin == xw.wid {
                 xwPostKey(vm, s, xw, p, code == 2)
             }
@@ -1412,6 +1615,7 @@ func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
         } else if code == 34 {
             // GNOME/Wayland перемикає розкладку для X11-клієнтів, підміняючи карту клавіш
             xwLoadKeymap(xw)
+            xwHotkeysRemap(s, xw)
         }
         free(p)
     }
