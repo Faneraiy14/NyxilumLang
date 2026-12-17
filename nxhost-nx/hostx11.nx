@@ -59,6 +59,12 @@ struct XWin {
     aStrutP: int64
     focused: int64      // фокус за останньою подією FocusIn/FocusOut: 1 є, 0 нема, -1 ще не знаємо
     round: int64        // радіус кутів (surfaceRoundCorners), 0 - прямокутне
+    shOn: bool          // видно лише прямокутник shX, shY, shW, shH (surfaceShape; фізичні пікселі, ще не обрізані)
+    shX: int64
+    shY: int64
+    shW: int64
+    shH: int64
+    shDirty: bool       // форму змінено, а кадру ще не показано (вікно з альфою: xwPump покаже останній кадр)
     shapeOp: int64      // код розширення SHAPE: -1 - ще не питали, 0 - сервер його не має
     argb: bool          // вікно 32 біти з альфою (surfaceSmooth і композитор): круглі кути згладжені альфою, без SHAPE
     // перетягування файлів у вікно (XDND v5): атоми, стан поточного перетягування
@@ -318,10 +324,28 @@ func xwSetBounds(xw: ptr<XWin>, x: int64, y: int64, w: int64, h: int64) {
     x11ConfigureWindow(xw.x, xw.wid, 1 | 2 | 4 | 8, vals, 4)
 }
 
-// круглі кути: форма вікна (SHAPE) - прямокутники рядків; без розширення SHAPE вікно лишається прямокутним
+// видимий прямокутник (surfaceShape), обрізаний межами вікна (може вийти порожнім); без форми - усе вікно
+func xwShapeRect(xw: ptr<XWin>, q: ptr<int64>) {
+    if !xw.shOn {
+        q[0] = 0
+        q[1] = 0
+        q[2] = xw.w
+        q[3] = xw.h
+        return
+    }
+    var x0 = imax(xw.shX, 0)
+    var y0 = imax(xw.shY, 0)
+    q[0] = x0
+    q[1] = y0
+    q[2] = imax(imin(xw.shX + xw.shW, xw.w) - x0, 0)
+    q[3] = imax(imin(xw.shY + xw.shH, xw.h) - y0, 0)
+}
+
+// круглі кути і видимий прямокутник: форма вікна (SHAPE) - прямокутники рядків; без розширення SHAPE вікно
+// лишається прямокутним
 func xwApplyRound(xw: ptr<XWin>) {
     if xw.argb {
-        // кути робить альфа в xwPresent: SHAPE зрізав би згладжені краї
+        // кути й форму робить альфа в xwPresent: SHAPE зрізав би згладжені краї
         xw.forceFull = true
         return
     }
@@ -331,12 +355,18 @@ func xwApplyRound(xw: ptr<XWin>) {
     if xw.shapeOp == 0 {
         return
     }
+    var q: ptr<int64> = asptr(stackbuf(32))
+    xwShapeRect(xw, q)
+    var sx = q[0]
+    var sy = q[1]
+    var sw = q[2]
+    var sh = q[3]
     var r = xw.round
-    if r * 2 > xw.w {
-        r = xw.w / 2
+    if r * 2 > sw {
+        r = sw / 2
     }
-    if r * 2 > xw.h {
-        r = xw.h / 2
+    if r * 2 > sh {
+        r = sh / 2
     }
     // запит ShapeRectangles: (4 + 2 * (2r + 1)) слів - не більше, ніж приймає сервер
     var maxR = (xw.x.maxReqBytes / 4 - 6) / 4
@@ -344,7 +374,16 @@ func xwApplyRound(xw: ptr<XWin>) {
         r = maxR
     }
     if r <= 0 {
-        x11ShapeRects(xw.x, xw.shapeOp, xw.wid, asptr(0), 0)
+        if !xw.shOn {
+            x11ShapeRects(xw.x, xw.shapeOp, xw.wid, asptr(0), 0)
+            return
+        }
+        // прямі кути: один прямокутник (порожній - не видно нічого)
+        q[0] = sx
+        q[1] = sy
+        q[2] = sw
+        q[3] = sh
+        x11ShapeRects(xw.x, xw.shapeOp, xw.wid, q, 1)
         return
     }
     var n = 2 * r + 1
@@ -355,21 +394,21 @@ func xwApplyRound(xw: ptr<XWin>) {
         var dx = float64(r) - sqrt(float64(r * r) - dy * dy)
         var inset = int64(mRint(dx))
         var top = y * 4
-        rects[top] = inset
-        rects[top + 1] = y
-        rects[top + 2] = xw.w - 2 * inset
+        rects[top] = sx + inset
+        rects[top + 1] = sy + y
+        rects[top + 2] = sw - 2 * inset
         rects[top + 3] = 1
         var bot = (r + y) * 4
-        rects[bot] = inset
-        rects[bot + 1] = xw.h - 1 - y
-        rects[bot + 2] = xw.w - 2 * inset
+        rects[bot] = sx + inset
+        rects[bot + 1] = sy + sh - 1 - y
+        rects[bot + 2] = sw - 2 * inset
         rects[bot + 3] = 1
     }
     var mid = 2 * r * 4
-    rects[mid] = 0
-    rects[mid + 1] = r
-    rects[mid + 2] = xw.w
-    rects[mid + 3] = xw.h - 2 * r
+    rects[mid] = sx
+    rects[mid + 1] = sy + r
+    rects[mid + 2] = sw
+    rects[mid + 3] = sh - 2 * r
     x11ShapeRects(xw.x, xw.shapeOp, xw.wid, rects, n)
     free(rects)
 }
@@ -388,6 +427,21 @@ func xwScreenSize(xw: ptr<XWin>, out: ptr<int64>) {
 
 func xwSetRound(xw: ptr<XWin>, r: int64) {
     xw.round = r
+    xwApplyRound(xw)
+}
+
+// видно лише прямокутник (x, y, w, h) вікна (on), false - усе вікно. Вікно розміру не міняє, тож кликати можна
+// щокадру (анімація): та сама форма - нічого не робить
+func xwSetShape(xw: ptr<XWin>, on: bool, x: int64, y: int64, w: int64, h: int64) {
+    if on == xw.shOn && (!on || (x == xw.shX && y == xw.shY && w == xw.shW && h == xw.shH)) {
+        return
+    }
+    xw.shOn = on
+    xw.shX = x
+    xw.shY = y
+    xw.shW = w
+    xw.shH = h
+    xw.shDirty = xw.argb
     xwApplyRound(xw)
 }
 
@@ -684,30 +738,38 @@ func xwRowSame(c: ptr<Canvas>, xw: ptr<XWin>, y: int64, w: int64) -> bool {
     return memEq(asptr(c.px + y * c.w), asptr(xw.last + y * c.w), w * 4)
 }
 
-// альфа пікселя (px, py) вікна з круглими кутами (xw.argb): 255 усередині, 0 за дугою, між - покриття
-func xwCornerAlpha(xw: ptr<XWin>, px: int64, py: int64) -> int64 {
-    var r = imin(xw.round, imin(xw.w, xw.h) / 2)
+// альфа пікселя (px, py) прямокутника (x0, y0, w, h) з круглими кутами радіуса r: 255 усередині, 0 поза ним і
+// за дугою, між - покриття
+func xwRectAlpha(r: int64, x0: int64, y0: int64, w: int64, h: int64, px: int64, py: int64) -> int64 {
+    if px < x0 || py < y0 || px >= x0 + w || py >= y0 + h {
+        return 0
+    }
     if r <= 0 {
         return 255
     }
     var cx: float64 = 0.0
     var cy: float64 = 0.0
-    if px < r {
-        cx = float64(r)
-    } else if px >= xw.w - r {
-        cx = float64(xw.w - r)
+    if px < x0 + r {
+        cx = float64(x0 + r)
+    } else if px >= x0 + w - r {
+        cx = float64(x0 + w - r)
     } else {
         return 255
     }
-    if py < r {
-        cy = float64(r)
-    } else if py >= xw.h - r {
-        cy = float64(xw.h - r)
+    if py < y0 + r {
+        cy = float64(y0 + r)
+    } else if py >= y0 + h - r {
+        cy = float64(y0 + h - r)
     } else {
         return 255
     }
     var cov = cvDiskCov(float64(px) + 0.5, float64(py) + 0.5, cx, cy, float64(r))
     return cint(mRint(cov * 255.0))
+}
+
+// альфа пікселя (px, py) вікна з круглими кутами (xw.argb): 255 усередині, 0 за дугою, між - покриття
+func xwCornerAlpha(xw: ptr<XWin>, px: int64, py: int64) -> int64 {
+    return xwRectAlpha(imin(xw.round, imin(xw.w, xw.h) / 2), 0, 0, xw.w, xw.h, px, py)
 }
 
 // показати полотно: лише змінені рядки (повний кадр 1280x800 - 4 МБ через сокет)
@@ -722,6 +784,15 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
     }
     var full = xw.forceFull || xw.last == null || xw.lastW != c.w || xw.lastH != c.h
     xw.forceFull = false
+    xw.shDirty = false
+    // видимий прямокутник (surfaceShape) вікна з альфою: поза ним альфа 0, кути - покриття, як у кутів вікна
+    var shaped = xw.argb && xw.shOn
+    var sq: ptr<int64> = asptr(stackbuf(32))
+    var shR: int64 = 0
+    if shaped {
+        xwShapeRect(xw, sq)
+        shR = imin(xw.round, imin(sq[2], sq[3]) / 2)
+    }
     var bpp = xw.x.bpp / 8
     if xw.argb {
         bpp = 4
@@ -759,7 +830,10 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
             var src = (y0 + r) * c.w
             var dst = xw.row + r * stride
             var ry = y0 + r
-            var edgeRow = xw.argb && xw.round > 0 && (ry < xw.round || ry >= xw.h - xw.round)
+            var edgeRow = xw.argb && !shaped && xw.round > 0 && (ry < xw.round || ry >= xw.h - xw.round)
+            // з формою: рядок поза нею - увесь прозорий, у смузі кутів - покриття, решта - лише межі x
+            var outRow = shaped && (ry < sq[1] || ry >= sq[1] + sq[3])
+            var arcRow = shaped && !outRow && shR > 0 && (ry < sq[1] + shR || ry >= sq[1] + sq[3] - shR)
             for px in 0..w {
                 var p = int64(c.px[src + px])
                 var pa: int64 = 0
@@ -767,10 +841,16 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
                     pa = 255
                     if edgeRow {
                         pa = xwCornerAlpha(xw, px, ry)
-                        if pa < 255 {
-                            // композитор чекає передмножену альфу
-                            p = ((((p >> 16) & 255) * pa / 255) << 16) | ((((p >> 8) & 255) * pa / 255) << 8) | ((p & 255) * pa / 255)
+                    } else if shaped {
+                        if outRow || px < sq[0] || px >= sq[0] + sq[2] {
+                            pa = 0
+                        } else if arcRow {
+                            pa = xwRectAlpha(shR, sq[0], sq[1], sq[2], sq[3], px, ry)
                         }
+                    }
+                    if pa < 255 {
+                        // композитор чекає передмножену альфу
+                        p = ((((p >> 16) & 255) * pa / 255) << 16) | ((((p >> 8) & 255) * pa / 255) << 8) | ((p & 255) * pa / 255)
                     }
                 }
                 if bpp == 4 {
@@ -803,7 +883,7 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
         }
         xw.last = asptr(alloc(n * 4))
     }
-    if xw.last != null {
+    if xw.last != null && xw.last != c.px {
         memcpy(xw.last, c.px, n * 4)
         xw.lastW = c.w
         xw.lastH = c.h
@@ -811,6 +891,25 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
     if sent {
         xwBlit(xw)
     }
+}
+
+// форму вікна з альфою змінено, а програма нового кадру не показала: показати останній кадр з новою альфою
+func xwRepresent(xw: ptr<XWin>) {
+    xw.shDirty = false
+    if xw.last == null {
+        return
+    }
+    var c: ptr<Canvas> = asptr(alloc(sizeof(Canvas)))
+    if c == null {
+        return
+    }
+    memset(c, 0, sizeof(Canvas))
+    c.w = xw.lastW
+    c.h = xw.lastH
+    c.px = xw.last
+    xw.forceFull = true
+    xwPresent(xw, c)
+    free(c)
 }
 
 // ---------- клавіші ----------
@@ -1178,7 +1277,7 @@ func xwResize(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, w: int64, h: int64) {
     nyx_field_set(vm, e, "height", nyx_number(float64(h)))
     sfPost(vm, s, e)
     x11FreePixmap(xw.x, old)
-    if xw.round > 0 {
+    if xw.round > 0 || xw.shOn {
         xwApplyRound(xw)
     }
     xwBlit(xw)
@@ -1796,6 +1895,9 @@ func xwFocusEvent(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, p: ptr<uint8>, isIn:
 }
 
 func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
+    if xw.shDirty && !xw.x.closed {
+        xwRepresent(xw)
+    }
     var wait = ms
     while true {
         if xw.x.closed {
