@@ -257,14 +257,14 @@ NyxPack *nyx_pack(NyxVM *vm, NyxVal v)
     return pack_finish(&k);
 }
 
-NyxPack *nyx_pack_globals(NyxVM *vm)
+static NyxPack *pack_globals_except(NyxVM *vm, const char *skip)
 {
     Packer k;
     packer_init(&k, vm);
     int32_t idx = new_node(k.p, PK_GLOBALS), n = 0;
     Val *v = nx_alloc((size_t)(vm->nglobals ? vm->nglobals : 1) * 2 * sizeof(Val));
     for (int32_t i = 0; i < vm->nglobals && !k.err; i++) {
-        if (!vm->globals[i].set) continue;
+        if (!vm->globals[i].set || (skip && skip[i])) continue;
         v[2 * n] = pack_val(&k, strv(vm->globals[i].name));
         v[2 * n + 1] = pack_val(&k, vm->globals[i].val);
         n++;
@@ -274,6 +274,32 @@ NyxPack *nyx_pack_globals(NyxVM *vm)
     k.p->nodes[idx].n = n;
     k.p->root = ref(TAG_OPAQUE, idx);
     return pack_finish(&k);
+}
+
+/* Глобальні для воркера (spawn, обробники httpServer): копія кожної заданої глобальної. Глобальна, яку
+ * не можна передати в інший потік (вікно, корутина, об'єкт класу без nyx_class_shareable - прямо чи
+ * всередині масиву/мапи), не копіюється: у воркері вона не задана (читається як 0, як неініціалізована),
+ * а spawn не падає через стан, якого воркер може й не торкатись. Явний аргумент spawn чи захоплене
+ * лямбдою - як і раніше помилка (nyx_pack). */
+NyxPack *nyx_pack_globals(NyxVM *vm)
+{
+    NyxPack *p = pack_globals_except(vm, NULL);
+    if (p) return p;
+    char *skip = nx_alloc((size_t)(vm->nglobals ? vm->nglobals : 1));
+    memset(skip, 0, (size_t)(vm->nglobals ? vm->nglobals : 1));
+    for (int32_t i = 0; i < vm->nglobals; i++) {
+        if (!vm->globals[i].set) continue;
+        NyxPack *one = nyx_pack(vm, vm->globals[i].val);
+        if (one) nyx_pack_free(one);
+        else skip[i] = 1;
+    }
+    p = pack_globals_except(vm, skip);
+    free(skip);
+    if (p) {
+        free(vm->final_error);
+        vm->final_error = NULL;
+    }
+    return p;
 }
 
 void nyx_pack_free(NyxPack *p)
