@@ -30,7 +30,7 @@ struct SbWrap {
 
 var SB_ON: int64 = 2   // 2 - ще не перевіряли
 var SB_SEEN: int64 = 0
-var SB_NRULES: int64 = 35
+var SB_NRULES: int64 = 38
 
 func sbOn() -> bool {
     if SB_ON == 2 {
@@ -53,7 +53,9 @@ func sbSet(o: ptr<int64>, kind: int64, p1: int64, p2: int64) {
 }
 
 // таблиця правил (RULES у sandbox.c): i -> ім'я, o = {вид, аргумент-шлях 1, аргумент-шлях 2};
-// вид: 1 - шляхи, 2 - мережа (заборонено), 3 - процеси (заборонено). null - i за межами таблиці
+// вид: 1 - шляхи, 2 - мережа (заборонено), 3 - процеси (заборонено), 4 - шлях, останню частину якого
+// функція не розкриває (pathInfo - lstat): перевіряється тека над нею, тож посилання назовні видно як
+// посилання, а не помилку. null - i за межами таблиці
 func sbRule(i: int64, o: ptr<int64>) -> ptr<uint8> {
     if i == 0 { sbSet(o, 1, 0, 0 - 1)
         return "makeDir" }
@@ -125,6 +127,12 @@ func sbRule(i: int64, o: ptr<int64>) -> ptr<uint8> {
         return "tarExtract" }
     if i == 34 { sbSet(o, 1, 0, 0 - 1)
         return "tarEntries" }
+    if i == 35 { sbSet(o, 4, 0, 0 - 1)
+        return "pathInfo" }
+    if i == 36 { sbSet(o, 1, 1, 0 - 1)
+        return "fileDigest" }
+    if i == 37 { sbSet(o, 1, 1, 0 - 1)
+        return "fileDigestHead" }
     return null
 }
 
@@ -419,6 +427,45 @@ func sbCheckArg(vm: ptr<VM>, argc: int32, argv: ptr<int64>, i: int64) -> int32 {
     return rc
 }
 
+// вид 4: шлях без останньої частини (тека над нею) має бути в робочій теці; сама остання частина - не "."
+// чи ".." (інакше - як вид 1). Кінцеві розділювачі функція й так відкидає, тож "a/link/" - як вид 1 (строго)
+func sbCheckArgNoFollow(vm: ptr<VM>, argc: int32, argv: ptr<int64>, i: int64) -> int32 {
+    if i < 0 || i >= int64(argc) {
+        return 0
+    }
+    var p = hStr(vm, argv[i])
+    var n = strLen(p)
+    var k = n
+    while k > 0 && p[k - 1] != 47 && !(isWindows() && p[k - 1] == 92) {
+        k = k - 1
+    }
+    var bn = n - k
+    var plain = bn > 0 && !(bn == 1 && p[k] == 46) && !(bn == 2 && p[k] == 46 && p[k + 1] == 46)
+    if isWindows() && bn == 2 && p[k + 1] == 58 {
+        plain = false   // "C:" - тека диска, не частина шляху
+    }
+    var rc: int32 = 0
+    if !plain {
+        rc = sbCheckPath(vm, p)
+    } else {
+        // тека над останньою частиною: "" - робоча тека, "/" - корінь
+        var par: ptr<uint8> = null
+        if k == 0 {
+            par = hDup(".")
+        } else if k == 1 {
+            par = hDup(p)
+            par[1] = 0
+        } else {
+            par = hDup(p)
+            par[k - 1] = 0
+        }
+        rc = sbCheckPath(vm, par)   // тека над - у робочій, остання частина - просте ім'я: тож і весь шлях
+        free(par)
+    }
+    free(p)
+    return rc
+}
+
 func sbWrapped(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     var w: ptr<SbWrap> = asptr(ud)
     if w.kind == 2 {
@@ -427,7 +474,12 @@ func sbWrapped(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: 
     if w.kind == 3 {
         return nyx_raise(vm, "Пісочниця: запуск зовнішніх процесів заборонено (NX_SANDBOX=1)")
     }
-    var rc = sbCheckArg(vm, argc, argv, w.p1)
+    var rc: int32 = 0
+    if w.kind == 4 {
+        rc = sbCheckArgNoFollow(vm, argc, argv, w.p1)
+    } else {
+        rc = sbCheckArg(vm, argc, argv, w.p1)
+    }
     if rc == 0 {
         rc = sbCheckArg(vm, argc, argv, w.p2)
     }
@@ -622,7 +674,7 @@ func sbRegisterAll(vm: ptr<VM>) {
     var i: int64 = 0
     while i < SB_NRULES {
         var n = sbRule(i, o)
-        if n != null && o[0] != 1 && (SB_SEEN & (1 << i)) == 0 {
+        if n != null && o[0] != 1 && o[0] != 4 && (SB_SEEN & (1 << i)) == 0 {
             var w = sbWrapFor(n, asptr(0))
             nyx_register(vm, n, 0 - 1, funcaddr(sbWrapped), w)
         }
