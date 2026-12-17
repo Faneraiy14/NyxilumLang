@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """island_test.py - вікно-острівець нового nx (lib/window.nx: surfaceSetBounds, surfaceScreenSize, surfaceOnTop,
-surfaceSkipTaskbar, surfaceAllDesktops, surfaceRoundCorners; nxhost-nx/hostx11.nx).
+surfaceSkipTaskbar, surfaceAllDesktops, surfaceRoundCorners, surfacePanel, події focus/blur; nxhost-nx/hostx11.nx).
 1) без вікна: стан, розмір через подію resize, помилки аргументів (island_headless.nx);
 2) X11 на своєму Xvfb з підставним менеджером вікон: поки менеджер вікна не веде (нема WM_STATE) - стан у
    властивостях _NET_WM_STATE і _NET_WM_DESKTOP, місце й розмір - WM_NORMAL_HINTS і ConfigureRequest, круглі
@@ -24,8 +24,8 @@ def check(name, got, want):
 env = dict(os.environ, NX_HEADLESS="1", NX_NO_CACHE="1")
 r = subprocess.run([NX, os.path.join(HERE, "island_headless.nx")], capture_output=True, text=True, env=env, timeout=60)
 check("без вікна: стан, resize, помилки", r.stdout.splitlines(), [
-    "1920x1080", "False False False 0", "760 8 True True True 20", "200x40", "resize 400x120", "400x120",
-    "True", "False 0", "10", "400x120", "400x120", "3 1 1 1920x1080"])
+    "1920x1080", "False False False 0", "False", "True", "760 8 True True True 20", "200x40", "resize 400x120", "400x120",
+    "True", "False 0", "11", "400x120", "400x120", "3 1 1 1920x1080"])
 
 def x11_part():
     if not shutil.which("Xvfb"):
@@ -71,6 +71,7 @@ def x11_part():
         configs = []
         phase = 0
         after = None
+        typ_after = None
         end = time.time() + 25
         def atoms(prop):
             p = win.get_full_property(A(prop), X.AnyPropertyType)
@@ -98,6 +99,7 @@ def x11_part():
                 check("крок 1: ConfigureRequest (по центру вгорі)", configs[-1:], [(362, 8, 300, 50)])
                 check("крок 1: _NET_WM_STATE у властивості", atoms("_NET_WM_STATE"), sorted([
                     "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER", "_NET_WM_STATE_STICKY"]))
+                check("крок 1: вікно-панель", atoms("_NET_WM_WINDOW_TYPE"), ["_NET_WM_WINDOW_TYPE_DOCK"])
                 desk = win.get_full_property(A("_NET_WM_DESKTOP"), X.AnyPropertyType)
                 check("крок 1: _NET_WM_DESKTOP у властивості", list(desk.value) if desk else None, [0xFFFFFFFF])
                 hints = win.get_full_property(A("WM_NORMAL_HINTS"), X.AnyPropertyType)
@@ -113,6 +115,13 @@ def x11_part():
                 win.change_property(A("WM_STATE"), A("WM_STATE"), 32, [1, 0])
                 d.sync()
                 msgs.clear()
+                # фокус вікну і назад кореневому: програма друкує focus і blur
+                d.set_input_focus(win, X.RevertToParent, X.CurrentTime)
+                d.sync()
+                time.sleep(0.3)
+                d.set_input_focus(root, X.RevertToParent, X.CurrentTime)
+                d.sync()
+                time.sleep(0.3)
                 pos = win.translate_coords(root, 0, 0)
                 xtest.fake_input(d, X.MotionNotify, x=-pos.x + 20, y=-pos.y + 20)
                 xtest.fake_input(d, X.ButtonPress, 1)
@@ -121,6 +130,7 @@ def x11_part():
             if phase == 1 and any(l.startswith("p2") for l in lines):
                 time.sleep(0.2)
                 after = sorted((r.x, r.y, r.width, r.height) for r in win.shape_get_rectangles(0).rectangles)
+                typ_after = atoms("_NET_WM_WINDOW_TYPE")
                 while d.pending_events():
                     ev = d.next_event()
                     if ev.type == X.ClientMessage:
@@ -131,7 +141,8 @@ def x11_part():
         app.wait(timeout=20)
         th.join(timeout=5)
         app = None
-        check("вивід програми", lines, ["screen 1024 768", "p1 300 50", "p2 120 30"])
+        check("вивід програми", lines, ["screen 1024 768", "p1 300 50", "focus", "blur", "p2 120 30"])
+        check("крок 2: знову звичайне вікно", typ_after, ["_NET_WM_WINDOW_TYPE_NORMAL"])
         check("крок 2: запити менеджеру вікон", msgs, [
             ["_NET_WM_STATE", 0, "_NET_WM_STATE_ABOVE", 0, 1, 0],
             ["_NET_WM_STATE", 0, "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER", 1, 0],

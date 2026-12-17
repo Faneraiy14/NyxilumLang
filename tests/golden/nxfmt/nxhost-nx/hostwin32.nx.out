@@ -22,6 +22,7 @@ struct WWin {
     hiSur: int64        // старша половина сурогатної пари з WM_CHAR, 0 - нема
     drops: ptr<Vec>     // кинуті файли (WM_DROPFILES): по рядку на подію, шляхи UTF-8 через \n
     round: int64        // радіус кутів (surfaceRoundCorners), 0 - прямокутне
+    panel: bool         // вікно-панель (surfacePanel): не згортається
 }
 
 var WW_CLASS_DONE = false
@@ -39,6 +40,7 @@ var WE_RESIZE: int64 = 8
 var WE_CLOSE: int64 = 9
 var WE_DROP: int64 = 10
 var WE_HOTKEY: int64 = 11
+var WE_FOCUS: int64 = 12      // a: 1 - вікно стало активним, 0 - перестало
 
 func wwFind(hwnd: int64) -> ptr<WWin> {
     if WW_LIST == null {
@@ -217,6 +219,11 @@ func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 
                 return 1
             }
             if m == 5 {                        // WM_SIZE
+                if (wp & 4294967295) == 1 && w.panel {
+                    // панель згорнули (Win+D, Win+M) - показати знову, не забираючи фокус (SW_SHOWNOACTIVATE)
+                    wincall("user32.dll!ShowWindowAsync", hwnd, 4)
+                    return 0
+                }
                 var cw = lp & 65535
                 var ch = (lp >> 16) & 65535
                 if cw > 0 && ch > 0 && (cw != w.w || ch != w.h) {
@@ -301,6 +308,19 @@ func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 
                 w.hiSur = 0
                 wwQueue(w, WE_TEXT, cp, 0, 0, 0)
                 return 0
+            }
+            if m == 274 && w.panel {           // WM_SYSCOMMAND: панель не згортають і не розгортають
+                var sc = wp & 65520
+                if sc == 61472 || sc == 61488 {  // SC_MINIMIZE, SC_MAXIMIZE
+                    return 0
+                }
+            }
+            if m == 6 {                        // WM_ACTIVATE: нижнє слово wp 0 - вікно перестало бути активним
+                var act: int64 = 1
+                if (wp & 65535) == 0 {
+                    act = 0
+                }
+                wwQueue(w, WE_FOCUS, act, 0, 0, 0)
             }
             if m == 786 {                      // WM_HOTKEY: wp - номер з RegisterHotKey
                 wwQueue(w, WE_HOTKEY, wp & 65535, 0, 0, 0)
@@ -513,6 +533,30 @@ func wwSetOnTop(ww: ptr<WWin>, on: bool) {
             after = -1
         }
         wincall("user32.dll!SetWindowPos", ww.hwnd, after, 0, 0, 0, 0, 1 | 2 | 16)
+    }
+}
+
+// вікно-панель: без WS_MINIMIZEBOX і WS_MAXIMIZEBOX, а згорнуте (Win+D, Win+M) показується знову без фокуса
+// (віконна процедура, WM_SIZE і WM_SYSCOMMAND). Вимкнути - кнопки повертаються, якщо вікно без рамки
+func wwSetPanel(ww: ptr<WWin>, on: bool) {
+    if !ww.alive {
+        return
+    }
+    ww.panel = on
+    if isWindows() {
+        var cur = wincall("user32.dll!GetWindowLongPtrW", ww.hwnd, -16) & 4294967295
+        var ns = cur & (4294967295 - 131072 - 65536)
+        if !on && (cur & 2147483648) != 0 {
+            ns = ns | 131072 | 65536
+        }
+        if ns != cur {
+            wincall("user32.dll!SetWindowLongPtrW", ww.hwnd, -16, ns)
+            // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE
+            wincall("user32.dll!SetWindowPos", ww.hwnd, 0, 0, 0, 0, 0, 1 | 2 | 4 | 32 | 16)
+        }
+        if on && wincall("user32.dll!IsIconic", ww.hwnd) != 0 {
+            wincall("user32.dll!ShowWindowAsync", ww.hwnd, 4)
+        }
     }
 }
 
@@ -916,6 +960,12 @@ func wwPump(vm: ptr<VM>, s: ptr<Surf>, ww: ptr<WWin>, ms: int64) {
             var hi = sfHkFind(s, a)
             if hi >= 0 {
                 sfHkPost(vm, s, asptr(s.hk.data[hi]))
+            }
+        } else if t == WE_FOCUS {
+            if a == 1 {
+                sfPost(vm, s, wwEvent(vm, "focus"))
+            } else {
+                sfPost(vm, s, wwEvent(vm, "blur"))
             }
         } else if t == WE_CLOSE {
             sfPost(vm, s, wwEvent(vm, "close"))
