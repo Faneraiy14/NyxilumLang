@@ -39,6 +39,10 @@ struct X11 {
     errWatch: bool      // x11WatchErrors: запам'ятовувати помилки запитів без відповіді
     errFrom: int64      // номер (16 біт) першого запиту, помилки якого ловимо
     errHit: int64       // код останньої такої помилки (0 - не було; 10 - BadAccess)
+    argbVisual: int64   // візуал TrueColor глибини 32 (з альфою) першого екрана, 0 - нема
+    winDepth: int64     // глибина і візуал нових вікон, pixmap і PutImage: типово кореневі,
+    winVisual: int64    // після x11UseArgb - 32 біти з альфою
+    cmap: int64         // своя палітра для вікон не кореневого візуалу (x11UseArgb), 0 - нема
 }
 
 func x11U16(p: ptr<uint8>, o: int64) -> int64 {
@@ -436,10 +440,38 @@ func x11Connect(display: ptr<uint8>, err: ptr<ptr<uint8>>) -> ptr<X11> {
     x.rootW = x11U16(r, o + 20)
     x.rootH = x11U16(r, o + 22)
     x.bpp = 0
+    var bpp32: int64 = 0
     for f in 0..nFormats {
         if int64(r[fmtAt + f * 8]) == x.rootDepth {
             x.bpp = int64(r[fmtAt + f * 8 + 1])
         }
+        if int64(r[fmtAt + f * 8]) == 32 {
+            bpp32 = int64(r[fmtAt + f * 8 + 1])
+        }
+    }
+    x.winDepth = x.rootDepth
+    x.winVisual = x.rootVisual
+    // дозволені глибини першого екрана: шукаємо TrueColor 32 біти з каналами 0xff0000/0xff00/0xff -
+    // вікно з альфою (композитор змішує його краї з тим, що під ним)
+    var nDepths = int64(r[o + 39])
+    var dp = o + 40
+    for di in 0..nDepths {
+        if dp + 8 > addLen {
+            break
+        }
+        var depth = int64(r[dp])
+        var nVis = x11U16(r, dp + 2)
+        var vp = dp + 8
+        for vi in 0..nVis {
+            if vp + 24 > addLen {
+                break
+            }
+            if depth == 32 && bpp32 == 32 && x.argbVisual == 0 && int64(r[vp + 4]) == 4 && x11U32(r, vp + 8) == 16711680 && x11U32(r, vp + 12) == 65280 && x11U32(r, vp + 16) == 255 {
+                x.argbVisual = x11U32(r, vp)
+            }
+            vp = vp + 24
+        }
+        dp = vp
     }
     x11Consume(x, 8 + addLen)
     return x
@@ -578,8 +610,12 @@ func x11Values(b: ptr<StrBuf>, mask: int64, vals: ptr<int64>, n: int64) {
 func x11CreateWindow(x: ptr<X11>, wid: int64, w: int64, h: int64, back: int64, evmask: int64) -> bool {
     var b = strBufNew()
     x11P8(b, 1)
-    x11P8(b, x.rootDepth)
-    x11P16(b, 10)
+    x11P8(b, x.winDepth)
+    if x.cmap != 0 {
+        x11P16(b, 12)
+    } else {
+        x11P16(b, 10)
+    }
     x11P32(b, wid)
     x11P32(b, x.root)
     x11P16(b, 100)
@@ -588,10 +624,19 @@ func x11CreateWindow(x: ptr<X11>, wid: int64, w: int64, h: int64, back: int64, e
     x11P16(b, h)
     x11P16(b, 0)
     x11P16(b, 1)
-    x11P32(b, x.rootVisual)
-    x11P32(b, 2 | 2048)   // BackPixel | EventMask
-    x11P32(b, back)
-    x11P32(b, evmask)
+    x11P32(b, x.winVisual)
+    if x.cmap != 0 {
+        // інший візуал, ніж у батька: рамка й палітра обов'язкові (інакше BadMatch)
+        x11P32(b, 2 | 8 | 2048 | 8192)   // BackPixel | BorderPixel | EventMask | Colormap
+        x11P32(b, back)
+        x11P32(b, 0)
+        x11P32(b, evmask)
+        x11P32(b, x.cmap)
+    } else {
+        x11P32(b, 2 | 2048)   // BackPixel | EventMask
+        x11P32(b, back)
+        x11P32(b, evmask)
+    }
     return x11SendBuf(x, b)
 }
 
@@ -632,7 +677,7 @@ func x11CreateGC(x: ptr<X11>, gc: int64, drawable: int64) -> bool {
 func x11CreatePixmap(x: ptr<X11>, pix: int64, w: int64, h: int64) -> bool {
     var b = strBufNew()
     x11P8(b, 53)
-    x11P8(b, x.rootDepth)
+    x11P8(b, x.winDepth)
     x11P16(b, 4)
     x11P32(b, pix)
     x11P32(b, x.root)
@@ -696,11 +741,36 @@ func x11PutImage(x: ptr<X11>, drawable: int64, gc: int64, w: int64, h: int64, dy
     x11P16(b, 0)
     x11P16(b, dy)
     x11P8(b, 0)
-    x11P8(b, x.rootDepth)
+    x11P8(b, x.winDepth)
     x11P16(b, 0)
     b.addN(data, n)
     x11PadTo4(b)
     return x11SendBuf(x, b)
+}
+
+// нові вікна цього з'єднання - 32 біти з альфою (x.argbVisual) і своєю палітрою; false - сервер такого
+// візуалу не має (тоді все як було)
+func x11UseArgb(x: ptr<X11>) -> bool {
+    if x.argbVisual == 0 || x.closed {
+        return false
+    }
+    if x.cmap == 0 {
+        var cm = x11Id(x)
+        var b = strBufNew()
+        x11P8(b, 78)   // CreateColormap, alloc None
+        x11P8(b, 0)
+        x11P16(b, 4)
+        x11P32(b, cm)
+        x11P32(b, x.root)
+        x11P32(b, x.argbVisual)
+        if !x11SendBuf(x, b) {
+            return false
+        }
+        x.cmap = cm
+    }
+    x.winDepth = 32
+    x.winVisual = x.argbVisual
+    return true
 }
 
 // UngrabPointer (CurrentTime): віддати мишу менеджеру вікон (перед _NET_WM_MOVERESIZE)
@@ -1041,6 +1111,25 @@ func x11InputFocusReply(x: ptr<X11>) -> ptr<uint8> {
     x11P8(b, 0)
     x11P16(b, 1)
     return x11RequestBuf(x, b)
+}
+
+// власник виділення (GetSelectionOwner): 0 - нема. _NET_WM_CM_S<екран> має власника, коли працює композитор
+func x11SelectionOwner(x: ptr<X11>, sel: int64) -> int64 {
+    if sel == 0 {
+        return 0
+    }
+    var b = strBufNew()
+    x11P8(b, 23)
+    x11P8(b, 0)
+    x11P16(b, 2)
+    x11P32(b, sel)
+    var r = x11RequestBuf(x, b)
+    if r == null {
+        return 0
+    }
+    var w = x11U32(r, 8)
+    free(r)
+    return w
 }
 
 // вікно з фокусом клавіатури (0 - нема, 1 - PointerRoot)

@@ -58,6 +58,7 @@ struct XWin {
     focused: int64      // фокус за останньою подією FocusIn/FocusOut: 1 є, 0 нема, -1 ще не знаємо
     round: int64        // радіус кутів (surfaceRoundCorners), 0 - прямокутне
     shapeOp: int64      // код розширення SHAPE: -1 - ще не питали, 0 - сервер його не має
+    argb: bool          // вікно 32 біти з альфою (surfaceSmooth і композитор): круглі кути згладжені альфою, без SHAPE
     // перетягування файлів у вікно (XDND v5): атоми, стан поточного перетягування
     dndAtoms: bool
     aDndAware: int64
@@ -261,6 +262,11 @@ func xwSetBounds(xw: ptr<XWin>, x: int64, y: int64, w: int64, h: int64) {
 
 // круглі кути: форма вікна (SHAPE) - прямокутники рядків; без розширення SHAPE вікно лишається прямокутним
 func xwApplyRound(xw: ptr<XWin>) {
+    if xw.argb {
+        // кути робить альфа в xwPresent: SHAPE зрізав би згладжені краї
+        xw.forceFull = true
+        return
+    }
     if xw.shapeOp < 0 {
         xw.shapeOp = x11QueryExtension(xw.x, "SHAPE")
     }
@@ -444,6 +450,81 @@ func xwSetTitle(xw: ptr<XWin>, title: ptr<uint8>) {
     }
 }
 
+// WM_CLASS: instance (для збігу з .desktop і StartupWMClass) і class (назва, яку показує панель, коли
+// .desktop нема; без WM_CLASS GNOME пише «Невідомо»)
+func xwSetClass(xw: ptr<XWin>, inst: ptr<uint8>, cls: ptr<uint8>) {
+    var b = strBufNew()
+    b.add(inst)
+    b.byte(0)
+    b.add(cls)
+    b.byte(0)
+    x11ChangeProperty(xw.x, xw.wid, 67, 31, 8, b.data, b.len)
+    b.release()
+}
+
+// типовий WM_CLASS із заголовка: instance - малими літерами, пробіли -> «-»; лише ASCII
+func xwDefaultClass(xw: ptr<XWin>, title: ptr<uint8>) {
+    var inst = strBufNew()
+    var cls = strBufNew()
+    var n = strLen(title)
+    for i in 0..n {
+        var c = int64(title[i])
+        if c >= 128 {
+            continue
+        }
+        cls.byte(c)
+        if c == 32 {
+            inst.byte(45)
+        } else if c >= 65 && c <= 90 {
+            inst.byte(c + 32)
+        } else {
+            inst.byte(c)
+        }
+    }
+    if inst.len == 0 {
+        xwSetClass(xw, "nyxilumlang", "NyxilumLang")
+    } else {
+        xwSetClass(xw, inst.cstr(), cls.cstr())
+    }
+    inst.release()
+    cls.release()
+}
+
+// _NET_WM_ICON: розміри по черзі (ширина, висота, пікселі ARGB), кожен з картинки px (w x h)
+func xwSetIcon(xw: ptr<XWin>, px: ptr<uint32>, w: int64, h: int64) {
+    var a = x11InternAtom(xw.x, "_NET_WM_ICON")
+    if a == 0 {
+        return
+    }
+    var b = strBufNew()
+    var src = new(Img)
+    src.w = w
+    src.h = h
+    src.px = px
+    // 64 і 32: великий кадр 256x256 не влазить в один запит без BIG-REQUESTS
+    for k in 0..2 {
+        var sz: int64 = 64
+        if k == 1 {
+            sz = 32
+        }
+        var sp = imgScale(src, sz, sz)
+        if sp == null {
+            continue
+        }
+        x11P32(b, sz)
+        x11P32(b, sz)
+        for i in 0..sz * sz {
+            x11P32(b, int64(sp[i]))
+        }
+        free(sp)
+    }
+    free(src)
+    if b.len > 0 {
+        x11ChangeProperty(xw.x, xw.wid, a, 6, 32, b.data, b.len / 4)
+    }
+    b.release()
+}
+
 // вікно w x h із заголовком title (UTF-8); null + err (alloc-рядок)
 func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<XWin> {
     var x = x11Connect(asptr(0), err)
@@ -481,10 +562,18 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
     xw.focused = -1
     // Exposure | StructureNotify | ButtonPress | ButtonRelease | KeyPress | PointerMotion | KeyRelease | FocusChange
     var mask = 32768 | 131072 | 4 | 8 | 1 | 64 | 2 | 2097152
-    x11CreateWindow(x, xw.wid, ww, hh, 0, mask)
-    x11CreateGC(x, xw.gc, x.root)
+    // згладжування (surfaceSmooth) і працює композитор: вікно з альфою, щоб краї круглих кутів були м'якими
+    if CV_SMOOTH && x.argbVisual != 0 && x11SelectionOwner(x, x11InternAtom(x, "_NET_WM_CM_S0")) != 0 {
+        xw.argb = x11UseArgb(x)
+    }
+    var back: int64 = 0
+    if xw.argb {
+        back = 4278190080
+    }
+    x11CreateWindow(x, xw.wid, ww, hh, back, mask)
     x11CreatePixmap(x, xw.pix, ww, hh)
-    x11FillRect(x, xw.pix, xw.gc, 0, ww, hh)
+    x11CreateGC(x, xw.gc, xw.pix)
+    x11FillRect(x, xw.pix, xw.gc, back, ww, hh)
     xw.atomProtocols = x11InternAtom(x, "WM_PROTOCOLS")
     xw.atomDelete = x11InternAtom(x, "WM_DELETE_WINDOW")
     if xw.atomProtocols != 0 && xw.atomDelete != 0 {
@@ -496,6 +585,7 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
         x11ChangeProperty(x, xw.wid, xw.atomProtocols, 4, 32, d, 1)
     }
     xwSetTitle(xw, title)
+    xwDefaultClass(xw, title)
     xwDndAware(xw)
     x11EnableXkb(x)
     xwLoadKeymap(xw)
@@ -536,6 +626,32 @@ func xwRowSame(c: ptr<Canvas>, xw: ptr<XWin>, y: int64, w: int64) -> bool {
     return memEq(asptr(c.px + y * c.w), asptr(xw.last + y * c.w), w * 4)
 }
 
+// альфа пікселя (px, py) вікна з круглими кутами (xw.argb): 255 усередині, 0 за дугою, між - покриття
+func xwCornerAlpha(xw: ptr<XWin>, px: int64, py: int64) -> int64 {
+    var r = imin(xw.round, imin(xw.w, xw.h) / 2)
+    if r <= 0 {
+        return 255
+    }
+    var cx: float64 = 0.0
+    var cy: float64 = 0.0
+    if px < r {
+        cx = float64(r)
+    } else if px >= xw.w - r {
+        cx = float64(xw.w - r)
+    } else {
+        return 255
+    }
+    if py < r {
+        cy = float64(r)
+    } else if py >= xw.h - r {
+        cy = float64(xw.h - r)
+    } else {
+        return 255
+    }
+    var cov = cvDiskCov(float64(px) + 0.5, float64(py) + 0.5, cx, cy, float64(r))
+    return cint(mRint(cov * 255.0))
+}
+
 // показати полотно: лише змінені рядки (повний кадр 1280x800 - 4 МБ через сокет)
 func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
     if xw.x.closed {
@@ -549,6 +665,9 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
     var full = xw.forceFull || xw.last == null || xw.lastW != c.w || xw.lastH != c.h
     xw.forceFull = false
     var bpp = xw.x.bpp / 8
+    if xw.argb {
+        bpp = 4
+    }
     var stride = w * bpp
     stride = stride + x11Pad(stride)
     var maxBytes = imax(stride, xw.x.maxReqBytes - 64)
@@ -581,11 +700,24 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
         for r in 0..rows {
             var src = (y0 + r) * c.w
             var dst = xw.row + r * stride
+            var ry = y0 + r
+            var edgeRow = xw.argb && xw.round > 0 && (ry < xw.round || ry >= xw.h - xw.round)
             for px in 0..w {
                 var p = int64(c.px[src + px])
+                var pa: int64 = 0
+                if xw.argb {
+                    pa = 255
+                    if edgeRow {
+                        pa = xwCornerAlpha(xw, px, ry)
+                        if pa < 255 {
+                            // композитор чекає передмножену альфу
+                            p = ((((p >> 16) & 255) * pa / 255) << 16) | ((((p >> 8) & 255) * pa / 255) << 8) | ((p & 255) * pa / 255)
+                        }
+                    }
+                }
                 if bpp == 4 {
                     if msb {
-                        dst[0] = 0
+                        dst[0] = uint8(pa)
                         dst[1] = uint8((p >> 16) & 255)
                         dst[2] = uint8((p >> 8) & 255)
                         dst[3] = uint8(p & 255)
@@ -593,7 +725,7 @@ func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
                         dst[0] = uint8(p & 255)
                         dst[1] = uint8((p >> 8) & 255)
                         dst[2] = uint8((p >> 16) & 255)
-                        dst[3] = 0
+                        dst[3] = uint8(pa)
                     }
                 } else {
                     dst[0] = uint8(p & 255)
