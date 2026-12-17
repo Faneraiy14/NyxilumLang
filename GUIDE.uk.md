@@ -773,6 +773,24 @@ TLS libc), без колбеків із C у NyxilumLang, без структу�
 `soundAvail(h)`, `soundDrain(h)` (дограє й готує пристрій до нового запису), `soundClose(h)` (спершу дограє буфер; повторний виклик і `soundClose(0)` безпечні), `soundAvailable()` (є libasound?). При збої `soundWrite` повертає від'ємний код (текст - `soundError()`), а вже записані кадри цього виклику не враховуються; `h == 0` і закритий дескриптор - код -22. Затримка 1..10000 мс. Правила `sys/dyn` ті самі
 (головний потік). Тест - `tests/systems/46_sys_sound.nx` лише на пристрої `null`.
 
+### Реєстр, служби й права Windows (`sys/win`, S10; Windows x64)
+
+Обгортки Windows API поверх `sys/dyn`: та сама збірка (`nxc --pe --target windows-x64`) і ті самі правила (лише головний потік). На інших ОС функції повертають «не вдалося» (0, `false`, `null`), а `winLastError()` - 50.
+
+```
+import "sys/win"
+
+var key = "Software\\МояПрограма"
+var old = winRegType(WIN_HKCU, key, "Режим")        // -1 - значення нема (для відкату)
+winRegSetDword(WIN_HKCU, key, "Режим", 1)           // ключ створюється сам
+print(winRegGetDword(WIN_HKCU, key, "Режим", 0))
+if old == -1 { winRegDeleteValue(WIN_HKCU, key, "Режим") }
+print(winSvcState("SysMain") == WIN_SVC_RUNNING)
+if !winIsAdmin() { winRunAsAdmin("C:\\шлях\\app.exe", "--elevated") }
+```
+
+Рядки: `winWide(s)` (UTF-8 -> UTF-16 з нулем, `alloc`; неправильний UTF-8 - `null`, код 1113), `winUtf8(w)`, `winWideLen(w)`. Реєстр (корені `WIN_HKCU`, `WIN_HKLM`, `WIN_HKCR`, `WIN_HKU`; завжди 64-бітний вигляд, як у regedit; `name = ""` - значення «за замовчуванням»): `winRegType`, `winRegGetDword(root, path, name, def)`, `winRegGetStr` (REG_SZ / REG_EXPAND_SZ без розгортання), `winRegSetDword`, `winRegSetStr`, `winRegDeleteValue` (значення, якого нема, - теж `true`), `winRegKeyExists`, `winRegDeleteKey` (лише порожній ключ), сирі `winRegRead`/`winRegWrite`. Служби (коротке ім'я, як у `sc.exe`): `winSvcState` (`WIN_SVC_STOPPED`, `WIN_SVC_RUNNING`...; 0 - не вдалося, 1060 - служби нема), `winSvcStartType` (`WIN_SVC_AUTO`, `WIN_SVC_DEMAND`, `WIN_SVC_DISABLED`...; -1), `winSvcSetStartType`, `winSvcStart`, `winSvcStop` (лише надсилають команду). Права: `winIsAdmin()`, `winRunAsAdmin(exe, args)` (вікно UAC). Помилки: `winLastError()` - код Win32, `winErrorText(code)` - текст ОС (`alloc`). Власної служби Windows (ServiceMain) поки не написати: колбеків із C у `sys/dyn` нема.
+
 ## Як запустити
 Після встановлення (див. INSTALL.md) команда `nx` доступна на будь-якій
 платформі (Windows/Linux/Mac) — передайте шлях до файлу:

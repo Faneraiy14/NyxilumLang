@@ -747,6 +747,24 @@ device `"default"`), `soundOpenDev("device", ...)` (`"null"` - silent, for tests
 `soundAvail(h)`, `soundDrain(h)` (plays out and re-arms the device for new writes), `soundClose(h)` (plays out the buffer first; a second call and `soundClose(0)` are safe), `soundAvailable()` (is libasound there?). On failure `soundWrite` returns a negative code (text - `soundError()`) and the frames already written by that call are not counted; `h == 0` and a closed handle give -22. Latency 1..10000 ms. The `sys/dyn` rules apply
 (main thread only). Test - `tests/systems/46_sys_sound.nx`, on the `null` device only.
 
+### Windows registry, services and rights (`sys/win`, S10; Windows x64)
+
+Windows API wrappers over `sys/dyn`: the same build (`nxc --pe --target windows-x64`) and the same rules (main thread only). On other OSes the functions return failure (0, `false`, `null`) and `winLastError()` is 50.
+
+```
+import "sys/win"
+
+var key = "Software\\MyApp"
+var old = winRegType(WIN_HKCU, key, "Mode")         // -1 - no such value (for undo)
+winRegSetDword(WIN_HKCU, key, "Mode", 1)            // the key is created as needed
+print(winRegGetDword(WIN_HKCU, key, "Mode", 0))
+if old == -1 { winRegDeleteValue(WIN_HKCU, key, "Mode") }
+print(winSvcState("SysMain") == WIN_SVC_RUNNING)
+if !winIsAdmin() { winRunAsAdmin("C:\\path\\app.exe", "--elevated") }
+```
+
+Strings: `winWide(s)` (UTF-8 -> NUL-terminated UTF-16, `alloc`; invalid UTF-8 gives `null`, code 1113), `winUtf8(w)`, `winWideLen(w)`. Registry (roots `WIN_HKCU`, `WIN_HKLM`, `WIN_HKCR`, `WIN_HKU`; always the 64-bit view, as in regedit; `name = ""` is the default value): `winRegType`, `winRegGetDword(root, path, name, def)`, `winRegGetStr` (REG_SZ / REG_EXPAND_SZ, not expanded), `winRegSetDword`, `winRegSetStr`, `winRegDeleteValue` (a missing value is `true` too), `winRegKeyExists`, `winRegDeleteKey` (empty keys only), raw `winRegRead`/`winRegWrite`. Services (short name, as in `sc.exe`): `winSvcState` (`WIN_SVC_STOPPED`, `WIN_SVC_RUNNING`...; 0 - failed, 1060 - no such service), `winSvcStartType` (`WIN_SVC_AUTO`, `WIN_SVC_DEMAND`, `WIN_SVC_DISABLED`...; -1), `winSvcSetStartType`, `winSvcStart`, `winSvcStop` (they only send the command). Rights: `winIsAdmin()`, `winRunAsAdmin(exe, args)` (UAC prompt). Errors: `winLastError()` is the Win32 code, `winErrorText(code)` the OS text (`alloc`). An own Windows service (ServiceMain) is not possible yet: `sys/dyn` has no callbacks from C.
+
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any
 platform (Windows/Linux/Mac) — pass it a file path:
