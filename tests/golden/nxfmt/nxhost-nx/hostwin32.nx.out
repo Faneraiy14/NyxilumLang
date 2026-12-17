@@ -23,6 +23,8 @@ struct WWin {
     drops: ptr<Vec>     // кинуті файли (WM_DROPFILES): по рядку на подію, шляхи UTF-8 через \n
     round: int64        // радіус кутів (surfaceRoundCorners), 0 - прямокутне
     panel: bool         // вікно-панель (surfacePanel): не згортається
+    abEdge: int64       // відведена смуга (surfaceReserve, AppBar): -1 - нема, інакше ABE_LEFT 0, TOP 1, RIGHT 2, BOTTOM 3
+    abSize: int64       // її товщина в пікселях
 }
 
 var WW_CLASS_DONE = false
@@ -333,7 +335,12 @@ func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 
             if m == 16 {                       // WM_CLOSE: вікно закривається (як FormClosed у C#)
                 wwQueue(w, WE_CLOSE, 0, 0, 0, 0)
             }
-            if m == 2 {                        // WM_DESTROY
+            if m == WW_AB_MSG && wp == 1 {     // ABN_POSCHANGED: інша панель змінилася - смугу знову
+                wwAppBarPos(w)
+                return 0
+            }
+            if m == 2 {                        // WM_DESTROY: смугу - системі назад
+                wwAppBarRemove(w)
                 w.alive = false
             }
         }
@@ -403,6 +410,7 @@ func wwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
         ww.w = w
         ww.h = h
         ww.alive = true
+        ww.abEdge = -1
         WW_LIST.push(int64(ww))
         var cls = __nx_wide("NyxilumSurface")
         var t = __nx_wide(title)
@@ -462,6 +470,7 @@ func wwClose(ww: ptr<WWin>) {
     }
     if isWindows() {
         if ww.alive {
+            wwAppBarRemove(ww)
             wincall("user32.dll!DestroyWindow", ww.hwnd)
         }
     }
@@ -675,6 +684,123 @@ func wwApplyRound(ww: ptr<WWin>) {
 func wwSetRound(ww: ptr<WWin>, r: int64) {
     ww.round = r
     wwApplyRound(ww)
+}
+
+// ---------- відведена смуга (surfaceReserve): вікно - AppBar оболонки, як панель задач ----------
+// APPBARDATA (64 біти, 48 байтів): cbSize@0, hWnd@8, uCallbackMessage@16, uEdge@20, rc@24..40, lParam@40.
+// ABM_NEW 0, ABM_REMOVE 1, ABM_QUERYPOS 2, ABM_SETPOS 3; повідомлення оболонки приходять як WW_AB_MSG
+var WW_AB_MSG: int64 = 1120   // WM_USER + 96
+
+func wwAppBarCall(ww: ptr<WWin>, op: int64, edge: int64, l: int64, t: int64, r: int64, b: int64, out: ptr<int32>) -> int64 {
+    var d: ptr<uint8> = asptr(stackbuf(48))
+    for i in 0..48 {
+        d[i] = 0
+    }
+    var d32: ptr<int32> = asptr(d)
+    var d64: ptr<int64> = asptr(d)
+    d32[0] = 48
+    d64[1] = ww.hwnd
+    d32[4] = int32(WW_AB_MSG)
+    d32[5] = int32(edge)
+    d32[6] = int32(l)
+    d32[7] = int32(t)
+    d32[8] = int32(r)
+    d32[9] = int32(b)
+    var res: int64 = 0
+    if isWindows() {
+        res = wincall("shell32.dll!SHAppBarMessage", op, d)
+    }
+    if out != null {
+        for i in 0..4 {
+            out[i] = d32[6 + i]
+        }
+    }
+    return res
+}
+
+// смуга вздовж усього краю основного екрана: спершу оболонка каже, де місце вільне (ABM_QUERYPOS - з
+// урахуванням панелі задач), потім товщина від того місця, і ABM_SETPOS її займає
+func wwAppBarPos(ww: ptr<WWin>) {
+    if ww.abEdge < 0 {
+        return
+    }
+    if isWindows() {
+        var sw = wincall("user32.dll!GetSystemMetrics", 0) & 4294967295
+        var sh = wincall("user32.dll!GetSystemMetrics", 1) & 4294967295
+        var rc: ptr<int32> = asptr(stackbuf(16))
+        wwAppBarCall(ww, 2, ww.abEdge, 0, 0, sw, sh, rc)
+        var l = int64(rc[0])
+        var t = int64(rc[1])
+        var r = int64(rc[2])
+        var b = int64(rc[3])
+        if ww.abEdge == 0 {
+            r = l + ww.abSize
+        } else if ww.abEdge == 1 {
+            b = t + ww.abSize
+        } else if ww.abEdge == 2 {
+            l = r - ww.abSize
+        } else {
+            t = b - ww.abSize
+        }
+        wwAppBarCall(ww, 3, ww.abEdge, l, t, r, b, null)
+    }
+}
+
+func wwAppBarRemove(ww: ptr<WWin>) {
+    if ww.abEdge < 0 {
+        return
+    }
+    if isWindows() {
+        wwAppBarCall(ww, 1, ww.abEdge, 0, 0, 0, 0, null)
+    }
+    ww.abEdge = -1
+}
+
+// edge: 0 - нічого, 1 - зверху, 2 - знизу, 3 - зліва, 4 - справа (як xwReserve); size - пікселі від краю.
+// Саме вікно не рухається: смуга - лише місце, якого розгорнуті вікна не займають
+func wwReserve(ww: ptr<WWin>, edge: int64, size: int64) {
+    if !ww.alive {
+        return
+    }
+    if edge < 1 || edge > 4 || size <= 0 {
+        wwAppBarRemove(ww)
+        return
+    }
+    var abe: int64 = 1
+    if edge == 2 {
+        abe = 3
+    } else if edge == 3 {
+        abe = 0
+    } else if edge == 4 {
+        abe = 2
+    }
+    if ww.abEdge < 0 && isWindows() {
+        if wwAppBarCall(ww, 0, abe, 0, 0, 0, 0, null) == 0 {
+            return
+        }
+    }
+    ww.abEdge = abe
+    ww.abSize = size
+    wwAppBarPos(ww)
+}
+
+// ліве верхнє місце клієнтської області на екрані (ClientToScreen від точки 0, 0)
+func wwScreenPos(ww: ptr<WWin>, ox: ptr<int64>, oy: ptr<int64>) -> bool {
+    if !ww.alive {
+        return false
+    }
+    if isWindows() {
+        var pt: ptr<int32> = asptr(stackbuf(8))
+        pt[0] = 0
+        pt[1] = 0
+        if (wincall("user32.dll!ClientToScreen", ww.hwnd, pt) & 4294967295) == 0 {
+            return false
+        }
+        ox[0] = int64(pt[0])
+        oy[0] = int64(pt[1])
+        return true
+    }
+    return false
 }
 
 // розмір основного екрана (SM_CXSCREEN, SM_CYSCREEN)
