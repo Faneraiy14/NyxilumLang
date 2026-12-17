@@ -48,9 +48,14 @@ struct XWin {
     aDesktop: int64
     aCurDesktop: int64
     aWmState: int64
+    aWinType: int64     // _NET_WM_WINDOW_TYPE і два його значення (surfacePanel)
+    aTypeDock: int64
+    aTypeNormal: int64
     onTop: bool
     skipTb: bool
     sticky: bool
+    panel: bool         // вікно-панель (_NET_WM_WINDOW_TYPE_DOCK)
+    focused: int64      // фокус за останньою подією FocusIn/FocusOut: 1 є, 0 нема, -1 ще не знаємо
     round: int64        // радіус кутів (surfaceRoundCorners), 0 - прямокутне
     shapeOp: int64      // код розширення SHAPE: -1 - ще не питали, 0 - сервер його не має
     // перетягування файлів у вікно (XDND v5): атоми, стан поточного перетягування
@@ -106,6 +111,9 @@ func xwIslandAtoms(xw: ptr<XWin>) {
     xw.aDesktop = x11InternAtom(xw.x, "_NET_WM_DESKTOP")
     xw.aCurDesktop = x11InternAtom(xw.x, "_NET_CURRENT_DESKTOP")
     xw.aWmState = x11InternAtom(xw.x, "WM_STATE")
+    xw.aWinType = x11InternAtom(xw.x, "_NET_WM_WINDOW_TYPE")
+    xw.aTypeDock = x11InternAtom(xw.x, "_NET_WM_WINDOW_TYPE_DOCK")
+    xw.aTypeNormal = x11InternAtom(xw.x, "_NET_WM_WINDOW_TYPE_NORMAL")
 }
 
 // менеджер вікон уже веде вікно (ICCCM: він ставить WM_STATE). Поки не веде - запит _NET_WM_STATE він може
@@ -196,6 +204,31 @@ func xwSetAllDesktops(xw: ptr<XWin>, on: bool) {
         d[3] = uint8((desk >> 24) & 255)
         x11ChangeProperty(xw.x, xw.wid, xw.aDesktop, 6, 32, d, 1)
     }
+}
+
+// вікно-панель: _NET_WM_WINDOW_TYPE_DOCK (вимкнути - _NET_WM_WINDOW_TYPE_NORMAL). Панель менеджер вікон не ховає
+// разом з усіма вікнами («показати стільницю», Super+D у GNOME і KDE), не згортає, не закриває Alt+F4, не
+// пропонує в Alt+Tab і тримає над звичайними вікнами. Фокус клацанням панель не отримує: клавіатуру їй дає
+// surfaceFocus. Mutter (GNOME) і KWin перечитують тип і для показаного вікна; інші - лише коли вікно з'являється
+func xwSetPanel(xw: ptr<XWin>, on: bool) {
+    xwIslandAtoms(xw)
+    xw.panel = on
+    if xw.aWinType == 0 {
+        return
+    }
+    var a = xw.aTypeNormal
+    if on {
+        a = xw.aTypeDock
+    }
+    if a == 0 {
+        return
+    }
+    var d: ptr<uint8> = asptr(stackbuf(8))
+    d[0] = uint8(a & 255)
+    d[1] = uint8((a >> 8) & 255)
+    d[2] = uint8((a >> 16) & 255)
+    d[3] = uint8((a >> 24) & 255)
+    x11ChangeProperty(xw.x, xw.wid, xw.aWinType, 4, 32, d, 1)
 }
 
 // місце й розмір вікна на екрані (клієнтська область). WM_NORMAL_HINTS з USPosition|USSize - щоб менеджер
@@ -445,8 +478,9 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
     xw.h = hh
     xw.forceFull = true
     xw.shapeOp = -1
-    // Exposure | StructureNotify | ButtonPress | ButtonRelease | KeyPress | PointerMotion | KeyRelease
-    var mask = 32768 | 131072 | 4 | 8 | 1 | 64 | 2
+    xw.focused = -1
+    // Exposure | StructureNotify | ButtonPress | ButtonRelease | KeyPress | PointerMotion | KeyRelease | FocusChange
+    var mask = 32768 | 131072 | 4 | 8 | 1 | 64 | 2 | 2097152
     x11CreateWindow(x, xw.wid, ww, hh, 0, mask)
     x11CreateGC(x, xw.gc, x.root)
     x11CreatePixmap(x, xw.pix, ww, hh)
@@ -1543,6 +1577,34 @@ func xwFocusReturn(xw: ptr<XWin>, prev: int64) -> bool {
     return true
 }
 
+// FocusIn / FocusOut нашого вікна -> подія "focus" чи "blur". Захоплення клавіатури (Alt+Tab менеджера вікон,
+// глобальна гаряча клавіша) - режими NotifyGrab/NotifyUngrab - і фокус у дочірніх вікнах чи вказівнику не рахуються;
+// однакові поспіль не повторюються
+func xwFocusEvent(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, p: ptr<uint8>, isIn: bool) {
+    var detail = int64(p[1])
+    var win = x11U32(p, 4)
+    var mode = int64(p[8])
+    if win != xw.wid || (mode != 0 && mode != 3) {
+        return
+    }
+    if detail != 0 && detail != 1 && detail != 3 && detail != 4 {
+        return
+    }
+    var now: int64 = 0
+    if isIn {
+        now = 1
+    }
+    if now == xw.focused {
+        return
+    }
+    xw.focused = now
+    if isIn {
+        sfPost(vm, s, xwEvent(vm, "focus"))
+    } else {
+        sfPost(vm, s, xwEvent(vm, "blur"))
+    }
+}
+
 func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
     var wait = ms
     while true {
@@ -1584,6 +1646,8 @@ func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
                 xwMouse(vm, m, p)
                 sfPost(vm, s, m)
             }
+        } else if code == 9 || code == 10 {
+            xwFocusEvent(vm, s, xw, p, code == 9)
         } else if code == 12 {
             if win == xw.wid && x11U16(p, 16) == 0 {
                 xwBlit(xw)
