@@ -1113,6 +1113,19 @@ struct Surf {
     by: float64
     pw: int64           // розмір з останнього surfaceSetBounds без вікна (фізичні пікселі; 0 - не було)
     ph: int64
+    hk: ptr<Vec>        // ptr<SfHotkey> - глобальні гарячі клавіші вікна (surfaceHotkey; null - ще нема)
+    hkNext: int64       // номер наступної
+}
+
+// глобальна гаряча клавіша (surfaceHotkey): спрацьовує, хоч би яке вікно мало фокус
+struct SfHotkey {
+    id: int64
+    mods: int64         // 1 shift, 2 ctrl, 4 alt, 8 super
+    sym: int64          // keysym X11
+    vk: int64           // віртуальний код Windows
+    kc: int64           // код клавіші X11, яку взято (0 - нема)
+    lastRel: int64      // час X11 останнього відпускання (автоповтор: відпускання й натискання з тим самим часом)
+    combo: ptr<uint8>   // нормалізована: "ctrl+alt+space"
 }
 
 // події вікна (якщо є) - у чергу; ms - скільки чекати першої
@@ -1139,6 +1152,7 @@ func sfFinalize(p: ptr<void>, ud: ptr<void>) {
         k = k + 1
     }
     s.q.release()
+    sfHkDropAll(s)
     if s.xw != null {
         xwClose(s.xw)
     }
@@ -1581,6 +1595,7 @@ func n_surfaceClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     if s == null {
         return 2
     }
+    sfHkDropAll(s)
     s.closed = true
     if s.xw != null {
         xwClose(s.xw)
@@ -2049,6 +2064,433 @@ func n_surfaceWindowState(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<i
     nyx_field_set(vm, e, "allDesktops", nyx_bool(int32(s.allDesk)))
     nyx_field_set(vm, e, "round", nyx_number(s.round))
     ret[0] = e
+    return 0
+}
+
+// ---------- глобальні гарячі клавіші й фокус: surfaceHotkey / surfaceHotkeyOff / surfaceHotkeys / surfaceFocus /
+// surfaceFocusReturn (Linux X11 - GrabKey на кореневому вікні, Windows - RegisterHotKey; без вікна - лише стан) ----------
+
+// клавіша комбінації (мала латиниця) -> keysym X11 і віртуальний код Windows; false - незнайома
+func sfHkKey(k: ptr<uint8>, sym: ptr<int64>, vk: ptr<int64>) -> bool {
+    var n = strLen(k)
+    if n == 1 {
+        var c = int64(k[0])
+        if c >= 97 && c <= 122 {
+            sym[0] = c
+            vk[0] = c - 32
+            return true
+        }
+        if c >= 48 && c <= 57 {
+            sym[0] = c
+            vk[0] = c
+            return true
+        }
+        var oem: int64 = 0
+        if c == 45 { oem = 189 }
+        if c == 61 { oem = 187 }
+        if c == 44 { oem = 188 }
+        if c == 46 { oem = 190 }
+        if c == 47 { oem = 191 }
+        if c == 59 { oem = 186 }
+        if c == 39 { oem = 222 }
+        if c == 96 { oem = 192 }
+        if c == 91 { oem = 219 }
+        if c == 93 { oem = 221 }
+        if c == 92 { oem = 220 }
+        if oem != 0 {
+            sym[0] = c
+            vk[0] = oem
+            return true
+        }
+        return false
+    }
+    if n >= 2 && n <= 3 && k[0] == 102 {
+        var f: int64 = 0
+        for i in 1..n {
+            var d = int64(k[i])
+            if d < 48 || d > 57 {
+                return false
+            }
+            f = f * 10 + d - 48
+        }
+        if f < 1 || f > 24 || k[1] == 48 {
+            return false
+        }
+        sym[0] = 65470 + f - 1
+        vk[0] = 112 + f - 1
+        return true
+    }
+    var xs: int64 = 0
+    var wv: int64 = 0
+    if strEq(k, "space") {
+        xs = 32
+        wv = 32
+    }
+    if strEq(k, "enter") {
+        xs = 65293
+        wv = 13
+    }
+    if strEq(k, "escape") {
+        xs = 65307
+        wv = 27
+    }
+    if strEq(k, "tab") {
+        xs = 65289
+        wv = 9
+    }
+    if strEq(k, "backspace") {
+        xs = 65288
+        wv = 8
+    }
+    if strEq(k, "delete") {
+        xs = 65535
+        wv = 46
+    }
+    if strEq(k, "insert") {
+        xs = 65379
+        wv = 45
+    }
+    if strEq(k, "home") {
+        xs = 65360
+        wv = 36
+    }
+    if strEq(k, "end") {
+        xs = 65367
+        wv = 35
+    }
+    if strEq(k, "pageup") {
+        xs = 65365
+        wv = 33
+    }
+    if strEq(k, "pagedown") {
+        xs = 65366
+        wv = 34
+    }
+    if strEq(k, "left") {
+        xs = 65361
+        wv = 37
+    }
+    if strEq(k, "up") {
+        xs = 65362
+        wv = 38
+    }
+    if strEq(k, "right") {
+        xs = 65363
+        wv = 39
+    }
+    if strEq(k, "down") {
+        xs = 65364
+        wv = 40
+    }
+    if xs == 0 {
+        return false
+    }
+    sym[0] = xs
+    vk[0] = wv
+    return true
+}
+
+// синоніми назв -> одна назва (мала латиниця); null - лишити як є
+func sfHkAlias(k: ptr<uint8>) -> ptr<uint8> {
+    if strEq(k, "control") { return "ctrl" }
+    if strEq(k, "option") { return "alt" }
+    if strEq(k, "win") || strEq(k, "meta") || strEq(k, "cmd") || strEq(k, "windows") { return "super" }
+    if strEq(k, "return") { return "enter" }
+    if strEq(k, "esc") { return "escape" }
+    if strEq(k, "del") { return "delete" }
+    if strEq(k, "ins") { return "insert" }
+    if strEq(k, "pgup") { return "pageup" }
+    if strEq(k, "pgdn") { return "pagedown" }
+    if strEq(k, "minus") { return "-" }
+    if strEq(k, "equal") { return "=" }
+    if strEq(k, "comma") { return "," }
+    if strEq(k, "period") { return "." }
+    if strEq(k, "slash") { return "/" }
+    return asptr(0)
+}
+
+// "Ctrl + Alt + Space" -> h (mods, sym, vk, combo); текст помилки (статичний) чи null
+func sfHkParse(src: ptr<uint8>, h: ptr<SfHotkey>) -> ptr<uint8> {
+    var n = strLen(src)
+    var mods: int64 = 0
+    var key: ptr<uint8> = asptr(0)
+    var st: int64 = 0
+    var i: int64 = 0
+    var err: ptr<uint8> = asptr(0)
+    while i <= n && err == null {
+        if i == n || src[i] == 43 {
+            // частина st..i без пробілів, малими літерами (лише ASCII)
+            var a = st
+            var b = i
+            while a < b && (src[a] == 32 || src[a] == 9) {
+                a = a + 1
+            }
+            while b > a && (src[b - 1] == 32 || src[b - 1] == 9) {
+                b = b - 1
+            }
+            if a == b {
+                err = "порожня частина (комбінація - як \"ctrl+alt+space\")"
+                break
+            }
+            var t = hSub(src, a, b)
+            for j in 0..(b - a) {
+                var c = int64(t[j])
+                if c >= 65 && c <= 90 {
+                    t[j] = uint8(c + 32)
+                }
+            }
+            var al = sfHkAlias(t)
+            if al != null {
+                free(t)
+                t = hDup(al)
+            }
+            var bit: int64 = 0
+            if strEq(t, "shift") { bit = 1 }
+            if strEq(t, "ctrl") { bit = 2 }
+            if strEq(t, "alt") { bit = 4 }
+            if strEq(t, "super") { bit = 8 }
+            if bit != 0 {
+                if (mods & bit) != 0 {
+                    err = "модифікатор двічі"
+                }
+                mods = mods | bit
+                free(t)
+            } else if key != null {
+                err = "дві звичайні клавіші (можна лише одну й модифікатори ctrl, alt, shift, super)"
+                free(t)
+            } else {
+                key = t
+            }
+            st = i + 1
+        }
+        i = i + 1
+    }
+    if err == null && key == null {
+        err = "нема клавіші (лише модифікатори)"
+    }
+    var sym: int64 = 0
+    var vk: int64 = 0
+    if err == null && !sfHkKey(key, addr(sym), addr(vk)) {
+        err = "незнайома клавіша (a-z, 0-9, f1-f24, space, enter, escape, tab, backspace, delete, insert, home, end, pageup, pagedown, left, right, up, down, - = , . / ; ' ` [ ] \\)"
+    }
+    var isF = sym >= 65470 && sym <= 65493
+    if err == null && (mods & 14) == 0 && !isF {
+        err = "потрібен ctrl, alt чи super (без них клавіша заважала б друкувати; лише f1-f24 можна саму)"
+    }
+    if err != null {
+        if key != null {
+            free(key)
+        }
+        return err
+    }
+    var cb = strBufNew()
+    if (mods & 2) != 0 { cb.add("ctrl+") }
+    if (mods & 4) != 0 { cb.add("alt+") }
+    if (mods & 1) != 0 { cb.add("shift+") }
+    if (mods & 8) != 0 { cb.add("super+") }
+    cb.add(key)
+    free(key)
+    h.mods = mods
+    h.sym = sym
+    h.vk = vk
+    h.combo = cb.dup()
+    cb.release()
+    return asptr(0)
+}
+
+func sfHkFree(h: ptr<SfHotkey>) {
+    free(h.combo)
+    free(h)
+}
+
+// зняти всі гарячі клавіші вікна (перед закриттям)
+func sfHkDropAll(s: ptr<Surf>) {
+    if s.hk == null {
+        return
+    }
+    for i in 0..s.hk.len {
+        var h: ptr<SfHotkey> = asptr(s.hk.data[i])
+        if s.xw != null && !s.closed {
+            xwHotkeyOff(s.xw, h)
+        }
+        if s.ww != null && !s.closed {
+            wwHotkeyOff(s.ww, h)
+        }
+        sfHkFree(h)
+    }
+    s.hk.release()
+    s.hk = asptr(0)
+}
+
+func sfHkFind(s: ptr<Surf>, id: int64) -> int64 {
+    if s.hk == null {
+        return -1
+    }
+    for i in 0..s.hk.len {
+        var h: ptr<SfHotkey> = asptr(s.hk.data[i])
+        if h.id == id {
+            return i
+        }
+    }
+    return -1
+}
+
+// подія "hotkey" вікну s за номером id
+func sfHkPost(vm: ptr<VM>, s: ptr<Surf>, h: ptr<SfHotkey>) {
+    var e = xwEvent(vm, "hotkey")
+    nyx_field_set(vm, e, "id", nyx_number(float64(h.id)))
+    nyx_field_set(vm, e, "combo", hString(vm, h.combo))
+    sfPost(vm, s, e)
+}
+
+// surfaceHotkey(s, "ctrl+alt+space") -> номер (подія {type: "hotkey", id, combo}); 0 - комбінацію вже взяла
+// інша програма чи система (або на клавіатурі X11 нема такої клавіші)
+func n_surfaceHotkey(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_STRING {
+        return hRaise(vm, "surfaceHotkey: другий аргумент - комбінація рядком, як \"ctrl+alt+space\"")
+    }
+    var h: ptr<SfHotkey> = asptr(alloc(sizeof(SfHotkey)))
+    memset(h, 0, sizeof(SfHotkey))
+    var err = sfHkParse(nyx_to_string(vm, argv[1]), h)
+    if err != null {
+        free(h)
+        return hRaise3(vm, "surfaceHotkey: ", err, "")
+    }
+    ret[0] = nyx_number(0.0)
+    if s.hk == null {
+        s.hk = vecNew()
+    }
+    for i in 0..s.hk.len {
+        var o: ptr<SfHotkey> = asptr(s.hk.data[i])
+        if strEq(o.combo, h.combo) {
+            sfHkFree(h)
+            return 0
+        }
+    }
+    if s.closed {
+        sfHkFree(h)
+        return 0
+    }
+    h.id = s.hkNext + 1
+    var ok = true
+    if s.xw != null {
+        ok = xwHotkeyOn(s.xw, h)
+    } else if s.ww != null {
+        ok = wwHotkeyOn(s.ww, h)
+    }
+    if !ok {
+        sfHkFree(h)
+        return 0
+    }
+    s.hkNext = h.id
+    s.hk.push(int64(h))
+    ret[0] = nyx_number(float64(h.id))
+    return 0
+}
+
+// surfaceHotkeyOff(s, id) -> true, якщо таку було й знято
+func n_surfaceHotkeyOff(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_NUMBER {
+        return hRaise(vm, "surfaceHotkeyOff: другий аргумент - номер від surfaceHotkey")
+    }
+    var k = sfHkFind(s, int64(nyx_to_number(argv[1])))
+    if k < 0 {
+        ret[0] = nyx_bool(0)
+        return 0
+    }
+    var h: ptr<SfHotkey> = asptr(s.hk.data[k])
+    if s.xw != null && !s.closed {
+        xwHotkeyOff(s.xw, h)
+    }
+    if s.ww != null && !s.closed {
+        wwHotkeyOff(s.ww, h)
+    }
+    sfHkFree(h)
+    memmove(s.hk.data + k, s.hk.data + k + 1, (s.hk.len - k - 1) * 8)
+    s.hk.len = s.hk.len - 1
+    ret[0] = nyx_bool(1)
+    return 0
+}
+
+// surfaceHotkeys(s) -> [{id, combo}] - узяті зараз
+func n_surfaceHotkeys(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var a = nyx_array_new(vm)
+    if s.hk != null {
+        for i in 0..s.hk.len {
+            var h: ptr<SfHotkey> = asptr(s.hk.data[i])
+            var e = nyx_struct_new(vm)
+            nyx_field_set(vm, e, "id", nyx_number(float64(h.id)))
+            nyx_field_set(vm, e, "combo", hString(vm, h.combo))
+            nyx_array_push(vm, a, e)
+        }
+    }
+    ret[0] = a
+    return 0
+}
+
+// surfaceFocus(s) -> вікно, що мало фокус до того (число; 0 - нема чи без вікна): дати вікну s фокус клавіатури
+func n_surfaceFocus(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var prev: int64 = 0
+    if s.xw != null && !s.closed {
+        prev = xwFocus(s.xw)
+    } else if s.ww != null && !s.closed {
+        prev = wwFocus(s.ww)
+    }
+    ret[0] = nyx_number(float64(prev))
+    return 0
+}
+
+// surfaceFocusReturn(s, prev) -> true, якщо вікно prev (від surfaceFocus) ще є і фокус йому повернуто
+func n_surfaceFocusReturn(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_NUMBER {
+        return hRaise(vm, "surfaceFocusReturn: другий аргумент - число від surfaceFocus")
+    }
+    var lp = nyx_to_number(argv[1])
+    var ok = false
+    if lp >= 1.0 && lp <= 9007199254740992.0 {
+        var prev = int64(lp)
+        if s.xw != null && !s.closed {
+            ok = xwFocusReturn(s.xw, prev)
+        } else if s.ww != null && !s.closed {
+            ok = wwFocusReturn(s.ww, prev)
+        }
+    }
+    ret[0] = nyx_bool(int32(ok))
     return 0
 }
 
@@ -3021,6 +3463,11 @@ func registerSurface(vm: ptr<VM>) {
     hReg(vm, "surfaceAllDesktops", -1, funcaddr(n_surfaceAllDesktops))
     hReg(vm, "surfaceRoundCorners", -1, funcaddr(n_surfaceRoundCorners))
     hReg(vm, "surfaceWindowState", -1, funcaddr(n_surfaceWindowState))
+    hReg(vm, "surfaceHotkey", -1, funcaddr(n_surfaceHotkey))
+    hReg(vm, "surfaceHotkeyOff", -1, funcaddr(n_surfaceHotkeyOff))
+    hReg(vm, "surfaceHotkeys", -1, funcaddr(n_surfaceHotkeys))
+    hReg(vm, "surfaceFocus", -1, funcaddr(n_surfaceFocus))
+    hReg(vm, "surfaceFocusReturn", -1, funcaddr(n_surfaceFocusReturn))
     hReg(vm, "imageDecode", -1, funcaddr(n_imageDecode))
     hReg(vm, "imageLastError", -1, funcaddr(n_imageLastError))
     hReg(vm, "imageWidth", -1, funcaddr(n_imageWidth))

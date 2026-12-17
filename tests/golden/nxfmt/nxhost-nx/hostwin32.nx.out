@@ -38,6 +38,7 @@ var WE_TEXT: int64 = 7
 var WE_RESIZE: int64 = 8
 var WE_CLOSE: int64 = 9
 var WE_DROP: int64 = 10
+var WE_HOTKEY: int64 = 11
 
 func wwFind(hwnd: int64) -> ptr<WWin> {
     if WW_LIST == null {
@@ -299,6 +300,10 @@ func __nx_wndproc_entry(hwnd: int64, msg: int64, wp: int64, lp: int64) -> int64 
                 }
                 w.hiSur = 0
                 wwQueue(w, WE_TEXT, cp, 0, 0, 0)
+                return 0
+            }
+            if m == 786 {                      // WM_HOTKEY: wp - номер з RegisterHotKey
+                wwQueue(w, WE_HOTKEY, wp & 65535, 0, 0, 0)
                 return 0
             }
             if m == 563 {                      // WM_DROPFILES: файли з Провідника (DragAcceptFiles)
@@ -630,6 +635,99 @@ func wwSetTitle(ww: ptr<WWin>, title: ptr<uint8>) {
     }
 }
 
+// ---------- глобальні гарячі клавіші (RegisterHotKey) і фокус (SetForegroundWindow) ----------
+
+// модифікатори surfaceHotkey (1 shift, 2 ctrl, 4 alt, 8 super) -> MOD_SHIFT 4, MOD_CONTROL 2, MOD_ALT 1, MOD_WIN 8;
+// MOD_NOREPEAT (0x4000) - утримана клавіша не шле подію знову
+func wwHkMods(m: int64) -> int64 {
+    var r: int64 = 16384
+    if (m & 1) != 0 {
+        r = r | 4
+    }
+    if (m & 2) != 0 {
+        r = r | 2
+    }
+    if (m & 4) != 0 {
+        r = r | 1
+    }
+    if (m & 8) != 0 {
+        r = r | 8
+    }
+    return r
+}
+
+// false - комбінацію вже взяла інша програма чи система (ERROR_HOTKEY_ALREADY_REGISTERED)
+func wwHotkeyOn(ww: ptr<WWin>, h: ptr<SfHotkey>) -> bool {
+    if !ww.alive {
+        return false
+    }
+    if isWindows() {
+        return (wincall("user32.dll!RegisterHotKey", ww.hwnd, h.id, wwHkMods(h.mods), h.vk) & 4294967295) != 0
+    }
+    return false
+}
+
+func wwHotkeyOff(ww: ptr<WWin>, h: ptr<SfHotkey>) {
+    if !ww.alive {
+        return
+    }
+    if isWindows() {
+        wincall("user32.dll!UnregisterHotKey", ww.hwnd, h.id)
+    }
+}
+
+// вікно hwnd - на передній план. Windows дозволяє це процесу, що отримав останнє введення (гаряча клавіша
+// теж введення); інакше - через спільний стан введення з потоком вікна, що зараз попереду (AttachThreadInput)
+func wwActivate(hwnd: int64) -> bool {
+    if isWindows() {
+        if (wincall("user32.dll!SetForegroundWindow", hwnd) & 4294967295) != 0 {
+            return true
+        }
+        var fg = wincall("user32.dll!GetForegroundWindow")
+        var fgT = wincall("user32.dll!GetWindowThreadProcessId", fg, 0) & 4294967295
+        var me = wincall("GetCurrentThreadId") & 4294967295
+        if fgT != 0 && fgT != me {
+            wincall("user32.dll!AttachThreadInput", me, fgT, 1)
+            wincall("user32.dll!BringWindowToTop", hwnd)
+            var ok = (wincall("user32.dll!SetForegroundWindow", hwnd) & 4294967295) != 0
+            wincall("user32.dll!AttachThreadInput", me, fgT, 0)
+            return ok
+        }
+    }
+    return false
+}
+
+// фокус - вікну ww; повертає вікно, що було попереду (0 - нема чи це саме ww)
+func wwFocus(ww: ptr<WWin>) -> int64 {
+    if !ww.alive {
+        return 0
+    }
+    if isWindows() {
+        var fg = wincall("user32.dll!GetForegroundWindow")
+        if fg == ww.hwnd {
+            fg = 0
+        }
+        wwActivate(ww.hwnd)
+        wincall("user32.dll!SetFocus", ww.hwnd)
+        return fg
+    }
+    return 0
+}
+
+// повернути фокус вікну prev, якщо воно ще є й видиме
+func wwFocusReturn(ww: ptr<WWin>, prev: int64) -> bool {
+    if isWindows() {
+        if prev == ww.hwnd || (wincall("user32.dll!IsWindow", prev) & 4294967295) == 0 {
+            return false
+        }
+        if (wincall("user32.dll!IsWindowVisible", prev) & 4294967295) == 0 {
+            return false
+        }
+        return wwActivate(prev)
+    }
+    return false
+}
+
 // перекласти повідомлення Windows у чергу вікна; ms - скільки чекати першого (0 - лише готові)
 func wwDispatch(ms: int64) {
     if isWindows() {
@@ -814,6 +912,11 @@ func wwPump(vm: ptr<VM>, s: ptr<Surf>, ww: ptr<WWin>, ms: int64) {
             nyx_field_set(vm, e6, "width", nyx_number(float64(a)))
             nyx_field_set(vm, e6, "height", nyx_number(float64(b)))
             sfPost(vm, s, e6)
+        } else if t == WE_HOTKEY {
+            var hi = sfHkFind(s, a)
+            if hi >= 0 {
+                sfHkPost(vm, s, asptr(s.hk.data[hi]))
+            }
         } else if t == WE_CLOSE {
             sfPost(vm, s, wwEvent(vm, "close"))
         } else if t == WE_DROP {
