@@ -1091,6 +1091,14 @@ struct HnReq {
     noRedirect: bool       // httpFetch: переадресацію віддати як є (ACME: Location - адреса створеного)
     blen: int64            // > 0: довжина body (двійкове тіло httpFetch, може містити нулі); 0 - strLen
     maxBody: int64         // > 0: межа тіла відповіді в байтах (httpFetch, 7-й аргумент); більше - помилка, не OOM
+    sink: ptr<HnSink>      // не null: тіло відповіді 2xx - шматками у файл, не в пам'ять (httpDownload)
+}
+
+// куди писати тіло замість пам'яті: дескриптор файлу, скільки записано, чи не було помилки запису
+struct HnSink {
+    fd: int64
+    n: int64
+    ok: bool
 }
 
 struct HnResp {
@@ -1194,7 +1202,26 @@ func hnReadHead(a: ptr<HnAcc>, deadline: int64) -> int64 {
 
 // тіло: точно clen байт / chunked / до кінця. 0 - гаразд, -1 - помилка, -2 - тайм-аут
 // maxB > 0: тіло більше за maxB байт - -3 (читання обривається одразу, не після завантаження всього)
-func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out: ptr<StrBuf>, maxB: int64) -> int64 {
+// шматок тіла: у файл (sink) або в буфер
+func _hnBodyPut(out: ptr<StrBuf>, sink: ptr<HnSink>, p: ptr<uint8>, n: int64) {
+    if sink == null {
+        out.addN(p, n)
+        return
+    }
+    if n > 0 && sink.ok {
+        sink.ok = _fsWriteAll(sink.fd, p, n)
+    }
+    sink.n = sink.n + n
+}
+
+func _hnBodyLen(out: ptr<StrBuf>, sink: ptr<HnSink>) -> int64 {
+    if sink == null {
+        return out.len
+    }
+    return sink.n
+}
+
+func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out: ptr<StrBuf>, maxB: int64, sink: ptr<HnSink>) -> int64 {
     if maxB > 0 && clen > maxB {
         return -3
     }
@@ -1263,7 +1290,7 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                             }
                         }
                     }
-                    if maxB > 0 && out.len + sz > maxB {
+                    if maxB > 0 && _hnBodyLen(out, sink) + sz > maxB {
                         return -3
                     }
                     // дані + CRLF
@@ -1280,7 +1307,7 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                             return r2
                         }
                     }
-                    out.addN(a.at(), sz)
+                    _hnBodyPut(out, sink, a.at(), sz)
                     a.pos = a.pos + sz + 2
                     gotChunk = true
                 } else {
@@ -1301,16 +1328,16 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
     }
     while true {
         var have = a.avail()
-        if clen >= 0 && have >= clen - out.len {
-            var k = clen - out.len
-            out.addN(a.at(), k)
+        if clen >= 0 && have >= clen - _hnBodyLen(out, sink) {
+            var k = clen - _hnBodyLen(out, sink)
+            _hnBodyPut(out, sink, a.at(), k)
             a.pos = a.pos + k
             return 0
         }
-        if maxB > 0 && out.len + have > maxB {
+        if maxB > 0 && _hnBodyLen(out, sink) + have > maxB {
             return -3
         }
-        out.addN(a.at(), have)
+        _hnBodyPut(out, sink, a.at(), have)
         a.pos = a.pos + have
         var lm = hnLeft(deadline)
         if lm == 0 {
@@ -1503,7 +1530,11 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
         if !chunked && cl != null {
             clen = hAtoll(cl)
         }
-        brc = hnReadBody(a, deadline, chunked, clen, body, rq.maxBody)
+        var sink: ptr<HnSink> = null
+        if rs.status >= 200 && rs.status < 300 {
+            sink = rq.sink
+        }
+        brc = hnReadBody(a, deadline, chunked, clen, body, rq.maxBody, sink)
     }
     c.close()
     if brc != 0 {
@@ -2054,8 +2085,8 @@ func hnRequestImpl(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
 
 // httpDownload(url, шлях, заголовки?, timeoutS?) -> {status, size}: GET з переадресаціями (як httpRequest), тіло
 // сирими байтами одразу у файл (без масиву чисел у VM, як httpFetch(..., true)): лаунчеру Minecraft (FL Launcher на
-// Рамі) - jar на десятки МБ і JDK на сотні. Пишемо в «шлях.part», потім rename поверх: обрив не лишає пів-файлу під
-// справжнім ім'ям. Файл пишеться лише при статусі 2xx (size - байтів), інакше - нічого, size 0. timeoutS - на весь
+// Рамі) - jar на десятки МБ і JDK на сотні. Пишемо в «шлях.part» шматками під час завантаження (у пам'яті лише
+// буфер з'єднання), потім rename поверх: обрив не лишає пів-файлу під справжнім ім'ям. Файл пишеться лише при статусі 2xx (size - байтів), інакше - нічого, size 0. timeoutS - на весь
 // обмін (1..3600, типово 600; httpFetch - не більше 100: JDK на повільному з'єднанні не встигав би). Мережева
 // помилка й помилка запису - виняток.
 func n_httpDownload(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
@@ -2104,21 +2135,32 @@ func n_httpDownload(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
         }
     }
     rq.maxBody = 4294967296   // 4 ГБ: межа від зловмисного сервера, а не від справжніх архівів
+    // тіло 2xx пишеться в «шлях.part» шматками під час завантаження: у пам'яті лише буфер з'єднання, а розмір
+    // .part показує поступ (смужка в лаунчері, Nyx Центр)
+    var tmp = hCat3(path, ".part", "")
+    removeFile(tmp)
+    var fd = fileCreate(tmp)
+    if fd < 0 {
+        var r0 = fsRaisePath(vm, "httpDownload", ": не вдалося записати ('", path)
+        free(tmp)
+        return r0
+    }
+    var sk = new(HnSink)
+    sk.fd = fd
+    sk.n = 0
+    sk.ok = true
+    rq.sink = sk
     var rs = new(HnResp)
     var err = hnExchange(url, rq, rs)
+    fdClose(fd)
     if err != null {
+        removeFile(tmp)
+        free(tmp)
         return nyx_raise(vm, err)
     }
     var size: int64 = 0
     if rs.status >= 200 && rs.status < 300 {
-        var tmp = hCat3(path, ".part", "")
-        removeFile(tmp)
-        var fd = fileCreate(tmp)
-        var ok = fd >= 0
-        if ok {
-            ok = _fsWriteAll(fd, rs.body, rs.blen)
-            fdClose(fd)
-        }
+        var ok = sk.ok
         if ok {
             removeFile(path)
             ok = renamePath(tmp, path) >= 0
@@ -2130,9 +2172,11 @@ func n_httpDownload(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
             free(tmp)
             return r
         }
-        free(tmp)
-        size = rs.blen
+        size = sk.n
+    } else {
+        removeFile(tmp)
     }
+    free(tmp)
     free(rs.body)
     var m = nyx_struct_new(vm)   // запис, як procRun: r.status, r.size
     nyx_field_set(vm, m, "status", nyx_number(float64(rs.status)))
