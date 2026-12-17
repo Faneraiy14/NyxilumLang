@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """island_test.py - вікно-острівець нового nx (lib/window.nx: surfaceSetBounds, surfaceScreenSize, surfaceOnTop,
 surfaceSkipTaskbar, surfaceAllDesktops, surfaceRoundCorners, surfacePanel, surfaceSmooth, surfaceAppId, surfaceIcon,
-події focus/blur; nxhost-nx/hostx11.nx).
+surfaceReserve, surfacePosition, події focus/blur; nxhost-nx/hostx11.nx).
 1) без вікна: стан, розмір через подію resize, помилки аргументів (island_headless.nx);
 2) X11 на своєму Xvfb з підставним менеджером вікон: поки менеджер вікна не веде (нема WM_STATE) - стан у
    властивостях _NET_WM_STATE і _NET_WM_DESKTOP, місце й розмір - WM_NORMAL_HINTS і ConfigureRequest, круглі
@@ -26,7 +26,8 @@ env = dict(os.environ, NX_HEADLESS="1", NX_NO_CACHE="1")
 r = subprocess.run([NX, os.path.join(HERE, "island_headless.nx")], capture_output=True, text=True, env=env, timeout=60)
 check("без вікна: стан, resize, помилки", r.stdout.splitlines(), [
     "1920x1080", "False False False 0", "False", "True", "760 8 True True True 20", "200x40", "resize 400x120", "400x120",
-    "True", "False 0", "11", "400x120", "400x120", "3 1 1 1920x1080", "False True True", "3"])
+    "True", "False 0", "11", "400x120", "400x120", "3 1 1 1920x1080", "False True True", "3",
+    "none 0", "top 52", "left 70", "none 0", "3 1", "5"])
 
 def x11_part():
     if not shutil.which("Xvfb"):
@@ -73,6 +74,7 @@ def x11_part():
         phase = 0
         after = None
         typ_after = None
+        strut_after = None
         cls_after = None
         icon_after = None
         end = time.time() + 25
@@ -103,6 +105,12 @@ def x11_part():
                 check("крок 1: _NET_WM_STATE у властивості", atoms("_NET_WM_STATE"), sorted([
                     "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER", "_NET_WM_STATE_STICKY"]))
                 check("крок 1: вікно-панель", atoms("_NET_WM_WINDOW_TYPE"), ["_NET_WM_WINDOW_TYPE_DOCK"])
+                check("крок 1: місце вікна на екрані", [l for l in lines if l.startswith("pos")], ["pos 362 8"])
+                sp = win.get_full_property(A("_NET_WM_STRUT_PARTIAL"), X.AnyPropertyType)
+                check("крок 1: смуга вгорі на всю ширину (_NET_WM_STRUT_PARTIAL)", list(sp.value) if sp else None,
+                      [0, 0, 66, 0, 0, 0, 0, 0, 0, 1023, 0, 0])
+                so = win.get_full_property(A("_NET_WM_STRUT"), X.AnyPropertyType)
+                check("крок 1: смуга вгорі (_NET_WM_STRUT)", list(so.value) if so else None, [0, 0, 66, 0])
                 check("крок 1: WM_CLASS із заголовка", win.get_wm_class(), ("nx-island-test", "nx-island-test"))
                 desk = win.get_full_property(A("_NET_WM_DESKTOP"), X.AnyPropertyType)
                 check("крок 1: _NET_WM_DESKTOP у властивості", list(desk.value) if desk else None, [0xFFFFFFFF])
@@ -135,6 +143,8 @@ def x11_part():
                 time.sleep(0.2)
                 after = sorted((r.x, r.y, r.width, r.height) for r in win.shape_get_rectangles(0).rectangles)
                 typ_after = atoms("_NET_WM_WINDOW_TYPE")
+                sp = win.get_full_property(A("_NET_WM_STRUT_PARTIAL"), X.AnyPropertyType)
+                strut_after = list(sp.value) if sp else None
                 cls_after = win.get_wm_class()
                 ic = win.get_full_property(A("_NET_WM_ICON"), X.AnyPropertyType)
                 icon_after = None
@@ -151,7 +161,8 @@ def x11_part():
         app.wait(timeout=20)
         th.join(timeout=5)
         app = None
-        check("вивід програми", lines, ["screen 1024 768", "p1 300 50", "focus", "blur", "p2 120 30"])
+        check("вивід програми", lines, ["screen 1024 768", "pos 362 8", "p1 300 50", "focus", "blur", "p2 120 30"])
+        check("крок 2: смугу віддано", strut_after, [0] * 12)
         check("крок 2: знову звичайне вікно", typ_after, ["_NET_WM_WINDOW_TYPE_NORMAL"])
         check("крок 2: WM_CLASS від surfaceAppId", cls_after, ("nx-island", "NX Island"))
         check("крок 2: _NET_WM_ICON 64 і 32 (довжина, розміри, альфа й колір кута, прозорий кут)", icon_after,
