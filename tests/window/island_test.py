@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """island_test.py - вікно-острівець нового nx (lib/window.nx: surfaceSetBounds, surfaceScreenSize, surfaceOnTop,
-surfaceSkipTaskbar, surfaceAllDesktops, surfaceRoundCorners, surfacePanel, події focus/blur; nxhost-nx/hostx11.nx).
+surfaceSkipTaskbar, surfaceAllDesktops, surfaceRoundCorners, surfacePanel, surfaceSmooth, surfaceAppId, surfaceIcon,
+події focus/blur; nxhost-nx/hostx11.nx).
 1) без вікна: стан, розмір через подію resize, помилки аргументів (island_headless.nx);
 2) X11 на своєму Xvfb з підставним менеджером вікон: поки менеджер вікна не веде (нема WM_STATE) - стан у
    властивостях _NET_WM_STATE і _NET_WM_DESKTOP, місце й розмір - WM_NORMAL_HINTS і ConfigureRequest, круглі
@@ -25,7 +26,7 @@ env = dict(os.environ, NX_HEADLESS="1", NX_NO_CACHE="1")
 r = subprocess.run([NX, os.path.join(HERE, "island_headless.nx")], capture_output=True, text=True, env=env, timeout=60)
 check("без вікна: стан, resize, помилки", r.stdout.splitlines(), [
     "1920x1080", "False False False 0", "False", "True", "760 8 True True True 20", "200x40", "resize 400x120", "400x120",
-    "True", "False 0", "11", "400x120", "400x120", "3 1 1 1920x1080"])
+    "True", "False 0", "11", "400x120", "400x120", "3 1 1 1920x1080", "False True True", "3"])
 
 def x11_part():
     if not shutil.which("Xvfb"):
@@ -72,6 +73,8 @@ def x11_part():
         phase = 0
         after = None
         typ_after = None
+        cls_after = None
+        icon_after = None
         end = time.time() + 25
         def atoms(prop):
             p = win.get_full_property(A(prop), X.AnyPropertyType)
@@ -100,6 +103,7 @@ def x11_part():
                 check("крок 1: _NET_WM_STATE у властивості", atoms("_NET_WM_STATE"), sorted([
                     "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER", "_NET_WM_STATE_STICKY"]))
                 check("крок 1: вікно-панель", atoms("_NET_WM_WINDOW_TYPE"), ["_NET_WM_WINDOW_TYPE_DOCK"])
+                check("крок 1: WM_CLASS із заголовка", win.get_wm_class(), ("nx-island-test", "nx-island-test"))
                 desk = win.get_full_property(A("_NET_WM_DESKTOP"), X.AnyPropertyType)
                 check("крок 1: _NET_WM_DESKTOP у властивості", list(desk.value) if desk else None, [0xFFFFFFFF])
                 hints = win.get_full_property(A("WM_NORMAL_HINTS"), X.AnyPropertyType)
@@ -131,6 +135,12 @@ def x11_part():
                 time.sleep(0.2)
                 after = sorted((r.x, r.y, r.width, r.height) for r in win.shape_get_rectangles(0).rectangles)
                 typ_after = atoms("_NET_WM_WINDOW_TYPE")
+                cls_after = win.get_wm_class()
+                ic = win.get_full_property(A("_NET_WM_ICON"), X.AnyPropertyType)
+                icon_after = None
+                if ic:
+                    v = list(ic.value)
+                    icon_after = [len(v), v[0], v[1], v[2 + 64 * 64], v[3 + 64 * 64], v[2] >> 24, hex(v[2] & 0xffffff), v[2 + 64 * 63 + 63] >> 24]
                 while d.pending_events():
                     ev = d.next_event()
                     if ev.type == X.ClientMessage:
@@ -143,6 +153,9 @@ def x11_part():
         app = None
         check("вивід програми", lines, ["screen 1024 768", "p1 300 50", "focus", "blur", "p2 120 30"])
         check("крок 2: знову звичайне вікно", typ_after, ["_NET_WM_WINDOW_TYPE_NORMAL"])
+        check("крок 2: WM_CLASS від surfaceAppId", cls_after, ("nx-island", "NX Island"))
+        check("крок 2: _NET_WM_ICON 64 і 32 (довжина, розміри, альфа й колір кута, прозорий кут)", icon_after,
+              [4 + 64 * 64 + 32 * 32, 64, 64, 32, 32, 255, "0xff0000", 0])
         check("крок 2: запити менеджеру вікон", msgs, [
             ["_NET_WM_STATE", 0, "_NET_WM_STATE_ABOVE", 0, 1, 0],
             ["_NET_WM_STATE", 0, "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER", 1, 0],

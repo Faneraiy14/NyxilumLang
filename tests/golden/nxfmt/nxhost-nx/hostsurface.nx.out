@@ -467,8 +467,85 @@ func fmax0(x: float64) -> float64 {
     return 0.0
 }
 
+// згладжування (surfaceSmooth(true)): краї кругів і заокруглених прямокутників - з покриттям пікселя,
+// а не «є/нема»; типово вимкнене, щоб старі програми малювали піксель у піксель як раніше
+var CV_SMOOTH: bool = false
+
+// піксель із частковим покриттям cov (0..1): альфа кольору множиться на cov
+func cvCover(c: ptr<Canvas>, x: int64, y: int64, color: int64, cov: float64) {
+    if cov <= 0.0 {
+        return
+    }
+    var a = (color >> 24) & 255
+    if a == 0 {
+        a = 255
+    }
+    var na = cint(mRint(float64(a) * cov))
+    if na <= 0 {
+        return
+    }
+    if na > 255 {
+        na = 255
+    }
+    cvPlot(c, x, y, (color & 16777215) | (na << 24))
+}
+
+func fclamp01(v: float64) -> float64 {
+    if v < 0.0 {
+        return 0.0
+    }
+    if v > 1.0 {
+        return 1.0
+    }
+    return v
+}
+
+// покриття пікселя з центром (px, py) кругом радіуса rr з центром (cx, cy)
+func cvDiskCov(px: float64, py: float64, cx: float64, cy: float64, rr: float64) -> float64 {
+    var dx = px - cx
+    var dy = py - cy
+    return fclamp01(rr - sqrt(dx * dx + dy * dy) + 0.5)
+}
+
+func cvFillRoundRectSmooth(c: ptr<Canvas>, x: int64, y: int64, w: int64, h: int64, r: int64, color: int64) {
+    var fr = float64(r)
+    var yy: int64 = 0
+    while yy < h {
+        var corner = yy < r || yy >= h - r
+        if !corner {
+            cvHLine(c, x, x + w, y + yy, color)
+        } else {
+            var cy = fr
+            if yy >= h - r {
+                cy = float64(h - r)
+            }
+            var py = float64(yy) + 0.5
+            // ліва дуга, середина, права дуга
+            var full0 = r
+            var xx: int64 = 0
+            while xx < r {
+                var cov = cvDiskCov(float64(xx) + 0.5, py, fr, cy, fr)
+                if cov >= 1.0 && full0 == r {
+                    full0 = xx
+                }
+                if cov < 1.0 {
+                    cvCover(c, x + xx, y + yy, color, cov)
+                    cvCover(c, x + w - 1 - xx, y + yy, color, cov)
+                }
+                xx = xx + 1
+            }
+            cvHLine(c, x + full0, x + w - full0, y + yy, color)
+        }
+        yy = yy + 1
+    }
+}
+
 func cvFillRoundRect(c: ptr<Canvas>, x: int64, y: int64, w: int64, h: int64, r0: int64, color: int64) {
     var r = imax(0, imin(r0, imin(w, h) / 2))
+    if CV_SMOOTH && r > 0 {
+        cvFillRoundRectSmooth(c, x, y, w, h, r, color)
+        return
+    }
     var yy: int64 = 0
     while yy < h {
         var inset: int64 = 0
@@ -488,7 +565,42 @@ func cvFillRoundRect(c: ptr<Canvas>, x: int64, y: int64, w: int64, h: int64, r0:
     }
 }
 
+// круг (і кільце, якщо rIn > 0) зі згладженими краями: центр пікселя cx, cy, радіус radius + 0.5 -
+// той самий розмір, що в незгладженого
+func cvRingSmooth(c: ptr<Canvas>, cx: int64, cy: int64, radius: int64, rIn0: int64, color: int64) {
+    var ro = float64(radius) + 0.5
+    var ri = -1.0
+    if rIn0 > 0 {
+        ri = float64(rIn0) + 0.5
+    }
+    var fx = float64(cx) + 0.5
+    var fy = float64(cy) + 0.5
+    var dy = 0 - radius - 1
+    while dy <= radius + 1 {
+        var py = fy + float64(dy)
+        var dx = 0 - radius - 1
+        while dx <= radius + 1 {
+            var px = fx + float64(dx)
+            var cov = cvDiskCov(px, py, fx, fy, ro)
+            if ri > 0.0 {
+                cov = cov - cvDiskCov(px, py, fx, fy, ri)
+            }
+            if cov >= 1.0 {
+                cvPlot(c, cx + dx, cy + dy, color)
+            } else {
+                cvCover(c, cx + dx, cy + dy, color, cov)
+            }
+            dx = dx + 1
+        }
+        dy = dy + 1
+    }
+}
+
 func cvFillCircle(c: ptr<Canvas>, cx: int64, cy: int64, radius: int64, color: int64) {
+    if CV_SMOOTH && radius > 0 {
+        cvRingSmooth(c, cx, cy, radius, 0, color)
+        return
+    }
     var dy = 0 - radius
     while dy <= radius {
         var dx = int64(mRint(sqrt(fmax0(float64(radius * radius - dy * dy)))))
@@ -500,6 +612,10 @@ func cvFillCircle(c: ptr<Canvas>, cx: int64, cy: int64, radius: int64, color: in
 func cvStrokeCircle(c: ptr<Canvas>, cx: int64, cy: int64, radius: int64, color: int64, t: int64) {
     var rOut = radius
     var rIn = imax(0, radius - imax(1, t))
+    if CV_SMOOTH && radius > 0 {
+        cvRingSmooth(c, cx, cy, radius, rIn, color)
+        return
+    }
     var dy = 0 - rOut
     while dy <= rOut {
         var xo = int64(mRint(sqrt(fmax0(float64(rOut * rOut - dy * dy)))))
@@ -2044,6 +2160,73 @@ func n_surfacePanel(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     return 0
 }
 
+// surfaceSmooth(on) -> попереднє: згладжені краї кругів і заокруглених прямокутників на всіх полотнах; вікна,
+// відкриті після, на X11 з композитором - з альфою (м'які круглі кути). Без аргументу - лише прочитати
+func n_surfaceSmooth(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    var prev = CV_SMOOTH
+    if argc > 0 && nyx_type(argv[0]) != T_NULL {
+        if nyx_type(argv[0]) != T_BOOL {
+            return hRaise(vm, "surfaceSmooth: аргумент - true чи false")
+        }
+        CV_SMOOTH = argv[0] == V_TRUE
+    }
+    ret[0] = nyx_bool(int32(prev))
+    return 0
+}
+
+// surfaceAppId(s, id, назва): ідентифікатор програми для панелі задач і меню. X11 - WM_CLASS (instance = id,
+// class = назва): за ним GNOME/KDE знаходять .desktop (StartupWMClass) і підписують вікно; Windows - поки нічого
+func n_surfaceAppId(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_STRING || nyx_type(argv[2]) != T_STRING {
+        return hRaise(vm, "surfaceAppId: id і назва - рядки")
+    }
+    var id = hStr(vm, argv[1])
+    var name = hStr(vm, argv[2])
+    if id[0] == 0 || name[0] == 0 {
+        free(id)
+        free(name)
+        return hRaise(vm, "surfaceAppId: id і назва не можуть бути порожніми")
+    }
+    if s.xw != null && !s.closed {
+        xwSetClass(s.xw, id, name)
+    }
+    free(id)
+    free(name)
+    ret[0] = nyx_null()
+    return 0
+}
+
+// surfaceIcon(s, картинка): іконка вікна з imageDecode (PNG із прозорістю - найкраще): X11 _NET_WM_ICON,
+// Windows WM_SETICON. Зменшується до 64 і 32 пікселів
+func n_surfaceIcon(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var im = imgGet(vm, argv[1])
+    if im == null {
+        return 2
+    }
+    if s.xw != null && !s.closed {
+        xwSetIcon(s.xw, im.px, im.w, im.h)
+    }
+    if s.ww != null && !s.closed {
+        wwSetIcon(s.ww, im.px, im.w, im.h)
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
 func n_surfaceRoundCorners(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     if !hNeed(vm, argc, 2) {
         return 2
@@ -3491,6 +3674,9 @@ func registerSurface(vm: ptr<VM>) {
     hReg(vm, "surfaceAllDesktops", -1, funcaddr(n_surfaceAllDesktops))
     hReg(vm, "surfacePanel", -1, funcaddr(n_surfacePanel))
     hReg(vm, "surfaceRoundCorners", -1, funcaddr(n_surfaceRoundCorners))
+    hReg(vm, "surfaceSmooth", -1, funcaddr(n_surfaceSmooth))
+    hReg(vm, "surfaceAppId", -1, funcaddr(n_surfaceAppId))
+    hReg(vm, "surfaceIcon", -1, funcaddr(n_surfaceIcon))
     hReg(vm, "surfaceWindowState", -1, funcaddr(n_surfaceWindowState))
     hReg(vm, "surfaceHotkey", -1, funcaddr(n_surfaceHotkey))
     hReg(vm, "surfaceHotkeyOff", -1, funcaddr(n_surfaceHotkeyOff))
