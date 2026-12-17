@@ -2052,6 +2052,95 @@ func hnRequestImpl(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     return 0
 }
 
+// httpDownload(url, шлях, заголовки?, timeoutS?) -> {status, size}: GET з переадресаціями (як httpRequest), тіло
+// сирими байтами одразу у файл (без масиву чисел у VM, як httpFetch(..., true)): лаунчеру Minecraft (FL Launcher на
+// Рамі) - jar на десятки МБ і JDK на сотні. Пишемо в «шлях.part», потім rename поверх: обрив не лишає пів-файлу під
+// справжнім ім'ям. Файл пишеться лише при статусі 2xx (size - байтів), інакше - нічого, size 0. timeoutS - на весь
+// обмін (1..3600, типово 600; httpFetch - не більше 100: JDK на повільному з'єднанні не встигав би). Мережева
+// помилка й помилка запису - виняток.
+func n_httpDownload(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var url = hnUrlArg(vm, argv[0])
+    if url == null {
+        return 2
+    }
+    var path = hnToStr(vm, argv[1])
+    if path[0] == 0 {
+        return nyx_raise(vm, "httpDownload: порожній шлях")
+    }
+    var tmo: int64 = 600
+    if argc > 3 && nyx_type(argv[3]) == T_NUMBER {
+        tmo = int64(nyx_to_number(argv[3]))
+        if tmo < 1 {
+            tmo = 1
+        }
+        if tmo > 3600 {
+            tmo = 3600
+        }
+    }
+    var rq = hnReqNew(hDup("GET"), tmo)
+    if argc > 2 && nyx_type(argv[2]) == T_MAP {
+        var keys = nyx_map_keys(vm, argv[2])
+        var nk = int64(nyx_array_len(keys))
+        for i in 0..nk {
+            var kv = nyx_array_get(keys, int32(i))
+            var val: int64 = nyx_null()
+            var k = hnToStr(vm, kv)
+            nyx_field_get(vm, argv[2], k, addr(val))
+            var v = hnToStr(vm, val)
+            var ci: int64 = 0
+            while v[ci] != 0 {
+                if v[ci] == 13 || v[ci] == 10 {
+                    return nyx_raise(vm, "New-line characters are not allowed in header values.")
+                }
+                ci = ci + 1
+            }
+            if hnValidHeaderName(k) && !hnIsContentHeader(k) {
+                rq.hk.pushPtr(k)
+                rq.hv.pushPtr(v)
+            }
+        }
+    }
+    rq.maxBody = 4294967296   // 4 ГБ: межа від зловмисного сервера, а не від справжніх архівів
+    var rs = new(HnResp)
+    var err = hnExchange(url, rq, rs)
+    if err != null {
+        return nyx_raise(vm, err)
+    }
+    var size: int64 = 0
+    if rs.status >= 200 && rs.status < 300 {
+        var tmp = hCat3(path, ".part", "")
+        removeFile(tmp)
+        var fd = fileCreate(tmp)
+        var ok = fd >= 0
+        if ok {
+            ok = _fsWriteAll(fd, rs.body, rs.blen)
+            fdClose(fd)
+        }
+        if ok {
+            removeFile(path)
+            ok = renamePath(tmp, path) >= 0
+        }
+        if !ok {
+            removeFile(tmp)
+            free(rs.body)
+            var r = fsRaisePath(vm, "httpDownload", ": не вдалося записати ('", path)
+            free(tmp)
+            return r
+        }
+        free(tmp)
+        size = rs.blen
+    }
+    free(rs.body)
+    var m = nyx_struct_new(vm)   // запис, як procRun: r.status, r.size
+    nyx_field_set(vm, m, "status", nyx_number(float64(rs.status)))
+    nyx_field_set(vm, m, "size", nyx_number(float64(size)))
+    ret[0] = m
+    return 0
+}
+
 func n_urlStatus(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
     ret[0] = nyx_number(-1.0)
     if argc < 1 || nyx_type(argv[0]) == T_NULL {
@@ -4283,6 +4372,7 @@ func registerNet(vm: ptr<VM>) {
     hReg(vm, "httpPost", 0 - 1, funcaddr(n_httpPost))
     hReg(vm, "httpRequest", 0 - 1, funcaddr(n_httpRequest))
     hReg(vm, "httpFetch", 0 - 1, funcaddr(n_httpFetch))
+    hReg(vm, "httpDownload", 0 - 1, funcaddr(n_httpDownload))
     hReg(vm, "wsConnect", 0 - 1, funcaddr(n_wsConnect))
     hReg(vm, "wsSend", 0 - 1, funcaddr(n_wsSend))
     hReg(vm, "wsReceive", 0 - 1, funcaddr(n_wsReceive))
