@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """island_test.py - вікно-острівець нового nx (lib/window.nx: surfaceSetBounds, surfaceScreenSize, surfaceOnTop,
 surfaceSkipTaskbar, surfaceAllDesktops, surfaceRoundCorners, surfacePanel, surfaceSmooth, surfaceAppId, surfaceIcon,
-surfaceReserve, surfacePosition, події focus/blur; nxhost-nx/hostx11.nx).
+surfaceReserve, surfacePosition, surfaceShape, події focus/blur; nxhost-nx/hostx11.nx).
 1) без вікна: стан, розмір через подію resize, помилки аргументів (island_headless.nx);
 2) X11 на своєму Xvfb з підставним менеджером вікон: поки менеджер вікна не веде (нема WM_STATE) - стан у
    властивостях _NET_WM_STATE і _NET_WM_DESKTOP, місце й розмір - WM_NORMAL_HINTS і ConfigureRequest, круглі
-   кути - форма SHAPE; коли веде - запити ClientMessage _NET_WM_STATE / _NET_WM_DESKTOP, кути знято.
+   кути - форма SHAPE; коли веде - запити ClientMessage _NET_WM_STATE / _NET_WM_DESKTOP, кути знято; далі видимий
+   прямокутник surfaceShape - SHAPE зі зсувом (прямі й круглі кути, обрізаний вікном, після resize, знято).
 Запуск: python3 tests/window/island_test.py /шлях/nx   (без Xvfb чи python-xlib - частина 2 пропускається)
 """
 import os, subprocess, sys, tempfile, time, shutil, threading
@@ -27,7 +28,8 @@ r = subprocess.run([NX, os.path.join(HERE, "island_headless.nx")], capture_outpu
 check("без вікна: стан, resize, помилки", r.stdout.splitlines(), [
     "1920x1080", "False False False 0", "False", "True", "760 8 True True True 20", "200x40", "resize 400x120", "400x120",
     "True", "False 0", "11", "400x120", "400x120", "3 1 1 1920x1080", "False True True", "3",
-    "none 0", "top 52", "left 70", "none 0", "3 1", "5"])
+    "none 0", "top 52", "left 70", "none 0", "3 1", "5",
+    "True", "10 4 120.5 30", "-20 900", "True", "True", "4", "True"])
 
 def x11_part():
     if not shutil.which("Xvfb"):
@@ -77,7 +79,10 @@ def x11_part():
         strut_after = None
         cls_after = None
         icon_after = None
-        end = time.time() + 25
+        configs_p2 = None
+        msgs_p2 = None
+        shapes = {}
+        end = time.time() + 30
         def atoms(prop):
             p = win.get_full_property(A(prop), X.AnyPropertyType)
             return sorted(d.get_atom_name(a) for a in p.value) if p else None
@@ -156,25 +161,49 @@ def x11_part():
                     if ev.type == X.ClientMessage:
                         fmt, data = ev.data
                         msgs.append([d.get_atom_name(ev.client_type)] + list(data[:5]))
-                break
+                configs_p2 = configs[-1:]
+                msgs_p2 = list(msgs)
+                phase = 2
+            # видимий прямокутник (surfaceShape): форму читаємо на кожному кроці p3..p7
+            if phase == 2:
+                for k in ("p3", "p4", "p5", "p6", "p7"):
+                    if k not in shapes and any(l.startswith(k) for l in lines):
+                        time.sleep(0.2)
+                        shapes[k] = sorted((r.x, r.y, r.width, r.height) for r in win.shape_get_rectangles(0).rectangles)
+                if "p7" in shapes:
+                    break
             time.sleep(0.02)
         app.wait(timeout=20)
         th.join(timeout=5)
         app = None
-        check("вивід програми", lines, ["screen 1024 768", "pos 362 8", "p1 300 50", "focus", "blur", "p2 120 30"])
+        check("вивід програми", lines, ["screen 1024 768", "pos 362 8", "p1 300 50", "focus", "blur", "p2 120 30",
+                                        "p3", "p4", "p5", "p6 150", "p7"])
         check("крок 2: смугу віддано", strut_after, [0] * 12)
         check("крок 2: знову звичайне вікно", typ_after, ["_NET_WM_WINDOW_TYPE_NORMAL"])
         check("крок 2: WM_CLASS від surfaceAppId", cls_after, ("nx-island", "NX Island"))
         check("крок 2: _NET_WM_ICON 64 і 32 (довжина, розміри, альфа й колір кута, прозорий кут)", icon_after,
               [4 + 64 * 64 + 32 * 32, 64, 64, 32, 32, 255, "0xff0000", 0])
-        check("крок 2: запити менеджеру вікон", msgs, [
+        check("крок 2: запити менеджеру вікон", msgs_p2, [
             ["_NET_WM_STATE", 0, "_NET_WM_STATE_ABOVE", 0, 1, 0],
             ["_NET_WM_STATE", 0, "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER", 1, 0],
             ["_NET_WM_STATE", 0, "_NET_WM_STATE_STICKY", 0, 1, 0],
             ["_NET_WM_DESKTOP", 2, 1, 0, 0, 0],
         ])
-        check("крок 2: ConfigureRequest", configs[-1:], [(10, 20, 120, 30)])
+        check("крок 2: ConfigureRequest", configs_p2, [(10, 20, 120, 30)])
         check("крок 2: форму знято (один прямокутник на все вікно)", after, [(0, 0, 120, 30)])
+        check("surfaceShape: прямі кути - один прямокутник зі зсувом", shapes.get("p3"), [(10, 5, 60, 20)])
+        p4 = shapes.get("p4") or []
+        def in4(x, y):
+            return any(rx <= x < rx + rw and ry <= y < ry + rh for rx, ry, rw, rh in p4)
+        check("surfaceShape: круглі кути радіуса 6 у прямокутнику (межі й точки)",
+              [min((r[0] for r in p4), default=None), max((r[0] + r[2] for r in p4), default=None),
+               min((r[1] for r in p4), default=None), max((r[1] + r[3] for r in p4), default=None),
+               [in4(x, y) for x, y in [(10, 5), (13, 5), (14, 5), (65, 5), (66, 5), (10, 11), (9, 15), (69, 15), (70, 15),
+                                       (40, 4), (40, 24), (40, 25), (69, 24), (14, 24)]]],
+              [10, 70, 5, 25, [False, False, True, True, False, True, False, True, False, False, True, False, False, True]])
+        check("surfaceShape: обрізано межами вікна", shapes.get("p5"), [(100, 20, 20, 10)])
+        check("surfaceShape: після зміни розміру вікна - знову обрізано", shapes.get("p6"), [(100, 20, 50, 10)])
+        check("surfaceShape: знято (усе вікно)", shapes.get("p7"), [(0, 0, 150, 30)])
     finally:
         if app is not None:
             app.kill()
