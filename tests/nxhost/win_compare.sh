@@ -23,7 +23,7 @@ NXW="${NX_WIN:-${1:-}}"
 RUNNER="${NX_WIN_RUN:-}"
 [ -n "$RUNNER" ] && export WINEDEBUG="${WINEDEBUG:--all}"
 
-SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_toplevel_block_var.nx test_bitwise_wide.nx test_trig_large.nx"   # test_toplevel_block_var (12.12): нема золота C# (cs-final не знає var у блоці верхнього рівня); test_bitwise_wide (13.12): C# насичує поза int32; test_trig_large (13.12): золота C# нема
+SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx"   # test_toplevel_block_var (12.12), test_bitwise_wide і test_trig_large (13.12) звіряються із золотом, записаним з нової реалізації (run_compare.sh, AFTER_CS)
 # як у run_compare.sh: вивід залежить від процесу й машини
 KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx"
 # специфічне для Windows/wine - див. SELFHOST_ROADMAP.md, крок 2.6 (заповнюється за результатом прогону)

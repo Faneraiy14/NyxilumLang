@@ -1,0 +1,381 @@
+// lib/nyxbus.nx - Nyx-шина: локальні події й команди між програмами одного користувача (Linux, Windows, macOS;
+// лише файли й теки, тож працює в будь-якому nx).
+// Острівець, лаунчер, Обрій, помічник - кожна програма може повідомити про подію або прийняти команду, не знаючи
+// про інших. Порту нема: веб-сторінка чи інший користувач системи сюди не напишуть.
+//
+//   import "nyxbus"
+//   nyxbusEvent("fl-launcher", "game.started", {"instance": "Ванільна", "version": "1.21.11"})   // -> скільки отримали
+//
+//   var h = nyxbusListen("isle", "Nyx Isle", ["game.*", "download"], ["toggle", "open"])
+//   for m in nyxbusPoll(h) { print(m.kind + " " + m.from) }                    // забирає й видаляє
+//   nyxbusCommand("assistant", "isle", "open", {"page": "disk"})               // true - доставлено
+//
+// Контракт v1 (власник - цей файл; NYXBUS.md):
+//   тека     NYX_BUS, інакше ~/.local/share/nyx/bus (XDG_DATA_HOME), %LOCALAPPDATA%/nyx/bus на Windows;
+//            лише власник (700 на Linux і macOS).
+//   слухач   bus/<імʼя>/listener.json {"nyxb": 1, "name", "title", "events": [...], "commands": [...]};
+//            events - теми ("game.started"), префікси ("game.*") чи "*" для всіх.
+//   лист     bus/<імʼя>/<мс>-<випадкове>.json, записаний як .tmp і перейменований (читач не бачить половини):
+//            {"nyxb": 1, "kind": "event"|"command", "from", "topic" | "command", "id", "at": мс, "ttl": с,
+//             "data": {...}}; до 16 КБ. Подія йде всім, хто її слухає; команда - одному слухачу і лише та,
+//            яку він сам оголосив.
+// Імʼя відправника - те, що він сам про себе сказав, а не перевірка: команди мають бути безпечними для будь-кого
+// з програм цього користувача, а data слухач перевіряє сам.
+
+var NYXB_VERSION = 1
+var NYXB_MAX_BYTES = 16384
+var NYXB_MAX_PER_POLL = 50
+var NYXB_TTL = 600
+var NYXB_TTL_MAX = 86400
+var NYXB_CMD_TTL = 10
+// у теці слухача стільки непрочитаних - він, мабуть, не працює; більше не кладемо, щоб тека не росла
+var NYXB_MAX_QUEUE = 256
+
+var _nbErr = null
+var _nbRoot = null
+var _nbSeq = 0
+
+// інша коренева тека (тести, кілька шин поруч); null - знову за замовчуванням
+func nyxbusSetDir(path) { _nbRoot = path }
+
+func nyxbusLastError() { return _nbErr }
+
+func _nbEnv(name) {
+    var v = osEnv(name)
+    if (v == null || v == "") { return null }
+    return v
+}
+
+func _nbWindows() { return _nbEnv("SystemRoot") != null && _nbEnv("LOCALAPPDATA") != null }
+
+func _nbPrivateDir(d) {
+    if (dirExists(d)) { return }
+    makeDir(d)
+    if (!_nbWindows()) {
+        try { procRun("chmod", ["700", d]) } catch (e) { }
+    }
+}
+
+// коренева тека шини (створює, якщо нема)
+func nyxbusDir() {
+    var d = _nbRoot
+    if (d == null) { d = _nbEnv("NYX_BUS") }
+    if (d == null) {
+        if (_nbWindows()) {
+            d = replace(_nbEnv("LOCALAPPDATA"), "\\", "/") + "/nyx"
+        } else {
+            var x = _nbEnv("XDG_DATA_HOME")
+            if (x == null) { x = _nbEnv("HOME") + "/.local/share" }
+            d = x + "/nyx"
+        }
+        _nbPrivateDir(d)
+        d = d + "/bus"
+    }
+    _nbPrivateDir(d)
+    return d
+}
+
+func nyxbusValidName(name) {
+    return isString(name) && regexMatch(name, "^[a-z0-9][a-z0-9-]{0,31}$") != null
+}
+
+func nyxbusValidTopic(t) {
+    return isString(t) && len(t) <= 64 && regexMatch(t, "^[a-z0-9-]+(\\.[a-z0-9-]+)*$") != null
+}
+
+func _nbValidPattern(p) {
+    if (p == "*") { return true }
+    if (isString(p) && len(p) > 2 && substring(p, len(p) - 2, 2) == ".*") {
+        return nyxbusValidTopic(substring(p, 0, len(p) - 2))
+    }
+    return nyxbusValidTopic(p)
+}
+
+// чи підходить тема під шаблон слухача: "*", точна тема або "префікс.*" (сам префікс теж)
+func nyxbusTopicMatch(pattern, topic) {
+    if (pattern == "*" || pattern == topic) { return true }
+    if (len(pattern) > 2 && substring(pattern, len(pattern) - 2, 2) == ".*") {
+        var pre = substring(pattern, 0, len(pattern) - 2)
+        return topic == pre || startsWith(topic, pre + ".")
+    }
+    return false
+}
+
+func _nbRand() {
+    var s = ""
+    for b in secureRandomBytes(6) {
+        var h = "0123456789abcdef"
+        s = s + substring(h, toInt(b / 16), 1) + substring(h, b % 16, 1)
+    }
+    return s
+}
+
+func _nbReadJson(path) {
+    try {
+        if (!fileExists(path)) { return null }
+        var text = readFile(path)
+        if (utf8ByteCount(text) > NYXB_MAX_BYTES) { return null }
+        var v = fromJson(text)
+        if (typeOf(v) != "map") { return null }
+        return v
+    } catch (e) {
+        return null
+    }
+}
+
+func _nbListener(root, name) {
+    var l = _nbReadJson(root + "/" + name + "/listener.json")
+    if (l == null || mapGet(l, "nyxb") != NYXB_VERSION || mapGet(l, "name") != name) { return null }
+    return l
+}
+
+// усі слухачі: [{name, title, events, commands}]
+func nyxbusListeners() {
+    var root = nyxbusDir()
+    var out = []
+    var names = listDir(root)
+    names = sort(names, func(a, b) { if (a < b) { return -1 } if (a > b) { return 1 } return 0 })
+    for n in names {
+        if (nyxbusValidName(n)) {
+            var l = _nbListener(root, n)
+            if (l != null) { append(out, l) }
+        }
+    }
+    return out
+}
+
+func _nbList(l, key) {
+    var v = mapGet(l, key)
+    if (typeOf(v) != "array") { return [] }
+    return v
+}
+
+// записати лист у теку слухача; повертає імʼя файлу або null
+func _nbPut(root, to, msg) {
+    var text = toJson(msg)
+    if (utf8ByteCount(text) > NYXB_MAX_BYTES) {
+        _nbErr = "лист більший за " + toString(NYXB_MAX_BYTES) + " байтів"
+        return null
+    }
+    var d = root + "/" + to
+    try {
+        if (len(listDir(d)) > NYXB_MAX_QUEUE) {
+            _nbErr = to + " давно не читає листи"
+            return null
+        }
+    } catch (e) {
+        return null
+    }
+    var rnd = _nbRand()
+    var tmp = d + "/" + rnd + ".tmp"
+    try {
+        writeFile(tmp, text)
+        // імʼя = мс епохи, за ними читач сортує. timestamp() - лише секунди, тож у межах секунди порядок дає
+        // лічильник цього процесу (листи одного відправника не переставляються); між відправниками - будь-який
+        var name = toString(timestamp() * 1000 + _nbSeq % 1000) + "-" + rnd + ".json"
+        _nbSeq = _nbSeq + 1
+        movePath(tmp, d + "/" + name)
+        return name
+    } catch (e) {
+        _nbErr = "не вдалося записати в " + to + ": " + toString(e)
+        try { deleteFile(tmp) } catch (e2) { }
+        return null
+    }
+}
+
+func _nbMsg(kind, from, data, ttl) {
+    var m = newMap()
+    mapSet(m, "nyxb", NYXB_VERSION)
+    mapSet(m, "kind", kind)
+    mapSet(m, "from", from)
+    mapSet(m, "id", _nbRand())
+    mapSet(m, "at", timestamp() * 1000)
+    mapSet(m, "ttl", ttl)
+    if (data == null) { data = newMap() }
+    mapSet(m, "data", data)
+    return m
+}
+
+func _nbCheckData(data) {
+    if (data != null && typeOf(data) != "map") {
+        _nbErr = "data має бути мапою або null"
+        return false
+    }
+    return true
+}
+
+// подія всім, хто слухає цю тему; повертає, скільки слухачів отримали (0 - нікого нема, це не помилка)
+func nyxbusEvent(from, topic, data) { return nyxbusEventTtl(from, topic, data, NYXB_TTL) }
+
+func nyxbusEventTtl(from, topic, data, ttl) {
+    _nbErr = null
+    if (!nyxbusValidName(from)) {
+        _nbErr = "погане імʼя відправника"
+        return 0
+    }
+    if (!nyxbusValidTopic(topic)) {
+        _nbErr = "погана тема"
+        return 0
+    }
+    if (!_nbCheckData(data)) { return 0 }
+    var m = _nbMsg("event", from, data, max(1, min(NYXB_TTL_MAX, ttl)))
+    mapSet(m, "topic", topic)
+    var root = nyxbusDir()
+    var n = 0
+    for l in nyxbusListeners() {
+        var name = mapGet(l, "name")
+        if (name != from) {
+            var want = false
+            for p in _nbList(l, "events") {
+                if (isString(p) && nyxbusTopicMatch(p, topic)) { want = true }
+            }
+            if (want && _nbPut(root, name, m) != null) { n = n + 1 }
+        }
+    }
+    return n
+}
+
+// команда одному слухачу; true - лист лежить у його теці (виконає, коли прочитає; через 10 с вона вже застаріла)
+func nyxbusCommand(from, to, command, data) {
+    _nbErr = null
+    if (!nyxbusValidName(from) || !nyxbusValidName(to)) {
+        _nbErr = "погане імʼя"
+        return false
+    }
+    if (!nyxbusValidTopic(command)) {
+        _nbErr = "погана назва команди"
+        return false
+    }
+    if (!_nbCheckData(data)) { return false }
+    var root = nyxbusDir()
+    var l = _nbListener(root, to)
+    if (l == null) {
+        _nbErr = to + " не слухає шину"
+        return false
+    }
+    if (indexOf(_nbList(l, "commands"), command) < 0) {
+        _nbErr = to + " не приймає команду " + command
+        return false
+    }
+    var m = _nbMsg("command", from, data, NYXB_CMD_TTL)
+    mapSet(m, "command", command)
+    return _nbPut(root, to, m) != null
+}
+
+// стати слухачем: events - теми чи шаблони, commands - назви команд, які приймаєш. Повертає h для nyxbusPoll.
+func nyxbusListen(name, title, events, commands) {
+    _nbErr = null
+    if (!nyxbusValidName(name)) { throw "nyxbusListen: імʼя - латиниця малими, цифри й -, до 32" }
+    var ev = []
+    for p in events {
+        if (!_nbValidPattern(p)) { throw "nyxbusListen: поганий шаблон теми " + toString(p) }
+        append(ev, p)
+    }
+    var cm = []
+    for c in commands {
+        if (!nyxbusValidTopic(c)) { throw "nyxbusListen: погана назва команди " + toString(c) }
+        append(cm, c)
+    }
+    var root = nyxbusDir()
+    var d = root + "/" + name
+    _nbPrivateDir(d)
+    var l = newMap()
+    mapSet(l, "nyxb", NYXB_VERSION)
+    mapSet(l, "name", name)
+    mapSet(l, "title", toString(title))
+    mapSet(l, "events", ev)
+    mapSet(l, "commands", cm)
+    var tmp = d + "/listener." + _nbRand() + ".tmp"
+    writeFile(tmp, toJson(l))
+    if (fileExists(d + "/listener.json")) { deleteFile(d + "/listener.json") }
+    movePath(tmp, d + "/listener.json")
+    var h = newMap()
+    mapSet(h, "name", name)
+    mapSet(h, "dir", d)
+    mapSet(h, "events", ev)
+    mapSet(h, "commands", cm)
+    return h
+}
+
+// більше не слухати: нові листи не приходять, непрочитані видаляються
+func nyxbusStop(h) {
+    var d = mapGet(h, "dir")
+    if (dirExists(d)) { deleteDir(d) }
+}
+
+func _nbStr(m, k) {
+    var v = mapGet(m, k)
+    if (!isString(v)) { return null }
+    return v
+}
+
+// перевірити лист; null - відкинути
+func _nbAccept(h, m, nowMs) {
+    if (m == null || mapGet(m, "nyxb") != NYXB_VERSION) { return null }
+    var kind = mapGet(m, "kind")
+    var from = _nbStr(m, "from")
+    if (!nyxbusValidName(from)) { return null }
+    var data = mapGet(m, "data")
+    if (data == null) { data = newMap() }
+    if (typeOf(data) != "map") { return null }
+    var at = mapGet(m, "at")
+    var ttl = mapGet(m, "ttl")
+    if (!isNumber(at) || !isNumber(ttl)) { return null }
+    if (at + min(NYXB_TTL_MAX, ttl) * 1000 < nowMs) { return null }
+    var out = newMap()
+    mapSet(out, "kind", kind)
+    mapSet(out, "from", from)
+    mapSet(out, "id", _nbStr(m, "id"))
+    mapSet(out, "at", at)
+    mapSet(out, "data", data)
+    if (kind == "event") {
+        var topic = _nbStr(m, "topic")
+        if (!nyxbusValidTopic(topic)) { return null }
+        var want = false
+        for p in mapGet(h, "events") {
+            if (nyxbusTopicMatch(p, topic)) { want = true }
+        }
+        if (!want) { return null }
+        mapSet(out, "topic", topic)
+        return out
+    }
+    if (kind == "command") {
+        var c = _nbStr(m, "command")
+        if (c == null || indexOf(mapGet(h, "commands"), c) < 0) { return null }
+        mapSet(out, "command", c)
+        return out
+    }
+    return null
+}
+
+// забрати нові листи (найстаріші першими, до 50 за раз): кожен прочитаний файл видаляється, навіть відкинутий
+func nyxbusPoll(h) {
+    var d = mapGet(h, "dir")
+    var out = []
+    if (!dirExists(d)) { return out }
+    var names = []
+    for n in listDir(d) {
+        if (regexMatch(n, "^[0-9]{1,16}-[0-9a-f]{12}\\.json$") != null) { append(names, n) }
+    }
+    names = sort(names, func(a, b) {
+        var ta = toInt(split(a, "-")[0])
+        var tb = toInt(split(b, "-")[0])
+        if (ta != tb) { return ta - tb }
+        if (a < b) { return -1 }
+        if (a > b) { return 1 }
+        return 0
+    })
+    var nowMs = timestamp() * 1000
+    var i = 0
+    while (i < len(names) && i < NYXB_MAX_PER_POLL) {
+        var p = d + "/" + names[i]
+        var m = _nbReadJson(p)
+        try { deleteFile(p) } catch (e) { }
+        var ok = _nbAccept(h, m, nowMs)
+        if (ok != null) { append(out, ok) }
+        i = i + 1
+    }
+    return out
+}
+
+[код 0]

@@ -19,7 +19,7 @@ if [ -z "$NXC" ]; then
 fi
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' | grep -v '^tests/systems/learn/' | while IFS= read -r nf; do grep -q '^// friendly-only: C# не знає' "$nf" || printf '%s\n' "$nf"; done > "$W/files"; fi
 # можливості після заморозки C# (тег cs-final) - C# збирає інакше, не звіряються (той самий список - compiler/test_e2e.sh)
-KNOWN=" tests/test_toplevel_block_var.nx tests/nxhost/stdin_ended.nx "
+KNOWN=" tests/nxhost/stdin_ended.nx "
 n=0; same=0; bad=(); known=0
 while IFS= read -r f; do
     case "$KNOWN" in *" $f "*) known=$((known + 1)); continue ;; esac

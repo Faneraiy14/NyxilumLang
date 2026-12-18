@@ -283,8 +283,11 @@ public class Compiler
         // функція, оголошена перед глобальною змінною в тексті файлу, не
         // "бачила" би цю змінну взагалі: CompileFunctions компілює ВСІ тіла
         // одним проходом раніше, ніж top-level var (нижче в цьому методі).
+        // var усередині for/if/while/try верхнього рівня - теж глобальна (12.12 у compiler/codegen.nx,
+        // cgCollectGlobals; 17.12 - тут, щоб C# не казав «не оголошена»): у тіла функцій, лямбд і
+        // структур не заходимо - там var локальні.
         foreach (var stmt in program.Statements)
-            if (stmt is VariableDeclaration v) _globalNames.Add(v.Name);
+            CollectGlobals(stmt);
 
         // Фаза E9: номер файлу кожного статементу верхнього рівня (0 -
         // вхідний файл); таблиця файлів пишеться, лише якщо є модулі.
@@ -516,6 +519,21 @@ public class Compiler
     // Помилки компіляції ("Змінна 'x' не оголошена" тощо) без цього не мали
     // номера рядка - новачок не знав, де шукати. Найглибша інструкція
     // додає "рядок N: ", зовнішні (тіло функції, блок) вже бачать префікс.
+    // Глобальні імена з одного оператора верхнього рівня: сам var і var у вкладених блоках
+    // (if/else, while, for, try/catch, { ... }), але не у функціях, лямбдах і структурах.
+    private void CollectGlobals(StatementNode? stmt)
+    {
+        switch (stmt)
+        {
+            case VariableDeclaration v: _globalNames.Add(v.Name); break;
+            case BlockStatement b: foreach (var s in b.Statements) CollectGlobals(s); break;
+            case IfStatement i: CollectGlobals(i.ThenBlock); CollectGlobals(i.ElseBlock); break;
+            case WhileStatement w: CollectGlobals(w.Body); break;
+            case ForStatement f: CollectGlobals(f.Body); break;
+            case TryStatement t: CollectGlobals(t.TryBlock); CollectGlobals(t.CatchBlock); break;
+        }
+    }
+
     private void CompileStatement(StatementNode stmt)
     {
         try { CompileStatementCore(stmt); }
@@ -570,6 +588,9 @@ public class Compiler
                 else _bytecode!.Emit(OpCode.LOAD_CONST, _bytecode.AddConstant(0));
                 if (_atTopLevel)
                 {
+                    // var усередині for/if/while на верхньому рівні теж глобальна: ім'я реєструється й тут
+                    // (як у compiler/codegen.nx)
+                    _globalNames.Add(v.Name);
                     // Верхній рівень файлу -> глобальна змінна: за іменем,
                     // не за номером слота (у кожної функції власна нумерація
                     // з нуля, спільного слота для глобальних не існує).

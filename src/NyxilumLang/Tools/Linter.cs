@@ -45,8 +45,11 @@ public class Linter
                 }
                 if (token.Type == TokenType.Identifier)
                 {
-                    // Перевіряємо, чи це не ключове слово
-                    if (!_declaredVars.Contains(token.Value) && 
+                    // Використання - будь-яка поява імені, крім самого `var ім'я`, і до, і після
+                    // оголошення (до 17.12 рахувалось лише ім'я ДО `var`, і майже кожна змінна
+                    // виходила «не використовується»). print/readLine/true/false/null - не змінні.
+                    bool isDecl = i > 0 && tokens[i - 1].Type == TokenType.Keyword && tokens[i - 1].Value == "var";
+                    if (!isDecl &&
                         !new[] { "print", "readLine", "true", "false", "null" }.Contains(token.Value))
                     {
                         _usedVars.Add(token.Value);
