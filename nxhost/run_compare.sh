@@ -30,13 +30,14 @@ NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
 [ -x "$NEXT" ] || { echo "Не знайдено: $NEXT"; exit 1; }
 
 # як у run_all.sh (+ test_try_loop_exit.nx звідти ж, але його порівнюємо)
-SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_bitwise_wide.nx test_trig_large.nx"
+SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx"
 # Тести новіші за заморожений C# (тег cs-final): золото для них записане з нової реалізації (tests/golden/README.txt),
 # тож вони звіряються лише з файлом. Коли еталон - живий C# (NX_EXE=..., NX_GOLDEN_WRITE=1), вони пропускаються:
 # C# їх не знає, і перезапис золота з нього стер би правильний вивід.
 #   test_toplevel_block_var.nx - 12.12: var у for/if/while на верхньому рівні - глобальна (C# каже «не оголошена»)
-AFTER_CS="test_toplevel_block_var.nx"
-# test_bitwise_wide.nx - 13.12: C# насичує числа поза int32 у бітових і toInt (нова семантика - decisions.txt 13.12); test_trig_large.nx - 13.12: тест новіший за C#, золота нема
+#   test_bitwise_wide.nx - 13.12: C# насичує числа поза int32 у бітових і toInt (нова семантика - decisions.txt 13.12)
+#   test_trig_large.nx - 13.12: sin/cos/tan великих аргументів, тест новіший за C#
+AFTER_CS="test_toplevel_block_var.nx test_bitwise_wide.nx test_trig_large.nx"
 # вивід залежить від процесу, а не від мови: пам'ять процесу, кількість
 # процесів ОС і вільне місце на диску; complex_demo друкує now() - два
 # запуски в різні секунди розходяться
