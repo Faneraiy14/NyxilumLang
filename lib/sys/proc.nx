@@ -35,6 +35,7 @@ var PROC_INHERIT: int64 = 0
 var PROC_PIPE: int64 = 1
 var PROC_NULL: int64 = 2
 var PROC_TO_STDOUT: int64 = 3
+var PROC_FILE: int64 = 4      // лише stdout: дописувати у файл c.outPath (c.stdoutFile) - лог гри лаунчера
 
 var __proc_sigpipe_off: bool = false
 
@@ -53,6 +54,7 @@ struct ProcCmd {
     errMode: int64
     err: int64           // -errno останнього невдалого start()
     rawTail: ptr<uint8>  // Windows: хвіст командного рядка як є (procShell: /d /s /c "...")
+    outPath: ptr<uint8>  // PROC_FILE: файл для stdout (створюється, дописується в кінець)
     ptySlave: ptr<uint8> // Linux: шлях slave-кінця псевдотермінала - дитина: нова сесія (setsid), slave -
                          // керівний термінал і stdin/stdout/stderr (режими каналів - лишати PROC_INHERIT)
 
@@ -139,6 +141,16 @@ struct ProcCmd {
         self.errMode = mode
     }
 
+    // stdout дитини - у файл path (створити, дописувати в кінець; не в пам'ять нам): довгий процес (гра з
+    // лаунчера) не роздуває буфер виводу і пише далі, навіть коли нас уже нема. stderr - c.stderr(PROC_TO_STDOUT)
+    func ProcCmd.stdoutFile(path: ptr<uint8>) {
+        if self.outPath != null {
+            free(self.outPath)
+        }
+        self.outPath = __proc_dup(path, strLen(path))
+        self.outMode = PROC_FILE
+    }
+
     // значення змінної для дочірнього процесу (задане c.env, інакше наше, якщо успадковується)
     func ProcCmd.envValue(name: ptr<uint8>) -> ptr<uint8> {
         var nn = strLen(name)
@@ -183,6 +195,9 @@ struct ProcCmd {
         }
         if self.rawTail != null {
             free(self.rawTail)
+        }
+        if self.outPath != null {
+            free(self.outPath)
         }
         free(self)
     }
@@ -1085,11 +1100,20 @@ func __proc_start(c: ptr<ProcCmd>) -> ptr<Proc> {
         var errR: int64 = -1
         var errW: int64 = -1
         var nullFd: int64 = -1
+        var fileFd: int64 = -1
         var fail: int64 = 0
         if c.inMode == PROC_NULL || c.outMode == PROC_NULL || c.errMode == PROC_NULL {
             nullFd = __proc_high(syscall(2, "/dev/null", 2 | 524288, 0))
             if nullFd < 0 {
                 fail = nullFd
+            }
+        }
+        if fail == 0 && c.outMode == PROC_FILE {
+            // O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC, 0644: дитині - через dup2 (копія вже без CLOEXEC)
+            fileFd = __proc_high(syscall(2, c.outPath, 1 | 64 | 1024 | 524288, 420))
+            if fileFd < 0 {
+                fail = fileFd
+                fileFd = -1
             }
         }
         if fail == 0 && c.inMode == PROC_PIPE {
@@ -1159,6 +1183,8 @@ func __proc_start(c: ptr<ProcCmd>) -> ptr<Proc> {
                 syscall(33, outW, 1)
             } else if c.outMode == PROC_NULL {
                 syscall(33, nullFd, 1)
+            } else if c.outMode == PROC_FILE {
+                syscall(33, fileFd, 1)
             }
             if c.errMode == PROC_PIPE {
                 syscall(33, errW, 2)
@@ -1181,6 +1207,7 @@ func __proc_start(c: ptr<ProcCmd>) -> ptr<Proc> {
         __proc_close(outW)
         __proc_close(errW)
         __proc_close(nullFd)
+        __proc_close(fileFd)
         __proc_close(exW)
         if fail == 0 {
             // execve вдався - канал закрився (O_CLOEXEC) і read дає 0; інакше - -errno від дитини
@@ -1849,12 +1876,28 @@ func __proc_start_win(c: ptr<ProcCmd>) -> ptr<Proc> {
                 hIn = dIn
             }
         }
+        var fileH: int64 = 0
+        if e == 0 && c.outMode == PROC_FILE {
+            var wf = __nx_wide(c.outPath)
+            // CreateFileW(шлях, FILE_APPEND_DATA, читання|запис спільно, null, OPEN_ALWAYS, NORMAL, null):
+            // лише дописування в кінець, як O_APPEND
+            fileH = wincall("CreateFileW", wf, 4, 3, 0, 4, 128, 0)
+            free(wf)
+            if fileH == -1 {
+                e = wincall("GetLastError") & 4294967295
+                fileH = 0
+            } else {
+                wincall("SetHandleInformation", fileH, 1, 1)
+            }
+        }
         if e == 0 {
             if c.outMode == PROC_PIPE {
                 e = __proc_win_pipe(pout, false)
                 hOut = pout[1]
             } else if c.outMode == PROC_NULL {
                 hOut = nul
+            } else if c.outMode == PROC_FILE {
+                hOut = fileH
             } else {
                 dOut = __proc_win_dupinh(wincall("GetStdHandle", -11))
                 hOut = dOut
@@ -1918,6 +1961,7 @@ func __proc_start_win(c: ptr<ProcCmd>) -> ptr<Proc> {
             __proc_win_close(dErr)
         }
         __proc_win_close(nul)
+        __proc_win_close(fileH)
         __nx_unlock(addr(__proc_winlock))
         free(wline)
         free(wapp)
