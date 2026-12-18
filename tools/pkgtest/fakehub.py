@@ -27,12 +27,14 @@ def reply(conn, code, reason, body, ctype="application/json", extra=""):
     conn.sendall(head.encode() + body)
 
 
-def route(conn, host, path):
+def route(conn, host, path, auth=""):
     parts = path.split("?")[0].split("/")
     notfound = lambda: reply(conn, 404, "Not Found", '{"message":"Not Found"}')
+    # приватний репозиторій (лише tools/nxpkg_v2.sh): як GitHub - без токена 404
+    private = lambda r: r is not None and r.get("private") and auth != "Bearer " + r.get("token", "")
     if host == "api.github.com" and len(parts) >= 4 and parts[1] == "repos":
         repo = reg.get(parts[2] + "/" + parts[3])
-        if repo is None:
+        if repo is None or private(repo):
             return notfound()
         if repo.get("status", 200) != 200:
             return reply(conn, repo["status"], repo.get("reason", "Error"), '{"message":"x"}')
@@ -46,8 +48,13 @@ def route(conn, host, path):
             if sha is None:
                 return reply(conn, 422, "Unprocessable Entity", '{"message":"No commit found"}')
             return reply(conn, 200, "OK", json.dumps({"sha": sha, "commit": {}}))
+        if len(parts) == 6 and parts[4] == "zipball":
+            return reply(conn, 302, "Found", "", "text/html",
+                         "Location: https://codeload.github.com/%s/%s/zip/%s?token=ONETIME\r\n" % (parts[2], parts[3], parts[5]))
         return notfound()
     if host == "github.com" and len(parts) == 5 and parts[3] == "archive" and parts[4].endswith(".zip"):
+        if private(reg.get(parts[1] + "/" + parts[2])):
+            return notfound()
         sha = parts[4][:-4]
         return reply(conn, 302, "Found", "", "text/html",
                      "Location: https://codeload.github.com/%s/%s/zip/%s\r\n" % (parts[1], parts[2], sha))
@@ -77,8 +84,9 @@ def serve_tls(conn, host):
         n = int(headers.get("content-length", "0"))
         if n:
             f.read(n)
-        log("%s %s %s UA=%s" % (method, host, path, headers.get("user-agent", "")))
-        route(conn, host, path)
+        auth = headers.get("authorization", "")
+        log("%s %s %s UA=%s%s" % (method, host, path, headers.get("user-agent", ""), " AUTH=" + auth if auth else ""))
+        route(conn, host, path, auth)
         if headers.get("connection", "").lower() == "close":
             return
 

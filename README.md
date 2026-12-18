@@ -398,6 +398,25 @@ update within that same branch instead, it's simplest to just re-run
 To remove a package — `nx uninstall name` deletes the entry from `nx.json`
 and the directory itself from `nx_modules/`.
 
+### Short names, private packages, package dependencies
+
+Known packages install by a short name: `nx install rama` instead of
+`nx install Faneraiy14/rama`; the list is `nx install --list`. The bus
+(`nyxbus`) is already in the standard library, so `nx install nyxbus` only
+points to `import "nyxbus"`. The shared Nyx theme is part of Rama, so
+`nx install nyxtheme` installs `rama`. Your own names:
+`NX_PKG_INDEX=file.json` (`{"name": {"source": "owner/repo", "main": "src/x.nx"}}`).
+
+A private repository (like Rama) needs a GitHub token with access to it in
+`NX_GITHUB_TOKEN` (or `GH_TOKEN`, `GITHUB_TOKEN`). The token goes only to
+`api.github.com`; the archive is fetched through the API.
+
+If a package has no root `main.nx` but its `nx.json` (or the name list) says
+`"main": "src/rama.nx"`, `nx install` writes a `main.nx` that imports that file,
+so `import "rama"` works. Dependencies from the package's own `nx.json` install
+into the same project `nx_modules/`; a name already in the project's `nx.json`
+stays the project's.
+
 ## Real-World Applications
 
 Proof that the language can handle more than toy examples — real working

@@ -148,7 +148,7 @@ run_side() {   # $1 = a (C#) | b (nxpkg)
     [ "$cmd" = "install a/ " ] && argv=(install "a/ ")
     : > "$T/hub.log"
     ( cd "$P"
-      unset http_proxy https_proxy all_proxy ALL_PROXY no_proxy NO_PROXY
+      unset http_proxy https_proxy all_proxy ALL_PROXY no_proxy NO_PROXY NX_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN NX_PKG_INDEX
       export HTTPS_PROXY="http://127.0.0.1:$PORT" SSL_CERT_FILE="$T/ca.pem"
       [ -n "$envs" ] && export "$envs"
       if [ $side = a ]; then timeout 60 "$NX" "${argv[@]}"; else timeout 60 "$T/nxpkg" "${argv[@]}"; fi

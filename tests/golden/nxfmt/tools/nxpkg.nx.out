@@ -564,7 +564,15 @@ func exchange(u: ptr<HttpUrl>, r: ptr<Resp>) {
     out.add(u.target)
     out.add(" HTTP/1.1\r\nHost: ")
     out.add(u.hostHeader)
-    out.add("\r\nUser-Agent: NyxilumLang-PackageManager\r\nConnection: close\r\n\r\n")
+    out.add("\r\nUser-Agent: NyxilumLang-PackageManager\r\n")
+    // v2: токен - лише самому api.github.com (не codeload, не переспрямуванням на інші хости)
+    var tok = authToken()
+    if tok != null && isAsciiIEq(u.host, "api.github.com") {
+        out.add("Authorization: Bearer ")
+        out.add(tok)
+        out.add("\r\n")
+    }
+    out.add("Connection: close\r\n\r\n")
     if !c.writeBuf(out) {
         die("An error occurred while sending the request.")
     }
@@ -898,9 +906,350 @@ func extractPackage(zipBytes: ptr<StrBuf>, targetDir: ptr<uint8>, name: ptr<uint
     g_tmpZip = null
 }
 
+// ---------- v2: токен, короткі імена, вхід пакета, залежності пакета ----------
+// Додаток до поведінки C# (той лишається еталоном для tools/nxpkg_cross.sh): для owner/repo без nx.json
+// у пакеті, без токена в оточенні і без коротких імен вивід, файли й запити - ті самі, що були.
+// Перевірка нового - tools/nxpkg_v2.sh.
+
+var g_seen: ptr<Vec> = null       // імена, вже встановлені за цей запуск (залежність не ставиться двічі)
+var g_reserved: ptr<Vec> = null   // імена з nx.json проєкту: їх ставить сам проєкт, а не залежність пакета
+var g_index: ptr<Json> = null
+
+func vecHasStr(v: ptr<Vec>, s: ptr<uint8>) -> bool {
+    if v == null {
+        return false
+    }
+    var i: int64 = 0
+    while i < v.len {
+        if strEq(asptr(v.get(i)), s) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func envNonEmpty(name: ptr<uint8>) -> ptr<uint8> {
+    var t = envGet(name)
+    if t == null || t[0] == 0 {
+        return null
+    }
+    return t
+}
+
+// токен GitHub (приватні пакети): NX_GITHUB_TOKEN, інакше GH_TOKEN, інакше GITHUB_TOKEN
+func authToken() -> ptr<uint8> {
+    var t = envNonEmpty("NX_GITHUB_TOKEN")
+    if t == null {
+        t = envNonEmpty("GH_TOKEN")
+    }
+    if t == null {
+        t = envNonEmpty("GITHUB_TOKEN")
+    }
+    return t
+}
+
+func idxPut(ix: ptr<Json>, name: ptr<uint8>, kind: ptr<uint8>, val: ptr<uint8>, main: ptr<uint8>, about: ptr<uint8>) {
+    var e = jsonObj()
+    e.set(kind, jsonStr(val))
+    if main != null {
+        e.set("main", jsonStr(main))
+    }
+    e.set("about", jsonStr(about))
+    ix.set(name, e)
+}
+
+// Індекс коротких імен: nx install rama замість nx install Faneraiy14/rama. Запис - {"source": "owner/repo",
+// "main": "шлях/до/входу.nx", "private": true, "about": "..."}, або {"alias": "інше ім'я"}, або
+// {"stdlib": "модуль"} - уже в стандартній бібліотеці мови. NX_PKG_INDEX=файл.json - свій індекс замість вбудованого.
+func pkgIndex() -> ptr<Json> {
+    if g_index != null {
+        return g_index
+    }
+    var f = envNonEmpty("NX_PKG_INDEX")
+    if f != null {
+        var n: int64 = 0
+        var text = toolReadFile(f, addr(n))
+        var err = new(JsonError)
+        var v: ptr<Json> = null
+        if text != null {
+            v = jsonParseN(text, n, err)
+        }
+        if v == null || !v.isObj() {
+            die(cat3("Не вдалося прочитати індекс пакетів ", f, " (NX_PKG_INDEX) - очікується JSON-об'єкт."))
+        }
+        g_index = v
+        return v
+    }
+    var ix = jsonObj()
+    idxPut(ix, "rama", "source", "Faneraiy14/rama", "src/rama.nx", "Рама - вікна й інтерфейси, разом зі спільною темою Nyx (ramaNyx...)")
+    ix.get("rama").set("private", jsonBool(true))
+    idxPut(ix, "nyxtheme", "alias", "rama", null, "спільна тема Nyx (~/.config/nyx/theme.ini) - частина Рами: import \"rama\"")
+    idxPut(ix, "nyxbus", "stdlib", "nyxbus", null, "Nyx-шина: події й команди між програмами (NYXBUS.md)")
+    g_index = ix
+    return ix
+}
+
+func idxFind(name: ptr<uint8>) -> ptr<Json> {
+    var ix = pkgIndex()
+    var e = ix.get(name)
+    if e == null || !e.isObj() {
+        return null
+    }
+    return e
+}
+
+// запис індексу для owner/repo (без урахування регістру) - щоб знати "main" і при nx install з nx.json
+func idxBySource(ownerRepo: ptr<uint8>) -> ptr<Json> {
+    var ix = pkgIndex()
+    var i: int64 = 0
+    while i < ix.size() {
+        var e = ix.at(i)
+        if e.isObj() {
+            var s = e.getStr("source", null)
+            if s != null && isAsciiIEq(s, ownerRepo) {
+                return e
+            }
+        }
+        i = i + 1
+    }
+    return null
+}
+
+func listIndex() {
+    var ix = pkgIndex()
+    say("Відомі пакети (nx install <ім'я>; будь-який інший - nx install owner/repo):")
+    var i: int64 = 0
+    while i < ix.size() {
+        var e = ix.at(i)
+        if e.isObj() {
+            var b = strBufNew()
+            b.add("  ")
+            b.add(ix.keyAt(i))
+            var src = e.getStr("source", null)
+            var al = e.getStr("alias", null)
+            var sl = e.getStr("stdlib", null)
+            if src != null {
+                b.add(" (")
+                b.add(src)
+                if e.getBool("private", false) {
+                    b.add(", приватний - потрібен токен")
+                }
+                b.add(")")
+            } else if al != null {
+                b.add(" (= ")
+                b.add(al)
+                b.add(")")
+            } else if sl != null {
+                b.add(" (уже в мові)")
+            }
+            b.add(" - ")
+            b.add(e.getStr("about", ""))
+            sayBuf(b)
+        }
+        i = i + 1
+    }
+}
+
+// шлях входу з nx.json пакета чи індексу: відносний, без "..", "\", ":", лише .nx, файл усередині пакета
+func safeMainRel(rel: ptr<uint8>) -> bool {
+    var n = strLen(rel)
+    if n < 4 || rel[0] == 47 || strContains(rel, "..") || strIndexOf(rel, 92) >= 0 || strIndexOf(rel, 58) >= 0 {
+        return false
+    }
+    if strIndexOf(rel, 34) >= 0 || strIndexOf(rel, 10) >= 0 || strIndexOf(rel, 13) >= 0 {
+        return false
+    }
+    return rel[n - 3] == 46 && rel[n - 2] == 110 && rel[n - 1] == 120
+}
+
+// nx.json самого пакета (null - нема чи зіпсований; зіпсований - лише попередження)
+func readPkgJson(name: ptr<uint8>, targetDir: ptr<uint8>) -> ptr<Json> {
+    var path = pathJoin(targetDir, "nx.json")
+    var n: int64 = 0
+    var text = toolReadFile(path, addr(n))
+    if text == null {
+        return null
+    }
+    var err = new(JsonError)
+    var v = jsonParseN(text, n, err)
+    if v == null || !v.isObj() {
+        say(cat3("  Увага: nx.json пакета '", name, "' не прочитано - його main і залежності пропущено."))
+        return null
+    }
+    return v
+}
+
+// значення ключа без урахування регістру (як Manifest у C#: Name, Dependencies)
+func jsonGetI(v: ptr<Json>, k: ptr<uint8>) -> ptr<Json> {
+    var i: int64 = 0
+    while i < v.size() {
+        if isAsciiIEq(v.keyAt(i), k) {
+            return v.at(i)
+        }
+        i = i + 1
+    }
+    return null
+}
+
+// нема main.nx у корені: "main" з nx.json пакета або з індексу -> main.nx, що імпортує вхід
+func writeMainWrapper(name: ptr<uint8>, targetDir: ptr<uint8>, ownerRepo: ptr<uint8>) {
+    var rel: ptr<uint8> = null
+    var pj = readPkgJson(name, targetDir)
+    if pj != null {
+        var m = jsonGetI(pj, "main")
+        if m != null && m.isStr() {
+            rel = m.asStr()
+        }
+    }
+    if rel == null {
+        var e = idxBySource(ownerRepo)
+        if e != null {
+            rel = e.getStr("main", null)
+        }
+    }
+    if rel == null {
+        return
+    }
+    var full = pathJoin(targetDir, rel)
+    if !safeMainRel(rel) || !pathExists(full) || isDir(full) {
+        say(cat3("  Увага: вхід пакета '", rel, "' не знайдено чи шлях неприпустимий - main.nx не створено."))
+        return
+    }
+    var w = strBufNew()
+    w.add("// створено nx install: вхід пакета - ")
+    w.add(rel)
+    w.add("\nimport \"")
+    w.add(rel)
+    w.add("\"\n")
+    var mp = pathJoin(targetDir, "main.nx")
+    if fileWriteAll(mp, w.data, w.len) != w.len {
+        die(cat3("Не вдалося записати ", mp, ""))
+    }
+    say(cat3("  вхід пакета: ", rel, " (main.nx створено)"))
+}
+
+// залежності з nx.json пакета - у ті самі nx_modules/ проєкту (у nx.json проєкту не пишуться: їх
+// знову поставить сам пакет при наступному nx install). Ім'я, яке вже є в nx.json проєкту, - за проєктом.
+func installPackageDeps(name: ptr<uint8>, targetDir: ptr<uint8>, projectDir: ptr<uint8>) {
+    var pj = readPkgJson(name, targetDir)
+    if pj == null {
+        return
+    }
+    var deps = jsonGetI(pj, "dependencies")
+    if deps == null || !deps.isObj() {
+        return
+    }
+    var i: int64 = 0
+    while i < deps.size() {
+        var dn = deps.keyAt(i)
+        var dv = deps.at(i)
+        if !dv.isStr() {
+            say(cat3("  Увага: залежність '", dn, "' у nx.json пакета - не рядок, пропущено."))
+        } else if vecHasStr(g_reserved, dn) {
+            say(cat3("  залежність ", dn, ": береться з nx.json проєкту"))
+        } else if vecHasStr(g_seen, dn) {
+            say(cat3("  залежність ", dn, ": уже встановлено"))
+        } else {
+            var b = strBufNew()
+            b.add("  залежність ")
+            b.add(name)
+            b.add(" -> ")
+            b.add(dn)
+            b.add(" (")
+            b.add(dv.asStr())
+            b.add(")")
+            sayBuf(b)
+            installOne(dn, dv.asStr(), projectDir)
+        }
+        i = i + 1
+    }
+}
+
+// коротке ім'я з індексу: повертає "owner/repo[@ref]" і ім'я пакета в *outName, або null - не з індексу.
+// stdlib - повідомлення й вихід 0 (нічого ставити не треба).
+func resolveShort(source: ptr<uint8>, outName: ptr<ptr<uint8>>) -> ptr<uint8> {
+    var base = splitOwnerRepo(source)
+    if strIndexOf(base, 47) >= 0 || strIndexOf(base, 92) >= 0 || strLen(base) == 0 {
+        return null
+    }
+    var gitRef = splitRef(source)
+    var name = base
+    var hops: int64 = 0
+    var e = idxFind(name)
+    if e == null {
+        return null
+    }
+    while hops < 8 {
+        var al = e.getStr("alias", null)
+        if al == null {
+            break
+        }
+        say(cat3("'", name, cat3("' - це пакет '", al, "'.")))
+        name = dup(al)
+        e = idxFind(name)
+        if e == null {
+            die(cat3("Індекс пакетів: '", name, "' не знайдено."))
+        }
+        hops = hops + 1
+    }
+    var sl = e.getStr("stdlib", null)
+    if sl != null {
+        say(cat3("'", name, cat3("' уже в стандартній бібліотеці мови - ставити нічого: import \"", sl, "\"")))
+        exit(0)
+    }
+    var src = e.getStr("source", null)
+    if src == null {
+        die(cat3("Індекс пакетів: у '", name, "' нема source."))
+    }
+    if e.getBool("private", false) && authToken() == null {
+        var b = strBufNew()
+        b.add("Пакет '")
+        b.add(name)
+        b.add("' (")
+        b.add(src)
+        b.add(") приватний: потрібен токен GitHub з доступом до нього в NX_GITHUB_TOKEN (або GH_TOKEN, GITHUB_TOKEN).")
+        dieBuf(b)
+    }
+    outName[0] = name
+    if gitRef != null {
+        return cat3(src, "@", gitRef)
+    }
+    return dup(src)
+}
+
+// імена залежностей з nx.json проєкту без помилок (зіпсований nx.json - як раніше, помилка пізніше)
+func projectDepNames(dir: ptr<uint8>) -> ptr<Vec> {
+    var out = vecNew()
+    var n: int64 = 0
+    var text = toolReadFile(manifestPath(dir), addr(n))
+    if text == null {
+        return out
+    }
+    var err = new(JsonError)
+    var v = jsonParseN(text, n, err)
+    if v == null || !v.isObj() {
+        return out
+    }
+    var d = jsonGetI(v, "dependencies")
+    if d == null || !d.isObj() {
+        return out
+    }
+    var i: int64 = 0
+    while i < d.size() {
+        out.pushPtr(dup(d.keyAt(i)))
+        i = i + 1
+    }
+    return out
+}
+
 // InstallOne: SHA коміта, з якого встановлено пакет
 func installOne(name: ptr<uint8>, source: ptr<uint8>, projectDir: ptr<uint8>) -> ptr<uint8> {
     validatePackageName(name)
+    if g_seen == null {
+        g_seen = vecNew()
+    }
+    g_seen.pushPtr(dup(name))
     var ownerRepo = splitOwnerRepo(source)
     var explicitRef = splitRef(source)
     var slash = strIndexOf(ownerRepo, 47)
@@ -926,13 +1275,23 @@ func installOne(name: ptr<uint8>, source: ptr<uint8>, projectDir: ptr<uint8>) ->
     }
     var sha = resolveSha(owner, repo, ghRef)
     var zu = strBufNew()
-    zu.add("https://github.com/")
-    zu.add(owner)
-    zu.byte(47)
-    zu.add(repo)
-    zu.add("/archive/")
-    zu.add(sha)
-    zu.add(".zip")
+    if authToken() != null {
+        // v2: з токеном - через API (приватні репозиторії; GitHub переспрямує на codeload з одноразовою адресою)
+        zu.add("https://api.github.com/repos/")
+        zu.add(owner)
+        zu.byte(47)
+        zu.add(repo)
+        zu.add("/zipball/")
+        zu.add(sha)
+    } else {
+        zu.add("https://github.com/")
+        zu.add(owner)
+        zu.byte(47)
+        zu.add(repo)
+        zu.add("/archive/")
+        zu.add(sha)
+        zu.add(".zip")
+    }
     var zipBytes = httpsGet(zu.cstr())
     var mods = pathJoin(projectDir, "nx_modules")
     var targetDir = pathJoin(mods, name)
@@ -945,6 +1304,9 @@ func installOne(name: ptr<uint8>, source: ptr<uint8>, projectDir: ptr<uint8>) ->
     }
     extractPackage(zipBytes, targetDir, name)
     var entry = pathJoin(targetDir, "main.nx")
+    if !pathExists(entry) || isDir(entry) {
+        writeMainWrapper(name, targetDir, ownerRepo)
+    }
     if !pathExists(entry) || isDir(entry) {
         var b = strBufNew()
         b.add("  Увага: у '")
@@ -963,6 +1325,7 @@ func installOne(name: ptr<uint8>, source: ptr<uint8>, projectDir: ptr<uint8>) ->
     b2.add(sha7(sha))
     b2.add(")")
     sayBuf(b2)
+    installPackageDeps(name, targetDir, projectDir)
     return sha
 }
 
@@ -972,6 +1335,7 @@ func installAll(dir: ptr<uint8>) {
         say("nx.json не знайдено або в ньому немає залежностей — нічого встановлювати.")
         return
     }
+    g_reserved = m.keys
     var i: int64 = 0
     while i < m.keys.len {
         installOne(asptr(m.keys.get(i)), m.val(i), dir)
@@ -986,6 +1350,13 @@ func installAll(dir: ptr<uint8>) {
 
 func installSingle(source: ptr<uint8>, dir: ptr<uint8>) {
     var name = packageNameFrom(source)
+    var shortName: ptr<uint8> = null
+    var resolved = resolveShort(source, addr(shortName))
+    if resolved != null {
+        source = resolved
+        name = shortName
+    }
+    g_reserved = projectDepNames(dir)
     var ownerRepo = splitOwnerRepo(source)
     var sha = installOne(name, source, dir)
     var m = loadManifest(dir)
@@ -1087,14 +1458,16 @@ func toolChild(mode: ptr<uint8>, input: ptr<uint8>, n: int64) -> int64 {
 
 func main() -> int32 {
     if argCount() < 2 {
-        fdWriteStr(2, "використання: nxpkg install [owner/repo[@ref]] | uninstall <name> | update [name]\n")
+        fdWriteStr(2, "використання: nxpkg install [owner/repo[@ref] | ім'я | --list] | uninstall <name> | update [name]\n")
         return 2
     }
     var cmd = arg(1)
     var dir = cwd()
     if strEq(cmd, "install") {
         g_prefix = "Помилка встановлення: "
-        if argCount() > 2 {
+        if argCount() > 2 && (strEq(arg(2), "--list") || strEq(arg(2), "-l")) {
+            listIndex()
+        } else if argCount() > 2 {
             installSingle(arg(2), dir)
         } else {
             installAll(dir)
