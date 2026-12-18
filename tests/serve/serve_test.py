@@ -421,14 +421,12 @@ def slow_get(first, tail_req, pause):
     s.close()
     return dt, need is not None and got == need, second
 
-if sys.platform == "win32":
-    # Windows на loopback вбирає відповідь у буфери попри SO_RCVBUF (CI 49062835539) - перевірка неможлива
-    print("  (Windows: тести повільного клієнта пропущено - буфери loopback)")
-else:
-    dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\n", b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 0.012)
-    ok("повільне завантаження 20 МБ (> idleTimeoutMs) - наступний запит на тому ж з'єднанні", dt > 3.2 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
-    dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost:", b" x\r\nConnection: close\r\n\r\n", 0.012)
-    ok("конвеєр: недописаний 2-й запит переживає довгу відповідь на 1-й", dt > 1.6 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
+# на Windows раніше пропущено (CI 49062835539): вбирав не loopback, а неблокувальний send сервера, що брав усі 20 МБ
+# одним викликом; тепер HttpConn.sendSome віддає ядру не більше 64 КБ за раз (17.12)
+dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\n", b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 0.012)
+ok("повільне завантаження 20 МБ (> idleTimeoutMs) - наступний запит на тому ж з'єднанні", dt > 3.2 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
+dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost:", b" x\r\nConnection: close\r\n\r\n", 0.012)
+ok("конвеєр: недописаний 2-й запит переживає довгу відповідь на 1-й", dt > 1.6 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
 
 # межа з'єднань з однієї IP (8)
 socks = [conn() for _ in range(8)]
