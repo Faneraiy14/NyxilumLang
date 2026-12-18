@@ -38,6 +38,9 @@ func main() {
 Готовий бінарник (без .NET) — розділ [INSTALL.md](INSTALL.md), є для Windows,
 Linux і Mac.
 
+Спробувати без встановлення — пісочниця в браузері: [playground/](playground/README.uk.md)
+(nyxvm у WebAssembly, статична сторінка).
+
 З вихідного коду — **.NET не потрібен** (з H8, див. [H8_AUDIT.md](H8_AUDIT.md)): компілятор C
 і CMake збирають `nx` (віртуальна машина `nyxvm` + господар `nxhost`); інструменти (`format`,
 `lint`, `check`, `install`, REPL, `compile-native`) написані на самій NyxilumLang і збираються
