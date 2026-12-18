@@ -51,6 +51,9 @@ test('підказки: вбудовані, символи файлу, імпо�
     assert.match(tg.detail, /func themeGet\(name\) -> Theme/);
     assert.match(tg.detail, /theme\.nx/);
     assert.strictEqual(tg.documentation, 'тема за назвою');
+    const old = ext.provideCompletion(app, P(4, 4)).find((i) => i.label === 'guiWindow');
+    assert.strictEqual(old.detail, 'лише старий C#-рантайм');
+    assert.deepStrictEqual(old.tags, [1]);
 });
 
 test('підказки після крапки: поля й методи структур', () => {

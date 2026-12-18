@@ -25,6 +25,7 @@ Features:
 
 The built-in list (`builtins.json`) is generated from the language sources:
 `python3 scripts/gen_builtins.py` (with `--check` it only verifies the file is current).
+The old `createCanvas`, `gui*`, `isKeyDown` etc., which exist only in the C# runtime, are shown struck through.
 
 ## Settings
 

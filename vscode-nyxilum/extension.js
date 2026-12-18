@@ -157,7 +157,7 @@ function builtinMarkdown(b) {
     const md = new vscode.MarkdownString();
     md.appendCodeblock(b.signature || b.name + '(...)', 'nyxilum');
     if (b.doc) md.appendText(b.doc);
-    md.appendMarkdown('\n\n*вбудована функція*');
+    md.appendMarkdown(b.legacy ? '\n\n*вбудована функція старого C#-рантайму; у nx 2.0 її немає*' : '\n\n*вбудована функція*');
     return md;
 }
 
@@ -267,10 +267,11 @@ function provideCompletion(document, position) {
     for (const b of BUILTINS.builtins) {
         if (seen.has(b.name)) continue;
         const it = new vscode.CompletionItem(b.name, vscode.CompletionItemKind.Function);
-        it.detail = b.signature || 'вбудована функція';
+        it.detail = b.legacy ? 'лише старий C#-рантайм' : b.signature || 'вбудована функція';
         if (b.doc) it.documentation = b.doc;
         it.insertText = new vscode.SnippetString(b.name + '($0)');
-        it.sortText = '2' + b.name;
+        it.sortText = (b.legacy ? '4' : '2') + b.name;
+        if (b.legacy) it.tags = [1]; // CompletionItemTag.Deprecated - закреслено
         items.push(it);
     }
     return items;

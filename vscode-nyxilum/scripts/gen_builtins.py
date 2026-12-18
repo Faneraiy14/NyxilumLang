@@ -3,6 +3,8 @@
 #   nyxvm-nx/builtins.nx  natReg("...")       - ядро VM
 #   nxhost-nx/*.nx        hReg(vm, "...", ...) - господар nx (мережа, файли, вікна, процеси...)
 #   selfhost/lexer.nx     слова-вбудовані (print, readLine, sqrt...)
+#   selfhost/bytecode.nx  bcAddNames(bcBuiltins, "...") - імена, які знає компілятор; ті з них, яких немає
+#                         в рантаймі nx (старе полотно й gui* з C#-рантайму), позначені "legacy": true
 # Підпис і опис - перший рядок GUIDE.uk.md, де трапляється `ім'я(` (якщо є). Модулі lib/*.nx - для import "...".
 #   python3 vscode-nyxilum/scripts/gen_builtins.py          - перезаписати vscode-nyxilum/builtins.json
 #   python3 vscode-nyxilum/scripts/gen_builtins.py --check  - код 1, якщо файл застарів (тест)
@@ -30,6 +32,13 @@ def names():
     out |= set(m.group(1).split()) - keywords
     # службові імена господаря (__nx_..., _внутрішні) - не для користувача
     return sorted(n for n in out if not n.startswith("_"))
+
+
+def compiler_names():
+    out = set()
+    for m in re.finditer(r'bcAddNames\(bcBuiltins, "([^"]*)"\)', read("selfhost/bytecode.nx")):
+        out |= set(m.group(1).split())
+    return {n for n in out if not n.startswith("_")}
 
 
 def clean(s):
@@ -72,11 +81,13 @@ def modules():
 
 
 def build():
-    ns = names()
+    live = set(names())
+    legacy = compiler_names() - live
+    ns = sorted(live | legacy)
     d = docs(ns)
     return {
         "_": "згенеровано scripts/gen_builtins.py - не правити вручну",
-        "builtins": [dict({"name": n}, **d.get(n, {})) for n in ns],
+        "builtins": [dict({"name": n}, **d.get(n, {}), **({"legacy": True} if n in legacy else {})) for n in ns],
         "modules": modules(),
     }
 
@@ -96,8 +107,9 @@ def main():
     with open(OUT, "w", encoding="utf-8") as f:
         f.write(text)
     b = json.loads(text)
-    print("builtins.json: %d вбудованих (%d з описом), %d модулів lib/" % (
-        len(b["builtins"]), sum(1 for x in b["builtins"] if "doc" in x), len(b["modules"])))
+    print("builtins.json: %d вбудованих (%d з описом, %d лише в C#-рантаймі), %d модулів lib/" % (
+        len(b["builtins"]), sum(1 for x in b["builtins"] if "doc" in x),
+        sum(1 for x in b["builtins"] if x.get("legacy")), len(b["modules"])))
 
 
 main()
