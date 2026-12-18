@@ -479,6 +479,17 @@ captured by a lambda's closure) is deep-copied at the boundary — mutating
 an array/map/struct on the main thread AFTER spawning has no effect on the
 already-running worker, and vice versa.
 
+The worker's globals start as a copy of the caller's globals at the
+moment of `spawn`. A global that cannot cross threads — a window
+(`surfaceOpen`), a coroutine, or any array/map that holds one — is not
+copied: in the worker it is simply not set (reads as `0`, like an
+uninitialized variable), and `spawn` still works. So a program that keeps
+its windows in a global can spawn workers after opening them; just don't
+touch those globals in the worker. Passing such a value to `spawn` as an
+argument, or capturing it in a lambda, is still an error ("cannot be
+passed to another thread"). The same copy goes to `httpServer` handler
+threads.
+
 ```nx
 func important(n) {
     return n * n
