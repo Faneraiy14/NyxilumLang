@@ -38,6 +38,9 @@ func main() {
 Prebuilt binary (no .NET required) — see [INSTALL.md](INSTALL.md), available
 for Windows, Linux, and Mac.
 
+Try it without installing — the browser playground: [playground/](playground/README.md)
+(nyxvm in WebAssembly, a static page).
+
 From source — **no .NET needed** (since H8, see [H8_AUDIT.md](H8_AUDIT.md)): a C compiler
 and CMake build `nx` (the VM `nyxvm` + host `nxhost`); the tools (`format`, `lint`,
 `check`, `install`, REPL, `compile-native`) are written in NyxilumLang itself and built by
