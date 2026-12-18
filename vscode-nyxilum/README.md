@@ -2,23 +2,54 @@
 
 *[Українською](README.uk.md)*
 
-Syntax highlighting for `.nx` files: keywords (`func`, `var`, `struct`,
-`if`/`else`, `while`, `for`/`in`, `try`/`catch`/`throw`, `import`, `break`/`continue`),
-types (`i32`, `f64`, `string`, `bool`), strings, numbers, comments (`//` and `/* */`),
-function calls, and struct names before `{`.
+Features:
 
-Autocomplete: keywords, all built-in functions, and symbols
-(`func`/`struct`/`var`) from the currently open document.
+- **Highlighting** for `.nx`: keywords (including `extern`, `state`), system-dialect types
+  (`int64`, `uint8`, `ptr<...>`, `float64` etc.), hex numbers, `${...}` inside strings,
+  function and struct names in declarations.
+- **Completion**: keywords, every built-in function with signature and description, functions,
+  structs and variables of the current file **and of every module it imports** (relative `.nx`,
+  packages in `nx_modules/`, `NX_PATH`, the standard library, following the import chain).
+  After a dot — struct fields and methods. Inside `import "` — library modules, installed
+  packages and files.
+- **Hover**: signature and the comment above the declaration (or at the end of its line), and
+  which file it comes from.
+- **Go to definition** (F12 / Ctrl+click): locals and parameters, functions, structs, fields
+  and methods, including in other files; from `import "..."` to the module itself.
+- **Signature help** while typing a call.
+- **Outline** (Ctrl+Shift+O): structs with fields and methods, functions, variables.
+- **Syntax check while typing** (`nx check`, lexer and parser only, no code is run) and
+  **linter on save** (`nx lint`: long lines, unused variables, `;`, empty blocks).
+- **"Nyxilum: run file" command** (▷ button above the editor) — `nx <file>` in a terminal.
+- Snippets: `func`, `funct`, `struct`, `if`, `ife`, `while`, `for`, `fori`, `try`, `import`.
 
-Syntax-error diagnostics while you type: underlines the location and shows
-the parser's message (unclosed bracket, unknown symbol, etc.) with a small
-delay after you pause typing. Requires `nx` in PATH (installed together with
-the language — see [INSTALL.md](../INSTALL.md)); it calls
-`nx check <temp_file>` — Lexer+Parser only, no code execution
-(unlike running the file directly, this is safe to do on every pause while
-typing, even while the text isn't finished yet).
+The built-in list (`builtins.json`) is generated from the language sources:
+`python3 scripts/gen_builtins.py` (with `--check` it only verifies the file is current).
+The old `createCanvas`, `gui*`, `isKeyDown` etc., which exist only in the C# runtime, are shown struck through.
 
-## Local testing (without publishing)
+## Settings
+
+| Setting | What it does |
+|---|---|
+| `nyxilum.nxPath` | command or path of `nx` (default `nx` from PATH) |
+| `nyxilum.libPath` | standard library folder; empty — `NX_LIB`, `lib/` next to the real `nx`, `lib/` in the workspace |
+| `nyxilum.importPaths` | extra folders for `import` (like `NX_PATH`) |
+| `nyxilum.checkOnType` | `nx check` while typing (on by default) |
+| `nyxilum.lintOnSave` | `nx lint` on open and save (on by default) |
+
+Without `nx`, highlighting, completion, hover and go to definition still work; only the check
+and the linter are off (a warning is shown once).
+
+## Tests
+
+```bash
+cd vscode-nyxilum
+node --test test/*.test.js                     # parsing and providers (no VS Code needed)
+NX=$(command -v nx) node --test test/*.test.js # plus nx check / nx lint with a real nx
+python3 scripts/gen_builtins.py --check
+```
+
+## Local testing in the editor (without publishing)
 
 1. Open the `vscode-nyxilum` folder in VS Code.
 2. Press `F5` — a new window ("Extension Development Host") opens with the
@@ -27,9 +58,8 @@ typing, even while the text isn't finished yet).
 ## Packaging into a `.vsix` (to install it yourself without the Marketplace)
 
 ```bash
-npm install -g @vscode/vsce
-vsce package
-code --install-extension nyxilum-0.4.0.vsix
+npx @vscode/vsce package
+code --install-extension nyxilum-0.5.0.vsix
 ```
 
 Publishing to the official VS Code Marketplace is a separate step (requires
