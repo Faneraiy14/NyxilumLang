@@ -9,6 +9,7 @@ import "sys/sha2"
 import "sys/aesgcm"
 import "sys/ecdsa"
 import "sys/argon2"
+import "sys/sha1"
 
 // криптостійкі байти ОС; false - генератор недоступний
 func crOsRandom(buf: ptr<uint8>, n: int64) -> bool {
@@ -334,6 +335,51 @@ func n_cryptoDigest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     return 0
 }
 
+// SHA-1 файла (лише для звірки з чужими маніфестами, як у Minecraft; для захисту - SHA-256): fd закривається тут
+func crFileSha1(vm: ptr<VM>, fd: int64, lim: int64, ret: ptr<int64>) -> int32 {
+    var h: [uint32; 5]
+    sha1Start(h)
+    var cap: int64 = 262144
+    var buf: ptr<uint8> = asptr(alloc(cap + 64))
+    var have: int64 = 0
+    var done: int64 = 0
+    var ok = true
+    while lim < 0 || done < lim {
+        var want = cap
+        if lim >= 0 && lim - done < want {
+            want = lim - done
+        }
+        var r = fdRead(fd, buf + have, want)
+        if r < 0 {
+            ok = false
+            break
+        }
+        if r == 0 {
+            break
+        }
+        done = done + r
+        have = have + r
+        var blocks = have / 64
+        sha1Feed(h, buf, blocks)
+        var left = have - blocks * 64
+        if left > 0 && blocks > 0 {
+            memcpy(buf, buf + blocks * 64, left)   // не перекриваються: left < 64 <= blocks * 64
+        }
+        have = left
+    }
+    fdClose(fd)
+    if ok {
+        var out = stackbuf(20)
+        sha1End(h, buf, have, done, out)
+        var hx: ptr<uint8> = asptr(alloc(41))
+        toHex(out, 20, hx)
+        ret[0] = hString(vm, hx)
+        free(hx)
+    }
+    free(buf)
+    return 0
+}
+
 // fileDigest(хеш, шлях), fileDigestHead(хеш, шлях, макс. байтів) - хеш файла шістнадцятково, читаючи шматками (будь-якого розміру, без
 // масиву байтів у пам'яті); макс. байтів - лише початок файла (швидка перша перевірка дублікатів). null - не файл
 // чи не прочитати
@@ -341,9 +387,15 @@ func n_fileDigest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
     if !hNeed(vm, argc, 2) {
         return 2
     }
-    var alg = crAlg(vm, argv[0], "fileDigest")
-    if alg == 0 {
-        return 2
+    var nm = hStr(vm, argv[0])
+    var isSha1 = strEq(nm, "SHA-1")
+    free(nm)
+    var alg: int64 = 0
+    if !isSha1 {
+        alg = crAlg(vm, argv[0], "fileDigest")
+        if alg == 0 {
+            return 2
+        }
     }
     var lim: int64 = 0 - 1
     if argc > 2 && nyx_type(argv[2]) != T_NULL {
@@ -366,6 +418,9 @@ func n_fileDigest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
     free(p)
     if fd < 0 {
         return 0
+    }
+    if isSha1 {
+        return crFileSha1(vm, fd, lim, ret)
     }
     var c = shaNew(alg)
     var buf: ptr<uint8> = asptr(alloc(262144))
