@@ -53,5 +53,6 @@
 | `game.stopped` | `fl-launcher` | `instance`, `code` |
 | `download` | будь-хто | `id`, `title`, `progress` 0..1, `state` run/done/fail/clear |
 | `app.update` | будь-хто | `app`, `version` |
+| `theme.changed` | `nyx-theme` (Рама, `tools/nyx_theme.nx`) | `path` - файл спільної теми Nyx (`~/.config/nyx/theme.ini`, формат - Рама `src/nyxtheme.nx`) |
 
 Острівець показує як живу подію будь-яку подію з `data.title` (і за бажанням `text`, `progress`, `state`, `id`).
