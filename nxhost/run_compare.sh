@@ -30,8 +30,12 @@ NEXT="${NX_NEXT:-$ROOT/nxhost/build/nx-next}"
 [ -x "$NEXT" ] || { echo "Не знайдено: $NEXT"; exit 1; }
 
 # як у run_all.sh (+ test_try_loop_exit.nx звідти ж, але його порівнюємо)
-SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_toplevel_block_var.nx test_bitwise_wide.nx test_trig_large.nx"
-# test_toplevel_block_var.nx - 12.12: заморожений C# (тег cs-final) не знає var у блоках верхнього рівня, золота нема
+SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_bitwise_wide.nx test_trig_large.nx"
+# Тести новіші за заморожений C# (тег cs-final): золото для них записане з нової реалізації (tests/golden/README.txt),
+# тож вони звіряються лише з файлом. Коли еталон - живий C# (NX_EXE=..., NX_GOLDEN_WRITE=1), вони пропускаються:
+# C# їх не знає, і перезапис золота з нього стер би правильний вивід.
+#   test_toplevel_block_var.nx - 12.12: var у for/if/while на верхньому рівні - глобальна (C# каже «не оголошена»)
+AFTER_CS="test_toplevel_block_var.nx"
 # test_bitwise_wide.nx - 13.12: C# насичує числа поза int32 у бітових і toInt (нова семантика - decisions.txt 13.12); test_trig_large.nx - 13.12: тест новіший за C#, золота нема
 # вивід залежить від процесу, а не від мови: пам'ять процесу, кількість
 # процесів ОС і вільне місце на диску; complex_demo друкує now() - два
@@ -99,8 +103,10 @@ compare() {
 }
 
 cd "$TESTS" || exit 1
+cs_live() { [ -n "${NX_GOLDEN_WRITE:-}" ] || { nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; }; }
 for f in *.nx; do
     in_list "$f" "$SKIP" && continue
+    in_list "$f" "$AFTER_CS" && cs_live && continue
     limit=$TIMEOUT_SEC
     in_list "$f" "$SLOW" && limit=$SLOW_TIMEOUT_SEC
     compare "$f" "$RUN" "$limit" "$f"
