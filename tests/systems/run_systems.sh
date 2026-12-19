@@ -68,6 +68,11 @@ for f in slice/*.nx; do
         elif [ "$code" != "${wexit:-0}" ]; then bad "$n" "код $code, чекав ${wexit:-0}"
         else ok "$n"; fi
     done
+    # s[i] зрізу межі перевіряє сам, а бібліотека - довірена: nxc --safe не має про що попереджати
+    n="slice_safe_$(basename "${f%.nx}")"
+    if ! "$NXC" "$f" -o "$W/$n.s" --safe --prelude "$PRE" --lib "$LIB" 2> "$W/$n.err"; then bad "$n" "$(head -c 300 "$W/$n.err")"
+    elif ! grep -qF "небезпечних операцій поза unsafe { } немає" "$W/$n.err"; then bad "$n" "$(head -c 300 "$W/$n.err")"
+    else ok "$n"; fi
 done
 
 # HTTP: нативний сервер віддає файли, curl їх забирає (S7)
@@ -260,6 +265,24 @@ for f in check/*.nx; do
     elif [ -n "$want" ] && ! grep -qF "$want" "$W/$n.err"; then bad "$n" "чекав «$want», отримав: $(head -c 300 "$W/$n.err")"
     else ok "$n"; fi
 done
+# unsafe { } / unsafe func і nxc --safe: з --safe код той самий (.s побайтово, і з -O), у stderr - перелік
+# небезпечних місць поза unsafe як unsafe/*.safe, вивід програми як unsafe/*.expected; у байткоді - чесна помилка.
+for f in unsafe/*.nx; do
+    n="unsafe_$(basename "${f%.nx}")"
+    if ! out=$("$NXC" "$f" -o "$W/$n.s" --prelude "$PRE" --lib "$LIB" 2>&1); then bad "$n" "$out"; continue; fi
+    if ! "$NXC" "$f" -o "$W/$n.safe.s" --safe --prelude "$PRE" --lib "$LIB" 2> "$W/$n.err"; then bad "$n" "--safe: $(head -c 300 "$W/$n.err")"; continue; fi
+    "$NXC" "$f" -o "$W/$n.O.s" -O --prelude "$PRE" --lib "$LIB" 2>/dev/null
+    "$NXC" "$f" -o "$W/$n.Osafe.s" -O --safe --prelude "$PRE" --lib "$LIB" 2>/dev/null
+    if ! cmp -s "$W/$n.s" "$W/$n.safe.s" || ! cmp -s "$W/$n.O.s" "$W/$n.Osafe.s"; then bad "$n" "--safe змінив код"; continue; fi
+    if ! cmp -s "${f%.nx}.safe" "$W/$n.err"; then bad "$n" "$(diff "${f%.nx}.safe" "$W/$n.err")"; continue; fi
+    if ! out=$(nxc_elf "$f" "$W/$n" 2>&1); then bad "$n" "$out"; continue; fi
+    "$W/$n" > "$W/$n.out" 2>&1
+    if ! cmp -s "${f%.nx}.expected" "$W/$n.out"; then bad "$n" "$(diff "${f%.nx}.expected" "$W/$n.out")"
+    else ok "$n"; fi
+done
+if out=$("$NXC" --bytecode unsafe/wrapped.nx -o "$W/us.nxb" --lib "$LIB" 2>&1); then bad "unsafe у байткоді" "мала бути помилка"
+elif printf '%s' "$out" | grep -qF "unsafe { } має сенс лише в системному режимі"; then ok "unsafe у байткоді - чесна помилка"
+else bad "unsafe у байткоді" "$out"; fi
 # Контракти функцій (requires/ensures): порушення під час роботи - stdout+stderr побайтово як contract/*.expected
 # і «// expect-exit: код»; те саме з -O. З --no-contracts умови не перевіряються (код 0).
 for f in contract/*.nx; do
