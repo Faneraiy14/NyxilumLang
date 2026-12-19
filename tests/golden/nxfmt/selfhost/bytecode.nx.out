@@ -847,9 +847,6 @@ func bcRegisterFunctions(stmts: ptr<Vec>) {
                 }
                 gi = gi + 1
             }
-            if st.list2 != null {
-                bcErr("контракти requires/ensures поки є лише в системному режимі (nx compile-native, статичні типи)")
-            }
             bcFunctions.put(bcQualify(st.s1), 0 - 1)
             bcFuncNesting.pushPtr(st.s1)
             bcRegisterFunctions(st.b.list)
@@ -921,10 +918,18 @@ func bcCompileFunctions(stmts: ptr<Vec>) {
             var oldCounter = bcVarCounter
             bcVarCounter = 0
             bcStoreParams(st.list)
+            if st.list2 != null {
+                bcContractsBegin(st)
+            }
 
             bcCompileStatement(st.b)
             bcLoadConst(bcConstNew(0))
-            bcEmit(BC_RETURN)
+            if bcEns != null {
+                bcEnsuresExit()
+            } else {
+                bcEmit(BC_RETURN)
+            }
+            bcEns = asptr(0)
 
             bcVars = oldVars
             bcVarCounter = oldCounter
@@ -1180,7 +1185,11 @@ func bcCompileStatementCore(st: ptr<Node>) {
         } else {
             bcLoadConst(bcConstNew(0))
         }
-        bcEmit(BC_RETURN)
+        if bcEns != null {
+            bcEnsuresExit()
+        } else {
+            bcEmit(BC_RETURN)
+        }
         return
     }
     if k == N_STRUCT {
@@ -1490,6 +1499,8 @@ func bcCompileExpression(ex: ptr<Node>) {
         var oldVars = bcVars.copy()
         var oldCounter = bcVarCounter
         var oldTop = bcAtTopLevel
+        var oldEns = bcEns      // return у лямбді - вихід із лямбди, не з функції з ensures
+        bcEns = asptr(0)
         bcAtTopLevel = false
         bcStoreParams(ex.list)
         bcCompileStatement(ex.b)
@@ -1498,6 +1509,7 @@ func bcCompileExpression(ex: ptr<Node>) {
         bcVars = oldVars
         bcVarCounter = oldCounter
         bcAtTopLevel = oldTop
+        bcEns = oldEns
 
         bcPatchJump(skipPos)
         var lc = bcConstNew(6)
@@ -1681,6 +1693,312 @@ func bcSerialize() -> ptr<StrBuf> {
         i = i + 1
     }
     return o
+}
+
+// ---------- контракти функцій у байткоді (requires, ensures, old) ----------
+// Те саме, що compiler/codegen.nx (побайтово): з умов складаються звичайні оператори, тож VM нічого нового не
+// знає. requires - одразу після параметрів: if !(умова) { throw "порушено передумову ..." }. old(x) - після
+// requires: x у приховану змінну «old#N». ensures - на кожному виході (return і кінець функції): значення
+// - у приховану «result#», TRY_END для try цієї функції (щоб власний catch не зловив порушення), перевірки
+// в області «параметри + old + result», потім return. Повідомлення - з тими самими словами, що й у системному
+// режимі; значення - через +, як у print.
+var bcEns: ptr<Vec> = null          // ensures поточної функції (копії умов з old -> old#N) або null
+var bcEnsVars: ptr<OMap> = null     // область для ensures: параметри, old#N, result
+var bcEnsRes: int64 = 0             // слот result#
+var bcEnsTry: int64 = 0             // bcTryDepth на вході у функцію
+var bcEnsFn: ptr<Node> = null
+
+func bcCNode(kind: int64, line: int64) -> ptr<Node> {
+    var n = nodeNew(kind)
+    n.line = line
+    return n
+}
+
+func bcCStr(s: ptr<uint8>, line: int64) -> ptr<Node> {
+    var n = bcCNode(N_STR, line)
+    n.s1 = s
+    n.len = strLen(s)
+    return n
+}
+
+func bcCName(s: ptr<uint8>, line: int64) -> ptr<Node> {
+    var n = bcCNode(N_NAME, line)
+    n.s1 = s
+    return n
+}
+
+func bcCAdd(a: ptr<Node>, b: ptr<Node>, line: int64) -> ptr<Node> {
+    var n = bcCNode(N_BIN, line)
+    n.s1 = "+"
+    n.a = a
+    n.b = b
+    return n
+}
+
+func bcUsesName(e: ptr<Node>, name: ptr<uint8>) -> bool {
+    if e == null {
+        return false
+    }
+    if e.kind == N_NAME && strEq(e.s1, name) {
+        return true
+    }
+    if bcUsesName(e.a, name) || bcUsesName(e.b, name) || bcUsesName(e.c, name) {
+        return true
+    }
+    if e.list != null {
+        var i: int64 = 0
+        while i < e.list.len {
+            if bcUsesName(nodeAt(e.list, i), name) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// копія виразу, де old(x) (номер у len) - ім'я «old#номер»
+func bcOldSubst(e: ptr<Node>) -> ptr<Node> {
+    if e == null {
+        return asptr(0)
+    }
+    if e.kind == N_CALL && e.len > 0 && strEq(e.s1, "old") {
+        var nm = bcCName(bcCat("old#", bcItoa(e.len - 1)), e.line)
+        return nm
+    }
+    var n = new(Node)
+    memcpy(n, e, sizeof(Node))
+    n.a = bcOldSubst(e.a)
+    n.b = bcOldSubst(e.b)
+    n.c = bcOldSubst(e.c)
+    if e.list != null {
+        n.list = vecNew()
+        var i: int64 = 0
+        while i < e.list.len {
+            n.list.pushPtr(bcOldSubst(nodeAt(e.list, i)))
+            i = i + 1
+        }
+    }
+    return n
+}
+
+func bcItoa(v: int64) -> ptr<uint8> {
+    var b = strBufNew()
+    b.addInt(v)
+    return b.cstr()
+}
+
+func bcCat(a: ptr<uint8>, b: ptr<uint8>) -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add(a)
+    sb.add(b)
+    return sb.cstr()
+}
+
+// текст виразу old(...) для повідомлення: імена й поля (a.b.c), інакше «...» (як у системному режимі)
+func bcOldLabel(e: ptr<Node>) -> ptr<uint8> {
+    if e.kind == N_NAME {
+        return e.s1
+    }
+    if e.kind == N_MEMBER {
+        var sb = strBufNew()
+        sb.add(bcOldLabel(e.a))
+        sb.byte(46)
+        sb.add(e.s2)
+        return sb.cstr()
+    }
+    if e.kind == N_INDEX {
+        return bcCat(bcOldLabel(e.a), "[...]")
+    }
+    return "..."
+}
+
+// if !(умова) { throw повідомлення } - c: N_CONTRACT (для ensures - копія з old#N), oldBase - номер першого old
+func bcContractCheck(fn: ptr<Node>, c: ptr<Node>, oldBase: int64) {
+    var ln = c.line
+    var head = strBufNew()
+    if c.flag == 0 {
+        head.add("порушено передумову функції ")
+    } else {
+        head.add("порушено післяумову функції ")
+    }
+    head.add(fn.s1)
+    if c.flag == 0 {
+        head.add(": requires ")
+    } else {
+        head.add(": ensures ")
+    }
+    if c.s1 != null {
+        head.add(c.s1)
+    }
+    // значення: [result,] параметри (без self)[, old(x)]
+    var labels = vecNew()
+    var names = vecNew()
+    if c.flag == 1 {
+        labels.pushPtr("result")
+        names.pushPtr("result")
+    }
+    var i: int64 = 0
+    while i < fn.list.len {
+        var pn = nodeAt(fn.list, i).s1
+        if !strEq(pn, "self") {
+            labels.pushPtr(pn)
+            names.pushPtr(pn)
+        }
+        i = i + 1
+    }
+    if c.flag == 1 && c.list != null {
+        i = 0
+        while i < c.list.len {
+            var lb = strBufNew()
+            lb.add("old(")
+            lb.add(bcOldLabel(nodeAt(c.list, i)))
+            lb.add(")")
+            labels.pushPtr(lb.cstr())
+            names.pushPtr(bcCat("old#", bcItoa(oldBase + i)))
+            i = i + 1
+        }
+    }
+    var msg: ptr<Node> = asptr(0)
+    i = 0
+    while i < labels.len {
+        if i == 0 {
+            head.add("\n  значення: ")
+        } else {
+            head.add(", ")
+        }
+        head.add(asptr(labels.get(i)))
+        head.add(" = ")
+        var part = bcCStr(head.cstr(), ln)
+        if msg == null {
+            msg = part
+        } else {
+            msg = bcCAdd(msg, part, ln)
+        }
+        msg = bcCAdd(msg, bcCName(asptr(names.get(i)), ln), ln)
+        head = strBufNew()
+        i = i + 1
+    }
+    if c.flag == 0 {
+        head.add("\n  передумову має виконати той, хто викликає функцію")
+    } else {
+        head.add("\n  післяумову має виконати сама функція - помилка в її тілі")
+    }
+    var tail = bcCStr(head.cstr(), ln)
+    if msg == null {
+        msg = tail
+    } else {
+        msg = bcCAdd(msg, tail, ln)
+    }
+    var thr = bcCNode(N_THROW, ln)
+    thr.a = msg
+    var blk = bcCNode(N_BLOCK, ln)
+    blk.list = vecNew()
+    blk.list.pushPtr(thr)
+    var neg = bcCNode(N_UNARY, ln)
+    neg.s1 = "!"
+    neg.a = c.a
+    var iff = bcCNode(N_IF, ln)
+    iff.a = neg
+    iff.b = blk
+    bcCompileStatement(iff)
+}
+
+func bcContractsBegin(fn: ptr<Node>) {
+    var cs = fn.list2
+    var hasEns = false
+    var hasResultParam = false
+    var i: int64 = 0
+    while i < fn.list.len {
+        if strEq(nodeAt(fn.list, i).s1, "result") {
+            hasResultParam = true
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < cs.len {
+        var c = nodeAt(cs, i)
+        if c.flag == 1 {
+            hasEns = true
+        } else if !hasResultParam && bcUsesName(c.a, "result") {
+            bcLineStack.push(c.line)
+            bcErr("result - це значення, яке функція повертає; його можна вживати лише в ensures, а в requires його ще немає")
+        }
+        i = i + 1
+    }
+    if hasEns && hasResultParam {
+        bcLineStack.push(fn.line)
+        bcErr(bcCat(bcCat("параметр функції ", fn.s1), " зветься result, а в ensures result - це значення, яке функція повертає; перейменуй параметр"))
+    }
+    i = 0
+    while i < cs.len {
+        var c = nodeAt(cs, i)
+        if c.flag == 0 {
+            bcContractCheck(fn, c, 0)
+        }
+        i = i + 1
+    }
+    if !hasEns {
+        return
+    }
+    // old(x): у прихований локальний слот (як var old#N = x на рядку контракту)
+    var ens = vecNew()
+    var k: int64 = 0
+    i = 0
+    while i < cs.len {
+        var c = nodeAt(cs, i)
+        if c.flag == 1 {
+            var cc = bcCNode(N_CONTRACT, c.line)
+            cc.flag = 1
+            cc.s1 = c.s1
+            cc.list = c.list
+            cc.len = k
+            if c.list != null {
+                var j: int64 = 0
+                while j < c.list.len {
+                    var v = bcCNode(N_VAR, c.line)
+                    v.s1 = bcCat("old#", bcItoa(k))
+                    v.a = nodeAt(c.list, j)
+                    bcCompileStatement(v)
+                    k = k + 1
+                    j = j + 1
+                }
+            }
+            cc.a = bcOldSubst(c.a)
+            ens.pushPtr(cc)
+        }
+        i = i + 1
+    }
+    bcEnsRes = bcNewLocal("result#")
+    bcEnsVars = bcVars.copy()
+    bcEnsVars.put("result", bcEnsRes)
+    bcEnsTry = bcTryDepth
+    bcEnsFn = fn
+    bcEns = ens
+}
+
+// вихід із функції з ensures: значення - на стеку
+func bcEnsuresExit() {
+    bcEmit1(BC_STORE_VAR, bcEnsRes)
+    var t = bcEnsTry
+    while t < bcTryDepth {
+        bcEmit(BC_TRY_END)
+        t = t + 1
+    }
+    var saved = bcVars
+    bcVars = bcEnsVars
+    var ens = bcEns
+    bcEns = asptr(0)
+    var i: int64 = 0
+    while i < ens.len {
+        var c = nodeAt(ens, i)
+        bcContractCheck(bcEnsFn, c, c.len)
+        i = i + 1
+    }
+    bcEns = ens
+    bcVars = saved
+    bcEmit1(BC_LOAD_VAR, bcEnsRes)
+    bcEmit(BC_RETURN)
 }
 
 [код 0]

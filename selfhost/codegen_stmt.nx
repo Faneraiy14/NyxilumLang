@@ -1841,6 +1841,95 @@ func contractsBegin(f: ptr<Func>) {
             contractCheck(f, c)
         }
     }
+    if cg_ens != null {
+        contractOlds()
+    }
+}
+
+// old(x) в ensures: після requires кожен x рахується один раз у приховану змінну «old#N» (її видно лише в
+// ensures), а в копіях умов ensures виклик old(x) замінено цією змінною. Номери - з розбору (len вузла old)
+func contractOlds() {
+    var k: int64 = 0
+    var subst = vecNew()
+    for i in 0..cg_ens.len {
+        var c = nodeAt(cg_ens, i)
+        var cc = cnode(N_CONTRACT, c)
+        cc.flag = c.flag
+        cc.s1 = c.s1
+        cc.list = c.list
+        cc.len = k
+        if c.list != null {
+            for j in 0..c.list.len {
+                var o = nodeAt(c.list, j)
+                cg_line = c.line
+                cg_file = c.file
+                var t = typeOf(o)
+                if isAggregate(t) || t.kind == K_VOID {
+                    cgErr(cat("old(...) поки лише для чисел, bool і вказівників - для структури за значенням ",
+                        "візьми old(p.поле)"))
+                }
+                var name = cat("old#", its(k))
+                var v = cnode(N_VAR, c)
+                v.s1 = name
+                v.a = o
+                stmt(v)
+                cg_ensTop.put(name, topScope().get(name, 0))
+                k = k + 1
+            }
+        }
+        cc.a = oldSubst(c.a)
+        subst.pushPtr(cc)
+    }
+    cg_ens = subst
+}
+
+// копія виразу, де old(x) (вузол із номером у len) - ім'я прихованої змінної «old#номер»
+func oldSubst(e: ptr<Node>) -> ptr<Node> {
+    if e == null {
+        return asptr(0)
+    }
+    if e.kind == N_CALL && e.len > 0 && strEq(e.s1, "old") {
+        var nm = nodeNew(N_NAME)
+        nm.line = e.line
+        nm.file = e.file
+        nm.s1 = cat("old#", its(e.len - 1))
+        return nm
+    }
+    var n = new(Node)
+    memcpy(n, e, sizeof(Node))
+    n.tyEp = 0
+    n.tyMemo = asptr(0)
+    n.a = oldSubst(e.a)
+    n.b = oldSubst(e.b)
+    n.c = oldSubst(e.c)
+    n.list = oldSubstList(e.list)
+    n.list2 = oldSubstList(e.list2)
+    return n
+}
+
+func oldSubstList(v: ptr<Vec>) -> ptr<Vec> {
+    if v == null {
+        return asptr(0)
+    }
+    var r = vecNew()
+    for i in 0..v.len {
+        r.pushPtr(oldSubst(nodeAt(v, i)))
+    }
+    return r
+}
+
+// текст виразу old(...) для звіту про порушення: імена й поля (a.b.c), інакше «...»
+func oldLabel(e: ptr<Node>) -> ptr<uint8> {
+    if e.kind == N_NAME {
+        return e.s1
+    }
+    if e.kind == N_MEMBER {
+        return cat3(oldLabel(e.a), ".", e.s2)
+    }
+    if e.kind == N_INDEX {
+        return cat(oldLabel(e.a), "[...]")
+    }
+    return "..."
 }
 
 // вузол, що «стоїть» на рядку контракту (помилки й номери рядків - звідти)
@@ -1875,6 +1964,11 @@ func ccall(name: ptr<uint8>, args: ptr<Vec>, c: ptr<Node>) -> ptr<Node> {
 
 // «ім'я = значення» для звіту: цілі, bool, дробові (приблизно) і вказівники (структури - без значення)
 func contractValue(b: ptr<Node>, name: ptr<uint8>, t: ptr<Ty>, c: ptr<Node>) {
+    contractValueL(b, name, name, t, c)
+}
+
+// те саме з окремим підписом у звіті (old(x) - значення прихованої змінної old#N)
+func contractValueL(b: ptr<Node>, label: ptr<uint8>, name: ptr<uint8>, t: ptr<Ty>, c: ptr<Node>) {
     var v = cnode(N_NAME, c)
     v.s1 = name
     var fn: ptr<uint8> = asptr(0)
@@ -1905,7 +1999,7 @@ func contractValue(b: ptr<Node>, name: ptr<uint8>, t: ptr<Ty>, c: ptr<Node>) {
         arg.list.pushPtr(v)
     }
     var args = vecNew()
-    args.pushPtr(cstr(name, c))
+    args.pushPtr(cstr(label, c))
     args.pushPtr(arg)
     b.list.pushPtr(ccall(fn, args, c))
 }
@@ -1947,6 +2041,16 @@ func contractCheck(f: ptr<Func>, c: ptr<Node>) {
         var p: ptr<Param> = asptr(f.params.get(i))
         if !strEq(p.name, "self") {
             contractValue(b, p.name, p.type, c)
+        }
+    }
+    if c.flag == 1 && c.list != null {
+        // old(x) цього ensures - значення на вході (копії умов з contractOlds: номер першого - у len)
+        for j in 0..c.list.len {
+            var on = cat("old#", its(c.len + j))
+            var ol: ptr<Local> = asptr(topScope().get(on, 0))
+            if ol != null {
+                contractValueL(b, cat3("old(", oldLabel(nodeAt(c.list, j)), ")"), on, ol.type, c)
+            }
         }
     }
     b.list.pushPtr(ccall("__nx_contract_end", vecNew(), c))
