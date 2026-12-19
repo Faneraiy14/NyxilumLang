@@ -779,6 +779,37 @@ if !winIsAdmin() { winRunAsAdmin("C:\\path\\app.exe", "--elevated") }
 
 Strings: `winWide(s)` (UTF-8 -> NUL-terminated UTF-16, `alloc`; invalid UTF-8 gives `null`, code 1113), `winUtf8(w)`, `winWideLen(w)`. Registry (roots `WIN_HKCU`, `WIN_HKLM`, `WIN_HKCR`, `WIN_HKU`; always the 64-bit view, as in regedit; `name = ""` is the default value): `winRegType`, `winRegGetDword(root, path, name, def)`, `winRegGetStr` (REG_SZ / REG_EXPAND_SZ, not expanded), `winRegSetDword`, `winRegSetStr`, `winRegDeleteValue` (a missing value is `true` too), `winRegKeyExists`, `winRegDeleteKey` (empty keys only), raw `winRegRead`/`winRegWrite`. Services (short name, as in `sc.exe`): `winSvcState` (`WIN_SVC_STOPPED`, `WIN_SVC_RUNNING`...; 0 - failed, 1060 - no such service), `winSvcStartType` (`WIN_SVC_AUTO`, `WIN_SVC_DEMAND`, `WIN_SVC_DISABLED`...; -1), `winSvcSetStartType`, `winSvcStart`, `winSvcStop` (they only send the command). Rights: `winIsAdmin()`, `winRunAsAdmin(exe, args)` (UAC prompt). Errors: `winLastError()` is the Win32 code, `winErrorText(code)` the OS text (`alloc`). An own Windows service (ServiceMain) is not possible yet: `sys/dyn` has no callbacks from C.
 
+### Safe slices and strings (`import "sys/slice"`; system mode)
+`ptr<T>` does not know its length, so `p[i]` out of bounds silently corrupts memory. `Slice<T>` keeps the data and the
+length together, and `s[i]` and `s[i] = v` check the bounds: an index outside `0..len-1` (negative too) is not silent
+corruption but an error with the place in the program and exit code 1.
+
+```
+import "sys/slice"
+
+func main() -> int32 {
+    var s = sliceMake(3, 0)          // 3 int64 elements, all 0
+    s[0] = 10
+    var mid = s.sub(1, 3)            // a part without copying
+    print(mid.len)
+    var name = strOf("Привіт")       // a string is Slice<uint8>, length in UTF-8 bytes
+    print(strHas(name, strOf("віт")))
+    print(s[3])
+    return 0
+}
+```
+
+```
+Помилка виконання (main.nx, рядок 10): індекс 3 поза межами зрізу (довжина 3)
+```
+
+Slices: `sliceMake(n, v)` (the element type comes from `v`: `sliceMake(8, uint8(0))`), `sliceOf(p, n)` (over existing
+memory: only the caller knows the bounds), `s.len`, `s.sub(from, to)`, `s.copy()`, `s.fill(v)`, `s.release()`,
+`sliceSame(a, b)`, `sliceFind(s, v)`. Strings (`Slice<uint8>`): `strOf("...")`, `strJoin(a, b)`, `strHas`,
+`strFindStr`, `strHead`, `strToC(s)` (a NUL-terminated copy for functions that take `ptr<uint8>`), `strPrint(s)`. nxc
+inserts the check only for `Slice` from this library: programs without it are built as before. Works with `-O`,
+`--check`, on Linux, Windows, macOS and ARM64. `s.data[i]` is a raw pointer, unchecked.
+
 ### Function contracts (`requires`, `ensures`, `old`)
 Between a function's signature and its `{` you can write conditions the function promises to keep. `requires` is a
 precondition: it is checked right after entry and sees the parameters (if it fails, the caller is at fault). `ensures`

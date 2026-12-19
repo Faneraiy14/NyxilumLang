@@ -56,6 +56,25 @@ for f in [0-9]*.nx learn/*.nx; do
     else ok "$on"; fi
 done
 
+# Безпечні зрізи (import "sys/slice"): s[i] з перевіркою меж - stdout+stderr побайтово як slice/*.expected
+# і «// expect-exit: код» (індекс поза межами - помилка з файлом і рядком, код 1); те саме з -O.
+for f in slice/*.nx; do
+    for o in "" -O; do
+        n="slice_$(basename "${f%.nx}")${o:+_O}"
+        if ! out=$(nxc_elf "$f" "$W/$n" $o 2>&1); then bad "$n" "$out"; continue; fi
+        "$W/$n" > "$W/$n.out" 2>&1; code=$?
+        wexit=$(grep -oP '^// expect-exit: \K[0-9]+' "$f")
+        if ! cmp -s "${f%.nx}.expected" "$W/$n.out"; then bad "$n" "$(diff "${f%.nx}.expected" "$W/$n.out")"
+        elif [ "$code" != "${wexit:-0}" ]; then bad "$n" "код $code, чекав ${wexit:-0}"
+        else ok "$n"; fi
+    done
+    # s[i] зрізу межі перевіряє сам, а бібліотека - довірена: nxc --safe не має про що попереджати
+    n="slice_safe_$(basename "${f%.nx}")"
+    if ! "$NXC" "$f" -o "$W/$n.s" --safe --prelude "$PRE" --lib "$LIB" 2> "$W/$n.err"; then bad "$n" "$(head -c 300 "$W/$n.err")"
+    elif ! grep -qF "небезпечних операцій поза unsafe { } немає" "$W/$n.err"; then bad "$n" "$(head -c 300 "$W/$n.err")"
+    else ok "$n"; fi
+done
+
 # HTTP: нативний сервер віддає файли, curl їх забирає (S7)
 if nxc_elf http_server.nx "$W/hs" >/dev/null 2>&1; then
     H="$W/www"; mkdir -p "$H/sub"; head -c 300000 /dev/urandom > "$H/big.bin"; echo "привіт" > "$H/sub/a.txt"

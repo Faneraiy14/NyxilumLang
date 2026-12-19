@@ -325,7 +325,115 @@ func isScale(n: int64) -> bool {
 }
 
 // адреса lvalue (p[i], p.поле) у rax; тип значення за адресою
+// ---------- безпечні зрізи (import "sys/slice"): s[i] з перевіркою меж ----------
+// s - ptr<Slice<T>> зі стандартної бібліотеки (шаблон Slice і рантайм __nx_slice_fail - з lib/sys/slice.nx).
+// s[i]: i < s.len (беззнаково, тож і від'ємний ловиться) - звичайна адреса s.data + i; інакше i і len - у глобальні
+// __nx_slice_i/__nx_slice_n і __nx_slice_fail(рядок, "файл"): повідомлення з місцем і вихід 1. Виклик - звичайний
+// вузол N_CALL, тож Windows і ARM64 - без окремого коду. Програми без зрізів не перевіряються і не змінюються.
+var sl_tmp: int64 = 0
+
+func slOn() -> bool {
+    return cg_genStructs != null && cg_genStructs.has("Slice") && funcGet("__nx_slice_fail") != null
+}
+
+func slIsSlicePtr(t: ptr<Ty>) -> bool {
+    if t == null || !isPtr(t) || t.elem == null || t.elem.kind != K_STRUCT || t.elem.sname == null {
+        return false
+    }
+    return strStarts(t.elem.sname, "Slice<")
+}
+
+// вираз без побічних дій, який можна обчислити кілька разів: назва або ланцюжок полів від назви
+func slPure(e: ptr<Node>) -> bool {
+    if e.kind == N_NAME {
+        return true
+    }
+    return e.kind == N_MEMBER && slPure(e.a)
+}
+
+func slMember(obj: ptr<Node>, field: ptr<uint8>) -> ptr<Node> {
+    var m = nodeNew(N_MEMBER)
+    m.a = obj
+    m.s2 = field
+    m.file = obj.file
+    return m
+}
+
+func slAddress(e: ptr<Node>, st: ptr<Ty>) -> ptr<Ty> {
+    var base = e.a
+    if !slPure(base) {
+        // f()[i]: зріз - у тимчасову змінну, щоб обчислити його один раз
+        sl_tmp = sl_tmp + 1
+        var name = cat("зріз#", its(sl_tmp))
+        gen(base, asptr(0))
+        cg_frame = cg_frame + 8
+        storeLocal(0 - cg_frame, st)
+        var l = new(Local)
+        l.type = st
+        l.off = 0 - cg_frame
+        l.cst = true
+        var sc0: ptr<Map> = asptr(cg_scopes.get(cg_scopes.len - 1))
+        sc0.put(name, int64(l))
+        base = nodeNew(N_NAME)
+        base.s1 = name
+        base.file = e.file
+    }
+    var hint: ptr<Ty> = asptr(0)
+    if isIntLit(e.b) {
+        hint = T_I64
+    }
+    var it = gen(e.b, hint)
+    if !isInt(it) {
+        cgErr(cat("індекс має бути цілим, а тут ", tyStr(it)))
+    }
+    pushT(T_I64)
+    gen(slMember(base, "len"), asptr(0))
+    popTo("%rcx")
+    cg_label = cg_label + 1
+    var lok = cat(".Lslok", its(cg_label))
+    E("cmp %rax, %rcx")
+    E(cat("jb ", lok))
+    E(cat("mov %rcx, ", dbgG("__nx_slice_i")))
+    E(cat("mov %rax, ", dbgG("__nx_slice_n")))
+    var ln = nodeNew(N_NUM)
+    ln.s1 = its(cg_line)
+    var fs = nodeNew(N_STR)
+    var fname = diagFileName(cg_file)
+    if fname == null {
+        fname = "?"
+    }
+    fs.s1 = fname
+    fs.len = strLen(fname)
+    var c = nodeNew(N_CALL)
+    c.s1 = "__nx_slice_fail"
+    c.list = vecNew()
+    c.list.pushPtr(ln)
+    c.list.pushPtr(fs)
+    gen(c, asptr(0))
+    L(lok)
+    E("push %rcx")
+    cg_depth = cg_depth + 8
+    var pt = gen(slMember(base, "data"), asptr(0))
+    E("mov %rax, %rcx")
+    popTo("%rax")
+    var sc = scale(elemSize(pt))
+    if dbgHere() {
+        E(cat("mov %rcx, ", dbgG("__nx_dbg_base")))
+    }
+    E(cat3("lea (%rcx,%rax,", sc, "), %rax"))
+    if dbgHere() {
+        dbgChk(dbgSz(e, elemSize(pt)), true)
+    }
+    return pt.elem
+}
+
 func address(e: ptr<Node>) -> ptr<Ty> {
+    if e.kind == N_INDEX && slOn() {
+        var st0 = typeOf(e.a)
+        if slIsSlicePtr(st0) {
+            return slAddress(e, st0)
+        }
+    }
     if e.kind == N_INDEX {
         if cg_safe {
             var at0 = sfBaseTy(e.a)

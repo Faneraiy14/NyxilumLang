@@ -805,6 +805,37 @@ if !winIsAdmin() { winRunAsAdmin("C:\\шлях\\app.exe", "--elevated") }
 
 Рядки: `winWide(s)` (UTF-8 -> UTF-16 з нулем, `alloc`; неправильний UTF-8 - `null`, код 1113), `winUtf8(w)`, `winWideLen(w)`. Реєстр (корені `WIN_HKCU`, `WIN_HKLM`, `WIN_HKCR`, `WIN_HKU`; завжди 64-бітний вигляд, як у regedit; `name = ""` - значення «за замовчуванням»): `winRegType`, `winRegGetDword(root, path, name, def)`, `winRegGetStr` (REG_SZ / REG_EXPAND_SZ без розгортання), `winRegSetDword`, `winRegSetStr`, `winRegDeleteValue` (значення, якого нема, - теж `true`), `winRegKeyExists`, `winRegDeleteKey` (лише порожній ключ), сирі `winRegRead`/`winRegWrite`. Служби (коротке ім'я, як у `sc.exe`): `winSvcState` (`WIN_SVC_STOPPED`, `WIN_SVC_RUNNING`...; 0 - не вдалося, 1060 - служби нема), `winSvcStartType` (`WIN_SVC_AUTO`, `WIN_SVC_DEMAND`, `WIN_SVC_DISABLED`...; -1), `winSvcSetStartType`, `winSvcStart`, `winSvcStop` (лише надсилають команду). Права: `winIsAdmin()`, `winRunAsAdmin(exe, args)` (вікно UAC). Помилки: `winLastError()` - код Win32, `winErrorText(code)` - текст ОС (`alloc`). Власної служби Windows (ServiceMain) поки не написати: колбеків із C у `sys/dyn` нема.
 
+### Безпечні зрізи й рядки (`import "sys/slice"`; системний режим)
+`ptr<T>` не знає своєї довжини, тож `p[i]` поза межами тихо псує пам'ять. `Slice<T>` тримає дані й довжину разом, і
+`s[i]` та `s[i] = v` перевіряють межі: індекс поза `0..len-1` (від'ємний теж) - не тихе псування, а помилка з місцем у
+програмі й вихід з кодом 1.
+
+```
+import "sys/slice"
+
+func main() -> int32 {
+    var s = sliceMake(3, 0)          // 3 елементи int64, усі 0
+    s[0] = 10
+    var mid = s.sub(1, 3)            // частина без копії
+    print(mid.len)
+    var name = strOf("Привіт")       // рядок - Slice<uint8>, довжина в байтах UTF-8
+    print(strHas(name, strOf("віт")))
+    print(s[3])
+    return 0
+}
+```
+
+```
+Помилка виконання (main.nx, рядок 10): індекс 3 поза межами зрізу (довжина 3)
+```
+
+Зрізи: `sliceMake(n, v)` (тип елемента - з `v`: `sliceMake(8, uint8(0))`), `sliceOf(p, n)` (поверх готової пам'яті:
+межі знає лише той, хто кличе), `s.len`, `s.sub(from, to)`, `s.copy()`, `s.fill(v)`, `s.release()`, `sliceSame(a, b)`,
+`sliceFind(s, v)`. Рядки (`Slice<uint8>`): `strOf("...")`, `strJoin(a, b)`, `strHas`, `strFindStr`, `strHead`,
+`strToC(s)` (копія з нулем у кінці для функцій, що чекають `ptr<uint8>`), `strPrint(s)`. Перевірку вставляє nxc лише
+для `Slice` з цієї бібліотеки: програми без неї збираються як раніше. Працює з `-O`, `--check`, на Linux, Windows,
+macOS і ARM64. `s.data[i]` - сирий вказівник, без перевірки.
+
 ### Контракти функцій (`requires`, `ensures`, `old`)
 Між сигнатурою функції і `{` можна записати умови, які вона обіцяє дотримати. `requires` - передумова: перевіряється
 одразу після входу й бачить параметри (порушив - помилка в тому, хто викликає). `ensures` - післяумова: перевіряється
