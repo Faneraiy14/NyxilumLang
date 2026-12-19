@@ -9,6 +9,148 @@ func ptrTo(t: ptr<Ty>) -> ptr<Ty> {
     return tyPtr(t)
 }
 
+// ---------- nxc --safe: попередження про небезпечні операції поза unsafe { } ----------
+// Крок до безпеки пам'яті за замовчуванням. Без --safe нічого не перевіряється і вихід той самий; з --safe
+// вихід теж той самий, лише в stderr - перелік місць: індекс вказівника (меж ніхто не перевіряє),
+// арифметика вказівників, asptr із числа, free/realloc/memcpy/memmove/memset, syscall/asm.
+// Що в unsafe { } чи unsafe func - свідомо, про те мовчимо. Прелюдії й стандартна бібліотека - довірені.
+var cg_safe = false
+var sf_seen: ptr<Map> = null
+var sf_count: int64 = 0
+
+func sfInUnsafe(f: int64, line: int64) -> bool {
+    if ps_unsafe == null {
+        return false
+    }
+    var i: int64 = 0
+    while i + 2 < ps_unsafe.len {
+        if ps_unsafe.get(i) == f && ps_unsafe.get(i + 1) <= line && line <= ps_unsafe.get(i + 2) {
+            return true
+        }
+        i = i + 3
+    }
+    return false
+}
+
+func sfWarn(what: ptr<uint8>) {
+    var f = cg_file     // місце - рядок поточного оператора (вбудоване тіло -O ставить свій, inlEmit)
+    var line = cg_line
+    var fname = diagFileName(f)
+    if fname == null || strStarts(fname, "прелюдія") || diagIsLib(f) || sfInUnsafe(f, line) {
+        return
+    }
+    if sf_seen == null {
+        sf_seen = mapNew()
+    }
+    var key = cat4(its(f), ":", its(line), cat(":", what))
+    if sf_seen.has(key) {
+        return
+    }
+    sf_seen.put(key, 1)
+    sf_count = sf_count + 1
+    var sb = strBufNew()
+    sb.add(fname)
+    sb.byte(58)
+    sb.addInt(line)
+    sb.add(": --safe: ")
+    sb.add(what)
+    var ln: int64 = 0
+    var lp = diagLine(f, line, addr(ln))
+    if lp != null {
+        while ln > 0 && (lp[0] == 32 || lp[0] == 9) {
+            lp = lp + 1
+            ln = ln - 1
+        }
+        sb.add("\n    ")
+        sb.addN(lp, ln)
+    }
+    sb.byte(10)
+    fdWrite(2, sb.data, sb.len)
+}
+
+// тип того, що індексують, до перетворення масиву на вказівник (gen дає вже ptr). Масив зі сталою довжиною
+// бачимо лише в полі структури чи глобальній змінній: локальний масив на стеку - уже ptr<T>
+func sfBaseTy(e: ptr<Node>) -> ptr<Ty> {
+    if e.kind == N_NAME {
+        var l = tryLocal(e.s1)
+        if l != null {
+            return l.type
+        }
+        var g = globalGet(e.s1)
+        if g != null {
+            return g.type
+        }
+        return asptr(0)
+    }
+    if e.kind != N_MEMBER && e.kind != N_INDEX {
+        return asptr(0)
+    }
+    // поле чи елемент: address дає тип за адресою; код - у тимчасовий буфер, як у typeOf
+    var saved = cg_b
+    var sd = cg_depth
+    var sl = cg_label
+    var sfr = cg_frame
+    var sro = cg_rodata.len
+    var sstr = cg_strCount
+    var tmp = strBufNew()
+    cg_b = tmp
+    var t = address(e)
+    cg_b = saved
+    tmp.release()
+    cg_depth = sd
+    cg_label = sl
+    cg_frame = sfr
+    cg_rodata.len = sro
+    cg_rodata.data[sro] = 0
+    cg_strCount = sstr
+    return t
+}
+
+func sfIsNum(e: ptr<Node>) -> bool {
+    return e.kind == N_NUM && e.s2 == null && isIntText(e)
+}
+
+func sfIsCopy(n: ptr<uint8>) -> bool {
+    return strEq(n, "memcpy") || strEq(n, "memmove")
+}
+
+func sfCall(c: ptr<Node>, n: ptr<uint8>, cnt: int64) {
+    if strEq(n, "asptr") && cnt == 1 {
+        var a0 = argAt(c, 0)
+        if !(sfIsNum(a0) && constInt(a0, T_I64) == 0) && a0.kind != N_NULL && !isPtr(typeOf(a0)) {
+            sfWarn("asptr із числа - вказівник, про який компілятор нічого не знає")
+        }
+    } else if strEq(n, "free") || strEq(n, "realloc") || strEq(n, "memset") || sfIsCopy(n) {
+        sfWarn(cat(n, " - сира пам'ять (звільнена пам'ять, вихід за межі)"))
+    } else if strEq(n, "syscall") || strEq(n, "asm") {
+        sfWarn(cat(n, " - повз мову, напряму до системи"))
+    }
+}
+
+func sfSummary() {
+    if !cg_safe {
+        return
+    }
+    var sb = strBufNew()
+    if sf_count == 0 {
+        sb.add("nxc --safe: небезпечних операцій поза unsafe { } немає\n")
+    } else {
+        sb.add("nxc --safe: ")
+        sb.addInt(sf_count)
+        var m10 = sf_count % 10
+        var m100 = sf_count % 100
+        if m10 == 1 && m100 != 11 {
+            sb.add(" небезпечне місце")
+        } else if m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) {
+            sb.add(" небезпечні місця")
+        } else {
+            sb.add(" небезпечних місць")
+        }
+        sb.add(" поза unsafe { } (програма зібрана як звичайно; що так задумано - загорни в unsafe { })\n")
+    }
+    fdWrite(2, sb.data, sb.len)
+}
+
 func gen(e: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     var want = want0
     var k = e.kind
@@ -185,6 +327,14 @@ func isScale(n: int64) -> bool {
 // адреса lvalue (p[i], p.поле) у rax; тип значення за адресою
 func address(e: ptr<Node>) -> ptr<Ty> {
     if e.kind == N_INDEX {
+        if cg_safe {
+            var at0 = sfBaseTy(e.a)
+            if at0 == null || at0.kind != K_ARRAY {
+                sfWarn("індекс без перевірки меж")
+            } else if !(sfIsNum(e.b) && constInt(e.b, T_I64) >= 0 && constInt(e.b, T_I64) < at0.count) {
+                sfWarn("індекс без перевірки меж")
+            }
+        }
         var pt = gen(e.a, asptr(0))
         if !isPtr(pt) {
             cgErr(cat("індексувати можна лише ptr<T>, а тут ", tyStr(pt)))
@@ -452,6 +602,9 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     } else if ll {
         var rt0 = typeOf(bin.b)
         if isPtr(rt0) && plusMinus {
+            if cg_safe {
+                sfWarn("арифметика вказівника")
+            }
             lh = T_I64
         } else if isPtr(rt0) {
             lh = T_VOIDPTR
@@ -461,6 +614,9 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     } else if rl {
         var lt0 = typeOf(bin.a)
         if isPtr(lt0) && plusMinus {
+            if cg_safe {
+                sfWarn("арифметика вказівника")
+            }
             rh = T_I64
         } else {
             rh = lt0
@@ -887,6 +1043,9 @@ func call(c: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
     var n = c.s1
     var a = c.list
     var cnt = a.len
+    if cg_safe {
+        sfCall(c, n, cnt)
+    }
     if isCastName(n) && cnt == 1 {
         return castE(argAt(c, 0), parseType(n))
     }

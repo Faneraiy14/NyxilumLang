@@ -824,6 +824,34 @@ but with `-O` (which `nx compile-native` turns on) the optimized text of every u
 `--no-cache` turns it off, `--time` prints phase timings (parsing, code generation, assembler) to stderr. Without
 `--cache` and `NXC_CACHE` nxc works as before. The cache folder is never cleaned automatically: just delete it.
 
+### Unsafe operations: `unsafe { }` and `nxc --safe` (system mode)
+System mode has raw pointers, and a mistake with them (out of bounds, use after free) breaks a program silently.
+This is the first step towards memory safety by default: such places can be marked, and the compiler finds the ones
+that are not.
+
+```
+unsafe func copyRaw(dst: ptr<uint8>, src: ptr<uint8>, n: int64) {
+    memcpy(dst, src, n)
+}
+
+func main() -> int32 {
+    var p: ptr<int64> = asptr(alloc(80))
+    unsafe {
+        p[3] = 7
+    }
+    free(p)          // nxc --safe: "free - raw memory"
+    return 0
+}
+```
+
+`nxc file.nx ... --safe` (or `nx compile-native file.nx -o program --safe`) prints to stderr every unsafe place outside
+`unsafe { }` and `unsafe func`, with the line of code: indexing without a bounds check (`p[i]`), pointer arithmetic
+(`p + 3`), `asptr` from a number, `free`/`realloc`/`memcpy`/`memmove`/`memset`, `syscall`/`asm`. The program is built the
+same (byte for byte) and the exit code is 0: it is a hint, not a ban. Without `--safe` nothing changes, and `unsafe { }`
+is a plain block. Preludes and the standard library are trusted and not reported. `unsafe` is not a keyword, so it can
+still be a variable name. System mode only for now: dynamic mode has no pointers, and `unsafe { }` there is a clear
+error. The next step is safe bounds-checked slices and safe strings, so that ordinary code no longer needs `p[i]`.
+
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any
 platform (Windows/Linux/Mac) — pass it a file path:
