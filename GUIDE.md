@@ -815,6 +815,15 @@ parsed, but no code is generated for them. System mode only for now: dynamic mod
 honest error. The idea comes from Anthropic's Rattle language, where such conditions are later proven before the program
 runs; here they are only checked at run time so far. Example: [native-examples/contracts/](native-examples/contracts/).
 
+### Build cache (`--cache`, `NXC_CACHE`; system mode)
+`nxc ... --cache DIR` or the `NXC_CACHE=DIR` variable (also seen by `nx compile-native`) turns on the build cache. If
+neither the arguments, nor nxc itself, nor any file it read (the program, its `import`s, the prelude) changed, nxc does
+not compile again and takes the ready output from the cache: for nx (about 100 files) 11 ms instead of 1.7 s. A new
+package in `nx_modules/` that shadows a library also triggers a new build. After an edit the program is built again,
+but with `-O` (which `nx compile-native` turns on) the optimized text of every unchanged function comes from the cache.
+`--no-cache` turns it off, `--time` prints phase timings (parsing, code generation, assembler) to stderr. Without
+`--cache` and `NXC_CACHE` nxc works as before. The cache folder is never cleaned automatically: just delete it.
+
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any
 platform (Windows/Linux/Mac) — pass it a file path:
