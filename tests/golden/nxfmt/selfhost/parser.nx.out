@@ -624,6 +624,7 @@ struct Parser {
             self.advance()
             f.flag = 1
         }
+        self.contracts(f)
         f.b = self.block()
         if op != null {
             // параметрів без self: бінарний - рівно 1; унарний мінус - 0 ("operator neg")
@@ -662,6 +663,42 @@ struct Parser {
             f.s1 = name
         }
         return f
+    }
+
+    // Контракти функції: «requires умова» (передумова) і «ensures умова» (післяумова) між сигнатурою і «{»,
+    // скільки завгодно й у будь-якому порядку, кожна з нового рядка або в тому ж рядку. requires і ensures -
+    // не ключові слова (лексер як у C#): на цьому місці раніше міг стояти лише «{», тож старий код не зачеплено.
+    // Вузол N_CONTRACT: flag 0 requires / 1 ensures, a умова, s1 текст умови з джерела (для повідомлення).
+    func Parser.contracts(f: ptr<Node>) {
+        while self.is(TK_IDENT, "requires") || self.is(TK_IDENT, "ensures") {
+            var kw = self.advance()
+            var c = nodeNew(N_CONTRACT)
+            c.line = kw.line
+            if kw.val[0] == 101 {
+                c.flag = 1
+            }
+            var st = self.peek()
+            if st.kind == TK_EOF || self.isP("{") || st.line != kw.line {
+                var m = strBufNew()
+                m.add("після ")
+                m.add(kw.val)
+                m.add(" має бути умова в тому ж рядку: ")
+                m.add(kw.val)
+                if c.flag == 0 {
+                    m.add(" b != 0")
+                } else {
+                    m.add(" result >= 0")
+                }
+                parseFailAt(m.cstr(), kw.line, kw.col + kw.len, "")
+            }
+            c.a = self.condition()
+            var last: ptr<Token> = asptr(self.toks.get(self.pos - 1))
+            c.s1 = contractText(st, last, self.peek())
+            if f.list2 == null {
+                f.list2 = vecNew()
+            }
+            f.list2.pushPtr(c)
+        }
     }
 
     func Parser.type() -> ptr<uint8> {
@@ -1467,6 +1504,67 @@ func isOverloadableOp(t: ptr<Token>) -> bool {
         return v[0] == 61 || v[0] == 33
     }
     return false
+}
+
+// байт, з якого починається символ номер col (1..) рядка p (стовпці лексера - у символах UTF-8)
+func colByte(p: ptr<uint8>, n: int64, col: int64) -> int64 {
+    var i: int64 = 0
+    var chars: int64 = 0
+    while i < n {
+        var c = int64(p[i])
+        if c < 128 || c >= 192 {
+            if chars >= col - 1 {
+                return i
+            }
+            chars = chars + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// Текст умови контракту з джерела - для повідомлення про порушення: від першого токена умови до наступного
+// токена в тому ж рядку («{», ensures) або до кінця рядка без «// коментаря»; умова на кількох рядках -
+// перший рядок і « ...». Тексту файлу нема (інструменти без diagAddFile) - null.
+func contractText(st: ptr<Token>, last: ptr<Token>, next: ptr<Token>) -> ptr<uint8> {
+    var n: int64 = 0
+    var p = diagLine(__parse_file, st.line, addr(n))
+    if p == null {
+        return asptr(0)
+    }
+    var b = colByte(p, n, st.col)
+    var e = n
+    if next.kind != TK_EOF && next.line == st.line {
+        e = colByte(p, n, next.col)
+    } else {
+        var i = b
+        var inStr = false
+        while i < n {
+            var c = int64(p[i])
+            if inStr {
+                if c == 92 {
+                    i = i + 1
+                } else if c == 34 {
+                    inStr = false
+                }
+            } else if c == 34 {
+                inStr = true
+            } else if c == 47 && i + 1 < n && p[i + 1] == 47 {
+                e = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    while e > b && (p[e - 1] == 32 || p[e - 1] == 9) {
+        e = e - 1
+    }
+    var sb = strBufNew()
+    sb.addN(p + b, e - b)
+    if last.line != st.line {
+        sb.add(" ...")
+    }
+    return sb.cstr()
 }
 
 func parseFailAt(msg: ptr<uint8>, line: int64, col: int64, tail: ptr<uint8>) {

@@ -246,6 +246,25 @@ for f in check/*.nx; do
     elif [ -n "$want" ] && ! grep -qF "$want" "$W/$n.err"; then bad "$n" "чекав «$want», отримав: $(head -c 300 "$W/$n.err")"
     else ok "$n"; fi
 done
+# Контракти функцій (requires/ensures): порушення під час роботи - stdout+stderr побайтово як contract/*.expected
+# і «// expect-exit: код»; те саме з -O. З --no-contracts умови не перевіряються (код 0); у байткоді - чесна помилка.
+for f in contract/*.nx; do
+    for o in "" -O; do
+        n="contract_$(basename "${f%.nx}")${o:+_O}"
+        if ! out=$(nxc_elf "$f" "$W/$n" $o 2>&1); then bad "$n" "$out"; continue; fi
+        "$W/$n" > "$W/$n.out" 2>&1; code=$?
+        wexit=$(grep -oP '^// expect-exit: \K[0-9]+' "$f")
+        if ! cmp -s "${f%.nx}.expected" "$W/$n.out"; then bad "$n" "$(diff "${f%.nx}.expected" "$W/$n.out")"
+        elif [ "$code" != "${wexit:-0}" ]; then bad "$n" "код $code, чекав ${wexit:-0}"
+        else ok "$n"; fi
+    done
+done
+res=""
+if nxc_elf contract/ensures_abs.nx "$W/nocon" --no-contracts >/dev/null 2>&1 && res=$("$W/nocon" 2>&1) && [ "$res" = "$(printf '4\n-3')" ]; then ok "contract --no-contracts (умови не перевіряються)"
+else bad "contract --no-contracts" "$res"; fi
+if out=$("$NXC" --bytecode contract/requires_div.nx -o "$W/con.nxb" --lib "$LIB" 2>&1); then bad "contract у байткоді" "мала бути помилка"
+elif printf '%s' "$out" | grep -qF "контракти requires/ensures поки є лише в системному режимі"; then ok "contract у байткоді - чесна помилка"
+else bad "contract у байткоді" "$out"; fi
 echo "======================================"
 echo "Успішно: $pass | Провалено: $fail${failed_names:+ (провалені:$failed_names)}"
 [ $fail = 0 ]
