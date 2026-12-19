@@ -779,7 +779,7 @@ if !winIsAdmin() { winRunAsAdmin("C:\\path\\app.exe", "--elevated") }
 
 Strings: `winWide(s)` (UTF-8 -> NUL-terminated UTF-16, `alloc`; invalid UTF-8 gives `null`, code 1113), `winUtf8(w)`, `winWideLen(w)`. Registry (roots `WIN_HKCU`, `WIN_HKLM`, `WIN_HKCR`, `WIN_HKU`; always the 64-bit view, as in regedit; `name = ""` is the default value): `winRegType`, `winRegGetDword(root, path, name, def)`, `winRegGetStr` (REG_SZ / REG_EXPAND_SZ, not expanded), `winRegSetDword`, `winRegSetStr`, `winRegDeleteValue` (a missing value is `true` too), `winRegKeyExists`, `winRegDeleteKey` (empty keys only), raw `winRegRead`/`winRegWrite`. Services (short name, as in `sc.exe`): `winSvcState` (`WIN_SVC_STOPPED`, `WIN_SVC_RUNNING`...; 0 - failed, 1060 - no such service), `winSvcStartType` (`WIN_SVC_AUTO`, `WIN_SVC_DEMAND`, `WIN_SVC_DISABLED`...; -1), `winSvcSetStartType`, `winSvcStart`, `winSvcStop` (they only send the command). Rights: `winIsAdmin()`, `winRunAsAdmin(exe, args)` (UAC prompt). Errors: `winLastError()` is the Win32 code, `winErrorText(code)` the OS text (`alloc`). An own Windows service (ServiceMain) is not possible yet: `sys/dyn` has no callbacks from C.
 
-### Function contracts (`requires`, `ensures`; system mode)
+### Function contracts (`requires`, `ensures`, `old`)
 Between a function's signature and its `{` you can write conditions the function promises to keep. `requires` is a
 precondition: it is checked right after entry and sees the parameters (if it fails, the caller is at fault). `ensures`
 is a postcondition: it is checked at every exit, once the return value is computed but before `defer`; it sees the
@@ -811,9 +811,35 @@ A violation stops the program with exit code 1 and writes to stderr which condit
 Works with methods (conditions see `self`), generics `func f<T>` and enums, with `-O`, `--check`, on Linux, Windows,
 macOS and ARM64. `requires` and `ensures` are not keywords: you can still use them as variable names.
 `nx compile-native file.nx -o program --no-contracts` (or `nxc --no-contracts`) builds without the checks: conditions are
-parsed, but no code is generated for them. System mode only for now: dynamic mode (`nx file.nx`, bytecode) gives an
-honest error. The idea comes from Anthropic's Rattle language, where such conditions are later proven before the program
-runs; here they are only checked at run time so far. Example: [native-examples/contracts/](native-examples/contracts/).
+parsed, but no code is generated for them. The idea comes from Anthropic's Rattle language, where such conditions are
+later proven before the program runs; here they are only checked at run time so far. Example:
+[native-examples/contracts/](native-examples/contracts/).
+
+`old(x)` in `ensures` is the value of the expression `x` on entry to the function (computed once, right after
+`requires`). It lets you say how the function changes state, and the violation report shows these values too:
+
+```
+func Account.deposit(amount: int64)
+    requires amount > 0
+    ensures self.balance == old(self.balance) + amount
+{
+    self.balance = self.balance + amount
+}
+```
+
+```
+Помилка виконання (bank.nx, рядок 12): порушено післяумову функції Account.deposit: ensures self.balance == old(self.balance) + amount
+  значення: amount = 30, old(self.balance) = 150
+  післяумову має виконати сама функція - помилка в її тілі
+```
+
+`old` works only in `ensures`, with one expression and no nested `old`; in system mode for numbers, `bool` and pointers
+(for a struct use `old(p.field)`). A function named `old` outside contracts is still allowed.
+
+Contracts also work in dynamic mode (`nx file.nx`, bytecode): the conditions are the same, and a violation is an
+ordinary runtime error (`throw` with the same text), so it shows in the traceback and the caller's `catch` can catch it.
+A `return` inside `try` checks `ensures` the same way: the function's own `catch` does not catch the violation. For a
+list or a map `old(x)` keeps the same reference, not a copy: to compare, use `old(len(xs))`.
 
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any

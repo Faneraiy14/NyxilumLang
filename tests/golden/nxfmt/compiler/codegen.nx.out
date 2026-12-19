@@ -622,10 +622,18 @@ func cgCompileFunctions(statements) {
                 cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, pName))
                 j = j - 1
             }
+            if (mapGet(stmt, "Contracts") != null) {
+                cgContractsBegin(stmt)
+            }
 
             cgCompileStatement(mapGet(stmt, "Body"))
             cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstNull()))
-            cgEmit(cgOP_RETURN)
+            if (cgEns != null) {
+                cgEnsuresExit()
+            } else {
+                cgEmit(cgOP_RETURN)
+            }
+            cgEns = null
 
             cgVars = oldVars
             cgVarCounter = oldVarCounter
@@ -873,7 +881,11 @@ func cgCompileStatementCore(stmt) {
         } else {
             cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstNull()))
         }
-        cgEmit(cgOP_RETURN)
+        if (cgEns != null) {
+            cgEnsuresExit()
+        } else {
+            cgEmit(cgOP_RETURN)
+        }
         return
     }
     if (kind == "StructDeclaration") {
@@ -1185,6 +1197,8 @@ func cgCompileExpression(expr) {
         var oldVars = cgCopyMap(cgVars)
         var oldVarCounter = cgVarCounter
         var oldAtTopLevel = cgAtTopLevel
+        var oldEns = cgEns
+        cgEns = null
         cgAtTopLevel = false
 
         var params = mapGet(expr, "Parameters")
@@ -1205,6 +1219,7 @@ func cgCompileExpression(expr) {
         cgVars = oldVars
         cgVarCounter = oldVarCounter
         cgAtTopLevel = oldAtTopLevel
+        cgEns = oldEns
 
         cgPatchJump(skipPos)
 
@@ -1244,6 +1259,269 @@ func cgCompileExpression(expr) {
 }
 
 // Публічна точка входу: AST програми (import уже розгорнуті) -> байти .nxb.
+// ---------------- контракти функцій (requires, ensures, old) ----------------
+// Побайтово як selfhost/bytecode.nx (bcContractsBegin/bcEnsuresExit): з умов складаються звичайні оператори.
+// requires - одразу після параметрів: if !(умова) { throw "порушено передумову ..." }. old(x) - після requires:
+// x у приховану змінну «old#N». ensures - на кожному виході: значення в «result#», TRY_END для try цієї
+// функції (власний catch не ловить порушення), перевірки в області «параметри + old + result», return.
+var cgEns = null
+var cgEnsVars = null
+var cgEnsRes = 0
+var cgEnsTry = 0
+var cgEnsFn = null
+
+func cgCStr(s) {
+    var m = newMap()
+    mapSet(m, "kind", "LiteralExpression")
+    mapSet(m, "Value", s)
+    mapSet(m, "Raw", null)
+    mapSet(m, "ValueType", "String")
+    return m
+}
+
+func cgCName(s) {
+    var m = newMap()
+    mapSet(m, "kind", "VariableExpression")
+    mapSet(m, "Name", s)
+    return m
+}
+
+func cgCAdd(a, b) {
+    var m = newMap()
+    mapSet(m, "kind", "BinaryExpression")
+    mapSet(m, "Left", a)
+    mapSet(m, "Operator", "+")
+    mapSet(m, "Right", b)
+    return m
+}
+
+func cgUsesName(e, name) {
+    if (e == null) {
+        return false
+    }
+    if (typeOf(e) == "array") {
+        for x in e {
+            if (cgUsesName(x, name)) {
+                return true
+            }
+        }
+        return false
+    }
+    if (typeOf(e) != "map") {
+        return false
+    }
+    if (mapGet(e, "kind") == "VariableExpression" && mapGet(e, "Name") == name) {
+        return true
+    }
+    for k in mapKeys(e) {
+        var v = mapGet(e, k)
+        if ((typeOf(v) == "map" || typeOf(v) == "array") && cgUsesName(v, name)) {
+            return true
+        }
+    }
+    return false
+}
+
+// копія виразу, де old(x) (OldIndex у виклику) - ім'я «old#номер»
+func cgOldSubst(e) {
+    if (typeOf(e) == "array") {
+        var r = []
+        for x in e {
+            append(r, cgOldSubst(x))
+        }
+        return r
+    }
+    if (typeOf(e) != "map") {
+        return e
+    }
+    if (mapGet(e, "kind") == "CallExpression" && mapHas(e, "OldIndex")) {
+        return cgCName("old#" + mapGet(e, "OldIndex"))
+    }
+    var m = newMap()
+    for k in mapKeys(e) {
+        mapSet(m, k, cgOldSubst(mapGet(e, k)))
+    }
+    return m
+}
+
+// текст виразу old(...) для повідомлення: імена й поля (a.b.c), інакше «...»
+func cgOldLabel(e) {
+    var k = mapGet(e, "kind")
+    if (k == "VariableExpression") {
+        return mapGet(e, "Name")
+    }
+    if (k == "MemberAccessExpression") {
+        return cgOldLabel(mapGet(e, "Object")) + "." + mapGet(e, "Member")
+    }
+    if (k == "IndexExpression") {
+        return cgOldLabel(mapGet(e, "Object")) + "[...]"
+    }
+    return "..."
+}
+
+// if !(умова) { throw повідомлення }; cond - умова (для ensures - копія з old#N), oldBase - номер першого old
+func cgContractCheck(fn, c, cond, oldBase) {
+    var ln = mapGet(c, "Line")
+    var ens = mapGet(c, "IsEnsures")
+    var head = "порушено передумову функції "
+    if (ens) {
+        head = "порушено післяумову функції "
+    }
+    head = head + mapGet(fn, "Name")
+    if (ens) {
+        head = head + ": ensures "
+    } else {
+        head = head + ": requires "
+    }
+    if (mapGet(c, "Text") != null) {
+        head = head + mapGet(c, "Text")
+    }
+    var labels = []
+    var names = []
+    if (ens) {
+        append(labels, "result")
+        append(names, "result")
+    }
+    for p in mapGet(fn, "Parameters") {
+        var pn = mapGet(p, "Name")
+        if (pn != "self") {
+            append(labels, pn)
+            append(names, pn)
+        }
+    }
+    if (ens) {
+        var olds = mapGet(c, "Olds")
+        for i in 0..len(olds) {
+            append(labels, "old(" + cgOldLabel(olds[i]) + ")")
+            append(names, "old#" + (oldBase + i))
+        }
+    }
+    var msg = null
+    for i in 0..len(labels) {
+        if (i == 0) {
+            head = head + "\n  значення: "
+        } else {
+            head = head + ", "
+        }
+        head = head + labels[i] + " = "
+        if (msg == null) {
+            msg = cgCStr(head)
+        } else {
+            msg = cgCAdd(msg, cgCStr(head))
+        }
+        msg = cgCAdd(msg, cgCName(names[i]))
+        head = ""
+    }
+    if (ens) {
+        head = head + "\n  післяумову має виконати сама функція - помилка в її тілі"
+    } else {
+        head = head + "\n  передумову має виконати той, хто викликає функцію"
+    }
+    if (msg == null) {
+        msg = cgCStr(head)
+    } else {
+        msg = cgCAdd(msg, cgCStr(head))
+    }
+    var thr = newMap()
+    mapSet(thr, "kind", "ThrowStatement")
+    mapSet(thr, "Line", ln)
+    mapSet(thr, "Value", msg)
+    var blk = newMap()
+    mapSet(blk, "kind", "BlockStatement")
+    mapSet(blk, "Line", ln)
+    mapSet(blk, "Statements", [thr])
+    var neg = newMap()
+    mapSet(neg, "kind", "UnaryExpression")
+    mapSet(neg, "Operator", "!")
+    mapSet(neg, "Operand", cond)
+    var iff = newMap()
+    mapSet(iff, "kind", "IfStatement")
+    mapSet(iff, "Line", ln)
+    mapSet(iff, "Condition", neg)
+    mapSet(iff, "ThenBlock", blk)
+    mapSet(iff, "ElseBlock", null)
+    cgCompileStatement(iff)
+}
+
+func cgContractsBegin(fn) {
+    var cs = mapGet(fn, "Contracts")
+    var hasEns = false
+    var hasResultParam = false
+    for p in mapGet(fn, "Parameters") {
+        if (mapGet(p, "Name") == "result") {
+            hasResultParam = true
+        }
+    }
+    for c in cs {
+        if (mapGet(c, "IsEnsures")) {
+            hasEns = true
+        } else if (!hasResultParam && cgUsesName(mapGet(c, "Condition"), "result")) {
+            throw "рядок " + mapGet(c, "Line") + ": result - це значення, яке функція повертає; його можна вживати лише в ensures, а в requires його ще немає"
+        }
+    }
+    if (hasEns && hasResultParam) {
+        throw "рядок " + mapGet(fn, "Line") + ": параметр функції " + mapGet(fn, "Name") + " зветься result, а в ensures result - це значення, яке функція повертає; перейменуй параметр"
+    }
+    for c in cs {
+        if (!mapGet(c, "IsEnsures")) {
+            cgContractCheck(fn, c, mapGet(c, "Condition"), 0)
+        }
+    }
+    if (!hasEns) {
+        return
+    }
+    var ens = []
+    var k = 0
+    for c in cs {
+        if (mapGet(c, "IsEnsures")) {
+            var base = k
+            for o in mapGet(c, "Olds") {
+                var vd = newMap()
+                mapSet(vd, "kind", "VariableDeclaration")
+                mapSet(vd, "Line", mapGet(c, "Line"))
+                mapSet(vd, "Name", "old#" + k)
+                mapSet(vd, "Initializer", o)
+                mapSet(vd, "TypeAnnotation", null)
+                mapSet(vd, "IsVolatile", false)
+                mapSet(vd, "IsState", false)
+                cgCompileStatement(vd)
+                k = k + 1
+            }
+            append(ens, [c, cgOldSubst(mapGet(c, "Condition")), base])
+        }
+    }
+    mapSet(cgVars, "result#", cgVarCounter)
+    cgVarCounter = cgVarCounter + 1
+    cgDeclareVar(mapGet(cgVars, "result#"), "result#")
+    cgEnsRes = mapGet(cgVars, "result#")
+    cgEnsVars = cgCopyMap(cgVars)
+    mapSet(cgEnsVars, "result", cgEnsRes)
+    cgEnsTry = cgTryDepth
+    cgEnsFn = fn
+    cgEns = ens
+}
+
+// вихід із функції з ensures: значення - на стеку
+func cgEnsuresExit() {
+    cgEmit1(cgOP_STORE_VAR, cgEnsRes)
+    var t = cgEnsTry
+    while (t < cgTryDepth) {
+        cgEmit(cgOP_TRY_END)
+        t = t + 1
+    }
+    var saved = cgVars
+    cgVars = cgEnsVars
+    var ens = cgEns
+    cgEns = null
+    for e in ens {
+        cgContractCheck(cgEnsFn, e[0], e[1], e[2])
+    }
+    cgEns = ens
+    cgVars = saved
+    cgEmit1(cgOP_LOAD_VAR, cgEnsRes)
+    cgEmit(cgOP_RETURN)
+}
+
 func compileProgram(programAst) {
     return bcSerialize(cgCompile(programAst))
 }
