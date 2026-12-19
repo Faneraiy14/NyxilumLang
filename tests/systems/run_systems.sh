@@ -56,6 +56,20 @@ for f in [0-9]*.nx learn/*.nx; do
     else ok "$on"; fi
 done
 
+# Безпечні зрізи (import "sys/slice"): s[i] з перевіркою меж - stdout+stderr побайтово як slice/*.expected
+# і «// expect-exit: код» (індекс поза межами - помилка з файлом і рядком, код 1); те саме з -O.
+for f in slice/*.nx; do
+    for o in "" -O; do
+        n="slice_$(basename "${f%.nx}")${o:+_O}"
+        if ! out=$(nxc_elf "$f" "$W/$n" $o 2>&1); then bad "$n" "$out"; continue; fi
+        "$W/$n" > "$W/$n.out" 2>&1; code=$?
+        wexit=$(grep -oP '^// expect-exit: \K[0-9]+' "$f")
+        if ! cmp -s "${f%.nx}.expected" "$W/$n.out"; then bad "$n" "$(diff "${f%.nx}.expected" "$W/$n.out")"
+        elif [ "$code" != "${wexit:-0}" ]; then bad "$n" "код $code, чекав ${wexit:-0}"
+        else ok "$n"; fi
+    done
+done
+
 # HTTP: нативний сервер віддає файли, curl їх забирає (S7)
 if nxc_elf http_server.nx "$W/hs" >/dev/null 2>&1; then
     H="$W/www"; mkdir -p "$H/sub"; head -c 300000 /dev/urandom > "$H/big.bin"; echo "привіт" > "$H/sub/a.txt"

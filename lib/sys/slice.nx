@@ -1,0 +1,214 @@
+// Безпечні зрізи й рядки системного режиму: import "sys/slice"
+//
+//   Slice<T> - дані й довжина разом. s[i] і s[i] = v перевіряють межі: індекс поза 0..len-1 - не тихе
+//   псування пам'яті, а «Помилка виконання (файл.nx, рядок N): індекс 10 поза межами зрізу (довжина 10)»
+//   і вихід з кодом 1. Перевірку вставляє nxc (зріз - лише ця структура з цим рантаймом, __nx_slice_fail).
+//
+//   sliceMake(n, v)       - новий зріз з n копій v (тип елемента - з v: sliceMake(8, uint8(0)), sliceMake(3, 0.5))
+//   sliceOf(p, n)         - зріз поверх готової пам'яті (свідомо небезпечно: межі знає лише той, хто кличе)
+//   s.sub(from, to)       - частина [from, to) без копії (межі перевіряються)
+//   s.copy()              - копія з власною пам'яттю
+//   s.fill(v)             - усі елементи = v
+//   s.release()           - звільнити (дані - лише якщо зріз їх виділив сам: sliceMake, copy, strJoin)
+//   sliceSame(a, b)       - однакові довжина й елементи
+//   sliceFind(s, v)       - перший індекс v або -1
+//
+//   Рядки - Slice<uint8> (байти UTF-8, довжина відома, нуля в кінці не треба):
+//   strOf("текст")        - зріз поверх рядка з нулем у кінці (без копії)
+//   strJoin(a, b)         - новий рядок a + b
+//   strHas(s, part)       - чи є part у s; strFindStr(s, part) - перший індекс або -1
+//   strHead(s, part)      - чи s починається з part
+//   strToC(s)             - нова копія з нулем у кінці (для функцій, що чекають ptr<uint8>)
+//   strPrint(s)           - надрукувати з переведенням рядка (як print)
+
+struct Slice<T> {
+    data: ptr<T>
+    len: int64
+    own: bool
+
+    func Slice.sub(from: int64, to: int64) -> ptr<Slice<T>> {
+        if from < 0 || to < from || to > self.len {
+            __nx_slice_range(from, to, self.len)
+        }
+        var r = new(Slice<T>)
+        r.data = self.data + from
+        r.len = to - from
+        r.own = false
+        return r
+    }
+
+    func Slice.copy() -> ptr<Slice<T>> {
+        var r = new(Slice<T>)
+        r.data = asptr(alloc(sizeof(T) * self.len + 1))
+        memcpy(r.data, self.data, sizeof(T) * self.len)
+        r.len = self.len
+        r.own = true
+        return r
+    }
+
+    func Slice.fill(v: T) {
+        for i in 0..self.len {
+            self.data[i] = v
+        }
+    }
+
+    func Slice.release() {
+        if self.own {
+            free(self.data)
+        }
+        free(self)
+    }
+}
+
+func sliceMake<T>(n: int64, v: T) -> ptr<Slice<T>> {
+    if n < 0 {
+        __nx_slice_range(0, n, 0)
+    }
+    var s = new(Slice<T>)
+    s.data = asptr(alloc(sizeof(T) * n + 1))
+    s.len = n
+    s.own = true
+    s.fill(v)
+    return s
+}
+
+func sliceOf<T>(p: ptr<T>, n: int64) -> ptr<Slice<T>> {
+    var s = new(Slice<T>)
+    s.data = p
+    s.len = n
+    s.own = false
+    return s
+}
+
+func sliceSame<T>(a: ptr<Slice<T>>, b: ptr<Slice<T>>) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a.data[i] != b.data[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func sliceFind<T>(s: ptr<Slice<T>>, v: T) -> int64 {
+    for i in 0..s.len {
+        if s.data[i] == v {
+            return i
+        }
+    }
+    return 0 - 1
+}
+
+// ---------- рядки: Slice<uint8> ----------
+
+func strOf(p: ptr<uint8>) -> ptr<Slice<uint8>> {
+    return sliceOf(p, strLen(p))
+}
+
+func strJoin(a: ptr<Slice<uint8>>, b: ptr<Slice<uint8>>) -> ptr<Slice<uint8>> {
+    var r = new(Slice<uint8>)
+    r.data = asptr(alloc(a.len + b.len + 1))
+    memcpy(r.data, a.data, a.len)
+    memcpy(r.data + a.len, b.data, b.len)
+    r.len = a.len + b.len
+    r.own = true
+    return r
+}
+
+func strFindStr(s: ptr<Slice<uint8>>, part: ptr<Slice<uint8>>) -> int64 {
+    var i: int64 = 0
+    while i + part.len <= s.len {
+        var j: int64 = 0
+        while j < part.len && s.data[i + j] == part.data[j] {
+            j = j + 1
+        }
+        if j == part.len {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+func strHas(s: ptr<Slice<uint8>>, part: ptr<Slice<uint8>>) -> bool {
+    return strFindStr(s, part) >= 0
+}
+
+func strHead(s: ptr<Slice<uint8>>, part: ptr<Slice<uint8>>) -> bool {
+    if part.len > s.len {
+        return false
+    }
+    for i in 0..part.len {
+        if s.data[i] != part.data[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func strToC(s: ptr<Slice<uint8>>) -> ptr<uint8> {
+    var p: ptr<uint8> = asptr(alloc(s.len + 1))
+    memcpy(p, s.data, s.len)
+    p[s.len] = 0
+    return p
+}
+
+func strPrint(s: ptr<Slice<uint8>>) {
+    fdWrite(1, s.data, s.len)
+    fdWriteStr(1, "\n")
+}
+
+// ---------- рантайм перевірок (кличе код, який вставляє nxc) ----------
+
+func __nx_slice_dec(v: int64) {
+    var buf: ptr<uint8> = stackbuf(32)
+    var i: int64 = 32
+    var neg = v < 0
+    var u = uint64(v)
+    if neg {
+        u = uint64(0 - v)
+    }
+    while true {
+        i = i - 1
+        buf[i] = uint8(u % 10 + 48)
+        u = u / 10
+        if u == 0 {
+            break
+        }
+    }
+    if neg {
+        i = i - 1
+        buf[i] = 45
+    }
+    fdWrite(2, buf + i, 32 - i)
+}
+
+// s[i] поза межами: nxc кладе індекс і довжину сюди й кличе __nx_slice_fail(рядок, файл)
+var __nx_slice_i: int64 = 0
+var __nx_slice_n: int64 = 0
+
+func __nx_slice_fail(line: int64, file: ptr<uint8>) {
+    fdWriteStr(2, "Помилка виконання (")
+    fdWriteStr(2, file)
+    fdWriteStr(2, ", рядок ")
+    __nx_slice_dec(line)
+    fdWriteStr(2, "): індекс ")
+    __nx_slice_dec(__nx_slice_i)
+    fdWriteStr(2, " поза межами зрізу (довжина ")
+    __nx_slice_dec(__nx_slice_n)
+    fdWriteStr(2, ")\n")
+    exit(1)
+}
+
+func __nx_slice_range(from: int64, to: int64, n: int64) {
+    fdWriteStr(2, "Помилка виконання: частина зрізу [")
+    __nx_slice_dec(from)
+    fdWriteStr(2, ", ")
+    __nx_slice_dec(to)
+    fdWriteStr(2, ") поза межами (довжина ")
+    __nx_slice_dec(n)
+    fdWriteStr(2, ")\n")
+    exit(1)
+}
