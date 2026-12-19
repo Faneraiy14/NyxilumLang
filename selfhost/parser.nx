@@ -5,6 +5,12 @@ import "lexer.nx"
 import "ast.nx"
 
 var PARSE_MAX_DEPTH: int64 = 500
+// old(x) у контрактах: 0 - поза контрактом, 1 - у requires (old заборонено), 2 - у ensures
+var ps_oldMode: int64 = 0
+var ps_oldN: int64 = 0               // скільки old(...) уже в ensures цієї функції (номер наступного)
+var ps_oldCur: ptr<Vec> = null       // аргументи old(...) поточного ensures (у list вузла N_CONTRACT)
+var ps_src: ptr<uint8> = null        // текст, що зараз розбирається (parseBytes) - для тексту умов контрактів
+var ps_srcN: int64 = 0
 
 func isBuiltinFnWord(w: ptr<uint8>) -> bool {
     var words = "print readLine readInt readDouble readFile writeFile appendFile fileExists sqrt abs pow sin cos tan round floor ceil max min"
@@ -691,7 +697,17 @@ struct Parser {
                 }
                 parseFailAt(m.cstr(), kw.line, kw.col + kw.len, "")
             }
+            // old(x) в ensures - значення x на вході у функцію: аргумент іде в c.list, вузол виклику
+            // отримує номер (len = номер + 1, наскрізний по всіх ensures функції)
+            if f.list2 == null {
+                ps_oldN = 0
+            }
+            ps_oldMode = c.flag + 1
+            c.list = vecNew()
+            ps_oldCur = c.list
             c.a = self.condition()
+            ps_oldMode = 0
+            ps_oldCur = asptr(0)
             var last: ptr<Token> = asptr(self.toks.get(self.pos - 1))
             c.s1 = contractText(st, last, self.peek())
             if f.list2 == null {
@@ -1412,7 +1428,8 @@ struct Parser {
                 m.s2 = self.consumeMemberName("Очікується назва поля").val
                 e = m
             } else if self.isP("(") {
-                self.advance()
+                var lp = self.advance()
+                var oldBefore = ps_oldN
                 var args: ptr<Vec> = asptr(0)
                 if e.kind == N_NAME && (strEq(e.s1, "new") || strEq(e.s1, "sizeof")) && self.typeArgsAhead() {
                     // new(List<int64>), sizeof(List<int64>): аргумент - тип, а не порівняння
@@ -1434,6 +1451,9 @@ struct Parser {
                     var c = nodeNew(N_CALL)
                     c.s1 = e.s1
                     c.list = args
+                    if ps_oldMode != 0 && strEq(c.s1, "old") {
+                        oldCall(c, lp, oldBefore)
+                    }
                     e = c
                 } else {
                     var cv = nodeNew(N_CALLV)
@@ -1525,10 +1545,10 @@ func colByte(p: ptr<uint8>, n: int64, col: int64) -> int64 {
 
 // Текст умови контракту з джерела - для повідомлення про порушення: від першого токена умови до наступного
 // токена в тому ж рядку («{», ensures) або до кінця рядка без «// коментаря»; умова на кількох рядках -
-// перший рядок і « ...». Тексту файлу нема (інструменти без diagAddFile) - null.
+// перший рядок і « ...». Текст - той, що зараз розбирає parseBytes (без BOM).
 func contractText(st: ptr<Token>, last: ptr<Token>, next: ptr<Token>) -> ptr<uint8> {
     var n: int64 = 0
-    var p = diagLine(__parse_file, st.line, addr(n))
+    var p = psSrcLine(st.line, addr(n))
     if p == null {
         return asptr(0)
     }
@@ -1567,6 +1587,24 @@ func contractText(st: ptr<Token>, last: ptr<Token>, next: ptr<Token>) -> ptr<uin
     return sb.cstr()
 }
 
+// old(x) у контракті (див. Parser.contracts): у requires - помилка; у ensures - рівно один аргумент, без
+// вкладених old; номер - у len вузла, аргумент - у список поточного ensures
+func oldCall(c: ptr<Node>, lp: ptr<Token>, before: int64) {
+    if ps_oldMode == 1 {
+        parseFailAt("old(...) - значення на вході у функцію, воно має сенс лише в ensures (requires і так перевіряється на вході)",
+            lp.line, lp.col, "")
+    }
+    if c.list.len != 1 {
+        parseFailAt("old(...) бере рівно один вираз - значення на вході у функцію: old(x)", lp.line, lp.col, "")
+    }
+    if ps_oldN != before {
+        parseFailAt("old(...) не можна вкладати в old(...)", lp.line, lp.col, "")
+    }
+    c.len = ps_oldN + 1
+    ps_oldN = ps_oldN + 1
+    ps_oldCur.push(c.list.get(0))
+}
+
 func parseFailAt(msg: ptr<uint8>, line: int64, col: int64, tail: ptr<uint8>) {
     var e = strBufNew()
     e.add(msg)
@@ -1594,7 +1632,37 @@ func parseBytes(src: ptr<uint8>, n: int64) -> ptr<Vec> {
     p.pendingGt = false
     p.stmtDepth = 0
     p.exprDepth = 0
+    var savedSrc = ps_src
+    var savedSrcN = ps_srcN
+    ps_src = src + start
+    ps_srcN = n - start
     var prog = p.program()
+    ps_src = savedSrc
+    ps_srcN = savedSrcN
     free(p)
     return prog
+}
+
+// рядок line (1..) тексту, що зараз розбирається (без переносу); null - нема
+func psSrcLine(line: int64, len: ptr<int64>) -> ptr<uint8> {
+    if ps_src == null || line < 1 {
+        return asptr(0)
+    }
+    var i: int64 = 0
+    var ln: int64 = 1
+    while ln < line && i < ps_srcN {
+        if ps_src[i] == 10 {
+            ln = ln + 1
+        }
+        i = i + 1
+    }
+    if ln != line {
+        return asptr(0)
+    }
+    var e = i
+    while e < ps_srcN && ps_src[e] != 10 && ps_src[e] != 13 {
+        e = e + 1
+    }
+    len[0] = e - i
+    return ps_src + i
 }

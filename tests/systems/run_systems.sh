@@ -261,7 +261,7 @@ for f in check/*.nx; do
     else ok "$n"; fi
 done
 # Контракти функцій (requires/ensures): порушення під час роботи - stdout+stderr побайтово як contract/*.expected
-# і «// expect-exit: код»; те саме з -O. З --no-contracts умови не перевіряються (код 0); у байткоді - чесна помилка.
+# і «// expect-exit: код»; те саме з -O. З --no-contracts умови не перевіряються (код 0).
 for f in contract/*.nx; do
     for o in "" -O; do
         n="contract_$(basename "${f%.nx}")${o:+_O}"
@@ -276,8 +276,9 @@ done
 res=""
 if nxc_elf contract/ensures_abs.nx "$W/nocon" --no-contracts >/dev/null 2>&1 && res=$("$W/nocon" 2>&1) && [ "$res" = "$(printf '4\n-3')" ]; then ok "contract --no-contracts (умови не перевіряються)"
 else bad "contract --no-contracts" "$res"; fi
-if out=$("$NXC" --bytecode contract/requires_div.nx -o "$W/con.nxb" --lib "$LIB" 2>&1); then bad "contract у байткоді" "мала бути помилка"
-elif printf '%s' "$out" | grep -qF "контракти requires/ensures поки є лише в системному режимі"; then ok "contract у байткоді - чесна помилка"
+# динамічний режим (байткод) знає контракти з 19.12: tests/test_contracts.nx збирається nxc --bytecode
+# (виконання й звірка з компілятором nx - tests/run_all.sh і selfhost/test_frontends.sh)
+if out=$("$NXC" --bytecode ../test_contracts.nx -o "$W/con.nxb" --lib "$LIB" 2>&1); then ok "contract у байткоді збирається"
 else bad "contract у байткоді" "$out"; fi
 echo "======================================"
 echo "Успішно: $pass | Провалено: $fail${failed_names:+ (провалені:$failed_names)}"
