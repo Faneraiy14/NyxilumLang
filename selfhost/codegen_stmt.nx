@@ -808,7 +808,7 @@ func compileFuncHead(f: ptr<Func>) {
         i = i + 1
     }
     if cg_opt {
-        cg_b = peephole(cg_b)
+        cg_b = nbPeephole(cg_b)
     }
     cg_text.addBuf(cg_b)
 }
@@ -959,17 +959,18 @@ func phFieldStore(ls: ptr<Vec>, i: int64, out: ptr<Vec>) -> int64 {
     var k = i + 2
     while k < ls.len {
         var m: ptr<uint8> = asptr(ls.get(k))
-        if strLen(m) < 5 || contains2(m, "#nxasm") || contains2(m, "call") || contains2(m, "ret") || contains2(m, "leave") || contains2(m, "jmp *") || contains2(m, "syscall") {
+        var fm = phFl(ls, k)
+        if (fm & PHF_STOP) != 0 {
             return 0
         }
-        if strStarts(m, "    push ") {
+        if (fm & PHF_PUSH) != 0 {
             depth = depth + 1
-        } else if strStarts(m, "    pop ") {
+        } else if (fm & PHF_POP) != 0 {
             if depth == 0 {
                 break
             }
             depth = depth - 1
-        } else if contains2(m, "%rsp") {
+        } else if (fm & PHF_RSP) != 0 {
             return 0
         }
         if !phOnlyBase(m, base) {
@@ -994,6 +995,109 @@ func phFieldStore(ls: ptr<Vec>, i: int64, out: ptr<Vec>) -> int64 {
     }
     out.pushPtr(cat(strNDup(st, strLen(st) - 6), mem))
     return k + 2
+}
+
+// ---------- прапорці рядків для phPushToReg/phFieldStore (лише швидкість, вивід той самий) ----------
+// замість кількох contains2 на кожен рядок вікна (до 400 рядків від кожного push) - одна маска на рядок за прохід
+var PHF_STOP: int64 = 1      // коротший за 5, або містить «#nxasm», «call», «ret», «leave», «jmp *», «syscall»
+var PHF_REP: int64 = 2       // містить «rep»
+var PHF_RSP: int64 = 4       // містить «%rsp»
+var PHF_PUSH: int64 = 8      // починається з «    push »
+var PHF_POP: int64 = 16      // починається з «    pop »
+var ph_fl: ptr<int64> = null
+var ph_flLs: ptr<Vec> = null
+
+func phFlagsOf(l: ptr<uint8>) -> int64 {
+    var f: int64 = 0
+    var i: int64 = 0
+    while l[i] != 0 {
+        var c = l[i]
+        if c == 99 {
+            if strNEqual(l + i, "call", 4) {
+                f = f | PHF_STOP
+            }
+        } else if c == 114 {
+            if strNEqual(l + i, "ret", 3) {
+                f = f | PHF_STOP
+            }
+            if strNEqual(l + i, "rep", 3) {
+                f = f | PHF_REP
+            }
+        } else if c == 108 {
+            if strNEqual(l + i, "leave", 5) {
+                f = f | PHF_STOP
+            }
+        } else if c == 106 {
+            if strNEqual(l + i, "jmp *", 5) {
+                f = f | PHF_STOP
+            }
+        } else if c == 115 {
+            if strNEqual(l + i, "syscall", 7) {
+                f = f | PHF_STOP
+            }
+        } else if c == 35 {
+            if strNEqual(l + i, "#nxasm", 6) {
+                f = f | PHF_STOP
+            }
+        } else if c == 37 {
+            if strNEqual(l + i, "%rsp", 4) {
+                f = f | PHF_RSP
+            }
+        }
+        i = i + 1
+    }
+    if i < 5 {
+        f = f | PHF_STOP
+    }
+    if strStarts(l, "    push ") {
+        f = f | PHF_PUSH
+    } else if strStarts(l, "    pop ") {
+        f = f | PHF_POP
+    }
+    return f
+}
+
+// маска рядка k у ls (рахується за потреби, раз на рядок за прохід phPass)
+func phFl(ls: ptr<Vec>, k: int64) -> int64 {
+    if ph_flLs != ls {
+        ph_flLs = ls
+        ph_fl = asptr(alloc(ls.len * 8 + 8))
+        for q in 0..ls.len {
+            ph_fl[q] = 0 - 1
+        }
+    }
+    var f = ph_fl[k]
+    if f < 0 {
+        f = phFlagsOf(asptr(ls.get(k)))
+        ph_fl[k] = f
+    }
+    return f
+}
+
+// довжина рядка k у ls (рахується за потреби, раз на рядок за прохід phPass) - щоб endsWith не міряв рядок щоразу
+var ph_len: ptr<int64> = null
+var ph_lenLs: ptr<Vec> = null
+
+func phLenAt(ls: ptr<Vec>, k: int64) -> int64 {
+    if ph_lenLs != ls {
+        ph_lenLs = ls
+        ph_len = asptr(alloc(ls.len * 8 + 8))
+        for q in 0..ls.len {
+            ph_len[q] = 0 - 1
+        }
+    }
+    var n = ph_len[k]
+    if n < 0 {
+        n = strLen(asptr(ls.get(k)))
+        ph_len[k] = n
+    }
+    return n
+}
+
+// endsWith для рядка відомої довжини n
+func phEndsN(s: ptr<uint8>, n: int64, suf: ptr<uint8>) -> bool {
+    var m = strLen(suf)
+    return n >= m && strEq(s + n - m, suf)
 }
 
 // назви частин регістра (для перевірки «КОД його не згадує»); null - регістр не підходить
@@ -1032,18 +1136,18 @@ func phPushToReg(ls: ptr<Vec>, i: int64, out: ptr<Vec>) -> int64 {
     var depth: int64 = 0
     var k = i + 1
     while k < ls.len && k < i + 400 {
-        var m: ptr<uint8> = asptr(ls.get(k))
-        if strLen(m) < 5 || contains2(m, "#nxasm") || contains2(m, "call") || contains2(m, "ret") || contains2(m, "leave") || contains2(m, "jmp *") || contains2(m, "syscall") || contains2(m, "rep") {
+        var fm = phFl(ls, k)
+        if (fm & (PHF_STOP | PHF_REP)) != 0 {
             return 0
         }
-        if strStarts(m, "    push ") {
+        if (fm & PHF_PUSH) != 0 {
             depth = depth + 1
-        } else if strStarts(m, "    pop ") {
+        } else if (fm & PHF_POP) != 0 {
             if depth == 0 {
                 break
             }
             depth = depth - 1
-        } else if contains2(m, "%rsp") {
+        } else if (fm & PHF_RSP) != 0 {
             return 0
         }
         k = k + 1
@@ -1297,6 +1401,17 @@ func phPass(ls: ptr<Vec>) -> ptr<Vec> {
     var i: int64 = 0
     while i < ls.len {
         var l: ptr<uint8> = asptr(ls.get(i))
+        // кожне правило нижче вимагає, щоб рядок починався з «    mov», «    lea», «    push» чи «    #nxasm{»:
+        // інші рядки (мітки, директиви, решта інструкцій) - одразу як є, без перебору правил
+        var c4: int64 = 0
+        if l[0] == 32 && l[1] == 32 && l[2] == 32 && l[3] == 32 {
+            c4 = int64(l[4])
+        }
+        if c4 != 109 && c4 != 108 && c4 != 112 && c4 != 35 {
+            out.pushPtr(l)
+            i = i + 1
+            continue
+        }
         if phLine(l, "    #nxasm{") {
             // текст asm() - як є, разом із маркерами (їх бачить phXmmPairs і прибирає в кінці)
             while i < ls.len && !phLine(asptr(ls.get(i)), "    #nxasm}") {
@@ -1310,12 +1425,15 @@ func phPass(ls: ptr<Vec>) -> ptr<Vec> {
             continue
         }
         var nl: ptr<uint8> = asptr(0)
+        var ln = phLenAt(ls, i)
+        var nln: int64 = 0
         if i + 1 < ls.len {
             nl = asptr(ls.get(i + 1))
+            nln = phLenAt(ls, i + 1)
         }
         // адреса поля: mov %rX, %rax ; add $N, %rax ; (завантаження з (%rax) у %rax) -> одне завантаження N(%rX);
         // перед push %rax чи movsd/movss (%rax) - lea N(%rX), %rax (прапорці add далі ніхто не читає: умови - свої cmp/test)
-        if nl != null && i + 2 < ls.len && strStarts(l, "    mov %r") && endsWith(l, ", %rax") && !contains2(l, "(") && strStarts(nl, "    add $") && endsWith(nl, ", %rax") {
+        if nl != null && i + 2 < ls.len && strStarts(l, "    mov %r") && phEndsN(l, ln, ", %rax") && !contains2(l, "(") && strStarts(nl, "    add $") && phEndsN(nl, nln, ", %rax") {
             var srcR = strNDup(l + 8, strLen(l) - 8 - 6)
             var immA = strNDup(nl + 9, strLen(nl) - 9 - 6)
             var l3: ptr<uint8> = asptr(ls.get(i + 2))
@@ -1357,7 +1475,7 @@ func phPass(ls: ptr<Vec>) -> ptr<Vec> {
         // (%rax між ними не змінюється, тож M з %rax означає те саме; M з %rsp - ні: push зсунув стек)
         if nl != null && i + 3 < ls.len && phLine(l, "    push %rax") && phLine(asptr(ls.get(i + 2)), "    mov %rax, %rcx") && phLine(asptr(ls.get(i + 3)), "    pop %rax") {
             var ldOp = phLoadOp(nl)
-            if ldOp > 0 && endsWith(nl, ", %rax") && !contains2(nl, "%rsp") && !contains2(nl, "#") {
+            if ldOp > 0 && phEndsN(nl, nln, ", %rax") && !contains2(nl, "%rsp") && !contains2(nl, "#") {
                 out.pushPtr(cat(strNDup(nl, strLen(nl) - 4), "%rcx"))
                 i = i + 4
                 continue
@@ -1379,13 +1497,13 @@ func phPass(ls: ptr<Vec>) -> ptr<Vec> {
         }
         // мертве mov у %rax: mov РЕГІСТР|$N, %rax, а наступна інструкція перезаписує %rax, не читаючи його
         // (джерело - не пам'ять: прибране читання пам'яті могло б сховати падіння)
-        if nl != null && (strStarts(l, "    mov ") || strStarts(l, "    movabs ")) && endsWith(l, ", %rax") && !contains2(l, "(") && !contains2(l, "#") && phRaxOverwrite(nl) {
+        if nl != null && (strStarts(l, "    mov ") || strStarts(l, "    movabs ")) && phEndsN(l, ln, ", %rax") && !contains2(l, "(") && !contains2(l, "#") && phRaxOverwrite(nl) {
             i = i + 1
             continue
         }
         // mov $N, %rcx ; lea (%rax,%rcx,S), %rax -> lea N*S(%rax), %rax (N = 0 - нічого); mov %rX, %rcx ; lea
         // (%rax,%rcx,S), %rax -> lea (%rax,%rX,S), %rax; %rcx після цього ніхто не читає
-        if nl != null && strStarts(l, "    mov ") && endsWith(l, ", %rcx") && strStarts(nl, "    lea (%rax,%rcx,") && strLen(nl) == 27 && endsWith(nl, "), %rax") && phRcxDead(ls, i + 2) {
+        if nl != null && strStarts(l, "    mov ") && phEndsN(l, ln, ", %rcx") && strStarts(nl, "    lea (%rax,%rcx,") && strLen(nl) == 27 && phEndsN(nl, nln, "), %rax") && phRcxDead(ls, i + 2) {
             var sc = int64(nl[19]) - 48
             var src = strNDup(l + 8, strLen(l) - 8 - 6)
             if (sc == 1 || sc == 2 || sc == 4 || sc == 8) && src[0] == 36 && phImm32(src + 1) {
@@ -1408,7 +1526,7 @@ func phPass(ls: ptr<Vec>) -> ptr<Vec> {
         }
         // mov ДЖЕРЕЛО, %rcx ; OP %rcx, %rax -> OP ДЖЕРЕЛО, %rax (OP: mov add sub and or xor cmp imul; ДЖЕРЕЛО - 64-бітний
         // регістр, крім %rcx/%rsp, або пам'ять, 8 байтів); %rcx після цього ніхто не читає
-        if nl != null && strStarts(l, "    mov ") && endsWith(l, ", %rcx") && !contains2(l, "#") && endsWith(nl, " %rcx, %rax") && phRcxDead(ls, i + 2) {
+        if nl != null && strStarts(l, "    mov ") && phEndsN(l, ln, ", %rcx") && !contains2(l, "#") && phEndsN(nl, nln, " %rcx, %rax") && phRcxDead(ls, i + 2) {
             var op5 = strNDup(nl + 4, strLen(nl) - 4 - strLen(" %rcx, %rax"))
             var src5 = strNDup(l + 8, strLen(l) - 8 - 6)
             var okOp = strEq(op5, "mov") || strEq(op5, "add") || strEq(op5, "sub") || strEq(op5, "cmp") || strEq(op5, "and") || strEq(op5, "or") || strEq(op5, "xor") || strEq(op5, "imul")
@@ -1419,7 +1537,7 @@ func phPass(ls: ptr<Vec>) -> ptr<Vec> {
                 continue
             }
         }
-        if nl != null && strStarts(l, "    mov $") && endsWith(l, ", %rcx") && endsWith(nl, " %rcx, %rax") {
+        if nl != null && strStarts(l, "    mov $") && phEndsN(l, ln, ", %rcx") && phEndsN(nl, nln, " %rcx, %rax") {
             var op = nl + 4
             var opn = strLen(op) - strLen(" %rcx, %rax")
             var opName = strNDup(op, opn)

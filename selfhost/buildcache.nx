@@ -1,0 +1,440 @@
+// Кеш збірки nxc: --cache ТЕКА (або $NXC_CACHE; --no-cache - вимкнути).
+// Якщо ні аргументи, ні сам nxc, ні жоден прочитаний файл (вхідний, import-модулі, прелюдії) не змінилися
+// з минулої збірки - nxc не компілює заново, а бере готовий вихід із теки кешу (мілісекунди замість секунд).
+// Запис у кеші - два файли: <ключ>.out (вихід) і <ключ>.deps (перелік залежностей із хешами вмісту).
+// Ключ - хеш аргументів, поточної теки, змінних NX_LIB/NX_PATH/NX_PRELUDE/NX_DIAG_PLAIN і вмісту самого nxc.
+// Залежності: кожен прочитаний файл (шлях + хеш вмісту) і кожен шлях, який пошук пакетів перевірив і не
+// знайшов (щоб новий nx_modules/<пакет> чи файл у NX_PATH теж перебудовував). Помилка компіляції в кеш
+// не йде. Без --cache і $NXC_CACHE nxc працює точно як раніше.
+
+var nb_dir: ptr<uint8> = null      // тека кешу (null - кеш вимкнено)
+var nb_on = false                  // збирати перелік залежностей цієї збірки
+var nb_deps: ptr<StrBuf> = null    // рядки .deps: «F <хеш> <шлях>» або «A <шлях>»
+var nb_key: ptr<uint8> = null
+var nb_out: ptr<uint8> = null
+var nb_exec = false
+var nb_exeHex: ptr<uint8> = null   // хеш вмісту самого nxc (частина ключів)
+
+// 64-бітний хеш байтів (по 8 байтів за крок; не криптографічний - лише щоб помітити зміну)
+func nbHash(p: ptr<uint8>, n: int64, seed: int64, mul: int64) -> int64 {
+    var h = seed
+    var i: int64 = 0
+    while i + 8 <= n {
+        var wp: ptr<int64> = asptr(p + i)
+        h = (h ^ wp[0]) * mul
+        h = h ^ (h >> 31)
+        i = i + 8
+    }
+    while i < n {
+        h = (h ^ int64(p[i])) * mul
+        i = i + 1
+    }
+    h = (h ^ n) * mul
+    return h ^ (h >> 29)
+}
+
+func nbHex(sb: ptr<StrBuf>, v: int64) {
+    var k: int64 = 60
+    while k >= 0 {
+        var d = (v >> k) & 15
+        if d < 10 {
+            sb.byte(48 + d)
+        } else {
+            sb.byte(87 + d)
+        }
+        k = k - 4
+    }
+}
+
+// хеш вмісту як 32 шістнадцяткові символи (два незалежні 64-бітні хеші)
+func nbHashHex(sb: ptr<StrBuf>, p: ptr<uint8>, n: int64) {
+    nbHex(sb, nbHash(p, n, 1469598103934665603, 1099511628211))
+    nbHex(sb, nbHash(p, n, 7046029254386353131, 2685821657736338717))
+}
+
+func nbNoteFile(path: ptr<uint8>, src: ptr<uint8>, n: int64) {
+    if !nb_on {
+        return
+    }
+    nb_deps.add("F ")
+    nbHashHex(nb_deps, src, n)
+    nb_deps.byte(32)
+    nb_deps.add(path)
+    nb_deps.byte(10)
+}
+
+func nbNoteAbsent(path: ptr<uint8>) {
+    if !nb_on {
+        return
+    }
+    nb_deps.add("A ")
+    nb_deps.add(path)
+    nb_deps.byte(10)
+}
+
+func nbAddPart(sb: ptr<StrBuf>, s: ptr<uint8>) {
+    if s == null {
+        sb.add("<null>")
+    } else {
+        sb.add(s)
+    }
+    sb.byte(30)
+}
+
+// ключ запису: null, якщо не вдалося прочитати сам nxc (тоді кеш не вживається)
+func nbMakeKey() -> ptr<uint8> {
+    var ep = exePath()
+    if ep == null {
+        return asptr(0)
+    }
+    var en: int64 = 0
+    var exe = fileReadAll(ep, addr(en))
+    if exe == null {
+        return asptr(0)
+    }
+    var sb = strBufNew()
+    sb.add("nxc-cache-1")
+    sb.byte(30)
+    var eh = strBufNew()
+    nbHashHex(eh, exe, en)
+    nb_exeHex = eh.cstr()
+    sb.add(nb_exeHex)
+    free(exe)
+    sb.byte(30)
+    nbAddPart(sb, cwd())
+    nbAddPart(sb, envGet("NX_LIB"))
+    nbAddPart(sb, envGet("NX_PATH"))
+    nbAddPart(sb, envGet("NX_PRELUDE"))
+    nbAddPart(sb, envGet("NX_DIAG_PLAIN"))
+    var i: int64 = 1
+    while i < argCount() {
+        var a = arg(i)
+        if strEq(a, "--cache") {
+            i = i + 2
+            continue
+        }
+        if !strEq(a, "--no-cache") {
+            nbAddPart(sb, a)
+        }
+        i = i + 1
+    }
+    var k = strBufNew()
+    nbHashHex(k, sb.data, sb.len)
+    return k.cstr()
+}
+
+func nbPath(name: ptr<uint8>, ext: ptr<uint8>) -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add(nb_dir)
+    if nb_dir[strLen(nb_dir) - 1] != 47 {
+        sb.byte(47)
+    }
+    sb.add(name)
+    sb.add(ext)
+    return sb.cstr()
+}
+
+// чи всі залежності з .deps такі самі, як тоді
+func nbDepsFresh(d: ptr<uint8>, n: int64) -> bool {
+    var i: int64 = 0
+    var first = true
+    while i < n {
+        var st = i
+        while i < n && d[i] != 10 {
+            i = i + 1
+        }
+        var ln = i - st
+        var l = strNDup(d + st, ln)
+        i = i + 1
+        if first {
+            first = false
+            if !strEq(l, "nxc-deps 1") {
+                return false
+            }
+            continue
+        }
+        if ln > 35 && l[0] == 70 && l[1] == 32 && l[34] == 32 {
+            var path = l + 35
+            var fn: int64 = 0
+            var src = fileReadAll(path, addr(fn))
+            if src == null {
+                return false
+            }
+            var hb = strBufNew()
+            nbHashHex(hb, src, fn)
+            free(src)
+            if !strNEqual(hb.data, l + 2, 32) {
+                return false
+            }
+        } else if ln > 2 && l[0] == 65 && l[1] == 32 {
+            if pathExists(l + 2) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    return !first
+}
+
+// вихід із кешу, якщо запис свіжий; true - output уже записано
+func nbTry(output: ptr<uint8>, exec: bool) -> bool {
+    var dn: int64 = 0
+    var deps = fileReadAll(nbPath(nb_key, ".deps"), addr(dn))
+    if deps == null || !nbDepsFresh(deps, dn) {
+        return false
+    }
+    var on: int64 = 0
+    var out = fileReadAll(nbPath(nb_key, ".out"), addr(on))
+    if out == null {
+        return false
+    }
+    // новий inode (як у шляху --macho): macOS кешує підпис за vnode
+    removeFile(output)
+    if fileWriteAll(output, out, on) < 0 {
+        return false
+    }
+    if exec {
+        fileSetExec(output)
+    }
+    return true
+}
+
+func nbMkdirs(p: ptr<uint8>) {
+    if isDir(p) {
+        return
+    }
+    var n = strLen(p)
+    var i: int64 = 1
+    while i < n {
+        if p[i] == 47 {
+            var part = strNDup(p, i)
+            if !isDir(part) {
+                makeDir(part)
+            }
+        }
+        i = i + 1
+    }
+    makeDir(p)
+}
+
+// запис через тимчасовий файл і перейменування: дві збірки водночас не зіпсують запис
+func nbWriteAtomic(path: ptr<uint8>, data: ptr<uint8>, n: int64) -> bool {
+    var tmp = cat(path, ".tmp")
+    if fileWriteAll(tmp, data, n) < 0 {
+        removeFile(tmp)
+        return false
+    }
+    removeFile(path)
+    return renamePath(tmp, path) == 0
+}
+
+// після вдалої збірки: вихід і перелік залежностей у кеш (помилки запису кешу збірку не ламають)
+func nbStore() {
+    var on: int64 = 0
+    var out = fileReadAll(nb_out, addr(on))
+    if out == null {
+        return
+    }
+    nbMkdirs(nb_dir)
+    if !nbWriteAtomic(nbPath(nb_key, ".out"), out, on) {
+        return
+    }
+    if bm_depLog != null {
+        var q: int64 = 0
+        while q + 3 < bm_depLog.len {
+            if bm_depLog.get(q) == 1 {
+                nbNoteFile(asptr(bm_depLog.get(q + 1)), asptr(bm_depLog.get(q + 2)), bm_depLog.get(q + 3))
+            } else {
+                nbNoteAbsent(asptr(bm_depLog.get(q + 1)))
+            }
+            q = q + 4
+        }
+    }
+    var sb = strBufNew()
+    sb.add("nxc-deps 1")
+    sb.byte(10)
+    sb.addBuf(nb_deps)
+    nbWriteAtomic(nbPath(nb_key, ".deps"), sb.data, sb.len)
+    nbPhSave()
+}
+
+// ---------- кеш peephole (-O) по функціях ----------
+// Оптимізація тексту функції (peephole у codegen_stmt.nx) - чиста функція тексту (і цілі: Windows/ARM).
+// Після правки одного файлу більшість функцій дають той самий текст, тож їхній результат береться з
+// кешу. Номери міток (.Lwhile241, .Lstr5) зсуваються від правки вище, тому ключ - текст із мітками,
+// перенумерованими за порядком появи у функції; peephole на номери міток не зважає (порівнює операнди
+// лише між собою), тож перенумерування на результат не впливає. Пакунок записів - один файл на
+// (nxc, ціль) у теці кешу; більший за 128 МБ починається заново.
+var nb_phMap: ptr<Map> = null      // ключ -> індекс у nb_phText/nb_phLen
+var nb_phText: ptr<Vec> = null
+var nb_phLen: ptr<Vec> = null
+var nb_phNew: ptr<StrBuf> = null   // нові записи цієї збірки (у форматі пакунка)
+var nb_phOld: ptr<uint8> = null    // вміст пакунка, прочитаний на початку
+var nb_phOldLen: int64 = 0
+var nb_phHits: int64 = 0
+var nb_phMiss: int64 = 0
+
+func nbIdentB(c: int64) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+func nbPhPackPath() -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add("peephole-")
+    sb.add(nb_exeHex)
+    if cg_win {
+        sb.add("-win")
+    }
+    if cg_arm {
+        sb.add("-arm")
+    }
+    return nbPath(sb.cstr(), ".pack")
+}
+
+// пакунок: записи «K<32 шістнадцяткові> <довжина>\n<текст>»
+func nbPhLoad() {
+    nb_phMap = mapNew()
+    nb_phText = vecNew()
+    nb_phLen = vecNew()
+    nb_phNew = strBufNew()
+    var n: int64 = 0
+    var d = fileReadAll(nbPhPackPath(), addr(n))
+    if d == null {
+        return
+    }
+    var i: int64 = 0
+    while i + 35 < n && d[i] == 75 && d[i + 33] == 32 {
+        var k = i + 1
+        var j = i + 34
+        var len: int64 = 0
+        while j < n && d[j] >= 48 && d[j] <= 57 {
+            len = len * 10 + int64(d[j]) - 48
+            j = j + 1
+        }
+        if j >= n || d[j] != 10 || j + 1 + len > n {
+            break
+        }
+        nb_phMap.putN(d + k, 32, nb_phText.len)
+        nb_phText.push(int64(d + j + 1))
+        nb_phLen.push(len)
+        i = j + 1 + len
+    }
+    nb_phOld = d
+    nb_phOldLen = i
+}
+
+// текст із перенумерованими мітками: цифри в кінці «.Lназва123» -> «\x01номер\x02» (номер - за порядком
+// першої появи в цій функції); labs - початкові цифри за номером (для зворотної заміни)
+func nbPhNorm(t: ptr<uint8>, n: int64, labs: ptr<Map>, order: ptr<Vec>) -> ptr<StrBuf> {
+    var o = strBufNew()
+    o.reserve(n + 64)
+    var i: int64 = 0
+    var st: int64 = 0
+    while i + 1 < n {
+        if t[i] == 46 && t[i + 1] == 76 && (i == 0 || !nbIdentB(int64(t[i - 1]))) {
+            var e = i + 2
+            while e < n && nbIdentB(int64(t[e])) {
+                e = e + 1
+            }
+            var ds = e
+            while ds > i + 2 && t[ds - 1] >= 48 && t[ds - 1] <= 57 {
+                ds = ds - 1
+            }
+            if ds < e {
+                var idx = labs.getN(t + i, e - i, 0 - 1)
+                if idx < 0 {
+                    idx = order.len
+                    labs.putN(t + i, e - i, idx)
+                    order.push(int64(strNDup(t + ds, e - ds)))
+                }
+                o.addN(t + st, ds - st)
+                o.byte(1)
+                o.addInt(idx)
+                o.byte(2)
+                st = e
+            }
+            i = e
+            continue
+        }
+        i = i + 1
+    }
+    o.addN(t + st, n - st)
+    return o
+}
+
+// зворотна заміна «\x01номер\x02» -> початкові цифри
+func nbPhDenorm(t: ptr<uint8>, n: int64, order: ptr<Vec>) -> ptr<StrBuf> {
+    var o = strBufNew()
+    o.reserve(n + 64)
+    var i: int64 = 0
+    var st: int64 = 0
+    while i < n {
+        if t[i] == 1 {
+            o.addN(t + st, i - st)
+            var j = i + 1
+            var idx: int64 = 0
+            while j < n && t[j] != 2 {
+                idx = idx * 10 + int64(t[j]) - 48
+                j = j + 1
+            }
+            o.add(asptr(order.get(idx)))
+            i = j + 1
+            st = i
+            continue
+        }
+        i = i + 1
+    }
+    o.addN(t + st, n - st)
+    return o
+}
+
+// peephole з кешем (без --cache - звичайний peephole)
+func nbPeephole(b: ptr<StrBuf>) -> ptr<StrBuf> {
+    if !nb_on || nb_exeHex == null {
+        return peephole(b)
+    }
+    if nb_phMap == null {
+        nbPhLoad()
+    }
+    var labs = mapNew()
+    var order = vecNew()
+    var norm = nbPhNorm(b.data, b.len, labs, order)
+    var kb = strBufNew()
+    nbHashHex(kb, norm.data, norm.len)
+    var idx = nb_phMap.getN(kb.data, 32, 0 - 1)
+    if idx >= 0 {
+        nb_phHits = nb_phHits + 1
+        return nbPhDenorm(asptr(nb_phText.get(idx)), nb_phLen.get(idx), order)
+    }
+    nb_phMiss = nb_phMiss + 1
+    var out = peephole(b)
+    // вихід - тими самими номерами міток, що й вхід (нових міток peephole не створює; якщо раптом є - не кешуємо)
+    var n0 = order.len
+    var onorm = nbPhNorm(out.data, out.len, labs, order)
+    if order.len == n0 {
+        var p = onorm.cstr()
+        nb_phMap.putN(kb.data, 32, nb_phText.len)
+        nb_phText.push(int64(p))
+        nb_phLen.push(onorm.len)
+        nb_phNew.byte(75)
+        nb_phNew.addN(kb.data, 32)
+        nb_phNew.byte(32)
+        nb_phNew.addInt(onorm.len)
+        nb_phNew.byte(10)
+        nb_phNew.addN(p, onorm.len)
+    }
+    return out
+}
+
+func nbPhSave() {
+    if nb_phNew == null || nb_phNew.len == 0 {
+        return
+    }
+    var sb = strBufNew()
+    if nb_phOld != null && nb_phOldLen + nb_phNew.len < 134217728 {
+        sb.addN(nb_phOld, nb_phOldLen)
+    }
+    sb.addBuf(nb_phNew)
+    nbWriteAtomic(nbPhPackPath(), sb.data, sb.len)
+}
