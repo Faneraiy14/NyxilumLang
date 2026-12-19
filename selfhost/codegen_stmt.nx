@@ -738,10 +738,18 @@ func compileFuncBody(f: ptr<Func>) {
     }
     var body = f.decl.b
     cg_defers = vecNew()
+    cg_ens = asptr(0)
+    cg_ensRes = 0
+    if f.decl.list2 != null && !cg_noContracts {
+        contractsBegin(f)
+    }
     i = 0
     while i < body.list.len {
         stmt(nodeAt(body.list, i))
         i = i + 1
+    }
+    if cg_ens != null && f.ret.kind == K_VOID {
+        emitEnsures(false)
     }
     if cg_defers.len > 0 {
         emitDefers(0)
@@ -1582,6 +1590,10 @@ func stmt(st: ptr<Node>) {
             }
             convert(gen(st.a, cg_cur.ret), cg_cur.ret, "return")
         }
+        if cg_ens != null {
+            // післяумови - коли значення вже пораховане, але до defer (вони бачать параметри й result)
+            emitEnsures(st.a != null)
+        }
         if cg_defers.len > 0 {
             // значення return - уже в %rax/%xmm0: зберегти, поки виконуються defer
             if st.a != null {
@@ -1613,6 +1625,259 @@ func stmt(st: ptr<Node>) {
     } else {
         cgErr(cat3("інструкція ", stmtTypeName(k), " ще не підтримується в системному режимі"))
     }
+}
+
+// ---------- контракти функцій: requires (передумова) і ensures (післяумова) ----------
+// Перевіряються під час роботи: requires - одразу після входу (бачать лише параметри), ensures - на кожному
+// виході (return і кінець void-функції), коли значення вже пораховане, але до defer; бачать параметри (такими,
+// якими вони є на виході) і result - значення, що повертається. Порушення - «Помилка виконання (файл, рядок N):
+// порушено передумову ...» у stderr зі значеннями параметрів і вихід з кодом 1 (рантайм - prelude/X64Contract.nx,
+// nxc додає його, лише коли в програмі є контракти). Перевірка - звичайний if, зібраний з вузлів дерева, тож -O,
+// --check, ARM64 і Windows отримують її без окремого коду. nxc --no-contracts - умови розбираються, але не
+// перевіряються. Функції з контрактами не вбудовуються (inlCan).
+var cg_noContracts = false
+var cg_ens: ptr<Vec> = null       // ensures поточної функції (N_CONTRACT) або null
+var cg_ensTop: ptr<Map> = null    // область для ensures: параметри + result
+var cg_ensRes: int64 = 0          // комірка result у кадрі; 0 - result немає (void)
+
+func contractKw(c: ptr<Node>) -> ptr<uint8> {
+    if c.flag == 0 {
+        return "requires"
+    }
+    return "ensures"
+}
+
+func usesName(e: ptr<Node>, name: ptr<uint8>) -> bool {
+    if e == null {
+        return false
+    }
+    if e.kind == N_NAME && strEq(e.s1, name) {
+        return true
+    }
+    if usesName(e.a, name) || usesName(e.b, name) || usesName(e.c, name) {
+        return true
+    }
+    if e.list != null {
+        for i in 0..e.list.len {
+            if usesName(nodeAt(e.list, i), name) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+func contractsBegin(f: ptr<Func>) {
+    var d = f.decl
+    cg_line = d.line
+    cg_file = d.file
+    if d.flag != 0 {
+        cgErr("naked-функція не може мати requires/ensures - у неї немає звичайного входу й виходу")
+    }
+    var hasResultParam = topScope().get("result", 0) != 0
+    var ens = vecNew()
+    for i in 0..d.list2.len {
+        var c = nodeAt(d.list2, i)
+        if c.flag == 1 {
+            ens.pushPtr(c)
+        } else if !hasResultParam && usesName(c.a, "result") {
+            cg_line = c.line
+            cg_file = c.file
+            cgErr(cat("result - це значення, яке функція повертає; його можна вживати лише в ensures, ",
+                "а в requires його ще немає"))
+        }
+    }
+    if ens.len > 0 {
+        cg_ensTop = mapCopy(topScope())
+        if f.ret.kind != K_VOID {
+            if hasResultParam {
+                cgErr(cat3("параметр функції ", f.name,
+                    " зветься result, а в ensures result - це значення, яке функція повертає; перейменуй параметр"))
+            }
+            if isAggregate(f.ret) {
+                cgErr("ensures для функції, що повертає структуру чи масив за значенням, поки немає - поверни ptr<...>")
+            }
+            cg_frame = cg_frame + 8
+            cg_ensRes = 0 - cg_frame
+            var rl = new(Local)
+            rl.type = f.ret
+            rl.off = cg_ensRes
+            rl.cst = true
+            cg_ensTop.put("result", int64(rl))
+        } else if !hasResultParam {
+            for i in 0..ens.len {
+                var c = nodeAt(ens, i)
+                if usesName(c.a, "result") {
+                    cg_line = c.line
+                    cg_file = c.file
+                    cgErr(cat3("функція ", f.name,
+                        " нічого не повертає, тож result в ensures немає - перевір параметри чи глобальні змінні"))
+                }
+            }
+        }
+        cg_ens = ens
+    }
+    for i in 0..d.list2.len {
+        var c = nodeAt(d.list2, i)
+        if c.flag == 0 {
+            contractCheck(f, c)
+        }
+    }
+}
+
+// вузол, що «стоїть» на рядку контракту (помилки й номери рядків - звідти)
+func cnode(kind: int64, c: ptr<Node>) -> ptr<Node> {
+    var n = nodeNew(kind)
+    n.line = c.line
+    n.file = c.file
+    return n
+}
+
+func cstr(s: ptr<uint8>, c: ptr<Node>) -> ptr<Node> {
+    var n = cnode(N_STR, c)
+    n.s1 = s
+    n.len = strLen(s)
+    return n
+}
+
+func cnum(v: int64, c: ptr<Node>) -> ptr<Node> {
+    var n = cnode(N_NUM, c)
+    n.s1 = its(v)
+    return n
+}
+
+func ccall(name: ptr<uint8>, args: ptr<Vec>, c: ptr<Node>) -> ptr<Node> {
+    var call = cnode(N_CALL, c)
+    call.s1 = name
+    call.list = args
+    var st = cnode(N_EXPR, c)
+    st.a = call
+    return st
+}
+
+// «ім'я = значення» для звіту: цілі, bool, дробові (приблизно) і вказівники (структури - без значення)
+func contractValue(b: ptr<Node>, name: ptr<uint8>, t: ptr<Ty>, c: ptr<Node>) {
+    var v = cnode(N_NAME, c)
+    v.s1 = name
+    var fn: ptr<uint8> = asptr(0)
+    var cast: ptr<uint8> = asptr(0)
+    if t.kind == K_INT && (t.signed || t.sname != null) {
+        fn = "__nx_contract_int"
+        cast = "int64"
+    } else if t.kind == K_INT {
+        fn = "__nx_contract_uint"
+        cast = "uint64"
+    } else if t.kind == K_BOOL {
+        fn = "__nx_contract_bool"
+    } else if t.kind == K_PTR {
+        fn = "__nx_contract_ptr"
+        cast = "int64"
+    } else if t.kind == K_FLOAT {
+        fn = "__nx_contract_f64"
+        cast = "float64"
+    }
+    if fn == null {
+        return
+    }
+    var arg = v
+    if cast != null {
+        arg = cnode(N_CALL, c)
+        arg.s1 = cast
+        arg.list = vecNew()
+        arg.list.pushPtr(v)
+    }
+    var args = vecNew()
+    args.pushPtr(cstr(name, c))
+    args.pushPtr(arg)
+    b.list.pushPtr(ccall(fn, args, c))
+}
+
+// if !(умова) { звіт; вихід 1 } - у поточних областях видимості
+func contractCheck(f: ptr<Func>, c: ptr<Node>) {
+    cg_line = c.line
+    cg_file = c.file
+    var t = typeOf(c.a)
+    if t.kind != K_BOOL {
+        cgErr(cat4(contractKw(c), ": умова має бути bool (порівняння, &&, ||, !), а тут ", tyStr(t),
+            " - напиши, наприклад, x != 0"))
+    }
+    var neg = cnode(N_UNARY, c)
+    neg.s1 = "!"
+    neg.a = c.a
+    var b = cnode(N_BLOCK, c)
+    b.list = vecNew()
+    var text = c.s1
+    if text == null {
+        text = ""
+    }
+    var fname = diagFileName(c.file)
+    var head = vecNew()
+    head.pushPtr(cnum(c.flag, c))
+    head.pushPtr(cstr(f.name, c))
+    head.pushPtr(cstr(text, c))
+    if fname == null {
+        head.pushPtr(cnode(N_NULL, c))
+    } else {
+        head.pushPtr(cstr(fname, c))
+    }
+    head.pushPtr(cnum(c.line, c))
+    b.list.pushPtr(ccall("__nx_contract_fail", head, c))
+    if c.flag == 1 && cg_ensRes != 0 {
+        contractValue(b, "result", f.ret, c)
+    }
+    for i in 0..f.params.len {
+        var p: ptr<Param> = asptr(f.params.get(i))
+        if !strEq(p.name, "self") {
+            contractValue(b, p.name, p.type, c)
+        }
+    }
+    b.list.pushPtr(ccall("__nx_contract_end", vecNew(), c))
+    var iff = cnode(N_IF, c)
+    iff.a = neg
+    iff.b = b
+    stmt(iff)
+}
+
+// перевірити всі ensures на виході; значення return - у %rax/%xmm0 (hasValue), воно ж - result
+func emitEnsures(hasValue: bool) {
+    var saveLine = cg_line
+    var saveFile = cg_file
+    var keep = hasValue && cg_ensRes != 0
+    if keep {
+        if isFloat(cg_cur.ret) {
+            E(cat("movsd %xmm0, ", loc(cg_ensRes)))
+        } else {
+            E(cat("mov %rax, ", loc(cg_ensRes)))
+        }
+    }
+    // області - як на вході: параметри (+ result), без змінних тіла
+    var hidden = vecNew()
+    while cg_scopes.len > 1 {
+        hidden.pushPtr(asptr(cg_scopes.last()))
+        cg_scopes.pop()
+    }
+    var realTop = cg_scopes.get(0)
+    cg_scopes.set(0, int64(cg_ensTop))
+    cg_tyEp = cg_tyEp + 1   // області змінились - пам'ять typeOf недійсна
+    for i in 0..cg_ens.len {
+        contractCheck(cg_cur, nodeAt(cg_ens, i))
+    }
+    cg_scopes.set(0, realTop)
+    var j = hidden.len - 1
+    while j >= 0 {
+        cg_scopes.pushPtr(asptr(hidden.get(j)))
+        j = j - 1
+    }
+    cg_tyEp = cg_tyEp + 1
+    if keep {
+        if isFloat(cg_cur.ret) {
+            E(cat3("movsd ", loc(cg_ensRes), ", %xmm0"))
+        } else {
+            E(cat3("mov ", loc(cg_ensRes), ", %rax"))
+        }
+    }
+    cg_line = saveLine
+    cg_file = saveFile
 }
 
 // у тілі defer - без return, і без break/continue, що виходять за його межі

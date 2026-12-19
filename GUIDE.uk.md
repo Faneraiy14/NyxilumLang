@@ -805,6 +805,42 @@ if !winIsAdmin() { winRunAsAdmin("C:\\шлях\\app.exe", "--elevated") }
 
 Рядки: `winWide(s)` (UTF-8 -> UTF-16 з нулем, `alloc`; неправильний UTF-8 - `null`, код 1113), `winUtf8(w)`, `winWideLen(w)`. Реєстр (корені `WIN_HKCU`, `WIN_HKLM`, `WIN_HKCR`, `WIN_HKU`; завжди 64-бітний вигляд, як у regedit; `name = ""` - значення «за замовчуванням»): `winRegType`, `winRegGetDword(root, path, name, def)`, `winRegGetStr` (REG_SZ / REG_EXPAND_SZ без розгортання), `winRegSetDword`, `winRegSetStr`, `winRegDeleteValue` (значення, якого нема, - теж `true`), `winRegKeyExists`, `winRegDeleteKey` (лише порожній ключ), сирі `winRegRead`/`winRegWrite`. Служби (коротке ім'я, як у `sc.exe`): `winSvcState` (`WIN_SVC_STOPPED`, `WIN_SVC_RUNNING`...; 0 - не вдалося, 1060 - служби нема), `winSvcStartType` (`WIN_SVC_AUTO`, `WIN_SVC_DEMAND`, `WIN_SVC_DISABLED`...; -1), `winSvcSetStartType`, `winSvcStart`, `winSvcStop` (лише надсилають команду). Права: `winIsAdmin()`, `winRunAsAdmin(exe, args)` (вікно UAC). Помилки: `winLastError()` - код Win32, `winErrorText(code)` - текст ОС (`alloc`). Власної служби Windows (ServiceMain) поки не написати: колбеків із C у `sys/dyn` нема.
 
+### Контракти функцій (`requires`, `ensures`; системний режим)
+Між сигнатурою функції і `{` можна записати умови, які вона обіцяє дотримати. `requires` - передумова: перевіряється
+одразу після входу й бачить параметри (порушив - помилка в тому, хто викликає). `ensures` - післяумова: перевіряється
+на кожному виході, коли значення вже пораховане, але до `defer`; бачить параметри (такими, якими вони є на виході),
+глобальні змінні і `result` - значення, яке функція повертає (порушила - помилка в самій функції). Умов може бути
+скільки завгодно, кожна - `bool`:
+
+```
+func div(a: int64, b: int64) -> int64
+    requires b != 0
+    ensures result * b <= a
+{
+    return a / b
+}
+
+func clamp(x: int64, lo: int64, hi: int64) -> int64 requires lo <= hi ensures result >= lo && result <= hi {
+    ...
+}
+```
+
+Порушення зупиняє програму з кодом 1 і пише в stderr, яку умову порушено, і значення параметрів (цілі, `bool`,
+дробові - приблизно, вказівники; для `ensures` - ще й `result`):
+
+```
+Помилка виконання (div.nx, рядок 2): порушено передумову функції div: requires b != 0
+  значення: a = 7, b = 0
+  передумову має виконати той, хто викликає функцію
+```
+
+Працює з методами (умови бачать `self`), шаблонами `func f<T>` і переліками, з `-O`, `--check`, на Linux, Windows,
+macOS і ARM64. `requires` і `ensures` - не ключові слова: так і далі можна назвати змінну. `nx compile-native файл.nx
+-o програма --no-contracts` (або `nxc --no-contracts`) - зібрати без перевірок: умови розбираються, але код для них не
+генерується. Поки лише системний режим: у динамічному (`nx файл.nx`, байткод) - чесна помилка. Ідея - з мови Rattle від
+Anthropic, де такі умови згодом доводяться ще до запуску; тут поки лише перевірка під час роботи. Приклад -
+[native-examples/contracts/](native-examples/contracts/).
+
 ## Як запустити
 Після встановлення (див. INSTALL.md) команда `nx` доступна на будь-якій
 платформі (Windows/Linux/Mac) — передайте шлях до файлу:

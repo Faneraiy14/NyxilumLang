@@ -779,6 +779,42 @@ if !winIsAdmin() { winRunAsAdmin("C:\\path\\app.exe", "--elevated") }
 
 Strings: `winWide(s)` (UTF-8 -> NUL-terminated UTF-16, `alloc`; invalid UTF-8 gives `null`, code 1113), `winUtf8(w)`, `winWideLen(w)`. Registry (roots `WIN_HKCU`, `WIN_HKLM`, `WIN_HKCR`, `WIN_HKU`; always the 64-bit view, as in regedit; `name = ""` is the default value): `winRegType`, `winRegGetDword(root, path, name, def)`, `winRegGetStr` (REG_SZ / REG_EXPAND_SZ, not expanded), `winRegSetDword`, `winRegSetStr`, `winRegDeleteValue` (a missing value is `true` too), `winRegKeyExists`, `winRegDeleteKey` (empty keys only), raw `winRegRead`/`winRegWrite`. Services (short name, as in `sc.exe`): `winSvcState` (`WIN_SVC_STOPPED`, `WIN_SVC_RUNNING`...; 0 - failed, 1060 - no such service), `winSvcStartType` (`WIN_SVC_AUTO`, `WIN_SVC_DEMAND`, `WIN_SVC_DISABLED`...; -1), `winSvcSetStartType`, `winSvcStart`, `winSvcStop` (they only send the command). Rights: `winIsAdmin()`, `winRunAsAdmin(exe, args)` (UAC prompt). Errors: `winLastError()` is the Win32 code, `winErrorText(code)` the OS text (`alloc`). An own Windows service (ServiceMain) is not possible yet: `sys/dyn` has no callbacks from C.
 
+### Function contracts (`requires`, `ensures`; system mode)
+Between a function's signature and its `{` you can write conditions the function promises to keep. `requires` is a
+precondition: it is checked right after entry and sees the parameters (if it fails, the caller is at fault). `ensures`
+is a postcondition: it is checked at every exit, once the return value is computed but before `defer`; it sees the
+parameters (as they are at exit), globals and `result`, the value being returned (if it fails, the function itself is
+at fault). Any number of conditions, each a `bool`:
+
+```
+func div(a: int64, b: int64) -> int64
+    requires b != 0
+    ensures result * b <= a
+{
+    return a / b
+}
+
+func clamp(x: int64, lo: int64, hi: int64) -> int64 requires lo <= hi ensures result >= lo && result <= hi {
+    ...
+}
+```
+
+A violation stops the program with exit code 1 and writes to stderr which condition failed and the parameter values
+(integers, `bool`, floats approximately, pointers; for `ensures` also `result`):
+
+```
+Помилка виконання (div.nx, рядок 2): порушено передумову функції div: requires b != 0
+  значення: a = 7, b = 0
+  передумову має виконати той, хто викликає функцію
+```
+
+Works with methods (conditions see `self`), generics `func f<T>` and enums, with `-O`, `--check`, on Linux, Windows,
+macOS and ARM64. `requires` and `ensures` are not keywords: you can still use them as variable names.
+`nx compile-native file.nx -o program --no-contracts` (or `nxc --no-contracts`) builds without the checks: conditions are
+parsed, but no code is generated for them. System mode only for now: dynamic mode (`nx file.nx`, bytecode) gives an
+honest error. The idea comes from Anthropic's Rattle language, where such conditions are later proven before the program
+runs; here they are only checked at run time so far. Example: [native-examples/contracts/](native-examples/contracts/).
+
 ## How to Run
 After installation (see INSTALL.md), the `nx` command is available on any
 platform (Windows/Linux/Mac) — pass it a file path:
