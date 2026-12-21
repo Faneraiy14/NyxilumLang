@@ -201,7 +201,11 @@ func gen(e: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     if k == N_NAME {
         var lv = tryLocal(e.s1)
         if lv != null {
-            loadLocal(lv.off, lv.type)
+            if lv.narrow {
+                loadMem(loc(lv.off), lv.type)
+            } else {
+                loadLocal(lv.off, lv.type)
+            }
             return lv.type
         }
         var g = globalGet(e.s1)
@@ -672,6 +676,10 @@ func floatPure(e: ptr<Node>) -> bool {
 func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
     var want = want0
     var op = bin.s1
+    // мітку «хибно» від cond() забрати одразу: typeOf нижче проганяє gen операндів, і вкладене порівняння
+    // (if f(a > b) == 5) забрало б її собі - перехід лишився б у відкинутому коді, а умова завжди «так»
+    var jumpFalse = cg_condJump
+    cg_condJump = asptr(0)
     if __diag_friendly && strEq(op, "+") && interpLeft(bin) {
         cgErr("рядок із \${...} поки можна лише одразу друкувати: print(\"x = \${x}\") або put(...); щоб зібрати рядок у пам'яті - StrBuf: var b = strBufNew(), b.add(\"x = \"), b.addInt(x), b.cstr()")
     }
@@ -748,8 +756,6 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
         rh = asptr(0)
     }
 
-    var jumpFalse = cg_condJump
-    cg_condJump = asptr(0)
     // Q2: ліворуч - дробова змінна в пам'яті, праворуч - складний вираз без побічних ефектів:
     // спершу правий (у %xmm0 -> %xmm1), потім лівий прямо з пам'яті - без push/pop
     var lt: ptr<Ty> = asptr(0)
@@ -804,6 +810,10 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
         rt = asptr(srtv)
     } else if fsimple == null && !fLit && !fswap {
         pushT(lt)
+        // x * (2 + 3) з дробовим x: вираз із самих літералів - теж дробовий (-O вище, у fswap, так і рахує)
+        if rh == null && isFloat(lt) {
+            rh = lt
+        }
         rt = gen(bin.b, rh)
     }
 
@@ -1839,7 +1849,8 @@ func inlEmit(f: ptr<Func>, args: ptr<Vec>) -> ptr<Ty> {
     // аргумент - змінна викликача в збереженому регістрі того самого типу: параметр - її псевдонім, без копії.
     // Безпечно, бо ні аргументи, ні тіло нічого не присвоюють і не беруть addr, тіло не бачить змінних
     // викликача (inlCan), а виклики всередині збережених регістрів не псують
-    var alias = !inlMut(nodeAt(f.decl.b.list, 0).a)
+    var bodyMut = inlMut(nodeAt(f.decl.b.list, 0).a)
+    var alias = !bodyMut
     for q in 0..args.len {
         if inlMut(nodeAt(args, q)) {
             alias = false
@@ -1886,6 +1897,7 @@ func inlEmit(f: ptr<Func>, args: ptr<Vec>) -> ptr<Ty> {
         l.type = p2.type
         l.off = offs.get(i)
         l.cst = false
+        l.narrow = bodyMut && isInt(p2.type) && p2.type.size < 8
         sc.put(p2.name, int64(l))
         i = i + 1
     }
