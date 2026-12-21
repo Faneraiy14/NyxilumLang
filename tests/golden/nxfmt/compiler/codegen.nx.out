@@ -94,6 +94,8 @@ var cgFuncNestingStack = []
 var cgPendingCalls = []        // [позиція, ім'я функції]
 var cgPendingFunctionRefs = [] // [константа-funcref, ім'я функції]
 var cgLoops = []               // стек [breakJumps, continueJumps, tryDepth]
+var cgFrames = []              // стек [вид, stored, exposed, base, окремі слоти] - див. cgSlotFor
+var cgRangeVars = []           // змінні for i in a..b, у тілі яких ми зараз
 var cgTryDepth = 0
 var cgGlobalNames = newMap()
 var cgAtTopLevel = false
@@ -194,6 +196,9 @@ func cgReset() {
     cgPendingCalls = []
     cgPendingFunctionRefs = []
     cgLoops = []
+    cgFrames = []
+    cgRangeVars = []
+    cgPushFrame(cgFR_FUNC)
     cgTryDepth = 0
     cgGlobalNames = newMap()
     cgAtTopLevel = false
@@ -404,6 +409,10 @@ func cgResolveMethodOwnerInChain(startStructName, methodName) {
     while (current != null && !mapHas(seen, current) && mapHas(cgStructsByName, current)) {
         mapSet(seen, current, true)
         var decl = mapGet(cgStructsByName, current)
+        // метод, оголошений поза структурою (func P.m() ...): таблиця функцій тут ще без успадкованих
+        if (mapHas(cgFunctions, current + "." + methodName)) {
+            return current
+        }
         for m in mapGet(decl, "Methods") {
             if (cgLastSegment(mapGet(m, "Name")) == methodName) {
                 return current
@@ -580,6 +589,9 @@ func cgRegisterFunctions(statements) {
             cgRegisterFunctions(mapGet(mapGet(stmt, "Body"), "Statements"))
         } else if (kind == "BlockStatement") {
             cgRegisterFunctions(mapGet(stmt, "Statements"))
+        } else if (kind == "TryStatement") {
+            cgRegisterFunctions(mapGet(mapGet(stmt, "TryBlock"), "Statements"))
+            cgRegisterFunctions(mapGet(mapGet(stmt, "CatchBlock"), "Statements"))
         }
     }
 }
@@ -611,6 +623,7 @@ func cgCompileFunctions(statements) {
             var oldVars = cgCopyMap(cgVars)
             var oldVarCounter = cgVarCounter
             cgVarCounter = 0
+            cgPushFrame(cgFR_FUNC)
 
             var params = mapGet(stmt, "Parameters")
             var j = len(params) - 1
@@ -620,6 +633,7 @@ func cgCompileFunctions(statements) {
                 cgVarCounter = cgVarCounter + 1
                 cgDeclareVar(mapGet(cgVars, pName), pName)
                 cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, pName))
+                cgNoteStore(pName)
                 j = j - 1
             }
             if (mapGet(stmt, "Contracts") != null) {
@@ -634,6 +648,7 @@ func cgCompileFunctions(statements) {
                 cgEmit(cgOP_RETURN)
             }
             cgEns = null
+            pop(cgFrames)
 
             cgVars = oldVars
             cgVarCounter = oldVarCounter
@@ -655,6 +670,9 @@ func cgCompileFunctions(statements) {
             cgCompileFunctions(mapGet(mapGet(stmt, "Body"), "Statements"))
         } else if (kind == "BlockStatement") {
             cgCompileFunctions(mapGet(stmt, "Statements"))
+        } else if (kind == "TryStatement") {
+            cgCompileFunctions(mapGet(mapGet(stmt, "TryBlock"), "Statements"))
+            cgCompileFunctions(mapGet(mapGet(stmt, "CatchBlock"), "Statements"))
         }
     }
 }
@@ -678,6 +696,227 @@ func cgCompileStatement(stmt) {
             throw "рядок " + line + ": " + e
         }
         throw e
+    }
+}
+
+// ---------------- слоти повторних оголошень (= bcSlotFor у selfhost/bytecode.nx) ----------------
+// Другий «var x» (чи catch (x), for x) у тій самій функції - та сама змінна, той самий слот: інакше після
+// if c { var r = 1 } else { var r = 2 } ім'я r вказувало б на слот гілки, яку могли й не пройти (друкувало 0).
+// Виняток - цикл, де x вже прочитано до цього «var» і не після запису в тому ж оберті (умова while, межа for,
+// початок тіла): там прочитане мусить і далі бути зовнішнім x, тож «var» у циклі пише в окремий слот. Його
+// заводимо на вході в цикл зі значенням зовнішнього x, і поки «var» не виконано, він іде за зовнішнім (гілку
+// з «var» можуть і не пройти); після циклу значення повертаємо в x.
+// Рамки: гілка/тіло (stored - що в ній напевно вже записано), цикл (exposed - що читали до запису), функція, лямбда.
+var cgFR_BODY = 0
+var cgFR_LOOP = 1
+var cgFR_FUNC = 2
+var cgFR_LAMBDA = 3
+
+func cgPushFrame(kind) {
+    // base: слоти, менші за нього, для циклу - зовнішні; останнє - [ім'я, слот назовні, окремий слот]
+    append(cgFrames, [kind, newMap(), newMap(), cgVarCounter, []])
+}
+
+func cgNoteStore(name) {
+    mapSet(cgFrames[len(cgFrames) - 1][1], name, true)
+    cgSyncPre(mapGet(cgVars, name))
+}
+
+// у slot щойно записано: окремі слоти циклів навколо, заведені для цієї змінної, - слідом
+func cgSyncPre(slot) {
+    var i = len(cgFrames) - 1
+    while (i >= 0) {
+        var f = cgFrames[i]
+        if (f[0] == cgFR_FUNC || f[0] == cgFR_LAMBDA) {
+            return
+        }
+        for pre in f[4] {
+            if (pre[1] == slot) {
+                cgEmit1(cgOP_LOAD_VAR, slot)
+                cgEmit1(cgOP_STORE_VAR, pre[2])
+            }
+        }
+        i = i - 1
+    }
+}
+
+func cgNoteRead(name) {
+    var i = len(cgFrames) - 1
+    while (i >= 0) {
+        var f = cgFrames[i]
+        if (mapHas(f[1], name)) {
+            return
+        }
+        if (f[0] == cgFR_LOOP) {
+            if (mapGet(cgVars, name) < f[3]) {
+                mapSet(f[2], name, true)
+            }
+        } else if (f[0] == cgFR_FUNC) {
+            return
+        }
+        i = i - 1
+    }
+}
+
+// найзовнішній цикл, що читає зовнішнє name до цього оголошення, або null
+func cgReadInLoop(name) {
+    var res = null
+    var i = len(cgFrames) - 1
+    while (i >= 0) {
+        var f = cgFrames[i]
+        if (f[0] == cgFR_FUNC || f[0] == cgFR_LAMBDA) {
+            break
+        }
+        if (f[0] == cgFR_LOOP && mapHas(f[2], name) && mapGet(cgVars, name) < f[3]) {
+            res = f
+        }
+        i = i - 1
+    }
+    return res
+}
+
+func cgNewLocal(name) {
+    mapSet(cgVars, name, cgVarCounter)
+    cgVarCounter = cgVarCounter + 1
+    cgDeclareVar(mapGet(cgVars, name), name)
+    return mapGet(cgVars, name)
+}
+
+// слот для оголошення name: наявний або новий (правило - вище)
+func cgSlotFor(name) {
+    if (!mapHas(cgVars, name)) {
+        return cgNewLocal(name)
+    }
+    var cur = mapGet(cgVars, name)
+    var f = cgReadInLoop(name)
+    if (f == null) {
+        return cur
+    }
+    for pre in f[4] {
+        if (pre[0] == name && pre[1] == cur) {
+            mapSet(cgVars, name, pre[2])
+            cgDeclareVar(pre[2], name)
+            return pre[2]
+        }
+    }
+    return cgNewLocal(name)
+}
+
+// імена, які оголошує n (вкладені функції й лямбди мають власні змінні)
+func cgDeclared(n, out) {
+    if (typeOf(n) == "array") {
+        for x in n {
+            cgDeclared(x, out)
+        }
+        return
+    }
+    if (typeOf(n) != "map") {
+        return
+    }
+    var kind = mapGet(n, "kind")
+    if (kind == "FunctionDeclaration" || kind == "FunctionExpression" || kind == "StructDeclaration") {
+        return
+    }
+    if (kind == "VariableDeclaration") {
+        mapSet(out, mapGet(n, "Name"), true)
+    } else if (kind == "ForStatement") {
+        mapSet(out, mapGet(n, "VariableName"), true)
+    } else if (kind == "TryStatement") {
+        mapSet(out, mapGet(n, "CatchVariableName"), true)
+    }
+    for k in mapKeys(n) {
+        cgDeclared(mapGet(n, k), out)
+    }
+}
+
+// чи згадує n ім'я name - читання, запис чи виклик, лямбди теж
+func cgMentions(n, name) {
+    if (typeOf(n) == "array") {
+        for x in n {
+            if (cgMentions(x, name)) {
+                return true
+            }
+        }
+        return false
+    }
+    if (typeOf(n) != "map") {
+        return false
+    }
+    var kind = mapGet(n, "kind")
+    if (kind == "FunctionDeclaration" || kind == "StructDeclaration") {
+        return false
+    }
+    if (kind == "VariableExpression" && mapGet(n, "Name") == name) {
+        return true
+    }
+    if (kind == "CallExpression" && mapGet(n, "FunctionName") == name) {
+        return true
+    }
+    for k in mapKeys(n) {
+        if (cgMentions(mapGet(n, k), name)) {
+            return true
+        }
+    }
+    return false
+}
+
+// чи може оберт прочитати name раніше, ніж «var name» прямо в тілі циклу
+func cgMayReadFirst(body, name) {
+    for st in mapGet(body, "Statements") {
+        if (cgMentions(st, name)) {
+            return true
+        }
+        if (mapGet(st, "kind") == "VariableDeclaration" && mapGet(st, "Name") == name) {
+            return false
+        }
+    }
+    return false
+}
+
+// рамка циклу; перед самим циклом - окремі слоти для зовнішніх змінних, які тіло і читає, і оголошує ще раз
+func cgLoopFrame(cond, body, rangeVar) {
+    var pre = []
+    var base = cgVarCounter
+    if (mapGet(body, "kind") == "BlockStatement") {
+        var decl = newMap()
+        cgDeclared(body, decl)
+        for nm in mapKeys(cgVars) {
+            if (mapHas(decl, nm) && (cgMentions(cond, nm) || cgMayReadFirst(body, nm))) {
+                var from = mapGet(cgVars, nm)
+                append(pre, [nm, from, cgVarCounter])
+                if (nm != rangeVar) {
+                    cgEmit1(cgOP_LOAD_VAR, from)
+                    cgEmit1(cgOP_STORE_VAR, cgVarCounter)
+                }
+                cgVarCounter = cgVarCounter + 1
+            }
+        }
+    }
+    cgPushFrame(cgFR_LOOP)
+    cgFrames[len(cgFrames) - 1][3] = base
+    cgFrames[len(cgFrames) - 1][4] = pre
+}
+
+// початок тіла for i in a..b: якщо тіло оголошує i ще раз, окремий слот щооберту починає з лічильника
+func cgRangeVarCopy(rangeVar) {
+    for pre in cgFrames[len(cgFrames) - 1][4] {
+        if (pre[0] == rangeVar) {
+            cgEmit1(cgOP_LOAD_VAR, pre[1])
+            cgEmit1(cgOP_STORE_VAR, pre[2])
+        }
+    }
+}
+
+// кінець циклу: окремі слоти - назад у зовнішні змінні
+func cgLoopFrameEnd(rangeVar) {
+    for pre in pop(cgFrames)[4] {
+        if (mapGet(cgVars, pre[0]) == pre[2] && pre[0] != rangeVar) {
+            cgEmit1(cgOP_LOAD_VAR, pre[2])
+            cgKeepParam(pre[1])
+            cgEmit1(cgOP_STORE_VAR, pre[1])
+            mapSet(cgVars, pre[0], pre[1])
+            cgSyncPre(pre[1])
+        }
     }
 }
 
@@ -708,8 +947,10 @@ func cgCompileStatementCore(stmt) {
     }
     if (kind == "ExpressionStatement") {
         var ex = mapGet(stmt, "Expression")
-        cgCompileExpression(ex)
-        if (!(mapGet(ex, "kind") == "BinaryExpression" && mapGet(ex, "Operator") == "=")) {
+        if (mapGet(ex, "kind") == "BinaryExpression" && mapGet(ex, "Operator") == "=") {
+            cgCompileAssign(ex, false)
+        } else {
+            cgCompileExpression(ex)
             cgEmit(cgOP_POP)
         }
         return
@@ -740,10 +981,10 @@ func cgCompileStatementCore(stmt) {
                 cgPatchJump(stateSkip)
             }
         } else {
-            mapSet(cgVars, vName, cgVarCounter)
-            cgVarCounter = cgVarCounter + 1
-            cgDeclareVar(mapGet(cgVars, vName), vName)
-            cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, vName))
+            var slot = cgSlotFor(vName)
+            cgKeepParam(slot)
+            cgEmit1(cgOP_STORE_VAR, slot)
+            cgNoteStore(vName)
         }
         return
     }
@@ -751,25 +992,32 @@ func cgCompileStatementCore(stmt) {
         cgCompileExpression(mapGet(stmt, "Condition"))
         cgEmit1(cgOP_JUMP_IF_FALSE, 0)
         var jumpPos = len(cgCode) - cgARG_SIZE
+        cgPushFrame(cgFR_BODY)
         cgCompileStatement(mapGet(stmt, "ThenBlock"))
+        pop(cgFrames)
         cgEmit1(cgOP_JUMP, 0)
         var jumpEndPos = len(cgCode) - cgARG_SIZE
         cgPatchJump(jumpPos)
         var eb = mapGet(stmt, "ElseBlock")
         if (eb != null) {
+            cgPushFrame(cgFR_BODY)
             cgCompileStatement(eb)
+            pop(cgFrames)
         }
         cgPatchJump(jumpEndPos)
         return
     }
     if (kind == "WhileStatement") {
+        cgLoopFrame(mapGet(stmt, "Condition"), mapGet(stmt, "Body"), null)
         var startPos = len(cgCode)
         cgCompileExpression(mapGet(stmt, "Condition"))
         cgEmit1(cgOP_JUMP_IF_FALSE, 0)
         var jumpPos2 = len(cgCode) - cgARG_SIZE
 
         append(cgLoops, cgNewLoop())
+        cgPushFrame(cgFR_BODY)
         cgCompileStatement(mapGet(stmt, "Body"))
+        pop(cgFrames)
         var whileLoop = pop(cgLoops)
 
         for pos in whileLoop[1] {
@@ -780,10 +1028,16 @@ func cgCompileStatementCore(stmt) {
         for pos in whileLoop[0] {
             cgPatchJump(pos)
         }
+        cgLoopFrameEnd(null)
         return
     }
     if (kind == "ForStatement") {
         var varName = mapGet(stmt, "VariableName")
+        // for i усередині for i in a..b: після внутрішнього циклу i - знову зовнішня
+        var outerSlot = -1
+        if (contains(cgRangeVars, varName)) {
+            outerSlot = mapGet(cgVars, varName)
+        }
         if (mapGet(stmt, "End") == null) {
             cgCompileExpression(mapGet(stmt, "Start"))
             var arrSlot = cgVarCounter
@@ -795,9 +1049,8 @@ func cgCompileStatementCore(stmt) {
             cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(0)))
             cgEmit1(cgOP_STORE_VAR, idxSlot)
 
-            mapSet(cgVars, varName, cgVarCounter)
-            cgVarCounter = cgVarCounter + 1
-            cgDeclareVar(mapGet(cgVars, varName), varName)
+            var elSlot = cgSlotFor(varName)
+            cgLoopFrame(null, mapGet(stmt, "Body"), varName)
 
             var arrLoopStart = len(cgCode)
             cgEmit1(cgOP_LOAD_VAR, idxSlot)
@@ -810,10 +1063,14 @@ func cgCompileStatementCore(stmt) {
             cgEmit1(cgOP_LOAD_VAR, arrSlot)
             cgEmit1(cgOP_LOAD_VAR, idxSlot)
             cgEmit(cgOP_ARRAY_GET)
-            cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, varName))
+            cgKeepParam(elSlot)
+            cgEmit1(cgOP_STORE_VAR, elSlot)
 
             append(cgLoops, cgNewLoop())
+            cgPushFrame(cgFR_BODY)
+            cgNoteStore(varName)
             cgCompileStatement(mapGet(stmt, "Body"))
+            pop(cgFrames)
             var forEachLoop = pop(cgLoops)
 
             var incrPos = len(cgCode)
@@ -831,24 +1088,42 @@ func cgCompileStatementCore(stmt) {
             for pos in forEachLoop[0] {
                 cgPatchJump(pos)
             }
+            cgLoopFrameEnd(varName)
+            if (outerSlot >= 0) {
+                mapSet(cgVars, varName, outerSlot)
+            }
             return
         }
 
-        mapSet(cgVars, varName, cgVarCounter)
-        cgVarCounter = cgVarCounter + 1
-        cgDeclareVar(mapGet(cgVars, varName), varName)
-        cgCompileExpression(mapGet(stmt, "Start"))
-        cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, varName))
+        var iSlot = 0
+        if (mapHas(cgVars, varName)) {
+            cgCompileExpression(mapGet(stmt, "Start"))      // for i in i..5: початок - ще старе i
+            iSlot = cgSlotFor(varName)
+        } else {
+            iSlot = cgNewLocal(varName)
+            cgCompileExpression(mapGet(stmt, "Start"))
+        }
+        cgKeepParam(iSlot)
+        cgEmit1(cgOP_STORE_VAR, iSlot)
+        cgNoteStore(varName)
 
+        cgLoopFrame(mapGet(stmt, "End"), mapGet(stmt, "Body"), varName)
         var forStart = len(cgCode)
-        cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, varName))
+        cgEmit1(cgOP_LOAD_VAR, iSlot)
+        cgNoteRead(varName)
         cgCompileExpression(mapGet(stmt, "End"))
         cgEmit(cgOP_LT)
         cgEmit1(cgOP_JUMP_IF_FALSE, 0)
         var forJump = len(cgCode) - cgARG_SIZE
 
         append(cgLoops, cgNewLoop())
+        append(cgRangeVars, varName)
+        cgRangeVarCopy(varName)
+        cgPushFrame(cgFR_BODY)
         cgCompileStatement(mapGet(stmt, "Body"))
+        pop(cgFrames)
+        pop(cgRangeVars)
+        mapSet(cgVars, varName, iSlot)          // «var i» у тілі - окрема змінна, лічильник - цей
         var forLoop = pop(cgLoops)
 
         var forIncrPos = len(cgCode)
@@ -856,15 +1131,20 @@ func cgCompileStatementCore(stmt) {
             cgPatchJumpTo(pos, forIncrPos)
         }
 
-        cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, varName))
+        cgEmit1(cgOP_LOAD_VAR, iSlot)
         cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(1)))
         cgEmit(cgOP_ADD)
-        cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, varName))
+        cgEmit1(cgOP_STORE_VAR, iSlot)
         cgEmit1(cgOP_JUMP, forStart)
 
         cgPatchJump(forJump)
         for pos in forLoop[0] {
             cgPatchJump(pos)
+        }
+        cgLoopFrameEnd(varName)
+        cgSyncPre(iSlot)
+        if (outerSlot >= 0) {
+            mapSet(cgVars, varName, outerSlot)
         }
         return
     }
@@ -893,16 +1173,27 @@ func cgCompileStatementCore(stmt) {
     }
     if (kind == "TryStatement") {
         var catchName = mapGet(stmt, "CatchVariableName")
-        mapSet(cgVars, catchName, cgVarCounter)
-        cgVarCounter = cgVarCounter + 1
-        var catchVarSlot = mapGet(cgVars, catchName)
-        cgDeclareVar(catchVarSlot, catchName)
+        var prevSlot = -1
+        if (mapHas(cgVars, catchName)) {
+            prevSlot = mapGet(cgVars, catchName)
+        }
+        var catchVarSlot = cgSlotFor(catchName)
+        if (prevSlot >= 0) {
+            mapSet(cgVars, catchName, prevSlot)     // у тілі try це ім'я - ще попередня змінна
+        }
 
-        cgEmit2(cgOP_TRY_BEGIN, 0, catchVarSlot)
+        var errSlot = catchVarSlot
+        if (cgKeepIndex(catchVarSlot) >= 0) {
+            errSlot = cgVarCounter          // помилку - спершу вбік: параметр ще треба зберегти для ensures
+            cgVarCounter = cgVarCounter + 1
+        }
+        cgEmit2(cgOP_TRY_BEGIN, 0, errSlot)
         var catchAddrPatchPos = len(cgCode) - 2 * cgARG_SIZE
 
         cgTryDepth = cgTryDepth + 1
+        cgPushFrame(cgFR_BODY)
         cgCompileStatement(mapGet(stmt, "TryBlock"))
+        pop(cgFrames)
         cgTryDepth = cgTryDepth - 1
         cgEmit(cgOP_TRY_END)
         cgEmit1(cgOP_JUMP, 0)
@@ -910,7 +1201,15 @@ func cgCompileStatementCore(stmt) {
 
         cgPatchJump(catchAddrPatchPos)
         mapSet(cgVars, catchName, catchVarSlot)
+        if (errSlot != catchVarSlot) {
+            cgKeepParam(catchVarSlot)
+            cgEmit1(cgOP_LOAD_VAR, errSlot)
+            cgEmit1(cgOP_STORE_VAR, catchVarSlot)
+        }
+        cgPushFrame(cgFR_BODY)
+        cgNoteStore(catchName)
         cgCompileStatement(mapGet(stmt, "CatchBlock"))
+        pop(cgFrames)
         cgPatchJump(jumpOverCatchPos)
         return
     }
@@ -983,6 +1282,58 @@ func cgCompileArgs(args) {
     }
 }
 
+// присвоєння; value - результат потрібен виразу навколо (y = x = 5, f(x = 5)): тоді він лишається на стеку
+func cgCompileAssign(expr, value) {
+    var left = mapGet(expr, "Left")
+    var right = mapGet(expr, "Right")
+    var lk = mapGet(left, "kind")
+    if (lk == "VariableExpression") {
+        var vn = mapGet(left, "Name")
+        cgCompileExpression(right)
+        if (mapHas(cgVars, vn)) {
+            cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, vn))
+            cgNoteStore(vn)
+            if (value) {
+                cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, vn))
+            }
+        } else if (mapHas(cgGlobalNames, vn)) {
+            cgEmit1(cgOP_SET_GLOBAL, cgAddConstant(cgConstStr(vn)))
+            if (value) {
+                cgEmit1(cgOP_GET_GLOBAL, cgAddConstant(cgConstStr(vn)))
+            }
+        } else {
+            throw "Змінна '" + vn + "' не оголошена"
+        }
+        return
+    }
+    if (lk != "IndexExpression" && lk != "MemberAccessExpression") {
+        throw "Ліва частина присвоєння повинна бути змінною, елементом масиву або полем структури"
+    }
+    if (lk == "IndexExpression") {
+        cgCompileExpression(mapGet(left, "Array"))
+        cgCompileExpression(mapGet(left, "Index"))
+    } else {
+        cgCompileExpression(mapGet(left, "Object"))
+        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(left, "Member"))))
+    }
+    cgCompileExpression(right)
+    var tmp = 0
+    if (value) {
+        tmp = cgVarCounter
+        cgVarCounter = cgVarCounter + 1
+        cgEmit1(cgOP_STORE_VAR, tmp)
+        cgEmit1(cgOP_LOAD_VAR, tmp)
+    }
+    if (lk == "IndexExpression") {
+        cgEmit(cgOP_ARRAY_SET)
+    } else {
+        cgEmit(cgOP_STRUCT_SET)
+    }
+    if (value) {
+        cgEmit1(cgOP_LOAD_VAR, tmp)
+    }
+}
+
 func cgCompileExpression(expr) {
     var kind = mapGet(expr, "kind")
     if (kind == "LiteralExpression") {
@@ -992,6 +1343,7 @@ func cgCompileExpression(expr) {
     if (kind == "VariableExpression") {
         var name = mapGet(expr, "Name")
         if (mapHas(cgVars, name)) {
+            cgNoteRead(name)
             cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, name))
             return
         }
@@ -1019,37 +1371,16 @@ func cgCompileExpression(expr) {
         var left = mapGet(expr, "Left")
         var right = mapGet(expr, "Right")
         if (op == "=") {
-            var lk = mapGet(left, "kind")
-            if (lk == "VariableExpression") {
-                var vn = mapGet(left, "Name")
-                cgCompileExpression(right)
-                if (mapHas(cgVars, vn)) {
-                    cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, vn))
-                } else if (mapHas(cgGlobalNames, vn)) {
-                    cgEmit1(cgOP_SET_GLOBAL, cgAddConstant(cgConstStr(vn)))
-                } else {
-                    throw "Змінна '" + vn + "' не оголошена"
-                }
-            } else if (lk == "IndexExpression") {
-                cgCompileExpression(mapGet(left, "Array"))
-                cgCompileExpression(mapGet(left, "Index"))
-                cgCompileExpression(right)
-                cgEmit(cgOP_ARRAY_SET)
-            } else if (lk == "MemberAccessExpression") {
-                cgCompileExpression(mapGet(left, "Object"))
-                cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(left, "Member"))))
-                cgCompileExpression(right)
-                cgEmit(cgOP_STRUCT_SET)
-            } else {
-                throw "Ліва частина присвоєння повинна бути змінною, елементом масиву або полем структури"
-            }
+            cgCompileAssign(expr, true)
             return
         }
         if (op == "&&") {
             cgCompileExpression(left)
             cgEmit1(cgOP_JUMP_IF_FALSE, 0)
             var falseJump = len(cgCode) - cgARG_SIZE
+            cgPushFrame(cgFR_BODY)
             cgCompileExpression(right)
+            pop(cgFrames)
             cgEmit(cgOP_NOT)
             cgEmit(cgOP_NOT)
             cgEmit1(cgOP_JUMP, 0)
@@ -1067,7 +1398,9 @@ func cgCompileExpression(expr) {
             cgEmit1(cgOP_JUMP, 0)
             var endJump2 = len(cgCode) - cgARG_SIZE
             cgPatchJump(falseJump2)
+            cgPushFrame(cgFR_BODY)
             cgCompileExpression(right)
+            pop(cgFrames)
             cgEmit(cgOP_NOT)
             cgEmit(cgOP_NOT)
             cgPatchJump(endJump2)
@@ -1134,6 +1467,7 @@ func cgCompileExpression(expr) {
             var nameConst = cgAddConstant(cgConstStr(fn))
             cgEmit2(cgOP_CALL_NATIVE, nameConst, len(args))
         } else if (mapHas(cgVars, fn)) {
+            cgNoteRead(fn)
             cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, fn))
             cgCompileArgs(args)
             cgEmit1(cgOP_CALL_VALUE, len(args))
@@ -1200,6 +1534,9 @@ func cgCompileExpression(expr) {
         var oldEns = cgEns
         cgEns = null
         cgAtTopLevel = false
+        var oldLoops = cgLoops      // break/continue у лямбді - лише для її власних циклів
+        cgLoops = []
+        cgPushFrame(cgFR_LAMBDA)
 
         var params = mapGet(expr, "Parameters")
         var j = len(params) - 1
@@ -1209,12 +1546,15 @@ func cgCompileExpression(expr) {
             cgVarCounter = cgVarCounter + 1
             cgDeclareVar(mapGet(cgVars, pName), pName)
             cgEmit1(cgOP_STORE_VAR, mapGet(cgVars, pName))
+            cgNoteStore(pName)
             j = j - 1
         }
 
         cgCompileStatement(mapGet(expr, "Body"))
         cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstNull()))
         cgEmit(cgOP_RETURN)
+        pop(cgFrames)
+        cgLoops = oldLoops
 
         cgVars = oldVars
         cgVarCounter = oldVarCounter
@@ -1266,6 +1606,10 @@ func cgCompileExpression(expr) {
 // функції (власний catch не ловить порушення), перевірки в області «параметри + old + result», return.
 var cgEns = null
 var cgEnsVars = null
+// параметри функції з ensures, чиї імена тіло оголошує ще раз (var, for, catch - той самий слот): умова після тіла
+// має бачити сам параметр, тож перед першим таким записом його значення йде в прихований слот. Трійки
+// [слот параметра, слот «ще не збережено», слот значення]
+var cgEnsKeep = []
 var cgEnsRes = 0
 var cgEnsTry = 0
 var cgEnsFn = null
@@ -1496,9 +1840,87 @@ func cgContractsBegin(fn) {
     cgEnsRes = mapGet(cgVars, "result#")
     cgEnsVars = cgCopyMap(cgVars)
     mapSet(cgEnsVars, "result", cgEnsRes)
+    cgEnsKeep = []
+    for p in mapGet(fn, "Parameters") {
+        var pn = mapGet(p, "Name")
+        if (cgRedeclares(mapGet(fn, "Body"), pn)) {
+            var open = cgVarCounter
+            cgVarCounter = cgVarCounter + 2
+            append(cgEnsKeep, [mapGet(cgVars, pn), open, open + 1])
+            mapSet(cgEnsVars, pn, open + 1)
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(1)))
+            cgEmit1(cgOP_STORE_VAR, open)
+        }
+    }
     cgEnsTry = cgTryDepth
     cgEnsFn = fn
     cgEns = ens
+}
+
+// чи оголошує тіло функції ім'я name ще раз (вкладені функції й лямбди мають власні змінні)
+func cgRedeclares(n, name) {
+    if (n == null) {
+        return false
+    }
+    if (typeOf(n) == "array") {
+        for x in n {
+            if (cgRedeclares(x, name)) {
+                return true
+            }
+        }
+        return false
+    }
+    if (typeOf(n) != "map") {
+        return false
+    }
+    var kind = mapGet(n, "kind")
+    if (kind == "FunctionDeclaration" || kind == "FunctionExpression" || kind == "StructDeclaration") {
+        return false
+    }
+    if (kind == "VariableDeclaration" && mapGet(n, "Name") == name) {
+        return true
+    }
+    if (kind == "ForStatement" && mapGet(n, "VariableName") == name) {
+        return true
+    }
+    if (kind == "TryStatement" && mapGet(n, "CatchVariableName") == name) {
+        return true
+    }
+    for k in mapKeys(n) {
+        var v = mapGet(n, k)
+        if ((typeOf(v) == "map" || typeOf(v) == "array") && cgRedeclares(v, name)) {
+            return true
+        }
+    }
+    return false
+}
+
+func cgKeepIndex(slot) {
+    if (cgEns != null) {
+        for i in 0..len(cgEnsKeep) {
+            if (cgEnsKeep[i][0] == slot) {
+                return i
+            }
+        }
+    }
+    return -1
+}
+
+// перед записом нового оголошення в slot: якщо це параметр і його ще не збережено - зберегти
+func cgKeepParam(slot) {
+    var i = cgKeepIndex(slot)
+    if (i < 0) {
+        return
+    }
+    var keep = cgEnsKeep[i]
+    cgEmit1(cgOP_LOAD_VAR, keep[1])
+    cgEmit1(cgOP_JUMP_IF_FALSE, 0)
+    var skip = len(cgCode) - cgARG_SIZE
+    cgEmit1(cgOP_LOAD_VAR, slot)
+    cgEmit1(cgOP_STORE_VAR, keep[2])
+    cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstDouble(0)))
+    cgEmit1(cgOP_STORE_VAR, keep[1])
+    cgPatchJump(skip)
 }
 
 // вихід із функції з ensures: значення - на стеку
@@ -1508,6 +1930,9 @@ func cgEnsuresExit() {
     while (t < cgTryDepth) {
         cgEmit(cgOP_TRY_END)
         t = t + 1
+    }
+    for keep in cgEnsKeep {
+        cgKeepParam(keep[0])
     }
     var saved = cgVars
     cgVars = cgEnsVars

@@ -265,6 +265,243 @@ var bcBinOps: ptr<Map> = null
 var bcLineStack: ptr<Vec> = null
 var bcErrFile: ptr<uint8> = null
 
+// ---------- слоти повторних оголошень ----------
+// Другий «var x» (чи catch (x), for x) у тій самій функції - та сама змінна, той самий слот: інакше після
+// if c { var r = 1 } else { var r = 2 } ім'я r вказувало б на слот гілки, яку могли й не пройти (друкувало 0).
+// Виняток - цикл, де x вже прочитано до цього «var» і не після запису в тому ж оберті (умова while, межа for,
+// початок тіла): там прочитане мусить і далі бути зовнішнім x, тож «var» у циклі пише в окремий слот. Його
+// заводимо на вході в цикл зі значенням зовнішнього x, і поки «var» не виконано, він іде за зовнішнім (гілку
+// з «var» можуть і не пройти); після циклу значення повертаємо в x.
+// Рамки: гілка/тіло (stored - що в ній напевно вже записано), цикл (exposed - що читали до запису), функція, лямбда.
+var BCF_BODY: int64 = 0
+var BCF_LOOP: int64 = 1
+var BCF_FUNC: int64 = 2
+var BCF_LAMBDA: int64 = 3
+var bcFrames: ptr<Vec> = null          // ptr<BcFrame>
+var bcRangeVars: ptr<Vec> = null       // змінні for i in a..b, у тілі яких ми зараз
+
+struct BcFrame {
+    kind: int64
+    stored: ptr<Map>
+    exposed: ptr<Map>       // зовнішні змінні, які цикл читає до запису
+    base: int64             // цикл: слоти, менші за base, - зовнішні
+    preNames: ptr<Vec>      // цикл: імена, для яких заведено окремі слоти, слоти назовні й ці слоти
+    preFrom: ptr<Vec>
+    preSlots: ptr<Vec>
+}
+
+func bcPushFrame(kind: int64) {
+    var f = new(BcFrame)
+    f.kind = kind
+    f.stored = mapNew()
+    f.exposed = mapNew()
+    f.base = bcVarCounter
+    bcFrames.pushPtr(f)
+}
+
+func bcNoteStore(name: ptr<uint8>) {
+    var f: ptr<BcFrame> = asptr(bcFrames.last())
+    f.stored.put(name, 1)
+    bcSyncPre(bcVars.get(name))
+}
+
+// у slot щойно записано: окремі слоти циклів навколо, заведені для цієї змінної, - слідом
+func bcSyncPre(slot: int64) {
+    var i = bcFrames.len - 1
+    while i >= 0 {
+        var f: ptr<BcFrame> = asptr(bcFrames.get(i))
+        if f.kind == BCF_FUNC || f.kind == BCF_LAMBDA {
+            return
+        }
+        if f.kind == BCF_LOOP {
+            var j: int64 = 0
+            while j < f.preFrom.len {
+                if f.preFrom.get(j) == slot {
+                    bcEmit1(BC_LOAD_VAR, slot)
+                    bcEmit1(BC_STORE_VAR, f.preSlots.get(j))
+                }
+                j = j + 1
+            }
+        }
+        i = i - 1
+    }
+}
+
+func bcNoteRead(name: ptr<uint8>) {
+    var i = bcFrames.len - 1
+    while i >= 0 {
+        var f: ptr<BcFrame> = asptr(bcFrames.get(i))
+        if f.stored.has(name) {
+            return
+        }
+        if f.kind == BCF_LOOP {
+            if bcVars.get(name) < f.base {
+                f.exposed.put(name, 1)
+            }
+        } else if f.kind == BCF_FUNC {
+            return
+        }
+        i = i - 1
+    }
+}
+
+// найзовнішній цикл, що читає зовнішнє name до цього оголошення, або null
+func bcReadInLoop(name: ptr<uint8>) -> ptr<BcFrame> {
+    var res: ptr<BcFrame> = null
+    var i = bcFrames.len - 1
+    while i >= 0 {
+        var f: ptr<BcFrame> = asptr(bcFrames.get(i))
+        if f.kind == BCF_FUNC || f.kind == BCF_LAMBDA {
+            break
+        }
+        if f.kind == BCF_LOOP && f.exposed.has(name) && bcVars.get(name) < f.base {
+            res = f
+        }
+        i = i - 1
+    }
+    return res
+}
+
+// слот для оголошення name: наявний або новий (правило - вище)
+func bcSlotFor(name: ptr<uint8>) -> int64 {
+    if !bcVars.has(name) {
+        return bcNewLocal(name)
+    }
+    var f = bcReadInLoop(name)
+    if f == null {
+        return bcVars.get(name)
+    }
+    var i = bcIndexOfStr(f.preNames, name)
+    if i < 0 || f.preFrom.get(i) != bcVars.get(name) {
+        return bcNewLocal(name)
+    }
+    bcVars.put(name, f.preSlots.get(i))
+    bcDeclareVar(f.preSlots.get(i), name)
+    return f.preSlots.get(i)
+}
+
+// імена, які оголошує n (вкладені функції й лямбди мають власні змінні)
+func bcDeclared(n: ptr<Node>, out: ptr<Map>) {
+    if n == null || n.kind == N_FUNC || n.kind == N_LAMBDA || n.kind == N_STRUCT {
+        return
+    }
+    if n.kind == N_VAR || n.kind == N_FOR {
+        out.put(n.s1, 1)
+    } else if n.kind == N_TRY {
+        out.put(n.s2, 1)
+    }
+    bcDeclared(n.a, out)
+    bcDeclared(n.b, out)
+    bcDeclared(n.c, out)
+    if n.list != null {
+        var i: int64 = 0
+        while i < n.list.len {
+            bcDeclared(nodeAt(n.list, i), out)
+            i = i + 1
+        }
+    }
+}
+
+// чи згадує n ім'я name - читання, запис чи виклик, лямбди теж
+func bcMentions(n: ptr<Node>, name: ptr<uint8>) -> bool {
+    if n == null || n.kind == N_FUNC || n.kind == N_STRUCT {
+        return false
+    }
+    if (n.kind == N_NAME || n.kind == N_CALL) && strEq(n.s1, name) {
+        return true
+    }
+    if bcMentions(n.a, name) || bcMentions(n.b, name) || bcMentions(n.c, name) {
+        return true
+    }
+    if n.list != null {
+        var i: int64 = 0
+        while i < n.list.len {
+            if bcMentions(nodeAt(n.list, i), name) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+// чи може оберт прочитати name раніше, ніж «var name» прямо в тілі циклу
+func bcMayReadFirst(body: ptr<Node>, name: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while i < body.list.len {
+        var st = nodeAt(body.list, i)
+        if bcMentions(st, name) {
+            return true
+        }
+        if st.kind == N_VAR && strEq(st.s1, name) {
+            return false
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// рамка циклу; перед самим циклом - окремі слоти для зовнішніх змінних, які тіло і читає, і оголошує ще раз
+func bcLoopFrame(cond: ptr<Node>, body: ptr<Node>, rangeVar: ptr<uint8>) {
+    var names = vecNew()
+    var from = vecNew()
+    var slots = vecNew()
+    var base = bcVarCounter
+    if body.kind == N_BLOCK {
+        var decl = mapNew()
+        bcDeclared(body, decl)
+        var n = bcVars.keys.len
+        var i: int64 = 0
+        while i < n {
+            var nm: ptr<uint8> = asptr(bcVars.keys.get(i))
+            if decl.has(nm) && (bcMentions(cond, nm) || bcMayReadFirst(body, nm)) {
+                names.pushPtr(nm)
+                from.push(bcVars.get(nm))
+                slots.push(bcVarCounter)
+                bcVarCounter = bcVarCounter + 1
+                if rangeVar == null || !strEq(nm, rangeVar) {
+                    bcEmit1(BC_LOAD_VAR, bcVars.get(nm))
+                    bcEmit1(BC_STORE_VAR, bcVarCounter - 1)
+                }
+            }
+            i = i + 1
+        }
+    }
+    bcPushFrame(BCF_LOOP)
+    var f: ptr<BcFrame> = asptr(bcFrames.last())
+    f.base = base
+    f.preNames = names
+    f.preFrom = from
+    f.preSlots = slots
+}
+
+// початок тіла for i in a..b: якщо тіло оголошує i ще раз, окремий слот щооберту починає з лічильника
+func bcRangeVarCopy(rangeVar: ptr<uint8>) {
+    var f: ptr<BcFrame> = asptr(bcFrames.last())
+    var i = bcIndexOfStr(f.preNames, rangeVar)
+    if i >= 0 {
+        bcEmit1(BC_LOAD_VAR, f.preFrom.get(i))
+        bcEmit1(BC_STORE_VAR, f.preSlots.get(i))
+    }
+}
+
+// кінець циклу: окремі слоти - назад у зовнішні змінні
+func bcLoopFrameEnd(rangeVar: ptr<uint8>) {
+    var f: ptr<BcFrame> = asptr(bcFrames.pop())
+    var i: int64 = 0
+    while i < f.preNames.len {
+        var nm: ptr<uint8> = asptr(f.preNames.get(i))
+        if bcVars.get(nm) == f.preSlots.get(i) && (rangeVar == null || !strEq(nm, rangeVar)) {
+            bcEmit1(BC_LOAD_VAR, f.preSlots.get(i))
+            bcKeepParam(f.preFrom.get(i))
+            bcEmit1(BC_STORE_VAR, f.preFrom.get(i))
+            bcVars.put(nm, f.preFrom.get(i))
+            bcSyncPre(f.preFrom.get(i))
+        }
+        i = i + 1
+    }
+}
+
 struct BcLoop {
     breaks: ptr<Vec>
     conts: ptr<Vec>
@@ -403,6 +640,9 @@ func bcReset() {
     bcPendRefConst = vecNew()
     bcPendRefName = vecNew()
     bcLoops = vecNew()
+    bcFrames = vecNew()
+    bcRangeVars = vecNew()
+    bcPushFrame(BCF_FUNC)
     bcTryDepth = 0
     bcGlobalNames = mapNew()
     bcAtTopLevel = false
@@ -633,6 +873,10 @@ func bcResolveMethodOwnerInChain(start: ptr<uint8>, method: ptr<uint8>) -> ptr<u
     while current != null && !seen.has(current) && bcStructsByName.has(current) {
         seen.put(current, 1)
         var decl: ptr<Node> = asptr(bcStructsByName.get(current))
+        // метод, оголошений поза структурою (func P.m() ...): таблиця функцій тут ще без успадкованих
+        if bcFunctions.has(bcCat(bcCat(current, "."), method)) {
+            return current
+        }
         var i: int64 = 0
         while i < decl.list2.len {
             if strEq(bcLastSegment(nodeAt(decl.list2, i).s1), method) {
@@ -864,6 +1108,9 @@ func bcRegisterFunctions(stmts: ptr<Vec>) {
             bcRegisterFunctions(st.c.list)
         } else if k == N_BLOCK {
             bcRegisterFunctions(st.list)
+        } else if k == N_TRY {
+            bcRegisterFunctions(st.a.list)
+            bcRegisterFunctions(st.b.list)
         }
         i = i + 1
     }
@@ -878,6 +1125,7 @@ func bcStoreParams(params: ptr<Vec>) {
         bcVarCounter = bcVarCounter + 1
         bcDeclareVar(bcVars.get(pn), pn)
         bcEmit1(BC_STORE_VAR, bcVars.get(pn))
+        bcNoteStore(pn)
         j = j - 1
     }
 }
@@ -917,6 +1165,7 @@ func bcCompileFunctions(stmts: ptr<Vec>) {
             var oldVars = bcVars.copy()
             var oldCounter = bcVarCounter
             bcVarCounter = 0
+            bcPushFrame(BCF_FUNC)
             bcStoreParams(st.list)
             if st.list2 != null {
                 bcContractsBegin(st)
@@ -930,6 +1179,7 @@ func bcCompileFunctions(stmts: ptr<Vec>) {
                 bcEmit(BC_RETURN)
             }
             bcEns = asptr(0)
+            bcFrames.pop()
 
             bcVars = oldVars
             bcVarCounter = oldCounter
@@ -952,6 +1202,9 @@ func bcCompileFunctions(stmts: ptr<Vec>) {
             bcCompileFunctions(st.c.list)
         } else if k == N_BLOCK {
             bcCompileFunctions(st.list)
+        } else if k == N_TRY {
+            bcCompileFunctions(st.a.list)
+            bcCompileFunctions(st.b.list)
         }
         i = i + 1
     }
@@ -1031,8 +1284,10 @@ func bcCompileStatementCore(st: ptr<Node>) {
     }
     if k == N_EXPR {
         var ex = st.a
-        bcCompileExpression(ex)
-        if !(ex.kind == N_BIN && strEq(ex.s1, "=")) {
+        if ex.kind == N_BIN && strEq(ex.s1, "=") {
+            bcCompileAssign(ex, false)
+        } else {
+            bcCompileExpression(ex)
             bcEmit(BC_POP)
         }
         return
@@ -1072,8 +1327,10 @@ func bcCompileStatementCore(st: ptr<Node>) {
                 bcPatchJump(stateSkip)
             }
         } else {
-            var slot = bcNewLocal(vName)
+            var slot = bcSlotFor(vName)
+            bcKeepParam(slot)
             bcEmit1(BC_STORE_VAR, slot)
+            bcNoteStore(vName)
         }
         return
     }
@@ -1081,32 +1338,45 @@ func bcCompileStatementCore(st: ptr<Node>) {
         bcCompileExpression(st.a)
         bcEmit1(BC_JUMP_IF_FALSE, 0)
         var jumpPos = bcCode.len - BC_ARG_SIZE
+        bcPushFrame(BCF_BODY)
         bcCompileStatement(st.b)
+        bcFrames.pop()
         bcEmit1(BC_JUMP, 0)
         var jumpEnd = bcCode.len - BC_ARG_SIZE
         bcPatchJump(jumpPos)
         if st.c != null {
+            bcPushFrame(BCF_BODY)
             bcCompileStatement(st.c)
+            bcFrames.pop()
         }
         bcPatchJump(jumpEnd)
         return
     }
     if k == N_WHILE {
+        bcLoopFrame(st.a, st.b, asptr(0))
         var startPos = bcCode.len
         bcCompileExpression(st.a)
         bcEmit1(BC_JUMP_IF_FALSE, 0)
         var jp = bcCode.len - BC_ARG_SIZE
         bcLoops.pushPtr(bcNewLoop())
+        bcPushFrame(BCF_BODY)
         bcCompileStatement(st.b)
+        bcFrames.pop()
         var wl: ptr<BcLoop> = asptr(bcLoops.pop())
         bcPatchAll(wl.conts, startPos)
         bcEmit1(BC_JUMP, startPos)
         bcPatchJump(jp)
         bcPatchAll(wl.breaks, bcCode.len)
+        bcLoopFrameEnd(asptr(0))
         return
     }
     if k == N_FOR {
         var varName = st.s1
+        // for i усередині for i in a..b: після внутрішнього циклу i - знову зовнішня
+        var outerSlot: int64 = 0 - 1
+        if bcIndexOfStr(bcRangeVars, varName) >= 0 {
+            outerSlot = bcVars.get(varName)
+        }
         if st.b == null {
             // for x in масив
             bcCompileExpression(st.a)
@@ -1117,7 +1387,8 @@ func bcCompileStatementCore(st: ptr<Node>) {
             bcVarCounter = bcVarCounter + 1
             bcLoadConst(bcConstDouble(bcIntBits(0)))
             bcEmit1(BC_STORE_VAR, idxSlot)
-            var elSlot = bcNewLocal(varName)
+            var elSlot = bcSlotFor(varName)
+            bcLoopFrame(asptr(0), st.c, varName)
 
             var loopStart = bcCode.len
             bcEmit1(BC_LOAD_VAR, idxSlot)
@@ -1129,10 +1400,14 @@ func bcCompileStatementCore(st: ptr<Node>) {
             bcEmit1(BC_LOAD_VAR, arrSlot)
             bcEmit1(BC_LOAD_VAR, idxSlot)
             bcEmit(BC_ARRAY_GET)
+            bcKeepParam(elSlot)
             bcEmit1(BC_STORE_VAR, elSlot)
 
             bcLoops.pushPtr(bcNewLoop())
+            bcPushFrame(BCF_BODY)
+            bcNoteStore(varName)
             bcCompileStatement(st.c)
+            bcFrames.pop()
             var fe: ptr<BcLoop> = asptr(bcLoops.pop())
             bcPatchAll(fe.conts, bcCode.len)
             bcEmit1(BC_LOAD_VAR, idxSlot)
@@ -1142,29 +1417,54 @@ func bcCompileStatementCore(st: ptr<Node>) {
             bcEmit1(BC_JUMP, loopStart)
             bcPatchJump(endJump)
             bcPatchAll(fe.breaks, bcCode.len)
+            bcLoopFrameEnd(varName)
+            if outerSlot >= 0 {
+                bcVars.put(varName, outerSlot)
+            }
             return
         }
         // for i in a..b
-        bcNewLocal(varName)
-        bcCompileExpression(st.a)
-        bcEmit1(BC_STORE_VAR, bcVars.get(varName))
+        var iSlot: int64 = 0
+        if bcVars.has(varName) {
+            bcCompileExpression(st.a)       // for i in i..5: початок - ще старе i
+            iSlot = bcSlotFor(varName)
+        } else {
+            iSlot = bcNewLocal(varName)
+            bcCompileExpression(st.a)
+        }
+        bcKeepParam(iSlot)
+        bcEmit1(BC_STORE_VAR, iSlot)
+        bcNoteStore(varName)
+        bcLoopFrame(st.b, st.c, varName)
         var forStart = bcCode.len
-        bcEmit1(BC_LOAD_VAR, bcVars.get(varName))
+        bcEmit1(BC_LOAD_VAR, iSlot)
+        bcNoteRead(varName)
         bcCompileExpression(st.b)
         bcEmit(BC_LT)
         bcEmit1(BC_JUMP_IF_FALSE, 0)
         var forJump = bcCode.len - BC_ARG_SIZE
         bcLoops.pushPtr(bcNewLoop())
+        bcRangeVars.pushPtr(varName)
+        bcRangeVarCopy(varName)
+        bcPushFrame(BCF_BODY)
         bcCompileStatement(st.c)
+        bcFrames.pop()
+        bcRangeVars.pop()
+        bcVars.put(varName, iSlot)          // «var i» у тілі - окрема змінна, лічильник - цей
         var fl: ptr<BcLoop> = asptr(bcLoops.pop())
         bcPatchAll(fl.conts, bcCode.len)
-        bcEmit1(BC_LOAD_VAR, bcVars.get(varName))
+        bcEmit1(BC_LOAD_VAR, iSlot)
         bcLoadConst(bcConstDouble(bcIntBits(1)))
         bcEmit(BC_ADD)
-        bcEmit1(BC_STORE_VAR, bcVars.get(varName))
+        bcEmit1(BC_STORE_VAR, iSlot)
         bcEmit1(BC_JUMP, forStart)
         bcPatchJump(forJump)
         bcPatchAll(fl.breaks, bcCode.len)
+        bcLoopFrameEnd(varName)
+        bcSyncPre(iSlot)
+        if outerSlot >= 0 {
+            bcVars.put(varName, outerSlot)
+        }
         return
     }
     if k == N_BLOCK {
@@ -1197,18 +1497,40 @@ func bcCompileStatementCore(st: ptr<Node>) {
     }
     if k == N_TRY {
         var catchName = st.s2
-        var catchSlot = bcNewLocal(catchName)
-        bcEmit2(BC_TRY_BEGIN, 0, catchSlot)
+        var prevSlot: int64 = 0 - 1
+        if bcVars.has(catchName) {
+            prevSlot = bcVars.get(catchName)
+        }
+        var catchSlot = bcSlotFor(catchName)
+        if prevSlot >= 0 {
+            bcVars.put(catchName, prevSlot)     // у тілі try це ім'я - ще попередня змінна
+        }
+        var errSlot = catchSlot
+        if bcKeepIndex(catchSlot) >= 0 {
+            errSlot = bcVarCounter          // помилку - спершу вбік: параметр ще треба зберегти для ensures
+            bcVarCounter = bcVarCounter + 1
+        }
+        bcEmit2(BC_TRY_BEGIN, 0, errSlot)
         var catchPatch = bcCode.len - 2 * BC_ARG_SIZE
         bcTryDepth = bcTryDepth + 1
+        bcPushFrame(BCF_BODY)
         bcCompileStatement(st.a)
+        bcFrames.pop()
         bcTryDepth = bcTryDepth - 1
         bcEmit(BC_TRY_END)
         bcEmit1(BC_JUMP, 0)
         var overCatch = bcCode.len - BC_ARG_SIZE
         bcPatchJump(catchPatch)
         bcVars.put(catchName, catchSlot)
+        if errSlot != catchSlot {
+            bcKeepParam(catchSlot)
+            bcEmit1(BC_LOAD_VAR, errSlot)
+            bcEmit1(BC_STORE_VAR, catchSlot)
+        }
+        bcPushFrame(BCF_BODY)
+        bcNoteStore(catchName)
         bcCompileStatement(st.b)
+        bcFrames.pop()
         bcPatchJump(overCatch)
         return
     }
@@ -1257,6 +1579,57 @@ func bcUndeclared(what: ptr<uint8>, name: ptr<uint8>, tail: ptr<uint8>) {
     bcErr(e.cstr())
 }
 
+// присвоєння; value - результат потрібен виразу навколо (y = x = 5, f(x = 5)): тоді він лишається на стеку
+func bcCompileAssign(ex: ptr<Node>, value: bool) {
+    var left = ex.a
+    var right = ex.b
+    var lk = left.kind
+    if lk == N_NAME {
+        var vn = left.s1
+        bcCompileExpression(right)
+        if bcVars.has(vn) {
+            bcEmit1(BC_STORE_VAR, bcVars.get(vn))
+            bcNoteStore(vn)
+            if value {
+                bcEmit1(BC_LOAD_VAR, bcVars.get(vn))
+            }
+        } else if bcGlobalNames.has(vn) {
+            bcEmit1(BC_SET_GLOBAL, bcAddConst(bcConstStr(vn)))
+            if value {
+                bcEmit1(BC_GET_GLOBAL, bcAddConst(bcConstStr(vn)))
+            }
+        } else {
+            bcUndeclared("Змінна '", vn, "' не оголошена")
+        }
+        return
+    }
+    if lk != N_INDEX && lk != N_MEMBER {
+        bcErr("Ліва частина присвоєння повинна бути змінною, елементом масиву або полем структури")
+    }
+    bcCompileExpression(left.a)
+    if lk == N_INDEX {
+        bcCompileExpression(left.b)
+    } else {
+        bcLoadConst(bcConstStr(left.s2))
+    }
+    bcCompileExpression(right)
+    var tmp: int64 = 0
+    if value {
+        tmp = bcVarCounter
+        bcVarCounter = bcVarCounter + 1
+        bcEmit1(BC_STORE_VAR, tmp)
+        bcEmit1(BC_LOAD_VAR, tmp)
+    }
+    if lk == N_INDEX {
+        bcEmit(BC_ARRAY_SET)
+    } else {
+        bcEmit(BC_STRUCT_SET)
+    }
+    if value {
+        bcEmit1(BC_LOAD_VAR, tmp)
+    }
+}
+
 func bcCompileExpression(ex: ptr<Node>) {
     var k = ex.kind
     if k == N_NUM {
@@ -1278,6 +1651,7 @@ func bcCompileExpression(ex: ptr<Node>) {
     if k == N_NAME {
         var name = ex.s1
         if bcVars.has(name) {
+            bcNoteRead(name)
             bcEmit1(BC_LOAD_VAR, bcVars.get(name))
             return
         }
@@ -1309,37 +1683,16 @@ func bcCompileExpression(ex: ptr<Node>) {
         var left = ex.a
         var right = ex.b
         if strEq(op, "=") {
-            var lk = left.kind
-            if lk == N_NAME {
-                var vn = left.s1
-                bcCompileExpression(right)
-                if bcVars.has(vn) {
-                    bcEmit1(BC_STORE_VAR, bcVars.get(vn))
-                } else if bcGlobalNames.has(vn) {
-                    bcEmit1(BC_SET_GLOBAL, bcAddConst(bcConstStr(vn)))
-                } else {
-                    bcUndeclared("Змінна '", vn, "' не оголошена")
-                }
-            } else if lk == N_INDEX {
-                bcCompileExpression(left.a)
-                bcCompileExpression(left.b)
-                bcCompileExpression(right)
-                bcEmit(BC_ARRAY_SET)
-            } else if lk == N_MEMBER {
-                bcCompileExpression(left.a)
-                bcLoadConst(bcConstStr(left.s2))
-                bcCompileExpression(right)
-                bcEmit(BC_STRUCT_SET)
-            } else {
-                bcErr("Ліва частина присвоєння повинна бути змінною, елементом масиву або полем структури")
-            }
+            bcCompileAssign(ex, true)
             return
         }
         if strEq(op, "&&") {
             bcCompileExpression(left)
             bcEmit1(BC_JUMP_IF_FALSE, 0)
             var fj = bcCode.len - BC_ARG_SIZE
+            bcPushFrame(BCF_BODY)
             bcCompileExpression(right)
+            bcFrames.pop()
             bcEmit(BC_NOT)
             bcEmit(BC_NOT)
             bcEmit1(BC_JUMP, 0)
@@ -1357,7 +1710,9 @@ func bcCompileExpression(ex: ptr<Node>) {
             bcEmit1(BC_JUMP, 0)
             var ej2 = bcCode.len - BC_ARG_SIZE
             bcPatchJump(fj2)
+            bcPushFrame(BCF_BODY)
             bcCompileExpression(right)
+            bcFrames.pop()
             bcEmit(BC_NOT)
             bcEmit(BC_NOT)
             bcPatchJump(ej2)
@@ -1432,6 +1787,7 @@ func bcCompileExpression(ex: ptr<Node>) {
             var nc = bcAddConst(bcConstStr(fn))
             bcEmit2(BC_CALL_NATIVE, nc, args.len)
         } else if bcVars.has(fn) {
+            bcNoteRead(fn)
             bcEmit1(BC_LOAD_VAR, bcVars.get(fn))
             bcCompileArgs(args)
             bcEmit1(BC_CALL_VALUE, args.len)
@@ -1501,11 +1857,16 @@ func bcCompileExpression(ex: ptr<Node>) {
         var oldTop = bcAtTopLevel
         var oldEns = bcEns      // return у лямбді - вихід із лямбди, не з функції з ensures
         bcEns = asptr(0)
+        var oldLoops = bcLoops  // break/continue у лямбді - лише для її власних циклів
+        bcLoops = vecNew()
         bcAtTopLevel = false
+        bcPushFrame(BCF_LAMBDA)
         bcStoreParams(ex.list)
         bcCompileStatement(ex.b)
         bcLoadConst(bcConstNew(0))
         bcEmit(BC_RETURN)
+        bcFrames.pop()
+        bcLoops = oldLoops
         bcVars = oldVars
         bcVarCounter = oldCounter
         bcAtTopLevel = oldTop
@@ -1707,6 +2068,10 @@ var bcEnsVars: ptr<OMap> = null     // область для ensures: парам
 var bcEnsRes: int64 = 0             // слот result#
 var bcEnsTry: int64 = 0             // bcTryDepth на вході у функцію
 var bcEnsFn: ptr<Node> = null
+// параметри функції з ensures, чиї імена тіло оголошує ще раз (var, for, catch - той самий слот): умова після тіла
+// має бачити сам параметр, тож перед першим таким записом його значення йде в прихований слот. Трійки:
+// слот параметра, слот «ще не збережено», слот значення
+var bcEnsKeep: ptr<Vec> = null
 
 func bcCNode(kind: int64, line: int64) -> ptr<Node> {
     var n = nodeNew(kind)
@@ -1972,9 +2337,80 @@ func bcContractsBegin(fn: ptr<Node>) {
     bcEnsRes = bcNewLocal("result#")
     bcEnsVars = bcVars.copy()
     bcEnsVars.put("result", bcEnsRes)
+    bcEnsKeep = vecNew()
+    i = 0
+    while i < fn.list.len {
+        var pn = nodeAt(fn.list, i).s1
+        if bcRedeclares(fn.b, pn) {
+            var open = bcVarCounter
+            bcVarCounter = bcVarCounter + 2
+            bcEnsKeep.push(bcVars.get(pn))
+            bcEnsKeep.push(open)
+            bcEnsKeep.push(open + 1)
+            bcEnsVars.put(pn, open + 1)
+            bcLoadConst(bcConstDouble(bcIntBits(1)))
+            bcEmit1(BC_STORE_VAR, open)
+        }
+        i = i + 1
+    }
     bcEnsTry = bcTryDepth
     bcEnsFn = fn
     bcEns = ens
+}
+
+// чи оголошує тіло функції ім'я name ще раз (вкладені функції й лямбди мають власні змінні)
+func bcRedeclares(n: ptr<Node>, name: ptr<uint8>) -> bool {
+    if n == null || n.kind == N_FUNC || n.kind == N_LAMBDA || n.kind == N_STRUCT {
+        return false
+    }
+    if (n.kind == N_VAR || n.kind == N_FOR) && strEq(n.s1, name) {
+        return true
+    }
+    if n.kind == N_TRY && strEq(n.s2, name) {
+        return true
+    }
+    if bcRedeclares(n.a, name) || bcRedeclares(n.b, name) || bcRedeclares(n.c, name) {
+        return true
+    }
+    if n.list != null {
+        var i: int64 = 0
+        while i < n.list.len {
+            if bcRedeclares(nodeAt(n.list, i), name) {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+func bcKeepIndex(slot: int64) -> int64 {
+    if bcEns != null {
+        var i: int64 = 0
+        while i < bcEnsKeep.len {
+            if bcEnsKeep.get(i) == slot {
+                return i
+            }
+            i = i + 3
+        }
+    }
+    return 0 - 1
+}
+
+// перед записом нового оголошення в slot: якщо це параметр і його ще не збережено - зберегти
+func bcKeepParam(slot: int64) {
+    var i = bcKeepIndex(slot)
+    if i < 0 {
+        return
+    }
+    bcEmit1(BC_LOAD_VAR, bcEnsKeep.get(i + 1))
+    bcEmit1(BC_JUMP_IF_FALSE, 0)
+    var skip = bcCode.len - BC_ARG_SIZE
+    bcEmit1(BC_LOAD_VAR, slot)
+    bcEmit1(BC_STORE_VAR, bcEnsKeep.get(i + 2))
+    bcLoadConst(bcConstDouble(bcIntBits(0)))
+    bcEmit1(BC_STORE_VAR, bcEnsKeep.get(i + 1))
+    bcPatchJump(skip)
 }
 
 // вихід із функції з ensures: значення - на стеку
@@ -1984,6 +2420,11 @@ func bcEnsuresExit() {
     while t < bcTryDepth {
         bcEmit(BC_TRY_END)
         t = t + 1
+    }
+    var ki: int64 = 0
+    while ki < bcEnsKeep.len {
+        bcKeepParam(bcEnsKeep.get(ki))
+        ki = ki + 3
     }
     var saved = bcVars
     bcVars = bcEnsVars
