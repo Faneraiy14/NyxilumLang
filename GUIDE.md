@@ -842,8 +842,7 @@ A violation stops the program with exit code 1 and writes to stderr which condit
 Works with methods (conditions see `self`), generics `func f<T>` and enums, with `-O`, `--check`, on Linux, Windows,
 macOS and ARM64. `requires` and `ensures` are not keywords: you can still use them as variable names.
 `nx compile-native file.nx -o program --no-contracts` (or `nxc --no-contracts`) builds without the checks: conditions are
-parsed, but no code is generated for them. The idea comes from Anthropic's Rattle language, where such conditions are
-later proven before the program runs; here they are only checked at run time so far. Example:
+parsed, but no code is generated for them. The idea comes from Anthropic's Rattle language. Example:
 [native-examples/contracts/](native-examples/contracts/).
 
 `old(x)` in `ensures` is the value of the expression `x` on entry to the function (computed once, right after
@@ -871,6 +870,34 @@ Contracts also work in dynamic mode (`nx file.nx`, bytecode): the conditions are
 ordinary runtime error (`throw` with the same text), so it shows in the traceback and the caller's `catch` can catch it.
 A `return` inside `try` checks `ensures` the same way: the function's own `catch` does not catch the violation. For a
 list or a map `old(x)` keeps the same reference, not a copy: to compare, use `old(len(xs))`.
+
+#### Proving before the program runs (`--prove`, system mode)
+The compiler proves or refutes simple contracts at build time, with no flags needed:
+
+- **proven** (true for any values): the `ensures` is not checked at run time, the check disappears from the program;
+- **violated** (if execution gets here, the condition is false): a warning with file and line, the program still builds;
+- **unknown**: as before, a run-time check.
+
+`nx compile-native file.nx -o program --prove` (or `nxc --prove`) turns violations into build errors and prints a report:
+
+```
+prove.nx:52: помилка: виклик div порушує передумову: requires b != 0
+    print(div(10, 5 - 5))
+    видно ще до запуску (a = 10, b = 0): дійде виконання сюди - програма зупиниться з помилкою
+nxc --prove: доведено: 7, порушено: 1, перевірятиметься під час роботи: 1
+  prove.nx:39: функція absv: ensures result >= 0
+```
+
+The first step is deliberately small. It proves comparisons of integers, `bool` and pointers against `null`, joined with
+`&&`, `||`, `!`, where the values are sums and differences of variables and constants, or multiplication, division,
+remainder and shift by a constant. It follows `if`, `for`, `while` (a counter that only grows or only shrinks), early
+`return` and `break`, `const`, and what the `ensures` of called functions promise. Overflow counts: `x + 1 > x` is not
+proven, because it is false for the largest `int64`; narrow `x` with a `requires`.
+
+Not proven: fields and `p[i]`, globals, floats, a product of two variables, a variable whose address is taken (`addr`),
+calls to generics, functions with `asm`, lambdas or a very large body. `requires` is always checked on entry, even when
+every call is proven: the function may also be called through `funcaddr`, from a thread or from C. There is one
+assumption: the program does not corrupt its own stack through raw pointers. Dynamic mode has no proving yet.
 
 ### Build cache (`--cache`, `NXC_CACHE`; system mode)
 `nxc ... --cache DIR` or the `NXC_CACHE=DIR` variable (also seen by `nx compile-native`) turns on the build cache. If

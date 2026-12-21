@@ -299,6 +299,33 @@ done
 res=""
 if nxc_elf contract/ensures_abs.nx "$W/nocon" --no-contracts >/dev/null 2>&1 && res=$("$W/nocon" 2>&1) && [ "$res" = "$(printf '4\n-3')" ]; then ok "contract --no-contracts (умови не перевіряються)"
 else bad "contract --no-contracts" "$res"; fi
+# Доведення контрактів під час збірки (selfhost/prove.nx): звіт nxc --prove - як prove/*.prove, порушення - код 1 і
+# без --prove лише попередження; вивід програми - як prove/*.expected (і з -O, і коли перевіряється все: NX_DIAG_PLAIN=1
+# вимикає доведення).
+for f in prove/*.nx; do
+    n="prove_$(basename "${f%.nx}")"
+    "$NXC" "$f" -o "$W/$n.p" --elf --prove --prelude "$PRE" --lib "$LIB" 2> "$W/$n.err"; code=$?
+    wcode=0; grep -q ': помилка: ' "${f%.nx}.prove" && wcode=1
+    if ! cmp -s "${f%.nx}.prove" "$W/$n.err"; then bad "$n --prove" "$(diff "${f%.nx}.prove" "$W/$n.err")"
+    elif [ $code != $wcode ]; then bad "$n --prove" "код $code, чекав $wcode"
+    else ok "$n --prove"; fi
+    for o in "" -O plain; do
+        if [ "$o" = plain ]; then out=$(NX_DIAG_PLAIN=1 nxc_elf "$f" "$W/$n$o" 2>&1); else out=$(nxc_elf "$f" "$W/$n$o" $o 2>&1); fi
+        if [ $? != 0 ]; then bad "$n $o" "$out"; continue; fi
+        if [ "$o" != plain ] && [ "$(printf '%s\n' "$out" | grep -c ': попередження: ')" != "$(grep -c ': помилка: ' "${f%.nx}.prove")" ]; then bad "$n $o" "попередження: $out"; continue; fi
+        "$W/$n$o" > "$W/$n.out" 2>&1; code=$?
+        wexit=$(grep -oP '^// expect-exit: \K[0-9]+' "$f")
+        if ! cmp -s "${f%.nx}.expected" "$W/$n.out"; then bad "$n $o" "$(diff "${f%.nx}.expected" "$W/$n.out")"
+        elif [ "$code" != "${wexit:-0}" ]; then bad "$n $o" "код $code, чекав ${wexit:-0}"
+        else ok "$n${o:+ $o}"; fi
+    done
+done
+# доведені ensures справді зникають із коду: у proven.nx лишаються тільки перевірки requires
+"$NXC" prove/proven.nx -o "$W/pr.s" --prelude "$PRE" --lib "$LIB" 2>/dev/null; NX_DIAG_PLAIN=1 "$NXC" prove/proven.nx -o "$W/pr0.s" --prelude "$PRE" --lib "$LIB" 2>/dev/null
+nr=$(grep -c '^    requires' prove/proven.nx); a=$(grep -c 'call __nx_contract_fail' "$W/pr.s"); b=$(grep -c 'call __nx_contract_fail' "$W/pr0.s")
+if [ "$a" = "$nr" ] && [ "$b" -gt "$a" ]; then ok "prove: доведені ensures не перевіряються (перевірок $a замість $b)"; else bad "prove: кількість перевірок" "requires $nr, з доведенням $a, без $b"; fi
+# випадкові програми: «доведено» ніколи не порушується, «порушено» ніколи не проходить, поведінка та сама
+if out=$(python3 prove_fuzz.py "$NXC" "$ROOT" 1 60 2>&1); then ok "prove: випадкові програми ($(printf '%s\n' "$out" | tail -1))"; else bad "prove: випадкові програми" "$out"; fi
 # динамічний режим (байткод) знає контракти з 19.12: tests/test_contracts.nx збирається nxc --bytecode
 # (виконання й звірка з компілятором nx - tests/run_all.sh і selfhost/test_frontends.sh)
 if out=$("$NXC" --bytecode ../test_contracts.nx -o "$W/con.nxb" --lib "$LIB" 2>&1); then ok "contract у байткоді збирається"
