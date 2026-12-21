@@ -6,6 +6,8 @@ A programming language built from scratch: a bytecode compiler, a stack-based
 virtual machine, and a standard library of more than 200 built-in functions — everything
 from math and strings to HTTP, graphics, and keyboard input.
 
+Part of [Nyxilum](https://github.com/Faneraiy14/portfolio/blob/main/NYXILUM.md), my personal software brand.
+
 **The language is self-hosted**: `selfhosted/` contains an interpreter for
 NyxilumLang, written **in NyxilumLang itself**, capable of running programs
 with recursion, structs, methods, arrays, and closures.
@@ -116,10 +118,13 @@ maps, JSON, files, time, HTTP requests, 2D canvas graphics (Windows Forms
 only), keyboard input, and GUI windows (Windows Forms on Windows, a
 built-in X11 implementation on Linux/Mac) with working buttons (`guiWindow`,
 `guiButton`, `guiOnAction` — the click actually invokes a NyxilumLang function).
+Canvas graphics and `gui*` are in the frozen C# implementation only; the new
+`nx` draws windows through `surface*` (X11 on Linux, Win32 on Windows, AppKit on macOS).
 
 ### External Processes
 
-`System.Diagnostics.Process` under the hood, cross-platform (unlike GUI, it
+A real OS process (in the new `nx` — `nxhost/proc.c` / `nxhost-nx/hostproc.nx`, in the
+frozen C# implementation — `System.Diagnostics.Process`), cross-platform (unlike GUI, it
 works the same on Windows/Linux/Mac) — without it, writing something like a
 launcher (start `java -jar ...` and monitor it) would have been impossible:
 
@@ -249,6 +254,11 @@ The full syntax reference is in [GUIDE.md](GUIDE.md).
 
 ## How It Works
 
+The diagram below is the frozen C# implementation (`src/`). In the new `nx` the same
+stages are written in NyxilumLang itself — `compiler/lexer.nx`, `parser.nx`,
+`codegen.nx` (embedded into nyxvm as bytecode, `nyxvm/src/compiler_blob.c`) — and the
+same bytecode is executed by the C VM `nyxvm`.
+
 ```
 Source code (.nx)
       │
@@ -256,7 +266,7 @@ Source code (.nx)
       │
    Parser.cs       recursive descent -> AST
       │
-   Compiler.cs     AST -> bytecode (67 opcodes)
+   Compiler.cs     AST -> bytecode (68 opcodes)
       │
 VirtualMachine.cs  stack-based VM executes the bytecode
 ```
@@ -267,7 +277,14 @@ stack, a stack of local-variable frames, and its own stack of `try/catch`
 handlers.
 
 ```
-src/NyxilumLang/
+nyxvm/        the VM in C11 (+ C API) with the embedded compiler
+compiler/     the language compiler in NyxilumLang (lexer, parser, codegen)
+nxhost/       C host `nx-next`: files, OS, network, processes, DB, regex
+nxhost-nx/    the same host in NyxilumLang, compiled by nxc into the native `nx`
+selfhost/     the self-hosted native compiler `nxc`
+tools/        format, lint, check, install, REPL — in NyxilumLang
+
+src/NyxilumLang/   frozen C# implementation
   Core/       Lexer.cs, Parser.cs, Token.cs
   AST/        tree nodes
   Compiler/   Compiler.cs, Bytecode.cs
@@ -279,12 +296,13 @@ selfhosted/   NyxilumLang interpreter, written in NyxilumLang
 bootstrap/    early minimal self-host
 tests/        tests + run_all.sh
 programs/     examples (nx_dashboard — a system dashboard, guess_the_number — a "guess the number" game)
-lib/          standard library of .nx modules (strings, path, args, csv, ini, random, noise, mat4, set, pqueue, uuid, gzip, png, wav, timers, log, collections, datetime, testing, http_client, telegram, discord) — pulled in via import
+lib/          standard library of .nx modules (strings, path, args, csv, ini, random, noise, mat4, set, pqueue, uuid, gzip, png, wav, timers, log, collections, datetime, testing, http_client, telegram, discord and others) — pulled in via import
 ```
 
 ## Native x86 Compilation
 
-Bytecode + VM is the default, but there's a second path:
+Bytecode + VM is the default, but there's a second path (this target is in the frozen
+C# implementation only):
 `nx compile-native file.nx -o out --target nyxos-kernel` compiles to a
 real, relocatable x86 ELF `.o` object — no VM involved at all. This
 isn't a toy target: individual kernel modules (`kstring.c`,
@@ -300,6 +318,7 @@ changing behavior.
 
 ## Native ARM64 Compilation (Android / Linux phones)
 
+In the frozen C# implementation,
 `nx compile-native file.nx -o out --target linux-arm64` (alias
 `android-arm64`) produces a **static AArch64 ELF with no libc and no VM**:
 raw Linux syscalls, its own heap. Android is Linux underneath, so the same
@@ -319,7 +338,11 @@ HTTP.
 Needs `binutils-aarch64-linux-gnu`; test on a PC with `qemu-aarch64`.
 `tests/native/run_native.sh` runs every `tests/native/*.nx` in the VM, as
 an x86 binary and as an ARM64 binary and requires byte-identical output and
-exit codes; CI runs it on every push.
+exit codes; CI runs it in the weekly `csharp-reference` job.
+
+The new `nx` hands `compile-native` to the self-hosted compiler `nxc`
+(`selfhost/nxc.nx`), with targets `linux-x64`, `windows-x64`, `linux-arm64`,
+`macos-arm64`, `macos-x64`.
 
 ## Commands
 
@@ -335,7 +358,7 @@ exit codes; CI runs it on every push.
 | `nx format file.nx` | format a file (prints to the console; files with comments or constructs it cannot keep yet are printed unchanged with a warning) |
 | `nx lint file.nx` | check a file for common mistakes |
 | `nx check file.nx` | check syntax only (without running the code) |
-| `nx compile-native file.nx -o out --target nyxos-kernel` | compile to a native x86 ELF `.o` — see ["Native x86 Compilation"](#native-x86-compilation) |
+| `nx compile-native file.nx -o out --target nyxos-kernel` | compile to a native x86 ELF `.o` (C# `nx` only) — see ["Native x86 Compilation"](#native-x86-compilation) |
 | `nx compile-native file.nx -o out --target linux-arm64` | compile to a native ARM64 ELF for Android/Linux phones — see ["Native ARM64 Compilation"](#native-arm64-compilation-android--linux-phones) |
 | `nx --version` | print the version |
 
@@ -475,7 +498,7 @@ Two interesting design choices inside:
 bash tests/run_all.sh
 ```
 
-67 tests: recursion, closures, frames, maps, methods, the language's
+120 test files (`tests/*.nx`, plus `tests/modules/`): recursion, closures, frames, maps, methods, the language's
 standard library, `try/catch`, modules (both plain and selective import),
 `lib/testing.nx`, `lib/strings.nx`, `lib/collections.nx`, `lib/datetime.nx`,
 self-hosting, `break`/`continue`, global variables, numeric equality,
@@ -488,6 +511,9 @@ OS processes (`procRun`/`procStart`/`procKill`), files/directories/archives
 (`deleteFile`/`makeDir`/`listDir`/`zipCreate`/`zipExtract`). Graphics tests
 and the HTTP server are skipped automatically — they open windows/listen on
 a port forever.
+
+By default the script runs the tests on `nx-next` (it builds it with CMake if missing);
+`NX_EXE=<path to C# Nx> bash tests/run_all.sh` runs them on the frozen C# implementation.
 
 Tests where an error is the **expected** outcome (e.g. an unhandled
 `throw`) are listed in `EXPECT_ERROR` inside the script: for those, the
@@ -516,8 +542,8 @@ nx myprogram.nx
   Forms). On Linux/Mac these functions aren't available — calling them
   gives a clear runtime error rather than crashing. GUI (`guiWindow`, ...)
   works cross-platform: Windows Forms on Windows, a built-in X11
-  implementation on Linux/Mac. The rest of the language is cross-platform,
-  built with the `net10.0` target.
+  implementation on Linux/Mac. Both exist only in the frozen C#
+  implementation; the new `nx` draws windows through `surface*`.
 - GUI functions that touch an already-created control (`guiSetText`,
   `guiGetText`, `guiAdd`, `guiShow`, `guiOnAction`, `presentCanvas`,
   `closeCanvas`) can't be called from a worker (`spawn`) — Windows Forms

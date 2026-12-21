@@ -58,6 +58,9 @@ then **"Run anyway"**.
 
 ## Method 2 — from source
 
+This method builds the frozen C# implementation (`src/`). The new `nx` builds from
+source without .NET — see [Quick Start](README.md#quick-start) in the README.
+
 Requires the [.NET SDK 10](https://dotnet.microsoft.com/download) — the SDK
 itself is cross-platform and installs the same way on Windows, Linux, and Mac.
 
@@ -88,8 +91,9 @@ Then the same as before — a new terminal window, `nx --version`.
 Rebuild the project (`dotnet build`) and the `nx` command picks up the new
 version automatically, no need to rerun the install script.
 
-GUI (`guiWindow`, etc.) and graphics (`createCanvas`, etc.) only work on
-Windows — they run on Windows Forms, which doesn't exist outside Windows.
+Graphics (`createCanvas`, etc.) only works on Windows — it runs on Windows
+Forms, which doesn't exist outside Windows. GUI (`guiWindow`, etc.) on
+Linux/Mac goes through a built-in X11 implementation.
 The rest of the language (compiler, VM, almost the entire standard library)
 works the same on all three platforms.
 
