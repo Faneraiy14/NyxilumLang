@@ -6,6 +6,8 @@
 машина та стандартна бібліотека з понад 200 вбудованих функцій — від математики й
 рядків до HTTP, графіки та вводу з клавіатури.
 
+Частина [Nyxilum](https://github.com/Faneraiy14/portfolio/blob/main/NYXILUM.uk.md) — мого особистого бренду програм.
+
 **Мова самохостована**: у `selfhosted/` лежить інтерпретатор NyxilumLang,
 написаний **мовою NyxilumLang**, який виконує програми з рекурсією, структурами,
 методами, масивами та замиканнями.
@@ -53,8 +55,9 @@ nxhost/build/nx-next приклад.nx      # у дереві бінарник �
 ```
 
 Початкова реалізація на C# (`src/`) **заморожена** (тег `cs-final`): лишається еталоном для
-тестів (`tests/golden/`) і для того, чого новий `nx` ще не має, — Nx IDE, графіка `gui*`/`surface*`,
-`pty*`, старі нативні цілі (i386, ARM64, NyxOS). Її збірці й далі потрібен
+тестів (`tests/golden/`) і для того, чого новий `nx` ще не має, — Nx IDE, `gui*` (усе `surface*` - вікна X11
+на Linux, Win32 на Windows, сцена IDE, буфер обміну - уже є в `nx`, як і `pty*` та налагоджувач `NX_DEBUG`),
+старі нативні цілі (i386, ARM64, NyxOS). Її збірці й далі потрібен
 [.NET SDK 10](https://dotnet.microsoft.com/download):
 `dotnet build src/NyxilumLang -f net10.0 -p:EnableWindowsTargeting=true`.
 
@@ -114,10 +117,13 @@ nx myprogram.nx
 Forms), зчитування клавіш та GUI-вікна (Windows Forms на Windows, власна
 реалізація на X11 на Linux/Mac) з робочими кнопками (`guiWindow`,
 `guiButton`, `guiOnAction` — клік дійсно викликає NyxilumLang-функцію).
+Графіка на канвасі й `gui*` є лише в замороженій C#-реалізації; новий `nx`
+малює вікна через `surface*` (X11 на Linux, Win32 на Windows, AppKit на macOS).
 
 ### Зовнішні процеси
 
-`System.Diagnostics.Process` під капотом, кросплатформно (на відміну від
+Справжній процес ОС (у новому `nx` — `nxhost/proc.c` / `nxhost-nx/hostproc.nx`, у замороженій
+C#-реалізації — `System.Diagnostics.Process`), кросплатформно (на відміну від
 GUI, працює однаково на Windows/Linux/Mac) — без цього написати, наприклад,
 лаунчер (запустити `java -jar ...` і стежити за ним) було неможливо:
 
@@ -243,6 +249,10 @@ dbClose(db)
 
 ## Як це влаштовано
 
+Схема нижче — заморожена C#-реалізація (`src/`). У новому `nx` ті самі етапи написані
+на самій NyxilumLang — `compiler/lexer.nx`, `parser.nx`, `codegen.nx` (вшиті в nyxvm
+як байткод, `nyxvm/src/compiler_blob.c`), — а той самий байткод виконує C-машина `nyxvm`.
+
 ```
 Вихідний код (.nx)
       │
@@ -250,7 +260,7 @@ dbClose(db)
       │
    Parser.cs       рекурсивний спуск -> AST
       │
-   Compiler.cs     AST -> байткод (67 опкодів)
+   Compiler.cs     AST -> байткод (68 опкодів)
       │
 VirtualMachine.cs  стекова VM виконує байткод
 ```
@@ -260,7 +270,14 @@ VirtualMachine.cs  стекова VM виконує байткод
 локальних змінних і власним стеком обробників `try/catch`.
 
 ```
-src/NyxilumLang/
+nyxvm/        віртуальна машина на C11 (+ C API) з вшитим компілятором
+compiler/     компілятор мови на NyxilumLang (лексер, парсер, кодоген)
+nxhost/       C-господар `nx-next`: файли, ОС, мережа, процеси, БД, regex
+nxhost-nx/    той самий господар на NyxilumLang, nxc збирає з нього нативний `nx`
+selfhost/     самохостний нативний компілятор `nxc`
+tools/        format, lint, check, install, REPL — на NyxilumLang
+
+src/NyxilumLang/   заморожена реалізація на C#
   Core/       Lexer.cs, Parser.cs, Token.cs
   AST/        вузли дерева
   Compiler/   Compiler.cs, Bytecode.cs
@@ -272,7 +289,7 @@ selfhosted/   інтерпретатор NyxilumLang, написаний на Ny
 bootstrap/    ранній мінімальний самохост
 tests/        тести + run_all.sh
 programs/     приклади (nx_dashboard — системний дашборд, guess_the_number — гра "вгадай число")
-lib/          стандартна бібліотека .nx-модулів (strings, path, args, csv, ini, random, noise, mat4, set, pqueue, uuid, gzip, png, wav, timers, log, collections, datetime, testing, http_client, telegram, discord) — підключаються через import
+lib/          стандартна бібліотека .nx-модулів (strings, path, args, csv, ini, random, noise, mat4, set, pqueue, uuid, gzip, png, wav, timers, log, collections, datetime, testing, http_client, telegram, discord та інші) — підключаються через import
 ```
 
 ## Команди
@@ -422,7 +439,7 @@ nx main.nx
 bash tests/run_all.sh
 ```
 
-67 тестів: рекурсія, замикання, фрейми, мапи, методи, стандартна бібліотека
+120 тестових файлів (`tests/*.nx`, плюс `tests/modules/`): рекурсія, замикання, фрейми, мапи, методи, стандартна бібліотека
 мови, `try/catch`, модулі (звичайний і вибірковий import), `lib/testing.nx`,
 `lib/strings.nx`, `lib/collections.nx`, `lib/datetime.nx`, самохостинг,
 `break`/`continue`, глобальні змінні, рівність чисел, умови з дужками,
@@ -434,6 +451,9 @@ GC-інструментарій, regex, JIT (побайтова ідентичн
 `procStart`/`procKill`), файли/теки/архіви (`deleteFile`/`makeDir`/`listDir`/
 `zipCreate`/`zipExtract`). Графічні тести й HTTP-сервер пропускаються
 автоматично — вони відкривають вікна/слухають порт назавжди.
+
+Типово скрипт ганяє тести на `nx-next` (якщо його нема — збирає через CMake);
+`NX_EXE=<шлях до C#-Nx> bash tests/run_all.sh` — на замороженій C#-реалізації.
 
 Тести, де помилка є **очікуваним** результатом (наприклад необроблений
 `throw`), перелічені в `EXPECT_ERROR` усередині скрипта: для них провалом
@@ -460,8 +480,8 @@ nx myprogram.nx
 - 2D/3D-графіка (`createCanvas`, ...) працює лише на Windows (Windows
   Forms). На Linux/Mac ці функції недоступні — виклик дає чітку помилку
   часу виконання, а не крашиться. GUI (`guiWindow`, ...) кросплатформний:
-  Windows Forms на Windows, власна реалізація на X11 на Linux/Mac. Решта
-  мови кросплатформна, збирається таргетом `net10.0`.
+  Windows Forms на Windows, власна реалізація на X11 на Linux/Mac. Обидва
+  є лише в замороженій C#-реалізації; новий `nx` малює вікна через `surface*`.
 - GUI-функції, що чіпають уже створений контрол (`guiSetText`, `guiGetText`,
   `guiAdd`, `guiShow`, `guiOnAction`, `presentCanvas`, `closeCanvas`), не
   можна викликати з воркера (`spawn`) — Windows Forms вимагає, щоб контрол
