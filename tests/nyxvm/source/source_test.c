@@ -155,7 +155,7 @@ int main(int argc, char **argv)
 
     /* 7. Фаза E9: файл у тексті помилки з модуля stdlib, профайлер */
     vm = nyx_new();
-    src = "import \"vec\"\nfunc f() { return vec2(1, 2).normalize(5) }\n"
+    src = "import \"vec\"\nfunc f() { return vec2(1, 2).dot(5) }\n"
           "func fib(n) {\n  if n < 2 { return n }\n  return fib(n - 1) + fib(n - 2)\n}\n";
     rc = nyx_load_source(vm, "e9.nx", src, strlen(src));
     CHECK(rc == NYX_OK && nyx_run(vm) == NYX_OK, "e9: %s", nyx_error(vm));

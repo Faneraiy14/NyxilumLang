@@ -37,8 +37,9 @@ NEXT_SKIP="test_pty.nx test_surface.nx test_surface_scale.nx test_surface_ttf.nx
 # CS_SKIP - помилки мови, виправлені після заморозки C# (бітові операції й toInt поза int32, sin/cos/tan великих аргументів - 13.12),
 # і нове в мові, якого C# не знає (контракти requires/ensures - 19.12): у C#-прогоні не запускати
 # test_redeclare.nx - 21.12: повторні var, присвоєння як вираз (C# має ті самі вади, що були й тут)
+# test_calls.nx - 22.12: a[f()] += 1 раз, кількість аргументів, змінна замість однойменної функції, межі for (C# - по-старому)
 # (var у блоці верхнього рівня, 12.12, виправлено й у C# 17.12 - звіряється)
-CS_SKIP="test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx"
+CS_SKIP="test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx test_calls.nx"
 # NX_EXTRA_SKIP - ще тести для пропуску (напр. перевірки швидкості під емуляцією qemu-aarch64)
 SKIP="${NX_EXTRA_SKIP:-} test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_try_loop_exit.nx"
 
@@ -285,6 +286,27 @@ if [ $MODE != cs ]; then
     else
         echo "❌ break у лямбді — несподіваний вивід: $bl_out"
         fail=$((fail+1)); failed+=("break у лямбді")
+    fi
+fi
+
+# кількість аргументів у виклику за назвою - помилка компіляції; те саме з числом понад 64 біти (C# мовчав)
+if [ $MODE != cs ]; then
+    ac_dir=$(mktemp -d); ac_bad=""
+    ac_case() {   # назва, очікуваний уривок, програма
+        printf "$3" > "$ac_dir/a.nx"
+        ac_out=$(timeout "$TIMEOUT_SEC" "$EXE" "$ac_dir/a.nx" 2>&1)
+        echo "$ac_out" | grep -qF "$2" || ac_bad="$ac_bad $1: $ac_out;"
+    }
+    ac_case "замало" "рядок 5: Функція 'f' чекає 2 арг., а передано 1" 'func f(a, b) {\n    return a\n}\nfunc main() {\n    print(f(1))\n}\n'
+    ac_case "забагато" "рядок 3: Функція 'g' чекає 0 арг., а передано 1" 'func g() { }\nfunc main() {\n    g(1)\n}\n'
+    ac_case "hex" "Число 0x10000000000000000 не вміщається в 64 біти на рядку 2, стовпець 11" 'func main() {\n    print(0x10000000000000000)\n}\n'
+    rm -rf "$ac_dir"
+    if [ -z "$ac_bad" ]; then
+        echo "✅ не та кількість аргументів і завелике 0x... — зрозуміла помилка компіляції"
+        pass=$((pass+1))
+    else
+        echo "❌ кількість аргументів / завелике 0x...:$ac_bad"
+        fail=$((fail+1)); failed+=("кількість аргументів")
     fi
 fi
 

@@ -87,6 +87,7 @@ var cgVarDecls = []            // [зсув, слот, ім'я]
 // ---------------- стан Compiler ----------------
 var cgVars = newMap()
 var cgFunctions = newMap()
+var cgFuncArity = newMap()     // функція (повне ім'я) -> кількість параметрів, методу - разом із self
 var cgVarCounter = 0
 var cgStructsByName = newMap()
 var cgCurrentStructParent = null
@@ -189,6 +190,7 @@ func cgReset() {
     cgVarDecls = []
     cgVars = newMap()
     cgFunctions = newMap()
+    cgFuncArity = newMap()
     cgVarCounter = 0
     cgStructsByName = newMap()
     cgCurrentStructParent = null
@@ -551,6 +553,7 @@ func cgCompile(program) {
     }
 
     if (mapHas(cgFunctions, "main") && !cgHasGlobalExecution(statements)) {
+        cgCheckArity("main", 0)
         cgMarkLine(0)   // синтетичний виклик - без рядка джерела (traceback його пропускає)
         cgEmit1(cgOP_CALL, mapGet(cgFunctions, "main"))
     }
@@ -574,6 +577,7 @@ func cgRegisterFunctions(statements) {
         var kind = mapGet(stmt, "kind")
         if (kind == "FunctionDeclaration") {
             mapSet(cgFunctions, cgQualifyFunctionName(mapGet(stmt, "Name")), -1)
+            mapSet(cgFuncArity, cgQualifyFunctionName(mapGet(stmt, "Name")), len(mapGet(stmt, "Parameters")))
             append(cgFuncNestingStack, mapGet(stmt, "Name"))
             cgRegisterFunctions(mapGet(mapGet(stmt, "Body"), "Statements"))
             pop(cgFuncNestingStack)
@@ -881,7 +885,7 @@ func cgLoopFrame(cond, body, rangeVar) {
         var decl = newMap()
         cgDeclared(body, decl)
         for nm in mapKeys(cgVars) {
-            if (mapHas(decl, nm) && (cgMentions(cond, nm) || cgMayReadFirst(body, nm))) {
+            if (mapHas(decl, nm) && (nm == rangeVar || cgMentions(cond, nm) || cgMayReadFirst(body, nm))) {
                 var from = mapGet(cgVars, nm)
                 append(pre, [nm, from, cgVarCounter])
                 if (nm != rangeVar) {
@@ -1095,23 +1099,22 @@ func cgCompileStatementCore(stmt) {
             return
         }
 
-        var iSlot = 0
-        if (mapHas(cgVars, varName)) {
-            cgCompileExpression(mapGet(stmt, "Start"))      // for i in i..5: початок - ще старе i
-            iSlot = cgSlotFor(varName)
-        } else {
-            iSlot = cgNewLocal(varName)
-            cgCompileExpression(mapGet(stmt, "Start"))
-        }
+        // обидві межі - один раз, до циклу (як і в системному режимі), і ще зі старим i: for i in i..i + 5
+        cgCompileExpression(mapGet(stmt, "Start"))
+        cgCompileExpression(mapGet(stmt, "End"))
+        var endSlot = cgVarCounter
+        cgVarCounter = cgVarCounter + 1
+        cgEmit1(cgOP_STORE_VAR, endSlot)
+        var iSlot = cgSlotFor(varName)
         cgKeepParam(iSlot)
         cgEmit1(cgOP_STORE_VAR, iSlot)
         cgNoteStore(varName)
 
-        cgLoopFrame(mapGet(stmt, "End"), mapGet(stmt, "Body"), varName)
+        cgLoopFrame(null, mapGet(stmt, "Body"), varName)
         var forStart = len(cgCode)
         cgEmit1(cgOP_LOAD_VAR, iSlot)
         cgNoteRead(varName)
-        cgCompileExpression(mapGet(stmt, "End"))
+        cgEmit1(cgOP_LOAD_VAR, endSlot)
         cgEmit(cgOP_LT)
         cgEmit1(cgOP_JUMP_IF_FALSE, 0)
         var forJump = len(cgCode) - cgARG_SIZE
@@ -1283,6 +1286,30 @@ func cgCompileArgs(args) {
 }
 
 // присвоєння; value - результат потрібен виразу навколо (y = x = 5, f(x = 5)): тоді він лишається на стеку
+// виклик функції програми за іменем: кількість аргументів видно ще при збиранні (з self для методу)
+func cgCheckArity(name, argc) {
+    if (!mapHas(cgFuncArity, name)) {
+        return
+    }
+    var want = mapGet(cgFuncArity, name)
+    if (want == argc) {
+        return
+    }
+    if (indexOf(name, ".") >= 0) {
+        throw "Метод '" + name + "' чекає " + (want - 1) + " арг., а передано " + (argc - 1)
+    }
+    throw "Функція '" + name + "' чекає " + want + " арг., а передано " + argc
+}
+
+// a, a.b, a.b.c, 5, "x": обчислити вдруге - те саме значення без побічних дій
+func cgPlainRead(e) {
+    var kind = mapGet(e, "kind")
+    if (kind == "MemberAccessExpression") {
+        return cgPlainRead(mapGet(e, "Object"))
+    }
+    return kind == "VariableExpression" || (kind == "LiteralExpression" && mapGet(e, "Value") != null)
+}
+
 func cgCompileAssign(expr, value) {
     var left = mapGet(expr, "Left")
     var right = mapGet(expr, "Right")
@@ -1309,14 +1336,44 @@ func cgCompileAssign(expr, value) {
     if (lk != "IndexExpression" && lk != "MemberAccessExpression") {
         throw "Ліва частина присвоєння повинна бути змінною, елементом масиву або полем структури"
     }
+    var plain = false
     if (lk == "IndexExpression") {
         cgCompileExpression(mapGet(left, "Array"))
         cgCompileExpression(mapGet(left, "Index"))
+        plain = cgPlainRead(mapGet(left, "Array")) && cgPlainRead(mapGet(left, "Index"))
     } else {
         cgCompileExpression(mapGet(left, "Object"))
-        cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(left, "Member"))))
+        plain = cgPlainRead(mapGet(left, "Object"))
     }
-    cgCompileExpression(right)
+    // a[f()] += 1 (парсер робить a[f()] = a[f()] + 1 зі спільним лівим вузлом): масив та індекс - один раз
+    if (!plain && mapGet(right, "kind") == "BinaryExpression" && mapGet(right, "Left") == left) {
+        var ts = cgVarCounter
+        cgVarCounter = cgVarCounter + 2
+        if (lk == "IndexExpression") {
+            cgEmit1(cgOP_STORE_VAR, ts + 1)
+        }
+        cgEmit1(cgOP_STORE_VAR, ts)
+        for rep in 0..2 {
+            cgEmit1(cgOP_LOAD_VAR, ts)
+            if (lk == "IndexExpression") {
+                cgEmit1(cgOP_LOAD_VAR, ts + 1)
+            } else {
+                cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(left, "Member"))))
+            }
+        }
+        if (lk == "IndexExpression") {
+            cgEmit(cgOP_ARRAY_GET)
+        } else {
+            cgEmit(cgOP_STRUCT_GET)
+        }
+        cgCompileExpression(mapGet(right, "Right"))
+        cgEmit(mapGet(cgBinOps, mapGet(right, "Operator")))
+    } else {
+        if (lk != "IndexExpression") {
+            cgEmit1(cgOP_LOAD_CONST, cgAddConstant(cgConstStr(mapGet(left, "Member"))))
+        }
+        cgCompileExpression(right)
+    }
     var tmp = 0
     if (value) {
         tmp = cgVarCounter
@@ -1449,8 +1506,17 @@ func cgCompileExpression(expr) {
             cgEmit(cgOP_READ_DOUBLE)
             return
         }
+        // змінна ближча за функцію з тим самим ім'ям: func run(filter, x) { return filter(x) } кличе параметр
+        if (mapHas(cgVars, fn)) {
+            cgNoteRead(fn)
+            cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, fn))
+            cgCompileArgs(args)
+            cgEmit1(cgOP_CALL_VALUE, len(args))
+            return
+        }
         var resolvedName = cgResolveFunctionName(fn)
         if (resolvedName != null) {
+            cgCheckArity(resolvedName, len(args))
             cgCompileArgs(args)
             cgEmit1(cgOP_CALL, 0)
             append(cgPendingCalls, [len(cgCode) - cgARG_SIZE, resolvedName])
@@ -1466,9 +1532,8 @@ func cgCompileExpression(expr) {
             cgCompileArgs(args)
             var nameConst = cgAddConstant(cgConstStr(fn))
             cgEmit2(cgOP_CALL_NATIVE, nameConst, len(args))
-        } else if (mapHas(cgVars, fn)) {
-            cgNoteRead(fn)
-            cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, fn))
+        } else if (mapHas(cgGlobalNames, fn)) {
+            cgEmit1(cgOP_GET_GLOBAL, cgAddConstant(cgConstStr(fn)))
             cgCompileArgs(args)
             cgEmit1(cgOP_CALL_VALUE, len(args))
         } else {
@@ -1583,6 +1648,7 @@ func cgCompileExpression(expr) {
             if (owner == null) {
                 throw "Метод '" + methodName + "' не знайдено в батьківських структурах ('" + cgCurrentStructParent + "' і вище)"
             }
+            cgCheckArity(owner + "." + methodName, len(margs) + 1)
             cgEmit1(cgOP_LOAD_VAR, selfSlot)
             cgCompileArgs(margs)
             cgEmit1(cgOP_CALL, 0)

@@ -431,7 +431,35 @@ func slAddress(e: ptr<Node>, st: ptr<Ty>) -> ptr<Ty> {
     return pt.elem
 }
 
+// a[f()] += 1 розбирається як a[f()] = a[f()] + 1 із СПІЛЬНИМ лівим вузлом. Ціль із викликом чи присвоєнням усередині
+// обчислюється один раз: assign кладе адресу в комірку кадру, а address цього ж вузла праворуч бере її звідти
+var cg_once: ptr<Node> = null
+var cg_onceOff: int64 = 0
+var cg_onceTy: ptr<Ty> = null
+
+// чи однаково обчислити вираз раз чи двічі: без викликів (крім перетворень типу) і без присвоєнь усередині
+func oncePure(e: ptr<Node>) -> bool {
+    var k = e.kind
+    if k == N_NAME || k == N_NUM || k == N_STR || k == N_BOOL || k == N_NULL {
+        return true
+    }
+    if k == N_MEMBER || k == N_UNARY {
+        return oncePure(e.a)
+    }
+    if k == N_INDEX || (k == N_BIN && !strEq(e.s1, "=")) {
+        return oncePure(e.a) && oncePure(e.b)
+    }
+    if k == N_CALL && (isCastName(e.s1) || strEq(e.s1, "asptr") || strEq(e.s1, "addr")) && e.list.len == 1 {
+        return oncePure(nodeAt(e.list, 0))
+    }
+    return false
+}
+
 func address(e: ptr<Node>) -> ptr<Ty> {
+    if e == cg_once && cg_once != null {
+        E(cat3("mov ", its(cg_onceOff), "(%rbp), %rax"))
+        return cg_onceTy
+    }
     if e.kind == N_INDEX && slOn() {
         var st0 = typeOf(e.a)
         if slIsSlicePtr(st0) {
@@ -530,6 +558,26 @@ func scale(size: int64) -> ptr<uint8> {
     return "1"
 }
 
+// адреса цілі - вже в %rax
+func assignOnce(asg: ptr<Node>, t: ptr<Ty>) -> ptr<Ty> {
+    cg_frame = cg_frame + 8
+    var off = 0 - cg_frame
+    storeLocal(off, T_VOIDPTR)
+    var once0 = cg_once
+    var off0 = cg_onceOff
+    var ty0 = cg_onceTy
+    cg_once = asg.a
+    cg_onceOff = off
+    cg_onceTy = t
+    convert(gen(asg.b, t), t, "присвоєння")
+    cg_once = once0
+    cg_onceOff = off0
+    cg_onceTy = ty0
+    E(cat3("mov ", its(off), "(%rbp), %rcx"))
+    storeMem("(%rcx)", t)
+    return t
+}
+
 func assign(asg: ptr<Node>) -> ptr<Ty> {
     if asg.a.kind == N_NAME {
         var name = asg.a.s1
@@ -556,6 +604,9 @@ func assign(asg: ptr<Node>) -> ptr<Ty> {
     var t = address(asg.a)
     if isAggregate(t) {
         cgErr(cat3("присвоїти ", tyStr(t), " цілком не можна - копіюй memcpy(куди, звідки, sizeof(...)) або по полях"))
+    }
+    if asg.b.kind == N_BIN && asg.b.a == asg.a && !oncePure(asg.a) {
+        return assignOnce(asg, t)
     }
     if inReg(t) {
         var svt: int64 = 0
@@ -600,8 +651,8 @@ func unary(u: ptr<Node>, want: ptr<Ty>) -> ptr<Ty> {
     if strEq(op, "-") {
         if isIntLit(u) && (want == null || isInt(want)) {
             var lt = want
-            if lt == null {
-                lt = T_I64
+            if lt == null || lt.sname != null {
+                lt = T_I64      // число не стає переліком саме (як у gen)
             }
             E(cat3("movabs $", its(constInt(u, lt)), ", %rax"))
             return lt
@@ -977,14 +1028,14 @@ func binary(bin: ptr<Node>, want0: ptr<Ty>) -> ptr<Ty> {
         cgErr(cat6(op, ": ", tyStr(lt), " і ", tyStr(rt), " не поєднуються"))
     }
     var shift = strEq(op, "<<") || strEq(op, ">>")
+    if !cmp && lt.sname != null {
+        cgErr(cat5(op, ": з переліком ", lt.sname, " рахувати не можна - лише порівнювати; число: int64(x)", ""))
+    }
     if !shift && !tySame(lt, rt) {
         cgErr(cat6(op, ": різні типи ", tyStr(lt), " і ", tyStr(rt), cat3(" - перетвори один явно, напр. ", tyStr(lt), "(...)")))
     }
     if cmp {
         return compare(op, lt.signed, jumpFalse)
-    }
-    if lt.sname != null {
-        cgErr(cat5(op, ": з переліком ", lt.sname, " рахувати не можна - лише порівнювати; число: int64(x)", ""))
     }
     var w32 = lt.size <= 4
     if strEq(op, "+") {
@@ -2201,6 +2252,9 @@ func castE(arg: ptr<Node>, to: ptr<Ty>) -> ptr<Ty> {
     var hint: ptr<Ty> = asptr(0)
     if isIntLit(arg) {
         hint = T_I64
+        if isInt(to) && to.size == 8 && !to.signed && arg.kind == N_NUM {
+            hint = to      // uint64(18446744073709551615): у int64 таке число не вміщається
+        }
     } else if isFloatLit(arg) {
         if isFloat(to) {
             hint = to

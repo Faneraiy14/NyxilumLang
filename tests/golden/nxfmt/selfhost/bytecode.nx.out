@@ -261,6 +261,7 @@ var bcExterns: ptr<OMap> = null
 var bcCompiledNames: ptr<Map> = null
 var bcBuiltins: ptr<Map> = null
 var bcBinOps: ptr<Map> = null
+var bcFuncArity: ptr<Map> = null       // функція (повне ім'я) -> кількість параметрів, методу - разом із self
 // для текстів помилок: рядки операторів, що зараз компілюються, і файл модуля
 var bcLineStack: ptr<Vec> = null
 var bcErrFile: ptr<uint8> = null
@@ -454,7 +455,7 @@ func bcLoopFrame(cond: ptr<Node>, body: ptr<Node>, rangeVar: ptr<uint8>) {
         var i: int64 = 0
         while i < n {
             var nm: ptr<uint8> = asptr(bcVars.keys.get(i))
-            if decl.has(nm) && (bcMentions(cond, nm) || bcMayReadFirst(body, nm)) {
+            if decl.has(nm) && ((rangeVar != null && strEq(nm, rangeVar)) || bcMentions(cond, nm) || bcMayReadFirst(body, nm)) {
                 names.pushPtr(nm)
                 from.push(bcVars.get(nm))
                 slots.push(bcVarCounter)
@@ -631,6 +632,7 @@ func bcReset() {
     bcVarNames = vecNew()
     bcVars = omapNew()
     bcFunctions = omapNew()
+    bcFuncArity = mapNew()
     bcVarCounter = 0
     bcStructsByName = omapNew()
     bcCurrentStructParent = asptr(0)
@@ -982,7 +984,8 @@ func bcCompile(stmts: ptr<Vec>, entryName: ptr<uint8>, stFiles: ptr<Vec>) {
     if bcKnownGlobals != null {
         i = 0
         while i < bcKnownGlobals.len {
-            bcGlobalNames.put(asptr(bcKnownGlobals.get(i)), 1)
+            // 2: змінна з попереднього рядка REPL - функцію з неї не викликати, її байткоду вже нема
+            bcGlobalNames.put(asptr(bcKnownGlobals.get(i)), 2)
             i = i + 1
         }
     }
@@ -1072,6 +1075,7 @@ func bcCompile(stmts: ptr<Vec>, entryName: ptr<uint8>, stFiles: ptr<Vec>) {
     }
 
     if bcFunctions.has("main") && !bcHasGlobalExecution(stmts) {
+        bcCheckArity("main", 0)
         bcMarkLine(0)   // синтетичний виклик - без рядка джерела (traceback його пропускає)
         bcEmit1(BC_CALL, bcFunctions.get("main"))
     }
@@ -1092,6 +1096,7 @@ func bcRegisterFunctions(stmts: ptr<Vec>) {
                 gi = gi + 1
             }
             bcFunctions.put(bcQualify(st.s1), 0 - 1)
+            bcFuncArity.put(bcQualify(st.s1), st.list.len)
             bcFuncNesting.pushPtr(st.s1)
             bcRegisterFunctions(st.b.list)
             bcFuncNesting.pop()
@@ -1424,22 +1429,21 @@ func bcCompileStatementCore(st: ptr<Node>) {
             return
         }
         // for i in a..b
-        var iSlot: int64 = 0
-        if bcVars.has(varName) {
-            bcCompileExpression(st.a)       // for i in i..5: початок - ще старе i
-            iSlot = bcSlotFor(varName)
-        } else {
-            iSlot = bcNewLocal(varName)
-            bcCompileExpression(st.a)
-        }
+        // обидві межі - один раз, до циклу (як і в системному режимі), і ще зі старим i: for i in i..i + 5
+        bcCompileExpression(st.a)
+        bcCompileExpression(st.b)
+        var endSlot = bcVarCounter
+        bcVarCounter = bcVarCounter + 1
+        bcEmit1(BC_STORE_VAR, endSlot)
+        var iSlot = bcSlotFor(varName)
         bcKeepParam(iSlot)
         bcEmit1(BC_STORE_VAR, iSlot)
         bcNoteStore(varName)
-        bcLoopFrame(st.b, st.c, varName)
+        bcLoopFrame(asptr(0), st.c, varName)
         var forStart = bcCode.len
         bcEmit1(BC_LOAD_VAR, iSlot)
         bcNoteRead(varName)
-        bcCompileExpression(st.b)
+        bcEmit1(BC_LOAD_VAR, endSlot)
         bcEmit(BC_LT)
         bcEmit1(BC_JUMP_IF_FALSE, 0)
         var forJump = bcCode.len - BC_ARG_SIZE
@@ -1580,6 +1584,36 @@ func bcUndeclared(what: ptr<uint8>, name: ptr<uint8>, tail: ptr<uint8>) {
 }
 
 // присвоєння; value - результат потрібен виразу навколо (y = x = 5, f(x = 5)): тоді він лишається на стеку
+// виклик функції програми за іменем: кількість аргументів видно ще при збиранні (з self для методу)
+func bcCheckArity(name: ptr<uint8>, argc: int64) {
+    var want = bcFuncArity.get(name, 0 - 1)
+    if want < 0 || want == argc {
+        return
+    }
+    var self1: int64 = 0
+    var e = strBufNew()
+    if bcIndexOfByte(name, 46) >= 0 {
+        self1 = 1
+        e.add("Метод '")
+    } else {
+        e.add("Функція '")
+    }
+    e.add(name)
+    e.add("' чекає ")
+    e.addInt(want - self1)
+    e.add(" арг., а передано ")
+    e.addInt(argc - self1)
+    bcErr(e.cstr())
+}
+
+// a, a.b, a.b.c, 5, "x": обчислити вдруге - те саме значення без побічних дій
+func bcPlainRead(e: ptr<Node>) -> bool {
+    if e.kind == N_MEMBER {
+        return bcPlainRead(e.a)
+    }
+    return e.kind == N_NAME || e.kind == N_NUM || e.kind == N_STR || e.kind == N_BOOL
+}
+
 func bcCompileAssign(ex: ptr<Node>, value: bool) {
     var left = ex.a
     var right = ex.b
@@ -1609,10 +1643,37 @@ func bcCompileAssign(ex: ptr<Node>, value: bool) {
     bcCompileExpression(left.a)
     if lk == N_INDEX {
         bcCompileExpression(left.b)
-    } else {
-        bcLoadConst(bcConstStr(left.s2))
     }
-    bcCompileExpression(right)
+    // a[f()] += 1 (парсер робить a[f()] = a[f()] + 1 зі спільним лівим вузлом): масив та індекс - один раз
+    var once = right.kind == N_BIN && right.a == left && !(bcPlainRead(left.a) && (lk == N_MEMBER || bcPlainRead(left.b)))
+    if once {
+        var ts = bcVarCounter
+        bcVarCounter = bcVarCounter + 2
+        if lk == N_INDEX {
+            bcEmit1(BC_STORE_VAR, ts + 1)
+        }
+        bcEmit1(BC_STORE_VAR, ts)
+        for rep in 0..2 {
+            bcEmit1(BC_LOAD_VAR, ts)
+            if lk == N_INDEX {
+                bcEmit1(BC_LOAD_VAR, ts + 1)
+            } else {
+                bcLoadConst(bcConstStr(left.s2))
+            }
+        }
+        if lk == N_INDEX {
+            bcEmit(BC_ARRAY_GET)
+        } else {
+            bcEmit(BC_STRUCT_GET)
+        }
+        bcCompileExpression(right.b)
+        bcEmit(bcBinOps.get(right.s1, 0))
+    } else {
+        if lk == N_MEMBER {
+            bcLoadConst(bcConstStr(left.s2))
+        }
+        bcCompileExpression(right)
+    }
     var tmp: int64 = 0
     if value {
         tmp = bcVarCounter
@@ -1761,8 +1822,17 @@ func bcCompileExpression(ex: ptr<Node>) {
             bcEmit(BC_READ_DOUBLE)
             return
         }
+        // змінна ближча за функцію з тим самим ім'ям: func run(filter, x) { return filter(x) } кличе параметр
+        if bcVars.has(fn) {
+            bcNoteRead(fn)
+            bcEmit1(BC_LOAD_VAR, bcVars.get(fn))
+            bcCompileArgs(args)
+            bcEmit1(BC_CALL_VALUE, args.len)
+            return
+        }
         var rn = bcResolveFunctionName(fn)
         if rn != null {
+            bcCheckArity(rn, args.len)
             bcCompileArgs(args)
             bcEmit1(BC_CALL, 0)
             bcPendCallPos.push(bcCode.len - BC_ARG_SIZE)
@@ -1786,9 +1856,8 @@ func bcCompileExpression(ex: ptr<Node>) {
             bcCompileArgs(args)
             var nc = bcAddConst(bcConstStr(fn))
             bcEmit2(BC_CALL_NATIVE, nc, args.len)
-        } else if bcVars.has(fn) {
-            bcNoteRead(fn)
-            bcEmit1(BC_LOAD_VAR, bcVars.get(fn))
+        } else if bcGlobalNames.get(fn, 0) == 1 {
+            bcEmit1(BC_GET_GLOBAL, bcAddConst(bcConstStr(fn)))
             bcCompileArgs(args)
             bcEmit1(BC_CALL_VALUE, args.len)
         } else {
@@ -1901,14 +1970,15 @@ func bcCompileExpression(ex: ptr<Node>) {
                 e2.add("' і вище)")
                 bcErr(e2.cstr())
             }
-            bcEmit1(BC_LOAD_VAR, selfSlot)
-            bcCompileArgs(margs)
-            bcEmit1(BC_CALL, 0)
-            bcPendCallPos.push(bcCode.len - BC_ARG_SIZE)
             var on = strBufNew()
             on.add(owner)
             on.byte(46)
             on.add(mname)
+            bcCheckArity(on.cstr(), margs.len + 1)
+            bcEmit1(BC_LOAD_VAR, selfSlot)
+            bcCompileArgs(margs)
+            bcEmit1(BC_CALL, 0)
+            bcPendCallPos.push(bcCode.len - BC_ARG_SIZE)
             bcPendCallName.pushPtr(on.cstr())
         } else {
             bcCompileExpression(obj)

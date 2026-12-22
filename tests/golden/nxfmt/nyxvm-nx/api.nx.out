@@ -338,6 +338,13 @@ func nyx_allow(vm: ptr<VM>, flags: uint32) {
     vm.ALLOW = int64(flags) & 7
 }
 
+// nyx_compile_file_fs: перед читанням кожного файлу модуля (import) вшитий компілятор питає fn(шлях) -> int64
+// (0 - не можна: модуль «не знайдено»). Господар-пісочниця (nxhost-nx, NX_SANDBOX=1) не пускає import поза
+// робочу теку. null - без перевірки
+func nyx_set_fs_check(vm: ptr<VM>, fn: ptr<void>) {
+    vm.FS_CHECK = fn
+}
+
 func nyx_set_limits(vm: ptr<VM>, maxInsn: int64, maxMem: int64) {
     vm.INSN_LIMIT = maxInsn
     vm.MEM_LIMIT = maxMem
@@ -352,6 +359,14 @@ func nyx_null() -> int64 {
 
 func nyx_bool(b: int32) -> int64 {
     return boolv(b != 0)
+}
+
+// 1 - readLine/readInt дійшов до кінця вводу (stdinEnded() у господарях)
+func nyx_stdin_ended(vm: ptr<VM>) -> int32 {
+    if vm.IN_ENDED {
+        return 1
+    }
+    return 0
 }
 
 func nyx_number(d: float64) -> int64 {
@@ -620,6 +635,7 @@ func nyx_register(vm: ptr<VM>, name: ptr<uint8>, arity: int32, fn: ptr<void>, ud
         h.arity = int64(arity)
         h.fn = fn
         h.ud = ud
+        h.waits = hostWaitsName(name)
         return 0
     }
     if vm.NHOST == vm.HOST_CAP {
@@ -635,6 +651,7 @@ func nyx_register(vm: ptr<VM>, name: ptr<uint8>, arity: int32, fn: ptr<void>, ud
     h2.arity = int64(arity)
     h2.fn = fn
     h2.ud = ud
+    h2.waits = hostWaitsName(name)
     var saved2 = vm.PERM_MODE
     vm.PERM_MODE = true
     dictSet(vm, vm.HOST_INDEX, strv(n), intv(vm.NHOST))
@@ -674,7 +691,8 @@ func nyx_has_function(vm: ptr<VM>, name: ptr<uint8>) -> int32 {
 
 // f - функція-значення або null (тоді адреса a). Помилка не лишає VM у зламаному стані:
 // кадри, стек і обробники повертаються як були.
-func apiCall(vm: ptr<VM>, f: ptr<Func>, a: int64, args: ptr<int64>, argc: int64, ret: ptr<int64>) -> int32 {
+func apiCall(vm: ptr<VM>, f: ptr<Func>, a: int64, args: ptr<int64>, argc0: int64, ret: ptr<int64>) -> int32 {
+    var argc = argc0
     if ret != null {
         ret[0] = V_NULL
     }
@@ -698,9 +716,9 @@ func apiCall(vm: ptr<VM>, f: ptr<Func>, a: int64, args: ptr<int64>, argc: int64,
         if vm.NATIVE_DEPTH > 200 {
             ok = failC(vm, "Занадто глибока вкладеність викликів скрипт -> програма -> скрипт (понад 200)")
         } else if f != null {
-            ok = funcFresh(vm, f) && pushCall(vm, f.addr)
+            ok = funcFresh(vm, f) && argsOk(vm, f.addr, addr(argc), true) && pushCall(vm, f.addr)
         } else {
-            ok = pushCall(vm, a)
+            ok = argsOk(vm, a, addr(argc), true) && pushCall(vm, a)
         }
         if ok {
             if f != null {
@@ -734,7 +752,7 @@ func apiCall(vm: ptr<VM>, f: ptr<Func>, a: int64, args: ptr<int64>, argc: int64,
             popFrame(vm)
         }
     }
-    vm.SP = savedSp
+    spRestore(vm, savedSp)
     vm.NHANDLERS = savedNh
     vm.IP = savedIp
     flushOut(vm)
@@ -880,6 +898,7 @@ func nyx_class_method(c: ptr<HostClass>, name: ptr<uint8>, arity: int32, fn: ptr
     m.arity = int64(arity)
     m.fn = fn
     m.ud = ud
+    m.waits = 0
     c.nmethods = c.nmethods + 1
     return 0
 }
@@ -990,7 +1009,7 @@ func nyx_resume(vm: ptr<VM>, cov: int64, inv: int64, out: ptr<int64>) -> int32 {
             apiSetErrS(vm, vm.ERR_MSG)
         }
     }
-    vm.SP = savedSp
+    spRestore(vm, savedSp)
     vm.NHANDLERS = savedNh
     vm.IP = savedIp
     flushOut(vm)
@@ -1082,6 +1101,7 @@ func nyx_reload_bytes(vm: ptr<VM>, data: ptr<uint8>, size: int64) -> int32 {
         free(vm.NATIVE_CACHE)
         free(vm.GLOBAL_CACHE)
         vm.CODE = code
+        vm.FCODE = code + (codeLen + 16)
         vm.CODE_LEN = codeLen
         vm.CONSTS = consts
         vm.NCONSTS = nconsts
@@ -1274,6 +1294,7 @@ func nyx_compile_file_fs(vm: ptr<VM>, path: ptr<uint8>, cwd: ptr<uint8>, nxPath:
     }
     c.FS_NXPATH = nxPath
     c.FS_STDLIB = stdlibDir
+    c.FS_CHECK = vm.FS_CHECK
     var pl = strLen(path)
     var base: int64 = 0
     for i in 0..pl {
@@ -1434,7 +1455,7 @@ func nyx_pack(vm: ptr<VM>, v: int64) -> ptr<NyxPack> {
     return apiPackDone(vm, k)
 }
 
-func nyx_pack_globals(vm: ptr<VM>) -> ptr<NyxPack> {
+func apiPackGlobalsExcept(vm: ptr<VM>, skip: ptr<uint8>) -> ptr<NyxPack> {
     var k = packerNew(vm)
     var idx = packNewNode(k.p, 8)
     var n: int64 = 0
@@ -1442,7 +1463,7 @@ func nyx_pack_globals(vm: ptr<VM>) -> ptr<NyxPack> {
     var i: int64 = 0
     while i < vm.NGLOBALS && k.err == 0 {
         var g = vm.GLOBALS + i
-        if g.set != 0 {
+        if g.set != 0 && (skip == null || skip[i] == 0) {
             v[2 * n] = packVal(k, strv(g.name))
             v[2 * n + 1] = packVal(k, g.val)
             n = n + 1
@@ -1455,6 +1476,38 @@ func nyx_pack_globals(vm: ptr<VM>) -> ptr<NyxPack> {
     nd.n = n
     k.p.root = mkptr(65535, asptr(idx))
     return apiPackDone(vm, k)
+}
+
+// Глобальні для воркера (spawn, обробники httpServer) - як nyx_pack_globals у nyxvm/src/share.c:
+// глобальну, яку не можна передати в інший потік (вікно, корутина, об'єкт без nyx_class_shareable),
+// не копіюємо - у воркері вона не задана (читається як 0); явний аргумент spawn - як і раніше помилка.
+func nyx_pack_globals(vm: ptr<VM>) -> ptr<NyxPack> {
+    var p = apiPackGlobalsExcept(vm, asptr(0))
+    if p != null {
+        return p
+    }
+    var skip: ptr<uint8> = asptr(alloc(vm.NGLOBALS + 1))
+    memset(skip, 0, vm.NGLOBALS + 1)
+    var i: int64 = 0
+    while i < vm.NGLOBALS {
+        var g = vm.GLOBALS + i
+        if g.set != 0 {
+            var one = nyx_pack(vm, g.val)
+            if one != null {
+                packFree(one)
+            } else {
+                skip[i] = 1
+            }
+        }
+        i = i + 1
+    }
+    p = apiPackGlobalsExcept(vm, skip)
+    free(skip)
+    if p != null {
+        free(vm.FINAL_ERR)
+        vm.FINAL_ERR = asptr(0)
+    }
+    return p
 }
 
 func nyx_pack_free(p: ptr<NyxPack>) {
