@@ -80,6 +80,14 @@ func outer() {
 print(outer()) // 42
 ```
 
+A call must pass exactly as many arguments as there are parameters. For a call by name the compiler checks it
+("Функція 'add' чекає 2 арг., а передано 1"); for a lambda, a method or a function value the call itself does, at run
+time. One exception: a function value with no parameters at all may be given arguments, it simply doesn't see them, so
+a handler that doesn't need the event is just `func() { ... }`.
+
+A variable or parameter is closer than a function of the same name: `f(x)` inside `func apply(f, x)` calls the
+parameter `f` even if the program has its own `func f`.
+
 The value of `return` must be on the same line: `return` followed by an expression on the next line is a
 bare `return`, and the code below it no longer runs (Anylint flags it as dead code).
 
@@ -104,6 +112,13 @@ while (x > 0) {
     x = x - 1
 }
 ```
+
+The bounds of `for i in from..to` are computed once, before the first step: if `to` is `len(a)` and the body adds or
+removes elements, the number of steps doesn't change. When the bound has to move, use `while i < len(a)`.
+
+`a[i] += x` (and `-=`, `*=`, `/=`, `++`, `--`) computes its target once: `a[next()] += 1` calls `next` once.
+
+A `0x...` number holds up to 64 bits (16 significant digits); a longer one is an error.
 
 ### Structs and Methods
 ```nx
@@ -907,6 +922,14 @@ package in `nx_modules/` that shadows a library also triggers a new build. After
 but with `-O` (which `nx compile-native` turns on) the optimized text of every unchanged function comes from the cache.
 `--no-cache` turns it off, `--time` prints phase timings (parsing, code generation, assembler) to stderr. Without
 `--cache` and `NXC_CACHE` nxc works as before. The cache folder is never cleaned automatically: just delete it.
+
+### Numbers and enums: no silent substitutions (system mode)
+A constant that doesn't fit its type is a compile error for every size, `int64` included: `9223372036854775808` and
+above can only be written where a `uint64` is expected (`var u: uint64 = 18446744073709551615`,
+`uint64(9223372036854775808)`). `0x...` spells bits: `0xFFFFFFFFFFFFFFFF` is allowed in an `int64` too (it is -1).
+
+An enum is a type of its own: neither a number nor a variant of another enum can be assigned to its variable or field,
+stored through a pointer, or compared with it. Conversions are explicit: `Day(1)`, `int64(day)`.
 
 ### Unsafe operations: `unsafe { }` and `nxc --safe` (system mode)
 System mode has raw pointers, and a mistake with them (out of bounds, use after free) breaks a program silently.

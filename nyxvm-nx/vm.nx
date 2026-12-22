@@ -95,6 +95,57 @@ func curSet(vm: ptr<VM>, idx: int64, v: int64) {
     }
 }
 
+// Чи стільки аргументів, скільки параметрів у функції за адресою a (= args_ok у nyxvm/src/vm.c): тіло починається з
+// STORE_VAR на кожен параметр (і лише на них), тож кількість видно з самого коду. value - виклик функції-значення: функція без
+// параметрів може не брати того, що їй дають (after(lp, 5, func() { ... }) при fn(id)), тоді pargc[0] = 0. Метод
+// рахує і self.
+func argsOk(vm: ptr<VM>, a: int64, pargc: ptr<int64>, value: bool) -> bool {
+    var n: int64 = 0
+    var p = a
+    while p >= 0 && p < vm.CODE_LEN - 4 && int64(vm.CODE[p]) == 2 {
+        n = n + 1
+        p = p + 5
+    }
+    if value && n == 0 {
+        pargc[0] = 0
+    }
+    if n == pargc[0] {
+        return true
+    }
+    var name: ptr<Str> = asptr(0)
+    var i: int64 = 0
+    while i < vm.NFUNCS && name == null {
+        if vm.FUNC_ADDRS[i] == a {
+            name = asptr(vm.FUNC_NAMES[i])
+        }
+        i = i + 1
+    }
+    var b = sbNew()
+    var self1: int64 = 0
+    if name != null {
+        var ch = sdat(name)
+        for q in 0..name.len {
+            if int64(ch[q]) == 46 {
+                self1 = 1
+            }
+        }
+        if self1 == 1 {
+            sbPutc8(vm, b, "Метод '")
+        } else {
+            sbPutc8(vm, b, "Функція '")
+        }
+        sbPutStr(vm, b, name)
+        sbPutc8(vm, b, "'")
+    } else {
+        sbPutc8(vm, b, "Лямбда")
+    }
+    sbPutc8(vm, b, " чекає ")
+    sbPutInt(vm, b, n - self1)
+    sbPutc8(vm, b, " арг., а передано ")
+    sbPutInt(vm, b, pargc[0] - self1)
+    return failS(vm, sbDone(vm, b))
+}
+
 func pushCall(vm: ptr<VM>, addr: int64) -> bool {
     if vm.NCALLS >= 10000 {
         return failC(vm, "Перевищено максимальну глибину викликів (10000) — схоже на нескінченну рекурсію без умови виходу.")
@@ -1819,7 +1870,8 @@ func opCallMethod(vm: ptr<VM>) -> int64 {
             failS(vm, sbDone(vm, m))
             return -1
         }
-        if !pushCall(vm, asInt(a)) {
+        var nargs = argc + 1
+        if !argsOk(vm, asInt(a), addr(nargs), false) || !pushCall(vm, asInt(a)) {
             return -1
         }
         return 0
@@ -1916,7 +1968,9 @@ func opCallValue(vm: ptr<VM>) -> int64 {
     var fv = vm.STACK[vm.SP]
     if !isFunc(fv) {
         free(args)
-        failCast(vm, fv, "NyxilumLang.Runtime.NxFunctionRef")
+        var tn = V_NULL
+        callNative(vm, 33, addr(fv), 1, addr(tn))      // typeOf
+        failPSS(vm, "Викликати можна лише функцію, а це ", vstr(tn), "")
         return -1
     }
     var f = vfunc(fv)
@@ -1932,7 +1986,7 @@ func opCallValue(vm: ptr<VM>) -> int64 {
         push(vm, r)
         return 0
     }
-    if f.gen != int32(vm.GEN) && !funcFresh(vm, f) {
+    if (f.gen != int32(vm.GEN) && !funcFresh(vm, f)) || !argsOk(vm, f.addr, addr(argc), true) {
         free(args)
         return -1
     }
@@ -2043,15 +2097,19 @@ func bombFail(vm: ptr<VM>) {
 }
 
 // виклик функції-значення з вбудованої (sort, mapArr...): свій цикл кроків
-func vmInvoke(vm: ptr<VM>, f: ptr<Func>, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
+func vmInvoke(vm: ptr<VM>, f: ptr<Func>, args: ptr<int64>, argc0: int64, out: ptr<int64>) -> bool {
     if f.native != null {
-        return callNativeByName(vm, f.native, args, argc, out)
+        return callNativeByName(vm, f.native, args, argc0, out)
     }
     if f.gen != int32(vm.GEN) && !funcFresh(vm, f) {
         return false
     }
     if vm.NATIVE_DEPTH > 200 {
         return failC(vm, "Занадто глибока вкладеність колбеків вбудованих функцій (понад 200) - рекурсія крізь sort/mapArr/filter?")
+    }
+    var argc = argc0
+    if !argsOk(vm, f.addr, addr(argc), true) {
+        return false
     }
     var saved = vm.IP
     var target = vm.NCALLS

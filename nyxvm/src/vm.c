@@ -293,6 +293,36 @@ static bool push_call(NyxVM *vm, int32_t addr)
     return true;
 }
 
+/* Чи стільки аргументів, скільки параметрів у функції за адресою addr. Тіло починається з STORE_VAR на кожен
+ * параметр (і лише на них: стек кадру спершу порожній), тож кількість видно з самого коду. value - виклик функції-значення:
+ * функція без параметрів може не брати того, що їй дають (after(lp, 5, func() { ... }) при fn(id)), тоді *argc = 0.
+ * Метод рахує і self. */
+static bool args_ok(NyxVM *vm, int32_t addr, int32_t *pargc, bool value)
+{
+    int32_t n = 0, argc = *pargc;
+    for (int32_t p = addr; p >= 0 && p < vm->code_len - 4 && vm->code[p] == OP_STORE_VAR; p += 5) n++;
+    if (value && n == 0) *pargc = 0;
+    if (n == *pargc) return true;
+    Str *name = NULL;
+    for (int32_t i = 0; i < vm->nfuncs && !name; i++)
+        if (vm->funcs[i].addr == addr) name = vm->funcs[i].name;
+    SB b;
+    sb_init(&b);
+    if (name) {
+        int32_t self = 0;
+        for (int32_t i = 0; i < name->len; i++) if (name->s[i] == '.') self = 1;
+        sb_putc8(&b, self ? "Метод '" : "Функція '");
+        sb_putstr(&b, name);
+        sb_putc8(&b, "'");
+        n -= self;
+        argc -= self;
+    } else sb_putc8(&b, "Лямбда");
+    char t[80];
+    snprintf(t, sizeof t, " чекає %d арг., а передано %d", n, argc);
+    sb_putc8(&b, t);
+    return vm_fail_str(vm, "", sb_done(&b), "");
+}
+
 static void apply_captured(NyxVM *vm, Func *f)
 {
     for (int32_t i = 0; i < f->ncap; i++) frame_set(vm, &vm->cur, f->cap_slots[i], f->cap_vals[i]);
@@ -960,7 +990,8 @@ static bool exec(NyxVM *vm, bool *halt)
                 Str *ms = sb_done(&m);
                 return vm_fail_str(vm, "", ms, "");
             }
-            if (!push_call(vm, as_int_raw(addr))) return false;
+            int32_t nargs = argc + 1;
+            if (!args_ok(vm, as_int_raw(addr), &nargs, false) || !push_call(vm, as_int_raw(addr))) return false;
         } else if (is_host_obj(obj)) {
             Val *args = nx_alloc((size_t)(argc + 1) * sizeof(Val));
             memcpy(args, vm->stack + vm->sp - 1 - argc, (size_t)(argc + 1) * sizeof(Val));
@@ -1016,7 +1047,12 @@ static bool exec(NyxVM *vm, bool *halt)
         Val fv;
         if (vm->sp == 0) { free(args); return vm_fail(vm, "Stack empty"); }
         fv = vm->stack[--vm->sp];
-        if (!IS_FUNC(fv)) { free(args); return vm_fail_cast(vm, fv, "NyxilumLang.Runtime.NxFunctionRef"); }
+        if (!IS_FUNC(fv)) {
+            Val tn = V_NULL;
+            free(args);
+            call_native_by_name(vm, str_c("typeOf"), &fv, 1, &tn);
+            return vm_fail_str(vm, "Викликати можна лише функцію, а це ", AS_STR(tn), "");
+        }
         Func *f = AS_FUNC(fv);
         if (f->native) {
             Val r = V_NULL;
@@ -1028,7 +1064,7 @@ static bool exec(NyxVM *vm, bool *halt)
             push(vm, r);
             break;
         }
-        if (!func_fresh(vm, f)) { free(args); return false; }
+        if (!func_fresh(vm, f) || !args_ok(vm, f->addr, &argc, true)) { free(args); return false; }
         if (!push_call(vm, f->addr)) { free(args); return false; }
         apply_captured(vm, f);
         for (int32_t i = 0; i < argc; i++) push(vm, args[i]);
@@ -1317,7 +1353,9 @@ bool n_coroutine(NyxVM *vm, Val *args, int argc, Val *out)
 {
     if (argc < 1 || !IS_FUNC(args[0]) || AS_FUNC(args[0])->native)
         return vm_fail(vm, "coroutine(f, ...): потрібна функція скрипта");
-    Coro *co = coro_new(vm, AS_FUNC(args[0]), args + 1, argc - 1);
+    int32_t nargs = argc - 1;
+    if (!func_fresh(vm, AS_FUNC(args[0])) || !args_ok(vm, AS_FUNC(args[0])->addr, &nargs, true)) return false;
+    Coro *co = coro_new(vm, AS_FUNC(args[0]), args + 1, nargs);
     *out = MKPTR(TAG_OPAQUE, co);
     return true;
 }
@@ -1549,6 +1587,7 @@ bool vm_invoke(NyxVM *vm, Func *f, Val *args, int argc, Val *out)
      * (стек потоку на Windows - 1 МБ). Фаза E6. */
     if (vm->native_depth > NX_MAX_NATIVE_DEPTH)
         return vm_fail(vm, "Занадто глибока вкладеність колбеків вбудованих функцій (понад %d) - рекурсія крізь sort/mapArr/filter?", NX_MAX_NATIVE_DEPTH);
+    if (!args_ok(vm, f->addr, &argc, true)) return false;
     int32_t saved = vm->ip, target = vm->ncalls, saved_floor = vm->invoke_hfloor;
     if (!push_call(vm, f->addr)) return false;
     /* InvokeFunctionValue бере new Frame() - те саме */
@@ -1594,7 +1633,7 @@ int vm_api_call(NyxVM *vm, Func *f, int32_t addr, const Val *args, int argc, Val
         /* скрипт -> C -> nyx_call -> скрипт -> ...: кадри на стеку C, як у колбеках */
         ok = vm->native_depth > NX_MAX_NATIVE_DEPTH
             ? vm_fail(vm, "Занадто глибока вкладеність викликів скрипт -> програма -> скрипт (понад %d)", NX_MAX_NATIVE_DEPTH)
-            : (!f || func_fresh(vm, f)) && push_call(vm, f ? f->addr : addr);
+            : (!f || func_fresh(vm, f)) && args_ok(vm, f ? f->addr : addr, &argc, true) && push_call(vm, f ? f->addr : addr);
         if (ok) {
             if (f) apply_captured(vm, f);
             for (int i = 0; i < argc; i++) push(vm, args[i]);

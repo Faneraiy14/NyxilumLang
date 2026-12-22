@@ -47,7 +47,7 @@ def wait_up(port, proc):
     t0 = time.time()
     while time.time() - t0 < 60:
         if proc.poll() is not None:
-            print("сервер упав на старті:", proc.communicate()[0][-2000:].decode(errors="replace"))
+            print("сервер упав на старті:", proc.communicate()[0][-2000:].decode(errors="replace").rstrip())
             sys.exit(1)
         try:
             socket.create_connection(("127.0.0.1", port), 0.2).close()
@@ -57,7 +57,13 @@ def wait_up(port, proc):
     print("сервер не піднявся за 60 с на порту", port)
     sys.exit(1)
 
-s0 = socket.socket(); s0.bind(("127.0.0.1", 0)); PORT = s0.getsockname()[1]; s0.close()
+def free_port():
+    # щойно перед запуском, а не PORT + 2: після ch_fuzz і records_test лишаються сотні портів у TIME_WAIT,
+    # і сервер на такому порту падав на старті з «Address already in use» (CI 157181301618)
+    s0 = socket.socket(); s0.bind(("127.0.0.1", 0)); p = s0.getsockname()[1]; s0.close()
+    return p
+
+PORT = free_port()
 env = dict(os.environ, SERVE_PORT=str(PORT), SERVE_CERT=P("live.crt"), SERVE_KEY=P("live.key"), SERVE_CERT2=P("other.chain"), SERVE_KEY2=P("other.key"), NX_NO_CACHE="1")
 srv = subprocess.Popen([NX, os.path.join(ROOT, "tests", "serve", "server.nx")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
 wait_up(PORT, srv)
@@ -241,7 +247,7 @@ ok("поновлення на ходу: за <=30 с нові з'єднання 
 # межа рукостискань (аудит 13.12): tlsHandshakesPerIp = 5 - шосте нове з'єднання з тієї ж адреси за 10 с
 # закривається без рукостискання; після запиту з іншої «адреси» (::1 недоступна - перевіряємо лише IPv4)
 lim = os.path.join(T, "lim.nx")
-LP = PORT + 2
+LP = free_port()
 open(lim, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", func(r) { return "x" })\n'
                      'mapSet(h, "tlsCert", "%s")\nmapSet(h, "tlsKey", "%s")\nmapSet(h, "tlsHandshakesPerIp", 5)\nhttpServe(%d, h)\n'
                      % (P("one.chain"), P("one.key"), LP))
@@ -262,7 +268,7 @@ ok("tlsHandshakesPerIp = 5: з однієї адреси за 10 с - лише 5
 # загальна межа (аудит 13.12, повторний): tlsHandshakesTotal = 3 - рахуються лише справжні рукостискання;
 # 30 порожніх connect і connect+FIN бюджет не з'їдають
 lim2 = os.path.join(T, "lim2.nx")
-LP2 = PORT + 3
+LP2 = free_port()
 open(lim2, "w").write('import "serve"\nvar h = newMap()\nmapSet(h, "request", func(r) { return "x" })\n'
                       'mapSet(h, "tlsCert", "%s")\nmapSet(h, "tlsKey", "%s")\nmapSet(h, "tlsHandshakesPerIp", 100)\n'
                       'mapSet(h, "tlsHandshakesTotal", 3)\nhttpServe(%d, h)\n' % (P("one.chain"), P("one.key"), LP2))
