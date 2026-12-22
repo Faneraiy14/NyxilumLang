@@ -1,6 +1,7 @@
 // Генератор x86-64 на Nx, частина 2: регістри (S5), функції, оператори, таблиця переходів (S4).
 // Порт відповідних частин NativeCodegenX64.cs.
 import "codegen.nx"
+import "prove.nx"
 
 func intArgReg(i: int64) -> ptr<uint8> {
     if i == 0 {
@@ -673,6 +674,7 @@ var cf_saveReg: ptr<Vec> = null
 var cf_saveOff: ptr<Vec> = null
 
 func compileFunc(f: ptr<Func>) {
+    pvFunc(f)      // доведені ensures нижче не перевіряються під час роботи; без контрактів - нічого не робить
     if cg_opt && !cg_win && !cg_arm {
         var sl = cg_label
         var sro = cg_rodata.len
@@ -1785,7 +1787,8 @@ func stmt(st: ptr<Node>) {
 // порушено передумову ...» у stderr зі значеннями параметрів і вихід з кодом 1 (рантайм - prelude/X64Contract.nx,
 // nxc додає його, лише коли в програмі є контракти). Перевірка - звичайний if, зібраний з вузлів дерева, тож -O,
 // --check, ARM64 і Windows отримують її без окремого коду. nxc --no-contracts - умови розбираються, але не
-// перевіряються. Функції з контрактами не вбудовуються (inlCan).
+// перевіряються. Функції з контрактами не вбудовуються (inlCan). Що компілятор довів сам (prove.nx, позначка в s2
+// вузла N_CONTRACT) - не перевіряється.
 var cg_noContracts = false
 var cg_ens: ptr<Vec> = null       // ensures поточної функції (N_CONTRACT) або null
 var cg_ensTop: ptr<Map> = null    // область для ensures: параметри + result
@@ -1889,6 +1892,7 @@ func contractOlds() {
         var cc = cnode(N_CONTRACT, c)
         cc.flag = c.flag
         cc.s1 = c.s1
+        cc.s2 = c.s2
         cc.list = c.list
         cc.len = k
         if c.list != null {
@@ -1902,11 +1906,20 @@ func contractOlds() {
                         "візьми old(p.поле)"))
                 }
                 var name = cat("old#", its(k))
-                var v = cnode(N_VAR, c)
-                v.s1 = name
-                v.a = o
-                stmt(v)
-                cg_ensTop.put(name, topScope().get(name, 0))
+                if c.s2 != null {
+                    // ensures доведено: потрібен лише тип (contractCheck перевіряє, що умова - bool)
+                    var ol = new(Local)
+                    ol.type = t
+                    ol.off = 0
+                    ol.cst = true
+                    cg_ensTop.put(name, int64(ol))
+                } else {
+                    var v = cnode(N_VAR, c)
+                    v.s1 = name
+                    v.a = o
+                    stmt(v)
+                    cg_ensTop.put(name, topScope().get(name, 0))
+                }
                 k = k + 1
             }
         }
@@ -2046,6 +2059,9 @@ func contractCheck(f: ptr<Func>, c: ptr<Node>) {
         cgErr(cat4(contractKw(c), ": умова має бути bool (порівняння, &&, ||, !), а тут ", tyStr(t),
             " - напиши, наприклад, x != 0"))
     }
+    if c.s2 != null {
+        return       // доведено під час збірки (prove.nx)
+    }
     var neg = cnode(N_UNARY, c)
     neg.s1 = "!"
     neg.a = c.a
@@ -2097,7 +2113,13 @@ func contractCheck(f: ptr<Func>, c: ptr<Node>) {
 func emitEnsures(hasValue: bool) {
     var saveLine = cg_line
     var saveFile = cg_file
-    var keep = hasValue && cg_ensRes != 0
+    var live = false      // лишилось що перевіряти (не все доведено)
+    for i in 0..cg_ens.len {
+        if nodeAt(cg_ens, i).s2 == null {
+            live = true
+        }
+    }
+    var keep = live && hasValue && cg_ensRes != 0
     if keep {
         if isFloat(cg_cur.ret) {
             E(cat("movsd %xmm0, ", loc(cg_ensRes)))
