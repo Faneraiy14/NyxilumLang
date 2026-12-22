@@ -151,6 +151,32 @@ func prBl(b: ptr<Node>, d: int64) {
     }
 }
 
+// addr(x) в умовах контрактів: такий параметр теж мусить жити в пам'яті
+func prContracts(f: ptr<Func>, mark: ptr<Map>) {
+    if f.decl.list2 == null {
+        return
+    }
+    for i in 0..f.decl.list2.len {
+        prAddrs(nodeAt(f.decl.list2, i), mark)
+    }
+}
+
+func prAddrs(e: ptr<Node>, mark: ptr<Map>) {
+    if e == null {
+        return
+    }
+    if e.kind == N_CALL && strEq(e.s1, "addr") && e.list.len == 1 && nodeAt(e.list, 0).kind == N_NAME {
+        mark.put(nodeAt(e.list, 0).s1, 1)
+    }
+    prAddrs(e.a, mark)
+    prAddrs(e.b, mark)
+    if e.list != null {
+        for i in 0..e.list.len {
+            prAddrs(nodeAt(e.list, i), mark)
+        }
+    }
+}
+
 func planRegisters(f: ptr<Func>) {
     pr_names = vecNew()
     pr_index = mapNew()
@@ -163,6 +189,7 @@ func planRegisters(f: ptr<Func>) {
         i = i + 1
     }
     prBl(f.decl.b, 0)
+    prContracts(f, pr_noReg)
     // кандидати в порядку появи, стабільно за спаданням ваги (OrderByDescending), перші 5
     var cand = vecNew()
     i = 0
@@ -408,6 +435,9 @@ func raPlan(f: ptr<Func>) {
     for i in 0..f.params.len {
         var p: ptr<Param> = asptr(f.params.get(i))
         raDecl(p.name, raKey(int64(f), i), 0)
+        if f.decl.list2 != null && pr_noReg.has(p.name) {
+            ra_no.set(ra_w.len - 1, 1)
+        }
     }
     raStmts(f.decl.b, 0)
     raPop()
@@ -1582,6 +1612,9 @@ func addLocal(name: ptr<uint8>, t: ptr<Ty>, off: int64) {
     l.type = t
     l.off = off
     l.cst = false
+    // addr(x) на int8..uint32: запис через вказівник міняє лише 1-4 байти 8-байтової комірки, тож читати
+    // змінну треба за її розміром, інакше старші байти - від попереднього значення (-1 -> 14 давало -65522)
+    l.narrow = isInt(t) && t.size < 8 && !isRegOff(off) && pr_noReg != null && pr_noReg.has(name)
     topScope().put(name, int64(l))
     cg_tyEp = cg_tyEp + 1   // нова назва (напр. змінна for посеред оператора) - пам'ять typeOf недійсна
 }
@@ -2262,7 +2295,11 @@ func stmtFor(fs: ptr<Node>) {
     var next = newLabel("fnext")
     var end = newLabel("fend")
     L(top)
-    E(cat3("mov ", loc(iv), ", %rax"))
+    if tryLocal(fs.s1).narrow {
+        loadMem(loc(iv), t)
+    } else {
+        E(cat3("mov ", loc(iv), ", %rax"))
+    }
     E(cat3("cmp ", loc(endSlot), ", %rax"))
     if t.signed {
         E(cat("jge ", end))
@@ -2327,7 +2364,8 @@ func tryJumpTable(first: ptr<Node>) -> bool {
         } else if !strEq(name, varName) {
             return false
         }
-        if rhs.kind == N_NUM && rhs.s2 != null && !tySame(vt, enumTy(rhs.s2)) {
+        var rhsEnum = rhs.kind == N_NUM && rhs.s2 != null
+        if (rhsEnum && !tySame(vt, enumTy(rhs.s2))) || (!rhsEnum && vt.sname != null) {
             return false      // звичайний шлях дасть помилку типів
         }
         var c: int64 = 0
@@ -2446,8 +2484,10 @@ func simpleOperand(e: ptr<Node>, hint: ptr<Ty>, outT: ptr<int64>) -> ptr<uint8> 
     var shape = e.kind == N_NUM || (e.kind == N_UNARY && strEq(e.s1, "-") && isAnyLiteral(e.a))
     if shape && isIntLit(e) {
         var lt = T_I64
-        if hint != null && isInt(hint) {
-            lt = hint
+        if e.kind == N_NUM && e.s2 != null {
+            lt = enumTy(e.s2)      // варіант переліку - завжди свого типу, що б не чекали навколо
+        } else if hint != null && isInt(hint) && hint.sname == null {
+            lt = hint              // а просте число переліком саме не стає: Day(1)
         }
         var v: int64 = 0
         if constIntTry(e, lt, addr(v)) != null {
@@ -2461,7 +2501,7 @@ func simpleOperand(e: ptr<Node>, hint: ptr<Ty>, outT: ptr<int64>) -> ptr<uint8> 
     }
     if e.kind == N_NAME {
         var lv = tryLocal(e.s1)
-        if lv != null && inReg(lv.type) {
+        if lv != null && inReg(lv.type) && !lv.narrow {
             outT[0] = int64(lv.type)
             return loc(lv.off)
         }
