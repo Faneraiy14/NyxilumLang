@@ -958,7 +958,7 @@ stored through a pointer, or compared with it. Conversions are explicit: `Day(1)
 ### `for x in list` (system mode)
 
 Besides `for i in 0..n`, a loop can walk any structure that has an integer field `len` and a method `get(i)`: `Vec` from
-`sys/std`, or your own `List<T>`:
+`sys/std`, or your own `List<T>` (`len` and the index of `get` must have the same type):
 
 ```nx
 for name in names {
@@ -967,7 +967,7 @@ for name in names {
 ```
 
 The list expression is evaluated once and `len` is read once, before the first step: elements added inside the body are not
-visited. `x` is a copy of the element (for a list of pointers - a copy of the pointer). A bare pointer has no length, so for
+visited, and the body must not remove elements (the index would run past the end). `x` is a copy of the element (for a list of pointers - a copy of the pointer). A bare pointer has no length, so for
 an array write `for i in 0..n { ... a[i] ... }`.
 
 ### Private names: `private` (system mode)
