@@ -103,12 +103,14 @@ func cut(p: ptr<uint8>, n: int64) -> ptr<Vec> {
     var i: int64 = 0
     var nl: int64 = 0
     var gap: int64 = 0
-    var lineAt: int64 = 0
+    var col: int64 = 0       // стовпець місця colAt (рахуємо далі від нього, а не від початку рядка)
+    var colAt: int64 = 0
     while i < n {
         var c = int64(p[i])
         if c == 10 {
             nl = nl + 1
-            lineAt = i + 1
+            col = 0
+            colAt = i + 1
             gap = 0
             i = i + 1
             continue
@@ -140,7 +142,11 @@ func cut(p: ptr<uint8>, n: int64) -> ptr<Vec> {
             }
             e = e + 2
             if e > n {
+                // не закрито: до кінця файлу, без порожнього хвоста
                 e = n
+                while p[e - 1] == 32 || (p[e - 1] >= 9 && p[e - 1] <= 13) {
+                    e = e - 1
+                }
             }
         } else if c == 34 {
             kind = P_STR
@@ -179,7 +185,17 @@ func cut(p: ptr<uint8>, n: int64) -> ptr<Vec> {
         q.n = e - i
         q.nl = nl
         q.gap = gap
-        q.col = utf8Chars(p + lineAt, i - lineAt)
+        col = col + utf8Chars(p + colAt, i - colAt)
+        colAt = i
+        q.col = col
+        if kind == P_STR || kind == P_BLOCK {
+            for k in i..e {
+                if p[k] == 10 {
+                    col = 0
+                    colAt = k + 1
+                }
+            }
+        }
         q.tight = false
         q.close = false
         q.unary = false
@@ -285,6 +301,11 @@ func markTypes(v: ptr<Vec>, i: int64) {
     if depth != 0 {
         return
     }
+    // після типу - дужка, кома, =, кінець рядка...; «g(i<n, j>0)» - це два порівняння
+    var next = pc(v, k + 1)
+    if next != null && next.nl == 0 && next.kind < P_LINE && !inWords(next, P_OP, "( ) [ ] { } , = ; ") && !isPc(next, "extends") {
+        return
+    }
     for j in i..k + 1 {
         var t = pc(v, j)
         if inWords(t, P_OP, "< > >> ") {
@@ -311,7 +332,12 @@ func mark(v: ptr<Vec>) {
             var before = pc(v, b)
             // «-1 -> ...» з нового рядка - від'ємне число; «- b» - продовження віднімання
             var next = pc(v, i + 1)
-            q.unary = !endsOperand(before) || (q.nl > 0 && next != null && next.gap == 0)
+            var stuck = next != null && next.gap == 0 && next.nl == 0
+            if isPc(before, "}") && q.nl == 0 && !stuck {
+                continue    // P { x: 1 } - a
+            }
+            // «match -x {», «ensures -1 < result»: слово, а не змінна match мінус x
+            q.unary = !endsOperand(before) || (stuck && (q.nl > 0 || (isSoft(before) && q.gap > 0)))
         }
     }
 }
@@ -438,12 +464,19 @@ func fmtText(src: ptr<uint8>, n: int64) -> ptr<StrBuf> {
             pops = pops + 1
         }
         var ind = base
-        if pops == 0 && first.kind < P_LINE && (top == null || !top.round) {
-            var goesOn = isBinOp(first) || (isPc(first, ".") && i + 1 < e)
+        // коментар у ланцюжку «.a() // k .b()» стоїть нарівні з тим, що після нього
+        var lead = first
+        var after = i
+        while lead != null && lead.kind >= P_LINE {
+            after = after + 1
+            lead = pc(v, after)
+        }
+        if pops == 0 && lead != null && (top == null || !top.round) {
+            var goesOn = isBinOp(lead) || isPc(lead, ".")
             if last != null && isBinOp(last) {
                 goesOn = true
             }
-            if goesOn || (header && inWords(first, P_WORD, "requires ensures ")) {
+            if goesOn || (header && inWords(lead, P_WORD, "requires ensures ")) {
                 ind = base + 4
             }
         }
@@ -474,7 +507,11 @@ func fmtText(src: ptr<uint8>, n: int64) -> ptr<StrBuf> {
             } else if k > i {
                 noteCol = 0 - 1
             }
-            sb.addN(q.p, q.n)
+            if q.kind == P_BLOCK && k == i {
+                addShifted(sb, q, ind - q.col)
+            } else {
+                sb.addN(q.p, q.n)
+            }
             if q.kind >= P_LINE {
                 continue
             }
@@ -487,7 +524,13 @@ func fmtText(src: ptr<uint8>, n: int64) -> ptr<StrBuf> {
                 o.round = !isPc(q, "{")
                 o.base = base
                 o.stmt = base
-                if o.round {
+                var inRound = false
+                if st.len > 0 {
+                    var up: ptr<Open> = asptr(st.last())
+                    inRound = up.round
+                }
+                // лямбда в дужках «.map(func(a) {» - від свого рядка, а не від початку оператора
+                if o.round || inRound {
                     o.base = ind
                 }
                 st.pushPtr(o)
@@ -512,6 +555,36 @@ func fmtText(src: ptr<uint8>, n: int64) -> ptr<StrBuf> {
         newLine(sb, crlf)
     }
     return sb
+}
+
+// багаторядковий коментар: решта рядків зсувається разом із першим (зірочки лишаються рівними)
+func addShifted(sb: ptr<StrBuf>, q: ptr<Piece>, by: int64) {
+    var i: int64 = 0
+    while i < q.n {
+        sb.byte(int64(q.p[i]))
+        i = i + 1
+        if q.p[i - 1] != 10 {
+            continue
+        }
+        var sp = i
+        while sp < q.n && q.p[sp] == 32 {
+            sp = sp + 1
+        }
+        if sp < q.n && (q.p[sp] == 9 || q.p[sp] == 10 || q.p[sp] == 13) {
+            continue    // порожній рядок або табуляція - як є
+        }
+        if by >= 0 {
+            for k in 0..by {
+                sb.byte(32)
+            }
+        } else {
+            for k in 0..0 - by {
+                if i < sp {
+                    i = i + 1
+                }
+            }
+        }
+    }
 }
 
 func newLine(sb: ptr<StrBuf>, crlf: bool) {
@@ -544,6 +617,29 @@ func sameTokens(a: ptr<Vec>, b: ptr<Vec>) -> bool {
     return true
 }
 
+// усе, крім пропусків, - байт у байт (коментарів серед токенів нема)
+func sameInk(a: ptr<uint8>, an: int64, b: ptr<uint8>, bn: int64) -> bool {
+    var i: int64 = 0
+    var j: int64 = 0
+    while true {
+        while i < an && (a[i] == 32 || (a[i] >= 9 && a[i] <= 13)) {
+            i = i + 1
+        }
+        while j < bn && (b[j] == 32 || (b[j] >= 9 && b[j] <= 13)) {
+            j = j + 1
+        }
+        if i >= an || j >= bn {
+            return i >= an && j >= bn
+        }
+        if a[i] != b[j] {
+            return false
+        }
+        i = i + 1
+        j = j + 1
+    }
+    return false
+}
+
 func noBom(p: ptr<uint8>, n: ptr<int64>) -> ptr<uint8> {
     if n[0] >= 3 && p[0] == 239 && p[1] == 187 && p[2] == 191 {
         n[0] = n[0] - 3
@@ -564,7 +660,7 @@ func toolChild(mode: ptr<uint8>, src: ptr<uint8>, n: int64) -> int64 {
         var bn = sb.len
         var ap = noBom(src, addr(an))
         var bp = noBom(sb.data, addr(bn))
-        if sameTokens(lexBytes(ap, an), lexBytes(bp, bn)) {
+        if sameInk(ap, an, bp, bn) && sameTokens(lexBytes(ap, an), lexBytes(bp, bn)) {
             return 0
         }
         return 3
@@ -583,6 +679,47 @@ func toolChild(mode: ptr<uint8>, src: ptr<uint8>, n: int64) -> int64 {
     return 0
 }
 
+func say(a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) {
+    fdWriteStr(2, "nx format: ")
+    fdWriteStr(2, a)
+    fdWriteStr(2, b)
+    fdWriteStr(2, c)
+    fdWriteStr(2, "\n")
+}
+
+// запис на місці (посилання й права файлу лишаються), але спершу поруч лягає копія оригіналу: повний диск чи Ctrl+C
+// посеред запису не забирають код
+func writeSafe(path: ptr<uint8>, src: ptr<uint8>, n: int64, out: ptr<StrBuf>) -> bool {
+    var kb = strBufNew()
+    kb.add(path)
+    kb.add(".nxfmt-orig")
+    var keep = kb.cstr()
+    if pathExists(keep) {
+        say(keep, " - копія від обірваного форматування. Перевір файл, видали копію", " і спробуй знову")
+        return false
+    }
+    if fileWriteAll(keep, src, n) < 0 {
+        removeFile(keep)
+        say("поруч із ", path, " не записати копію (місце? права?) - файл лишився без змін")
+        return false
+    }
+    if fileWriteAll(path, out.data, out.len) >= 0 {
+        removeFile(keep)
+        return true
+    }
+    // що тепер у файлі: якщо він цілий (лише для читання) або повернувся - копія не потрібна
+    fileWriteAll(path, src, n)
+    var m: int64 = 0
+    var now = fileReadAll(path, addr(m))
+    if now != null && m == n && memEq(now, src, n) {
+        removeFile(keep)
+        say("не вдалося записати ", path, " - файл лишився без змін")
+    } else {
+        say("не вдалося записати ", path, "; оригінал лежить поруч, у файлі з .nxfmt-orig")
+    }
+    return false
+}
+
 // файл path: write - на місці, інакше - у stdout. Код виходу
 func formatFile(path: ptr<uint8>, write: bool) -> int64 {
     var n: int64 = 0
@@ -591,7 +728,10 @@ func formatFile(path: ptr<uint8>, write: bool) -> int64 {
         src = fileReadAll(path, addr(n))
     }
     if src == null {
-        toolNoFile(path)
+        fdWriteStr(2, "nx format: файл не знайдено: ")
+        fdWriteStr(2, path)
+        fdWriteStr(2, "\n")
+        return 1
     }
     var out = strBufNew()
     var rc = toolTry("fmt", src, n, out)
@@ -602,6 +742,9 @@ func formatFile(path: ptr<uint8>, write: bool) -> int64 {
         code = 1
     } else if rc == 3 {
         msg = "форматування змінило б зміст коду - файл лишився без змін (це вада форматера)"
+        code = 1
+    } else if rc > 1 {
+        msg = "форматер обірвався (забракло пам'яті?) - файл лишився без змін"
         code = 1
     } else if rc != 0 {
         msg = "код не розбирається - файл лишився без змін; що не так, скаже nx check"
@@ -625,10 +768,7 @@ func formatFile(path: ptr<uint8>, write: bool) -> int64 {
     if out.len == n && memEq(out.data, src, n) {
         return 0
     }
-    if fileWriteAll(path, out.data, out.len) < 0 {
-        fdWriteStr(2, "nx format: не вдалося записати ")
-        fdWriteStr(2, path)
-        fdWriteStr(2, "\n")
+    if !writeSafe(path, src, n, out) {
         return 1
     }
     fdWriteStr(1, "відформатовано: ")
