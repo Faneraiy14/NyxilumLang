@@ -1,0 +1,420 @@
+// nxhost-nx: файл з довільним доступом для бібліотек (lib/sqlite.nx): fileIoOpen, fileIoSize, fileIoRead, fileIoWrite,
+// fileIoTruncate, fileIoSync, fileIoSyncDir, fileIoLock, fileIoClose. Байти - масив чисел 0..255, як у readFileBytes.
+//
+// fileIoLock(f, зсув, довжина, режим) - замок на діапазон байтів файла між програмами (і між двома хендлами однієї):
+// режим 0 - зняти, 1 - спільний, 2 - виключний; не чекає: true - взято, false - зайнято кимось іншим. Linux - замки
+// відкритого файла (F_OFD_SETLK: вони бачать звичайні замки fcntl інших програм, але не зникають, коли той самий
+// файл закриває інший хендл цієї програми), macOS - fcntl(F_SETLK), Windows - LockFileEx.
+// Хендл не передається між VM (потоками): позиція й замки - одного власника.
+
+struct HfFile {
+    fd: int64
+}
+
+func hfFinalize(p: ptr<void>, ud: ptr<void>) {
+    var f: ptr<HfFile> = asptr(p)
+    if f.fd >= 0 {
+        fdClose(f.fd)
+    }
+    free(f)
+}
+
+// хендл зі значення скрипта; null - помилку піднято
+func hfGet(vm: ptr<VM>, v: int64) -> ptr<HfFile> {
+    var f: ptr<HfFile> = asptr(nyx_object_ptr(v, nyx_class_find(vm, "file")))
+    if f == null {
+        nyx_raise(vm, "fileIo: перший аргумент - файл від fileIoOpen")
+        return asptr(0)
+    }
+    if f.fd < 0 {
+        nyx_raise(vm, "fileIo: файл уже закрито")
+        return asptr(0)
+    }
+    return f
+}
+
+// невід'ємне ціле до 2^53; false - помилку піднято
+func hfInt(vm: ptr<VM>, v: int64, out: ptr<int64>) -> bool {
+    if nyx_type(v) == T_NUMBER {
+        var d = nyx_to_number(v)
+        if d >= 0.0 && d <= 9007199254740992.0 {
+            out[0] = int64(d)
+            if float64(out[0]) == d {
+                return true
+            }
+        }
+    }
+    nyx_raise(vm, "fileIo: зсув і довжина - цілі числа від 0")
+    return false
+}
+
+func hfErr(vm: ptr<VM>, what: ptr<uint8>, rc: int64) -> int32 {
+    return hRaise3(vm, what, hOsError(0 - rc), "")
+}
+
+func hfOpen(p: ptr<uint8>, write: bool, create: bool) -> int64 {
+    if isWindows() {
+        var acc: int64 = 2147483648
+        if write {
+            acc = acc | 1073741824
+        }
+        var disp: int64 = 3
+        if create {
+            disp = 4
+        }
+        var w = __nx_wpath(p)
+        var h = wincall("CreateFileW", w, acc, 3, 0, disp, 128, 0)
+        var e: int64 = 0
+        if h == -1 {
+            e = __nx_winerr()
+        }
+        free(w)
+        if h == -1 {
+            if e >= 0 {
+                return 0 - 5
+            }
+            return e
+        }
+        return h
+    } else {
+        var fl: int64 = 524288          // O_CLOEXEC
+        if write {
+            fl = fl | 2
+        }
+        if create {
+            fl = fl | 64
+        }
+        return syscall(2, p, fl, 420)
+    }
+    return 0 - 38
+}
+
+// fileIoOpen(шлях, режим): "r" - читання, "rw" - читання й запис наявного, "rwc" - створити, якщо нема
+func n_fileIoOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var p = hStr(vm, argv[0])
+    var m = hStr(vm, argv[1])
+    var write = strEq(m, "rw") || strEq(m, "rwc")
+    var create = strEq(m, "rwc")
+    var good = write || strEq(m, "r")
+    free(m)
+    var rc: int32 = 0
+    if !good {
+        rc = nyx_raise(vm, "fileIoOpen: режим - \"r\", \"rw\" або \"rwc\"")
+    } else if p[0] == 0 || hKind(p) == 2 {
+        rc = fsRaisePath(vm, "fileIoOpen", ": це не файл ('", p)
+    } else {
+        var fd = hfOpen(p, write, create)
+        if fd < 0 {
+            var a = hCat3("fileIoOpen: '", p, "': ")
+            rc = hfErr(vm, a, fd)
+            free(a)
+        } else {
+            var f = new(HfFile)
+            f.fd = fd
+            ret[0] = nyx_object(vm, nyx_class_find(vm, "file"), asptr(f))
+        }
+    }
+    free(p)
+    return rc
+}
+
+func n_fileIoSize(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var f = hfGet(vm, argv[0])
+    if f == null {
+        return 2
+    }
+    var n = fdSeek(f.fd, 0, 2)
+    if n < 0 {
+        return hfErr(vm, "fileIoSize: ", n)
+    }
+    ret[0] = nyx_number(float64(n))
+    return 0
+}
+
+// fileIoRead(f, зсув, n): до n байтів (менше - кінець файла)
+func n_fileIoRead(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var f = hfGet(vm, argv[0])
+    var off: int64 = 0
+    var n: int64 = 0
+    if f == null || !hfInt(vm, argv[1], addr(off)) || !hfInt(vm, argv[2], addr(n)) {
+        return 2
+    }
+    if n > 268435456 {
+        return nyx_raise(vm, "fileIoRead: за один раз - до 256 МБ")
+    }
+    var s = fdSeek(f.fd, off, 0)
+    if s < 0 {
+        return hfErr(vm, "fileIoRead: ", s)
+    }
+    var b: ptr<uint8> = asptr(alloc(n + 1))
+    var got: int64 = 0
+    while got < n {
+        var r = fdRead(f.fd, b + got, n - got)
+        if r == -4 {
+            continue
+        }
+        if r < 0 {
+            free(b)
+            return hfErr(vm, "fileIoRead: ", r)
+        }
+        if r == 0 {
+            break
+        }
+        got = got + r
+    }
+    var a = nyx_array_new(vm)
+    var i: int64 = 0
+    while i < got {
+        nyx_array_push(vm, a, nyx_number(float64(int64(b[i]))))
+        i = i + 1
+    }
+    free(b)
+    ret[0] = a
+    return 0
+}
+
+func n_fileIoWrite(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 3) {
+        return 2
+    }
+    var f = hfGet(vm, argv[0])
+    var off: int64 = 0
+    if f == null || !hfInt(vm, argv[1], addr(off)) {
+        return 2
+    }
+    var n = int64(nyx_array_len(argv[2]))
+    if n < 0 {
+        return nyx_raise(vm, "fileIoWrite: третій аргумент - масив байтів")
+    }
+    var b: ptr<uint8> = asptr(alloc(n + 1))
+    var i: int64 = 0
+    while i < n {
+        var v = nyx_array_get(argv[2], int32(i))
+        var d = -1.0
+        if nyx_type(v) == T_NUMBER {
+            d = nyx_to_number(v)
+        }
+        if !(d >= 0.0 && d <= 255.0) || float64(int64(d)) != d {
+            free(b)
+            return nyx_raise(vm, "fileIoWrite: елементи масиву - цілі 0..255")
+        }
+        b[i] = uint8(int64(d))
+        i = i + 1
+    }
+    var s = fdSeek(f.fd, off, 0)
+    if s < 0 {
+        free(b)
+        return hfErr(vm, "fileIoWrite: ", s)
+    }
+    var done: int64 = 0
+    while done < n {
+        var w = fdWrite(f.fd, b + done, n - done)
+        if w == -4 {
+            continue
+        }
+        if w <= 0 {
+            free(b)
+            if w == 0 {
+                w = 0 - 28
+            }
+            return hfErr(vm, "fileIoWrite: ", w)
+        }
+        done = done + w
+    }
+    free(b)
+    ret[0] = nyx_null()
+    return 0
+}
+
+func n_fileIoTruncate(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 2) {
+        return 2
+    }
+    var f = hfGet(vm, argv[0])
+    var len: int64 = 0
+    if f == null || !hfInt(vm, argv[1], addr(len)) {
+        return 2
+    }
+    var rc: int64 = 0
+    if isWindows() {
+        rc = fdSeek(f.fd, len, 0)
+        if rc >= 0 && (wincall("SetEndOfFile", __nx_h(f.fd)) & 4294967295) == 0 {
+            rc = 0 - 5
+        }
+    } else {
+        rc = syscall(77, f.fd, len)
+    }
+    if rc < 0 {
+        return hfErr(vm, "fileIoTruncate: ", rc)
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+// дані файла - на диск (fsync)
+func n_fileIoSync(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var f = hfGet(vm, argv[0])
+    if f == null {
+        return 2
+    }
+    var rc: int64 = 0
+    if isWindows() {
+        if (wincall("FlushFileBuffers", __nx_h(f.fd)) & 4294967295) == 0 {
+            rc = 0 - 5
+        }
+    } else {
+        rc = syscall(74, f.fd)
+    }
+    if rc < 0 {
+        return hfErr(vm, "fileIoSync: ", rc)
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+// fileIoSyncDir(тека): створення й видалення файлів у ній - на диск (правила - як у sys/db)
+func n_fileIoSyncDir(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var p = hStr(vm, argv[0])
+    var rc = _dbFsyncDir(p)
+    free(p)
+    if rc < 0 {
+        return hfErr(vm, "fileIoSyncDir: ", rc)
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+// 1 - взято, 0 - зайнято, інакше -errno
+func hfLock(fd: int64, off: int64, len: int64, mode: int64) -> int64 {
+    if isWindows() {
+        // OVERLAPPED: Internal, InternalHigh, Offset (32), OffsetHigh (32), hEvent
+        var ov: ptr<int64> = asptr(stackbuf(32))
+        ov[0] = 0
+        ov[1] = 0
+        ov[2] = off
+        ov[3] = 0
+        var h = __nx_h(fd)
+        // замок Windows не змінює режиму на місці: спершу зняти свій (нема - не помилка)
+        wincall("UnlockFileEx", h, 0, len & 4294967295, len >> 32, ov)
+        if mode == 0 {
+            return 1
+        }
+        var fl: int64 = 1               // LOCKFILE_FAIL_IMMEDIATELY
+        if mode == 2 {
+            fl = 3                      // + LOCKFILE_EXCLUSIVE_LOCK
+        }
+        if (wincall("LockFileEx", h, fl, 0, len & 4294967295, len >> 32, ov) & 4294967295) != 0 {
+            return 1
+        }
+        var e = wincall("GetLastError") & 4294967295
+        if e == 33 || e == 32 || e == 997 {
+            return 0
+        }
+        return 0 - 5
+    } else {
+        var b: ptr<uint8> = stackbuf(40)
+        memset(b, 0, 40)
+        var q: ptr<int64> = asptr(b)
+        var s: ptr<int16> = asptr(b)
+        var cmd: int64 = 37             // F_OFD_SETLK
+        if NX_RID[0] == 111 && NX_RID[1] == 115 && NX_RID[2] == 120 {
+            // XNU: struct flock {off_t start, len; pid_t pid; short type, whence}; F_SETLK 8; F_RDLCK 1, F_UNLCK 2, F_WRLCK 3
+            q[0] = off
+            q[1] = len
+            s[10] = 2
+            if mode == 1 {
+                s[10] = 1
+            } else if mode == 2 {
+                s[10] = 3
+            }
+            cmd = 8
+        } else {
+            // Linux (x86-64 і ARM64): {short type, whence; off_t start, len; pid_t pid}; F_RDLCK 0, F_WRLCK 1, F_UNLCK 2
+            s[0] = 2
+            if mode == 1 {
+                s[0] = 0
+            } else if mode == 2 {
+                s[0] = 1
+            }
+            q[1] = off
+            q[2] = len
+        }
+        var r = syscall(72, fd, cmd, b)
+        if r >= 0 {
+            return 1
+        }
+        if r == -11 || r == -13 {
+            return 0
+        }
+        return r
+    }
+    return 0
+}
+
+func n_fileIoLock(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 4) {
+        return 2
+    }
+    var f = hfGet(vm, argv[0])
+    var off: int64 = 0
+    var len: int64 = 0
+    var mode: int64 = 0
+    if f == null || !hfInt(vm, argv[1], addr(off)) || !hfInt(vm, argv[2], addr(len)) || !hfInt(vm, argv[3], addr(mode)) {
+        return 2
+    }
+    if mode > 2 || len == 0 {
+        return nyx_raise(vm, "fileIoLock: режим - 0, 1 або 2, довжина - від 1")
+    }
+    var r = hfLock(f.fd, off, len, mode)
+    if r < 0 {
+        return hfErr(vm, "fileIoLock: ", r)
+    }
+    ret[0] = nyx_bool(int32(r))
+    return 0
+}
+
+func n_fileIoClose(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 1) {
+        return 2
+    }
+    var f: ptr<HfFile> = asptr(nyx_object_ptr(argv[0], nyx_class_find(vm, "file")))
+    if f == null {
+        return nyx_raise(vm, "fileIo: перший аргумент - файл від fileIoOpen")
+    }
+    if f.fd >= 0 {
+        fdClose(f.fd)
+        f.fd = -1
+    }
+    ret[0] = nyx_null()
+    return 0
+}
+
+func registerFile(vm: ptr<VM>) {
+    nyx_class_new(vm, "file", funcaddr(hfFinalize), asptr(0))
+    hReg(vm, "fileIoOpen", -1, funcaddr(n_fileIoOpen))
+    hReg(vm, "fileIoSize", -1, funcaddr(n_fileIoSize))
+    hReg(vm, "fileIoRead", -1, funcaddr(n_fileIoRead))
+    hReg(vm, "fileIoWrite", -1, funcaddr(n_fileIoWrite))
+    hReg(vm, "fileIoTruncate", -1, funcaddr(n_fileIoTruncate))
+    hReg(vm, "fileIoSync", -1, funcaddr(n_fileIoSync))
+    hReg(vm, "fileIoSyncDir", -1, funcaddr(n_fileIoSyncDir))
+    hReg(vm, "fileIoLock", -1, funcaddr(n_fileIoLock))
+    hReg(vm, "fileIoClose", -1, funcaddr(n_fileIoClose))
+}
+
+[код 0]

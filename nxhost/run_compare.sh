@@ -40,7 +40,8 @@ SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calcula
 #   test_contracts.nx - 19.12: контракти функцій (requires/ensures, old) - C# їх не знає
 #   test_redeclare.nx - 21.12: повторні var, присвоєння як вираз (C# лишився з тими вадами)
 #   test_calls.nx - 22.12: складені присвоєння, кількість аргументів, межі for (у C# - по-старому)
-AFTER_CS="test_toplevel_block_var.nx test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx test_calls.nx"
+#   бази даних - 25.12: lib/sqlite, redis, mongo, clickhouse, mssql, sql, db_copy - файли з довільним доступом є лише в nx
+AFTER_CS="test_clickhouse.nx test_db_copy.nx test_mongo.nx test_mssql.nx test_redis.nx test_sql.nx test_sql_copy.nx test_sql_lite.nx test_sqlite.nx test_toplevel_block_var.nx test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx test_calls.nx"
 # вивід залежить від процесу, а не від мови: пам'ять процесу, кількість
 # процесів ОС і вільне місце на диску; complex_demo друкує now() - два
 # запуски в різні секунди розходяться

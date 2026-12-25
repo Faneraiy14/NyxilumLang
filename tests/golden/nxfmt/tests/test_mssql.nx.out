@@ -1,0 +1,282 @@
+// lib/mssql.nx, SQL Server у lib/sql.nx і lib/db_copy.nx. Живий сервер: NX_TEST_MSSQL_URL=mssql://sa:пароль@host/база
+// (і NX_TEST_MONGO_URL, NX_TEST_CLICKHOUSE_URL - перенесення); шифрований режим: NX_TEST_MSSQL_TLS_URL.
+import "../lib/testing.nx" { assertEqual, assertTrue }
+import "../lib/db_copy.nx"
+
+func eq(a, b, what) {
+    assertEqual(toJson(a), toJson(b), what)
+}
+
+func fails(f, part) {
+    var got = null
+    try {
+        f()
+    } catch (e) {
+        got = toString(e)
+    }
+    assertTrue(got != null && contains(got, part), "мала бути помилка \"" + part + "\": " + toString(got))
+}
+
+func noted(rep, part) {
+    for n in mapGet(rep, "notes") {
+        if contains(n, part) {
+            return true
+        }
+    }
+    return false
+}
+
+func offline() {
+    eq(_msBind("SELECT ?, '?', [a?]]?], \"?\", ?? /* ? /* ? */ ? */ -- ?\n, ?", [1, null]), ["SELECT @p1, '?', [a?]]?], \"?\", ? /* ? /* ? */ ? */ -- ?\n, NULL", [1]], "параметри")
+    fails(func() { _msBind("SELECT ?", []) }, "параметрів менше")
+    fails(func() { _msBind("SELECT 1", [1]) }, "параметрів 1")
+    assertEqual(mssqlIdent("a]b"), "[a]]b]", "назва")
+    eq([_msDay(0), _msDay(3652058), _msDay(730178)], ["0001-01-01", "9999-12-31", "2000-02-29"], "дні")
+    eq([_msSigned([255, 255]), _msSigned([0, 0, 0, 0, 0, 0, 0, 128]), _msDigits([255, 255, 255, 255, 255, 255, 255, 255])], ["-1", "-9223372036854775808", "18446744073709551615"], "цілі")
+    eq([_msPoint("5", 3), _msPoint("-12345", 2), _msPoint("0", 0)], ["0.005", "-123.45", "0"], "кома")
+    eq([_sqlPeel("((1))"), _sqlPeel("('a)(')"), _sqlPeel("(1)+(2)")], ["1", "'a)('", "(1)+(2)"], "дужки DEFAULT")
+    fails(func() { mssqlConnect("mssql://sa:x@127.0.0.1:1?ssl=true") }, "невідомий параметр")
+    fails(func() { mssqlConnect("mssql://sa:x@127.0.0.1:1?tls=так") }, "?tls=")
+}
+
+func one(db, expr) {
+    return mapGet(mssqlQuery(db, "SELECT " + expr + " AS v", [])[0], "v")
+}
+
+func types(db) {
+    var list = ["CAST(-5 AS bigint)", -5, "CAST(200 AS tinyint)", 200, "CAST(-300 AS smallint)", -300, "CAST(1 AS bit)", true, "CAST(-12.345 AS decimal(10,3))", -12.345,
+        "CAST(-0.05 AS money)", -0.05, "CAST(1.25 AS smallmoney)", 1.25, "CAST(1.5 AS real)", 1.5, "CAST(0.1 AS float)", 0.1, "CAST(NULL AS int)", null,
+        "CAST('0001-01-01' AS date)", "0001-01-01", "CAST('9999-12-31' AS date)", "9999-12-31", "CAST('10:20:30.1234567' AS time)", "10:20:30.1234567",
+        "CAST('2026-12-25 10:20:30.5' AS datetime2)", "2026-12-25 10:20:30.5", "CAST('2026-12-25T23:59:59.997' AS datetime)", "2026-12-25 23:59:59.997",
+        "CAST('1753-01-01' AS datetime)", "1753-01-01 00:00:00", "CAST('2026-12-25 10:20' AS smalldatetime)", "2026-12-25 10:20:00",
+        "CAST('2026-12-25 01:20:30.5 +02:00' AS datetimeoffset)", "2026-12-25 01:20:30.5+02:00", "CAST('2026-02-28 23:20 -05:30' AS datetimeoffset(0))", "2026-02-28 23:20:00-05:30",
+        "CAST('6F9619FF-8B86-D011-B42D-00C04FC964FF' AS uniqueidentifier)", "6f9619ff-8b86-d011-b42d-00c04fc964ff", "CAST(N'<a>є</a>' AS xml)", "<a>є</a>",
+        "CAST(N'Її' COLLATE Ukrainian_CI_AS AS varchar(10))", "Її", "CAST(N'é€' COLLATE Latin1_General_CI_AS AS varchar(10))", "é€", "CAST(N'ł' COLLATE Polish_CI_AS AS varchar(9))", "ł",
+        "CAST(N'Ї🎉' COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS varchar(20))", "Ї🎉", "CAST(N'Її' AS sql_variant)", "Її", "CAST(1.5 AS sql_variant)", 1.5,
+        "CAST('a' AS text)", "a", "CAST(N'ї' AS ntext)", "ї", "CAST(0x05 AS image)", [5], "0x0102", [1, 2], "CAST('' AS nvarchar(5))", "", "CAST('' AS nvarchar(max))", "", "CAST('a' AS char(3))", "a  "]
+    var i = 0
+    while i < len(list) {
+        eq(one(db, list[i]), list[i + 1], list[i])
+        i = i + 2
+    }
+    mapSet(db, "exact", true)
+    eq([one(db, "CAST(9223372036854775807 AS bigint)"), one(db, "CAST(-99999999999999999999999999999999999.999 AS decimal(38,3))"), one(db, "CAST(-0.05 AS money)"), one(db, "CAST(7 AS bigint)")],
+        ["9223372036854775807", "-99999999999999999999999999999999999.999", "-0.0500", 7], "exact")
+    mapSet(db, "exact", false)
+    var vals = [1, -9007199254740991, 1.5, -0.1, "Привіт 🎉 ' ; --", "", true, false, null, [0, 255], []]
+    var marks = []
+    for x in vals {
+        append(marks, "? AS c" + toString(len(marks)))
+    }
+    eq(mapValues(mssqlQuery(db, "SELECT " + join(marks, ", "), vals)[0]), vals, "параметри туди й назад")
+}
+
+func work(db) {
+    mssqlExec(db, "DROP TABLE IF EXISTS nx_ms_a; CREATE TABLE nx_ms_a (id int IDENTITY PRIMARY KEY, v nvarchar(max), b varbinary(max), n int CHECK (n < 100))", [])
+    // значення, більші за пакет, і на межі довгих
+    for size in [3999, 4000, 4001, 300000] {
+        var text = repeat("ї", size)
+        var bytes = []
+        for i in 0..size * 2 {
+            append(bytes, i % 251)
+        }
+        var id = mssqlInsert(db, "INSERT INTO nx_ms_a (v, b) VALUES (?, ?)", [text, bytes])
+        var r = mssqlQuery(db, "SELECT v, b FROM nx_ms_a WHERE id = ?", [id])[0]
+        assertTrue(mapGet(r, "v") == text && toJson(mapGet(r, "b")) == toJson(bytes), "довжина " + toString(size))
+    }
+    assertEqual(mssqlExec(db, "UPDATE nx_ms_a SET n = ?", [1]), 4, "змінено рядків")
+    mssqlExec(db, "DELETE FROM nx_ms_a", [])
+    // помилка: код, і з'єднання живе; виняток із обробника рядка - теж
+    try {
+        mssqlExec(db, "INSERT INTO nx_ms_a (n) VALUES (100)", [])
+    } catch (e) {
+        assertEqual(mssqlErrorCode(e), 547, "код CHECK")
+    }
+    assertEqual(mssqlErrorCode("SQL Server: інша"), 0, "чужий текст")
+    fails(func() { mssqlEach(db, "SELECT TOP 5000 a.name FROM sys.all_columns a", [], func(r) { throw "досить" }) }, "досить")
+    fails(func() { mssqlQuery(db, "SELECT 1; SELECT 1/0; SELECT 2", []) }, "[8134]")
+    eq(one(db, "1"), 1, "живе")
+    // транзакції
+    fails(func() { mssqlTx(db, func(d) {
+        mssqlExec(d, "INSERT INTO nx_ms_a (v) VALUES ('x')", [])
+        throw "ой"
+    }) }, "ой")
+    assertEqual(mssqlTx(db, func(d) { return len(mssqlQuery(d, "SELECT * FROM nx_ms_a", [])) }), 0, "відкат")
+    // помилка перетворення скасовує транзакцію на сервері: далі поза нею нічого не виконується
+    fails(func() { mssqlTx(db, func(d) {
+        mssqlExec(d, "INSERT INTO nx_ms_a (v) VALUES ('1')", [])
+        try {
+            mssqlExec(d, "SELECT CAST('абв' AS date)", [])
+        } catch (e) {
+        }
+        mssqlExec(d, "INSERT INTO nx_ms_a (v) VALUES ('2')", [])
+    }) }, "скасував")
+    assertEqual(one(db, "(SELECT COUNT(*) FROM nx_ms_a)"), 0, "нічого не лишилось поза транзакцією")
+    var n = [0, 0]
+    mssqlEach(db, "SELECT TOP 20000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS i FROM sys.all_columns a CROSS JOIN sys.all_columns b", [], func(r) {
+        n[0] = n[0] + 1
+        n[1] = n[1] + mapGet(r, "i")
+    })
+    eq(n, [20000, 200010000], "багато рядків")
+    assertTrue(contains(mssqlTables(db), "nx_ms_a"), "mssqlTables")
+    mssqlExec(db, "DROP TABLE nx_ms_a", [])
+}
+
+func drop(db, names) {
+    for t in names {
+        sqlExec(db, "DROP TABLE IF EXISTS " + sqlIdent(db, t), [])
+    }
+}
+
+func tables(list) {
+    return _sqlMap(["tables", list])
+}
+
+func copies(db, url) {
+    var names = ["nx_ms_kid", "nx_ms_all", "nx_ms_guid"]
+    drop(db, names)
+    // DEFAULT ключа
+    sqlExec(db, "CREATE TABLE nx_ms_guid (id uniqueidentifier DEFAULT NEWID() PRIMARY KEY, v int)", [])
+    assertEqual(len(sqlInsert(db, "nx_ms_guid", _sqlMap(["v", 1]))), 36, "ключ з DEFAULT")
+    assertEqual(len(sqlInsert(db, "nx_ms_guid", newMap())), 36, "порожній рядок")
+    sqlExec(db, "CREATE TABLE nx_ms_all (id bigint IDENTITY(5,1) PRIMARY KEY, [ключ ]]1] nvarchar(20) COLLATE Ukrainian_CI_AS NOT NULL DEFAULT N'є''є', price money DEFAULT 1.5, d2 datetime2, dto datetimeoffset DEFAULT SYSDATETIMEOFFSET(), dt datetime DEFAULT GETDATE(), v sql_variant, x xml, rv rowversion, calc AS price * 2, neg int DEFAULT -5, u nvarchar(30), cp varchar(20) COLLATE Ukrainian_CI_AS, big decimal(38,10), g uniqueidentifier DEFAULT NEWID(), f float, CONSTRAINT nx_ms_u UNIQUE (u))", [])
+    sqlExec(db, "CREATE INDEX nx_ms_ix ON nx_ms_all (d2 DESC, u) INCLUDE (price)", [])
+    sqlExec(db, "INSERT INTO nx_ms_all ([ключ ]]1], d2, dto, v, x, u, cp, big, f) VALUES (N'Її', '2026-12-25 10:20:30.1234567', '2026-12-25 01:00:00 +02:00', 5, N'<a>є</a>', N'🎉', N'Привіт', 1234567890123456789012345678.0123456789, 0.1)", [])
+    sqlExec(db, "INSERT INTO nx_ms_all (d2) VALUES (NULL)", [])
+    // посилання на себе з каскадом SQL Server забороняє; звичайне - ні
+    sqlExec(db, "CREATE TABLE nx_ms_kid (id int PRIMARY KEY, p bigint REFERENCES nx_ms_all(id) ON DELETE CASCADE)", [])
+    sqlExec(db, "INSERT INTO nx_ms_kid VALUES (1, 5), (2, NULL)", [])
+
+    var lite = sqlConnect("sqlite::memory:")
+    var rep = sqlCopy(db, lite, tables(["nx_ms_all", "nx_ms_kid"]))
+    for part in ["nx_ms_all.d2: час обрізано", "nx_ms_all.v: sql_variant став текстом", "nx_ms_all.rv: rowversion", "nx_ms_all.calc: обчислювана", "nx_ms_u: UNIQUE", "INCLUDE", "nx_ms_all.dto: час зведено", "nx_ms_all.g: DEFAULT"] {
+        assertTrue(noted(rep, part), "у notes: " + part)
+    }
+    var r = sqlOne(lite, "SELECT * FROM nx_ms_all WHERE id = 5", [])
+    eq([mapGet(r, "ключ ]1"), mapGet(r, "price"), mapGet(r, "d2"), mapGet(r, "dto"), mapGet(r, "v"), mapGet(r, "x"), mapGet(r, "calc"), mapGet(r, "u"), mapGet(r, "cp"), mapGet(r, "big"), mapGet(r, "f")],
+        ["Її", 1.5, "2026-12-25 10:20:30.123456", "2026-12-24 23:00:00+00:00", "5", "<a>є</a>", 3, "🎉", "Привіт", "1234567890123456789012345678.0123456789", 0.1], "SQL Server -> SQLite")
+    r = sqlOne(lite, "SELECT * FROM nx_ms_all WHERE id = 6", [])
+    eq([mapGet(r, "ключ ]1"), mapGet(r, "neg")], ["є'є", -5], "DEFAULT")
+    assertEqual(sqlInsert(lite, "nx_ms_all", _sqlMap(["u", "z"])), 7, "лічильник іде далі")
+
+    // SQLite -> SQL Server: NULL в UNIQUE, регістр, NaN, коло каскадів, дописування
+    drop(db, ["nx_ms_kid", "nx_ms_all"])
+    sqlExec(lite, "INSERT INTO nx_ms_all(u) VALUES (NULL), ('Z')", [])
+    sqlExec(lite, "CREATE TABLE nx_ms_tree (id INTEGER PRIMARY KEY, up INTEGER REFERENCES nx_ms_tree(id) ON DELETE CASCADE, t TEXT UNIQUE)", [])
+    sqlExec(lite, "INSERT INTO nx_ms_tree VALUES (1, NULL, NULL), (2, 1, NULL), (3, 2, 'а')", [])
+    drop(db, ["nx_ms_tree"])
+    rep = sqlCopy(lite, db, null)
+    assertTrue(noted(rep, "каскад ходить колом"), "каскад на себе - у notes")
+    eq(mapValues(sqlOne(db, "SELECT COUNT(*) AS n, COUNT(u) AS u, MAX(id) AS m FROM nx_ms_all", [])), [5, 3, 9], "SQLite -> SQL Server")
+    assertEqual(sqlInsert(db, "nx_ms_all", _sqlMap(["u", "y"])), 10, "лічильник SQL Server")
+    fails(func() { sqlExec(db, "INSERT INTO nx_ms_tree (up) VALUES (99)", []) }, "FOREIGN KEY")
+    fails(func() { sqlInsert(db, "nx_ms_tree", _sqlMap(["t", "а"])) }, "[2601]")
+    assertEqual(sqlInsert(db, "nx_ms_tree", _sqlMap(["t", "А"])), 6, "великі й малі - різні")
+    // назад і до себе: умова "IS NOT NULL" - звичайна унікальність
+    var two = sqlConnect("sqlite::memory:")
+    rep = sqlCopy(db, two, tables(["nx_ms_tree"]))
+    assertTrue(!noted(rep, "індекс"), "індекс повернувся")
+    eq(sqlQuery(two, "SELECT * FROM nx_ms_tree ORDER BY id", []), sqlQuery(db, "SELECT * FROM nx_ms_tree ORDER BY id", []), "дерево")
+
+    // дописування: лічильник лише вперед, вужчі типи - помилка
+    var src = sqlConnect("sqlite::memory:")
+    sqlExec(src, "CREATE TABLE nx_ms_all (id INTEGER PRIMARY KEY AUTOINCREMENT, cp TEXT, dt DATETIME)", [])
+    sqlExec(src, "INSERT INTO nx_ms_all VALUES (50, 'ascii', '2026-01-01 00:00:00')", [])
+    drop(db, ["nx_ms_kid", "nx_ms_all"])
+    sqlExec(db, "CREATE TABLE nx_ms_all (id int IDENTITY PRIMARY KEY, cp varchar(9), dt datetime)", [])
+    var more = _sqlMap(["append", true])
+    sqlCopy(src, db, more)
+    assertEqual(sqlInsert(db, "nx_ms_all", _sqlMap(["cp", "x"])), 51, "лічильник після дописування")
+    sqlExec(src, "UPDATE nx_ms_all SET id = 60, cp = 'Ї'", [])
+    fails(func() { sqlCopy(src, db, more) }, "varchar")
+    sqlExec(src, "UPDATE nx_ms_all SET cp = 'a', dt = '2026-01-01 00:00:00.123'", [])
+    fails(func() { sqlCopy(src, db, more) }, "вужчий")
+    assertEqual(toInt(mapGet(sqlOne(db, "SELECT COUNT(*) AS n FROM nx_ms_all", []), "n")), 2, "дані приймача цілі")
+    // SQL Server -> SQL Server: тип, зіставлення й DEFAULT ті самі
+    var other = sqlConnect(replace(url, "/nxtest", "/nxtest2"))
+    drop(other, ["nx_ms_guid", "nx_ms_tree"])
+    sqlCopy(db, other, tables(["nx_ms_guid", "nx_ms_tree"]))
+    var shape = func(d) {
+        var out = []
+        for t in ["nx_ms_guid", "nx_ms_tree"] {
+            append(out, [mapArr(sqlColumns(d, t), func(c) { return [mapGet(c, "name"), mapGet(c, "native"), mapGet(c, "nullable"), mapGet(c, "pk"), mapGet(c, "default")] }), mapArr(sqlIndexes(d, t), func(x) { return [mapGet(x, "cols"), mapGet(x, "simple"), mapGet(x, "oneNull")] })])
+        }
+        return out
+    }
+    eq(shape(other), shape(db), "SQL Server -> SQL Server: будова")
+    drop(other, ["nx_ms_guid", "nx_ms_tree"])
+    sqlClose(other)
+    drop(db, ["nx_ms_tree", "nx_ms_guid", "nx_ms_all"])
+}
+
+func documents(db, target) {
+    drop(db, ["nx_ms_doc", "nx_ms_back"])
+    sqlExec(db, "CREATE TABLE nx_ms_doc (id int PRIMARY KEY, t nvarchar(50), n decimal(20,5), d datetime2, o datetimeoffset, b varbinary(9), f bit)", [])
+    sqlExec(db, "INSERT INTO nx_ms_doc VALUES (1, N'Її🎉', 123456789012345.12345, '2026-12-25 10:20:30.123', '2026-12-25 02:00:00 +02:00', 0x00FF, 1), (2, NULL, NULL, NULL, NULL, NULL, NULL)", [])
+    var other = dbConnect(target)
+    var gone = func() {
+        if mapGet(other, "kind") == "mongodb" {
+            mongoDrop(mapGet(other, "conn"), "nx_ms_doc")
+        } else {
+            clickExec(mapGet(other, "conn"), "DROP TABLE IF EXISTS nx_ms_doc", [])
+        }
+    }
+    gone()
+    dbCopy(db, other, tables(["nx_ms_doc"]))
+    fails(func() { dbCopy(other, db, tables(["nx_ms_doc"])) }, "вже є")
+    drop(db, ["nx_ms_doc"])
+    dbCopy(other, db, tables(["nx_ms_doc"]))
+    gone()
+    dbClose(other)
+    mapSet(mapGet(db, "conn"), "exact", true)
+    var key = "id"
+    if startsWith(target, "mongodb") {
+        key = "_id"
+    }
+    var rows = sqlQuery(db, "SELECT " + key + " AS id, t, n, CONVERT(nvarchar(30), d, 121) AS d, CONVERT(nvarchar(30), o, 121) AS o, b, f FROM nx_ms_doc ORDER BY 1", [])
+    mapSet(mapGet(db, "conn"), "exact", false)
+    var got = mapValues(rows[0])
+    got[3] = substring(got[3], 0, 23)
+    got[4] = substring(got[4], 0, 19)
+    eq(got, [1, "Її🎉", "123456789012345.12345", "2026-12-25 10:20:30.123", "2026-12-25 00:00:00", [0, 255], true], "туди й назад: " + substring(target, 0, 7))
+    eq(slice(mapValues(rows[1]), 1, 7), [null, null, null, null, null, null], "NULL туди й назад")
+    drop(db, ["nx_ms_doc"])
+}
+
+func main() {
+    offline()
+    var url = osEnv("NX_TEST_MSSQL_URL")
+    if url == "" {
+        print("NX_TEST_MSSQL_URL не задано - перевірки з сервером пропущено")
+        return null
+    }
+    var master = mssqlConnect(replace(url, "/nxtest", "/master"))
+    for b in ["nxtest", "nxtest2"] {
+        mssqlExec(master, "IF DB_ID('" + b + "') IS NULL CREATE DATABASE " + b, [])
+    }
+    mssqlClose(master)
+    fails(func() { mssqlConnect(replace(url, "sa:", "sa:x")) }, "[18456]")
+    fails(func() { mssqlConnect(replace(url, "/nxtest", "/nema")) }, "[4060]")
+    var db = sqlConnect(url)
+    types(mapGet(db, "conn"))
+    work(mapGet(db, "conn"))
+    copies(db, url)
+    for name in ["NX_TEST_MONGO_URL", "NX_TEST_CLICKHOUSE_URL"] {
+        if osEnv(name) != "" {
+            documents(db, osEnv(name))
+        }
+    }
+    sqlClose(db)
+    // сертифікат, якому довіряє SSL_CERT_FILE; за IP з адреси - теж у ньому
+    var tls = osEnv("NX_TEST_MSSQL_TLS_URL")
+    if tls != "" {
+        for how in ["true", "insecure"] {
+            var c = mssqlConnect(tls + "?tls=" + how)
+            assertEqual(mapGet(mssqlQuery(c, "SELECT encrypt_option AS e FROM sys.dm_exec_connections WHERE session_id = @@SPID", [])[0], "e"), "TRUE", "TLS " + how)
+            mssqlClose(c)
+        }
+    }
+    print("mssql: ок")
+}
+
+[код 0]

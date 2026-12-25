@@ -1,0 +1,1057 @@
+// lib/mssql.nx — клієнт Microsoft SQL Server (2008 і новіші) та Azure SQL на чистій NyxilumLang: протокол TDS.
+//
+//   var db = mssqlConnect("mssql://user:pass@host:1433/база")
+//   for r in mssqlQuery(db, "SELECT id, title FROM notes WHERE id > ?", [0]) { print(mapGet(r, "title")) }
+//   mssqlExec(db, "UPDATE notes SET title = ? WHERE id = ?", ["Нова", 1])         // -> змінено рядків
+//   var id = mssqlInsert(db, "INSERT INTO notes (title) VALUES (?)", ["Привіт"])  // -> IDENTITY нового рядка
+//   mssqlTx(db, func(db) { ... })                                                 // виняток - відкат
+//   mssqlClose(db)
+//
+// Параметр - "?" ("??" - сам знак питання); значення йдуть окремо від SQL. Масив чисел 0..255 - varbinary.
+// Результат: bit - true/false; числа - числа (?exact=true: bigint поза 2^53, decimal і money - рядками); час -
+// "2026-12-25 10:20:30.5", datetimeoffset - зі зсувом "+02:00"; uniqueidentifier - рядок; binary - масив байтів.
+//
+// Захист: ?tls=true (типово) - TLS 1.3 з перевіркою сертифіката (режим «strict»: SQL Server 2025, 2022 на
+// Windows, Azure; перевірено на 2025); ?tls=insecure - без перевірки сертифіката. Старіші сервери вміють лише TLS 1.2 усередині TDS - його тут немає, тож до
+// них - ?tls=false: пароль і дані йдуть ВІДКРИТО, лише в довіреній мережі. Для localhost типово tls=false.
+// ?timeout=секунди, ?maxMessage=байти (межа одного значення), ?exact=true - як у lib/postgres.nx.
+import "bytes.nx"
+import "url.nx"
+
+var MS_ERR_TEXT = null
+var MS_ERR_CODE = 0
+
+// Верхні половини однобайтових кодувань varchar
+var MS_CP1250 = "€�‚�„…†‡�‰Š‹ŚŤŽŹ�‘’“”•–—�™š›śťžź ˇ˘Ł¤Ą¦§¨©Ş«¬­®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙"
+var MS_CP1251 = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—�™љ›њќћџ ЎўЈ¤Ґ¦§Ё©Є«¬­®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя"
+var MS_CP1252 = "€�‚ƒ„…†‡ˆ‰Š‹Œ�Ž��‘’“”•–—˜™š›œ�žŸ ¡¢£¤¥¦§¨©ª«¬­®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"
+
+// Номер помилки сервера (2627, 2601 - порушено унікальність), якщо e - саме її текст; інакше 0
+func mssqlErrorCode(e) {
+    if MS_ERR_TEXT != null && toString(e) == MS_ERR_TEXT {
+        return MS_ERR_CODE
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- підключення
+
+func mssqlConnect(url) {
+    var cfg = dbParseUrl(url, 1433, "sa")
+    var conn = dbConnState("SQL Server", cfg)
+    dbKnownParams(conn, cfg, ["tls"])
+    var host = mapGet(cfg, "host")
+    var tls = "true"
+    if host == "localhost" || host == "::1" || regexTest(host, "^127\\.[0-9.]+$") {
+        tls = "false"
+    }
+    if mapHas(cfg, "tls") {
+        tls = mapGet(cfg, "tls")
+    }
+    if tls != "true" && tls != "insecure" && tls != "false" {
+        throw "SQL Server: ?tls= - true, insecure або false (маємо \"" + tls + "\")"
+    }
+    var base = ""
+    if regexTest(regexReplace(url, "\\?.*$", ""), "//[^/]*/.") {
+        base = mapGet(cfg, "database")
+    }
+    mapSet(conn, "tran", [0, 0, 0, 0, 0, 0, 0, 0])
+    mapSet(conn, "inTx", false)
+    mapSet(conn, "buf", [])
+    mapSet(conn, "pos", 0)
+    mapSet(conn, "last", true)
+    mapSet(conn, "size", 4096)
+    mapSet(conn, "sock", tcpConnect(host, mapGet(cfg, "port")))
+    var limit = mapGet(conn, "timeoutMs")
+    mapSet(conn, "timeoutMs", 30000)
+    try {
+        if tls != "false" {
+            try {
+                tcpStartTls(mapGet(conn, "sock"), host, tls == "true")
+            } catch (e) {
+                var hint = ""
+                if !contains(toString(e), "ertificate") {
+                    hint = " (мабуть, сервер не вміє TLS 1.3 з самого початку - див. ?tls= у lib/mssql.nx)"
+                }
+                throw "SQL Server: TLS не вдалося: " + toString(e) + hint
+            }
+        }
+        // PRELOGIN: версія і "шифрування всередині TDS не підтримую"
+        dbBegin(conn)
+        _msSend(conn, 18, [0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 255, 17, 0, 0, 0, 0, 0, 2])
+        _msPacket(conn)
+        var p = mapGet(conn, "buf")
+        var i = 0
+        while i + 5 <= len(p) && p[i] != 255 {
+            var at = p[i + 1] * 256 + p[i + 2]
+            if p[i] == 1 && tls == "false" && at < len(p) && (p[at] == 1 || p[at] == 3) {
+                throw "SQL Server: сервер вимагає шифрування - потрібне ?tls=true (див. lib/mssql.nx)"
+            }
+            i = i + 5
+        }
+        mapSet(conn, "pos", len(p))
+        _msSend(conn, 16, _msLogin(cfg, base, tls != "false"))
+        mapSet(conn, "ack", false)
+        _msReply(conn, null)
+        if !mapGet(conn, "ack") {
+            throw "SQL Server: сервер не підтвердив вхід"
+        }
+        mapSet(conn, "timeoutMs", limit)
+    } catch (e) {
+        if !mapGet(conn, "broken") {
+            dbBreak(conn)
+        }
+        throw e
+    }
+    return conn
+}
+
+func mssqlClose(conn) {
+    if !mapGet(conn, "broken") {
+        dbBreak(conn)
+    }
+}
+
+func _msUtf16(s) {
+    var out = []
+    for i in 0..len(s) {
+        var c = charCode(substring(s, i, 1))
+        append(out, c % 256)
+        append(out, floor(c / 256))
+    }
+    return out
+}
+
+func _msLogin(cfg, base, strict) {
+    var pass = []
+    for b in _msUtf16(mapGet(cfg, "password")) {
+        // так велить протокол: половинки байта місцями і XOR A5 - це не захист
+        append(pass, bytesXor([b % 16 * 16 + floor(b / 16)], [165])[0])
+    }
+    var parts = [_msUtf16("nx"), _msUtf16(mapGet(cfg, "user")), pass, _msUtf16("NyxilumLang"), _msUtf16(mapGet(cfg, "host")), [], _msUtf16("nx"), [], _msUtf16(base)]
+    var at = 94
+    var table = []
+    var data = []
+    for x in parts {
+        if len(x) > 256 {
+            throw "SQL Server: ім'я, пароль і назва бази - до 128 символів"
+        }
+        bytesAppend(table, u16le(at))
+        bytesAppend(table, u16le(len(x) / 2))
+        bytesAppend(data, x)
+        at = at + len(x)
+    }
+    bytesAppend(table, [0, 0, 0, 0, 0, 0])
+    for i in 0..3 {
+        bytesAppend(table, u16le(at))
+        bytesAppend(table, [0, 0])
+    }
+    bytesAppend(table, [0, 0, 0, 0])
+    var out = u32le(at)
+    if strict {
+        bytesAppend(out, [0, 0, 0, 8])
+    } else {
+        bytesAppend(out, [4, 0, 0, 116])
+    }
+    bytesAppend(out, u32le(16384))
+    bytesAppend(out, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    // OptionFlags1: назва бази обов'язкова; 2: поведінка ANSI (ODBC); 3: невідомі зіставлення - можна
+    bytesAppend(out, [224, 3, 0, 8, 0, 0, 0, 0, 9, 4, 0, 0])
+    bytesAppend(out, table)
+    bytesAppend(out, data)
+    return out
+}
+
+// ---------------------------------------------------------------- пакети
+
+func _msSend(conn, type, body) {
+    var size = mapGet(conn, "size") - 8
+    var from = 0
+    var num = 1
+    var out = []
+    while true {
+        var part = slice(body, from, min([len(body), from + size]))
+        from = from + size
+        var status = 0
+        if from >= len(body) {
+            status = 1
+        }
+        bytesAppend(out, [type, status])
+        bytesAppend(out, u16be(len(part) + 8))
+        bytesAppend(out, [0, 0, num % 256, 0])
+        bytesAppend(out, part)
+        num = num + 1
+        if status == 1 || len(out) > 1000000 {
+            dbSend(conn, out)
+            out = []
+        }
+        if status == 1 {
+            break
+        }
+    }
+    mapSet(conn, "buf", [])
+    mapSet(conn, "pos", 0)
+    mapSet(conn, "last", false)
+}
+
+func _msBad(conn, what) {
+    dbBreak(conn)
+    throw "SQL Server: хибна відповідь сервера (" + what + ")"
+}
+
+// Ще один пакет у буфер
+func _msPacket(conn) {
+    if mapGet(conn, "last") {
+        _msBad(conn, "обірвана")
+    }
+    var h = dbRecv(conn, 8, true)
+    var n = h[2] * 256 + h[3] - 8
+    if h[0] != 4 || n < 0 {
+        _msBad(conn, "пакет " + toString(h[0]))
+    }
+    var buf = mapGet(conn, "buf")
+    var pos = mapGet(conn, "pos")
+    if pos > 0 {
+        buf = slice(buf, pos, len(buf))
+        mapSet(conn, "pos", 0)
+    }
+    if n > 0 {
+        bytesAppend(buf, dbRecv(conn, n, false))
+    }
+    mapSet(conn, "buf", buf)
+    mapSet(conn, "last", h[1] % 2 == 1)
+}
+
+// Наступні n байтів
+func _msTake(conn, n) {
+    if n > mapGet(conn, "maxMessage") {
+        dbBreak(conn)
+        throw "SQL Server: завелике значення у відповіді (" + toString(n) + " байтів; межа maxMessage = " + toString(mapGet(conn, "maxMessage")) + ")"
+    }
+    var pos = mapGet(conn, "pos")
+    if len(mapGet(conn, "buf")) - pos < n {
+        if n > 40000 {
+            // довге значення - шматками, без перекладання буфера щопакета
+            var out = []
+            while len(out) < n {
+                var have = len(mapGet(conn, "buf")) - mapGet(conn, "pos")
+                if have == 0 {
+                    _msPacket(conn)
+                    continue
+                }
+                bytesAppend(out, _msTake(conn, min([have, n - len(out)])))
+            }
+            return out
+        }
+        while len(mapGet(conn, "buf")) - mapGet(conn, "pos") < n {
+            _msPacket(conn)
+        }
+        pos = mapGet(conn, "pos")
+    }
+    mapSet(conn, "pos", pos + n)
+    return slice(mapGet(conn, "buf"), pos, pos + n)
+}
+
+func _msU8(conn) {
+    return _msTake(conn, 1)[0]
+}
+
+func _msU16(conn) {
+    return readU16le(_msTake(conn, 2), 0)
+}
+
+func _msU32(conn) {
+    return readU32le(_msTake(conn, 4), 0)
+}
+
+func _msStr(b) {
+    var out = []
+    var i = 0
+    while i + 1 < len(b) {
+        append(out, fromCharCode(b[i] + b[i + 1] * 256))
+        i = i + 2
+    }
+    return join(out, "")
+}
+
+// Рядок з довжиною в символах: у байті (B_VARCHAR) чи двох (US_VARCHAR)
+func _msText(conn, wide) {
+    var n = 0
+    if wide {
+        n = _msU16(conn)
+    } else {
+        n = _msU8(conn)
+    }
+    return _msStr(_msTake(conn, n * 2))
+}
+
+// ---------------------------------------------------------------- типи
+
+struct MsType {
+    id: f64
+    size: f64           // найбільша довжина; 65535 - (max), шматками
+    prec: f64
+    scale: f64
+    coll: any
+}
+
+func _msType(conn) {
+    var t = MsType { id: _msU8(conn), size: 0, prec: 0, scale: 0, coll: null }
+    var id = t.id
+    if contains([31, 48, 50, 52, 56, 58, 59, 60, 61, 62, 122, 127, 40], id) {
+        return t
+    }
+    if contains([41, 42, 43], id) {
+        t.scale = _msU8(conn)
+        return t
+    }
+    if contains([36, 38, 104, 106, 108, 109, 110, 111, 37, 39, 45, 47], id) {
+        t.size = _msU8(conn)
+        if id == 106 || id == 108 {
+            t.prec = _msU8(conn)
+            t.scale = _msU8(conn)
+        } else if id == 39 || id == 47 {
+            t.coll = _msTake(conn, 5)
+        }
+        return t
+    }
+    if contains([165, 167, 173, 175, 231, 239], id) {
+        t.size = _msU16(conn)
+        if id != 165 && id != 173 {
+            t.coll = _msTake(conn, 5)
+        }
+        return t
+    }
+    if contains([34, 35, 99, 98], id) {
+        t.size = _msU32(conn)
+        if id == 35 || id == 99 {
+            t.coll = _msTake(conn, 5)
+        }
+        return t
+    }
+    if id == 241 {
+        t.size = 65535
+        if _msU8(conn) == 1 {
+            _msText(conn, false)
+            _msText(conn, false)
+            _msText(conn, true)
+        }
+        return t
+    }
+    if id == 240 {
+        _msU16(conn)
+        t.size = 65535
+        _msText(conn, false)
+        _msText(conn, false)
+        _msText(conn, false)
+        _msText(conn, true)
+        return t
+    }
+    _msBad(conn, "тип " + toString(id))
+}
+
+// Величина з байтів від молодшого -> десятковий рядок
+func _msDigits(b) {
+    var limbs = []
+    var i = len(b)
+    while i > 0 {
+        var hi = 0
+        if i >= 2 {
+            hi = b[i - 1]
+            append(limbs, hi * 256 + b[i - 2])
+        } else {
+            append(limbs, b[0])
+        }
+        i = i - 2
+    }
+    var out = ""
+    var some = true
+    while some {
+        some = false
+        var r = 0
+        for k in 0..len(limbs) {
+            var cur = r * 65536 + limbs[k]
+            limbs[k] = floor(cur / 1000000)
+            r = cur - limbs[k] * 1000000
+            some = some || limbs[k] > 0
+        }
+        out = substring(toString(1000000 + r), 1) + out
+    }
+    out = regexReplace(out, "^0+", "")
+    if out == "" {
+        return "0"
+    }
+    return out
+}
+
+// Ціле зі знаком (доповняльний код, від молодшого байта) -> рядок
+func _msSigned(b) {
+    if b[len(b) - 1] < 128 {
+        return _msDigits(b)
+    }
+    var x = []
+    var carry = 1
+    for v in b {
+        var c = 255 - v + carry
+        carry = floor(c / 256)
+        append(x, c % 256)
+    }
+    return "-" + _msDigits(x)
+}
+
+func _msPoint(digits, scale) {
+    if scale == 0 {
+        return digits
+    }
+    var sign = ""
+    if startsWith(digits, "-") {
+        sign = "-"
+        digits = substring(digits, 1)
+    }
+    if len(digits) <= scale {
+        digits = repeat("0", scale + 1 - len(digits)) + digits
+    }
+    return sign + substring(digits, 0, len(digits) - scale) + "." + substring(digits, len(digits) - scale)
+}
+
+func _msNumber(conn, text) {
+    if mapGet(conn, "exact") && (contains(text, ".") || !dbSafeInt(text)) {
+        return text
+    }
+    return toDouble(text)
+}
+
+func _msPad(n, width) {
+    var s = toString(n)
+    while len(s) < width {
+        s = "0" + s
+    }
+    return s
+}
+
+// Номер дня від 0001-01-01 -> "2026-12-25"
+func _msDay(days) {
+    var z = days + 306
+    var era = floor(z / 146097)
+    var doe = z - era * 146097
+    var yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    var doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    var mp = floor((5 * doy + 2) / 153)
+    var m = mp + 3
+    var y = yoe + era * 400
+    if m > 12 {
+        m = m - 12
+        y = y + 1
+    }
+    return _msPad(y, 4) + "-" + _msPad(m, 2) + "-" + _msPad(doy - floor((153 * mp + 2) / 5) + 1, 2)
+}
+
+// ticks - одиниці 10^-scale секунди від початку доби
+func _msClock(ticks, scale) {
+    var one = pow(10, scale)
+    var sec = floor(ticks / one)
+    var out = _msPad(floor(sec / 3600), 2) + ":" + _msPad(floor(sec / 60) % 60, 2) + ":" + _msPad(sec % 60, 2)
+    var frac = regexReplace(_msPad(ticks - sec * one, scale), "0+$", "")
+    if scale > 0 && frac != "" {
+        out = out + "." + frac
+    }
+    return out
+}
+
+func _msLe(b, from, n) {
+    var v = 0
+    var i = n - 1
+    while i >= 0 {
+        v = v * 256 + b[from + i]
+        i = i - 1
+    }
+    return v
+}
+
+func _msTemporal(t, b) {
+    var id = t.id
+    var n = len(b)
+    if id == 40 {
+        return _msDay(_msLe(b, 0, 3))
+    }
+    if id == 41 {
+        return _msClock(_msLe(b, 0, n), t.scale)
+    }
+    if id == 42 {
+        return _msDay(_msLe(b, n - 3, 3)) + " " + _msClock(_msLe(b, 0, n - 3), t.scale)
+    }
+    if id == 43 {
+        // записано в UTC, показуємо місцевий час зі зсувом
+        var off = _msLe(b, n - 2, 2)
+        if off >= 32768 {
+            off = off - 65536
+        }
+        var one = pow(10, t.scale)
+        var total = _msLe(b, 0, n - 5) + off * 60 * one
+        var day = _msLe(b, n - 5, 3) + floor(total / (86400 * one))
+        total = total - floor(total / (86400 * one)) * 86400 * one
+        var sign = "+"
+        if off < 0 {
+            sign = "-"
+            off = 0 - off
+        }
+        return _msDay(day) + " " + _msClock(total, t.scale) + sign + _msPad(floor(off / 60), 2) + ":" + _msPad(off % 60, 2)
+    }
+    if n == 4 {
+        return _msDay(readU16le(b, 0) + 693595) + " " + _msClock(readU16le(b, 2) * 60, 0)
+    }
+    // datetime: 1/300 секунди, на екрані - мілісекунди
+    var d = readU32le(b, 0)
+    if d >= 2147483648 {
+        d = d - 4294967296
+    }
+    return _msDay(d + 693595) + " " + _msClock(floor(readU32le(b, 4) * 10 / 3 + 0.5), 3)
+}
+
+// varchar: UTF-8 (зіставлення _UTF8) або однобайтове кодування мови зіставлення
+func _msNarrow(b, coll) {
+    var ascii = true
+    for x in b {
+        if x > 127 {
+            ascii = false
+            break
+        }
+    }
+    if ascii || coll == null || floor(coll[3] / 4) % 2 == 1 {
+        return utf8Decode(b)
+    }
+    var lang = coll[0] + coll[1] % 4 * 256
+    var sortId = coll[4]
+    var table = null
+    if (sortId >= 104 && sortId <= 108) || (sortId == 0 && contains([25, 34, 2, 35, 47], lang)) {
+        table = MS_CP1251
+    } else if (sortId >= 80 && sortId <= 98) || (sortId == 0 && contains([5, 14, 21, 24, 26, 27, 36, 28], lang)) {
+        table = MS_CP1250
+    } else if (sortId >= 50 && sortId <= 72) || (sortId >= 183 && sortId <= 186) || (sortId == 0 && contains([9, 7, 12, 10, 16, 19, 20, 29, 6, 11, 22, 3, 45, 56, 15, 33], lang)) {
+        table = MS_CP1252
+    }
+    if table == null {
+        throw "SQL Server: кодування varchar цієї колонки не підтримується - CAST(колонка AS nvarchar(max))"
+    }
+    var out = []
+    for x in b {
+        if x < 128 {
+            append(out, fromCharCode(x))
+        } else {
+            append(out, substring(table, x - 128, 1))
+        }
+    }
+    return join(out, "")
+}
+
+// Байти значення -> значення мови
+func _msValue(conn, t, b) {
+    var id = t.id
+    if id == 231 || id == 239 || id == 99 || id == 241 {
+        return _msStr(b)
+    }
+    if id == 167 || id == 175 || id == 35 || id == 39 || id == 47 {
+        return _msNarrow(b, t.coll)
+    }
+    if id == 48 || id == 52 || id == 56 || id == 127 || id == 38 {
+        if len(b) == 1 {
+            return b[0]
+        }
+        return _msNumber(conn, _msSigned(b))
+    }
+    if id == 50 || id == 104 {
+        return b[0] != 0
+    }
+    if id == 59 || id == 62 || id == 109 {
+        if len(b) == 4 {
+            return readF32le(b, 0)
+        }
+        return readF64le(b, 0)
+    }
+    if id == 106 || id == 108 {
+        var text = _msPoint(_msDigits(slice(b, 1, len(b))), t.scale)
+        if b[0] == 0 && regexTest(text, "[1-9]") {
+            text = "-" + text
+        }
+        return _msNumber(conn, text)
+    }
+    if id == 60 || id == 122 || id == 110 {
+        var m = b
+        if len(b) == 8 {
+            m = slice(b, 4, 8)
+            bytesAppend(m, slice(b, 0, 4))
+        }
+        return _msNumber(conn, _msPoint(_msSigned(m), 4))
+    }
+    if id == 36 {
+        var h = bytesToHex([b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6]]) + bytesToHex(slice(b, 8, 16))
+        return substring(h, 0, 8) + "-" + substring(h, 8, 4) + "-" + substring(h, 12, 4) + "-" + substring(h, 16, 4) + "-" + substring(h, 20, 12)
+    }
+    if contains([40, 41, 42, 43, 58, 61, 111], id) {
+        return _msTemporal(t, b)
+    }
+    return b
+}
+
+var MS_FIXED = null
+
+func _msFixed(id) {
+    if MS_FIXED == null {
+        MS_FIXED = newMap()
+        var list = [31, 0, 48, 1, 50, 1, 52, 2, 56, 4, 58, 4, 59, 4, 60, 8, 61, 8, 62, 8, 122, 4, 127, 8]
+        for i in 0..len(list) / 2 {
+            mapSet(MS_FIXED, toString(list[i * 2]), list[i * 2 + 1])
+        }
+    }
+    if mapHas(MS_FIXED, toString(id)) {
+        return mapGet(MS_FIXED, toString(id))
+    }
+    return -1
+}
+
+func _msRead(conn, t) {
+    var id = t.id
+    if id == 231 || id == 239 || id == 167 || id == 175 || id == 165 || id == 173 || id == 241 || id == 240 {
+        if t.size != 65535 {
+            var n = _msU16(conn)
+            if n == 65535 {
+                return null
+            }
+            return _msValue(conn, t, _msTake(conn, n))
+        }
+        // (max): загальна довжина і шматки
+        var head = _msTake(conn, 8)
+        if head[7] == 255 && head[0] == 255 {
+            return null
+        }
+        var all = []
+        while true {
+            var part = _msU32(conn)
+            if part == 0 {
+                break
+            }
+            if len(all) + part > mapGet(conn, "maxMessage") {
+                _msTake(conn, len(all) + part)
+            }
+            bytesAppend(all, _msTake(conn, part))
+        }
+        return _msValue(conn, t, all)
+    }
+    var fixed = _msFixed(id)
+    if fixed == 0 {
+        return null
+    }
+    if fixed > 0 {
+        return _msValue(conn, t, _msTake(conn, fixed))
+    }
+    if id == 34 || id == 35 || id == 99 {
+        var ptr = _msU8(conn)
+        if ptr == 0 {
+            return null
+        }
+        _msTake(conn, ptr + 8)
+        return _msValue(conn, t, _msTake(conn, _msU32(conn)))
+    }
+    if id == 98 {
+        return _msVariant(conn)
+    }
+    var size = _msU8(conn)
+    if size == 0 {
+        return null
+    }
+    return _msValue(conn, t, _msTake(conn, size))
+}
+
+func _msVariant(conn) {
+    var total = _msU32(conn)
+    if total == 0 {
+        return null
+    }
+    var b = _msTake(conn, total)
+    var t = MsType { id: b[0], size: 0, prec: 0, scale: 0, coll: null }
+    var props = b[1]
+    if t.id == 106 || t.id == 108 {
+        t.prec = b[2]
+        t.scale = b[3]
+    } else if contains([41, 42, 43], t.id) {
+        t.scale = b[2]
+    } else if contains([167, 175, 231, 239], t.id) {
+        t.coll = slice(b, 2, 7)
+    }
+    return _msValue(conn, t, slice(b, 2 + props, total))
+}
+
+// ---------------------------------------------------------------- відповідь
+
+// Прочитати всю відповідь. onRow(назви, значення) - кожен рядок (null - пропустити). -> [змінено рядків, назви останнього]
+func _msReply(conn, onRow) {
+    var err = null
+    var code = 0
+    var cols = []
+    var names = []
+    var changed = 0
+    var failed = null
+    while true {
+        if len(mapGet(conn, "buf")) == mapGet(conn, "pos") {
+            if mapGet(conn, "last") {
+                break
+            }
+            _msPacket(conn)
+            continue
+        }
+        var token = _msU8(conn)
+        if token == 209 || token == 210 {
+            var row = []
+            var nulls = null
+            if token == 210 {
+                nulls = _msTake(conn, floor((len(cols) + 7) / 8))
+            }
+            for i in 0..len(cols) {
+                if nulls != null && floor(nulls[floor(i / 8)] / pow(2, i % 8)) % 2 == 1 {
+                    append(row, null)
+                } else {
+                    append(row, _msRead(conn, cols[i]))
+                }
+            }
+            if onRow != null && failed == null && err == null {
+                try {
+                    onRow(names, row)
+                } catch (e) {
+                    // решту відповіді дочитати, щоб з'єднання лишилось придатним
+                    failed = [e]
+                }
+            }
+        } else if token == 129 {
+            var n = _msU16(conn)
+            cols = []
+            names = []
+            if n != 65535 {
+                for i in 0..n {
+                    _msTake(conn, 6)
+                    var t = _msType(conn)
+                    if t.id == 34 || t.id == 35 || t.id == 99 {
+                        for part in 0.._msU8(conn) {
+                            _msText(conn, true)
+                        }
+                    }
+                    append(cols, t)
+                    append(names, _msText(conn, false))
+                }
+            }
+        } else if token == 253 || token == 254 || token == 255 {
+            var status = _msU16(conn)
+            var cmd = _msU16(conn)
+            var count = _msTake(conn, 8)
+            if floor(status / 16) % 2 == 1 && contains([195, 196, 197, 279], cmd) {
+                changed = changed + _msLe(count, 0, 8)
+            }
+            if floor(status / 2) % 2 == 1 && err == null {
+                err = "запит не виконано"
+            }
+        } else if token == 170 || token == 171 {
+            var body = _msTake(conn, _msU16(conn))
+            if token == 170 && err == null {
+                code = readU32le(body, 0)
+                var n = readU16le(body, 6)
+                err = _msStr(slice(body, 8, 8 + n * 2))
+            }
+        } else if token == 227 {
+            _msEnv(conn, _msTake(conn, _msU16(conn)))
+        } else if token == 173 {
+            _msTake(conn, _msU16(conn))
+            mapSet(conn, "ack", true)
+        } else if token == 121 {
+            _msTake(conn, 4)
+        } else if token == 172 {
+            _msTake(conn, 2)
+            _msText(conn, false)
+            _msTake(conn, 7)
+            _msRead(conn, _msType(conn))
+        } else if token == 169 || token == 164 || token == 165 {
+            _msTake(conn, _msU16(conn))
+        } else if token == 174 {
+            while _msU8(conn) != 255 {
+                _msTake(conn, _msU32(conn))
+            }
+        } else {
+            _msBad(conn, "позначка " + toString(token))
+        }
+    }
+    mapSet(conn, "busy", false)
+    if err != null {
+        MS_ERR_TEXT = "SQL Server: " + err + " [" + toString(code) + "]"
+        MS_ERR_CODE = code
+        throw MS_ERR_TEXT
+    }
+    if failed != null {
+        throw failed[0]
+    }
+    return [changed, names]
+}
+
+func _msEnv(conn, b) {
+    if b[0] == 4 {
+        // новий розмір пакета
+        mapSet(conn, "size", toInt(_msStr(slice(b, 2, 2 + b[1] * 2))))
+    } else if b[0] == 8 {
+        mapSet(conn, "tran", slice(b, 2, 10))
+    } else if b[0] == 9 || b[0] == 10 {
+        mapSet(conn, "tran", [0, 0, 0, 0, 0, 0, 0, 0])
+    } else if b[0] == 20 {
+        throw "SQL Server: сервер переспрямовує на іншу адресу (Azure «Redirect») - підключись через «Proxy» або прямо туди"
+    }
+}
+
+// ---------------------------------------------------------------- запити
+
+// "?" поза рядками, назвами й коментарями -> @p1, @p2...; null - одразу NULL: тип порожнього параметра довелось би вгадувати
+func _msBind(sql, params) {
+    if params == null {
+        params = []
+    }
+    var out = []
+    var used = 0
+    var values = []
+    var depth = 0
+    for x in regexFindAll(sql, "'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|\\[(?:[^\\]]|\\]\\])*\\]|--[^\\n]*|/\\*|\\*/|\\?\\?|\\?|[^'\"\\[?/*-]+|[\\s\\S]") {
+        // коментарі /* */ у SQL Server вкладаються
+        if x == "/*" {
+            depth = depth + 1
+        } else if x == "*/" && depth > 0 {
+            depth = depth - 1
+        }
+        if depth == 0 && x == "??" {
+            append(out, "?")
+        } else if depth == 0 && x == "?" {
+            if used >= len(params) {
+                throw "SQL Server: параметрів менше, ніж \"?\" (" + toString(len(params)) + ")"
+            }
+            if params[used] == null {
+                append(out, "NULL")
+            } else {
+                append(values, params[used])
+                append(out, "@p" + toString(len(values)))
+            }
+            used = used + 1
+        } else {
+            append(out, x)
+        }
+    }
+    if used != len(params) {
+        throw "SQL Server: параметрів " + toString(len(params)) + ", а \"?\" у запиті - " + toString(used)
+    }
+    if len(values) > 2090 {
+        throw "SQL Server: забагато параметрів (" + toString(len(values)) + ", межа - 2090)"
+    }
+    return [join(out, ""), values]
+}
+
+// Довге значення: загальна довжина, один шматок, кінець
+func _msLong(b) {
+    var out = u32le(len(b))
+    bytesAppend(out, [0, 0, 0, 0])
+    if len(b) > 0 {
+        bytesAppend(out, u32le(len(b)))
+        bytesAppend(out, b)
+    }
+    bytesAppend(out, [0, 0, 0, 0])
+    return out
+}
+
+func _msWideParam(text) {
+    var b = _msUtf16(text)
+    // мова 0x0409, без урахування регістру - зіставлення параметра однаково поступається колонці
+    if len(b) > 8000 {
+        var out = [231, 255, 255, 9, 4, 208, 0, 52]
+        bytesAppend(out, _msLong(b))
+        return ["nvarchar(max)", out]
+    }
+    var small = [231, 64, 31, 9, 4, 208, 0, 52]
+    bytesAppend(small, u16le(len(b)))
+    bytesAppend(small, b)
+    return ["nvarchar(4000)", small]
+}
+
+// Значення -> [оголошення, байти типу й значення]
+func _msParam(conn, v) {
+    if isBool(v) {
+        var bit = 0
+        if v {
+            bit = 1
+        }
+        return ["bit", [104, 1, 1, bit]]
+    }
+    if isNumber(v) {
+        if v == floor(v) && abs(v) <= 9007199254740991 {
+            var hi = floor(v / 4294967296)
+            var num = [38, 8, 8]
+            bytesAppend(num, u32le(v - hi * 4294967296))
+            if hi < 0 {
+                hi = hi + 4294967296
+            }
+            bytesAppend(num, u32le(hi))
+            return ["bigint", num]
+        }
+        if v != v || abs(v) > 1.7976931348623157e308 {
+            throw "SQL Server: NaN і нескінченності там немає"
+        }
+        var real = [109, 8, 8]
+        bytesAppend(real, reverse(f64be(v)))
+        return ["float", real]
+    }
+    if isString(v) {
+        return _msWideParam(v)
+    }
+    if isArray(v) {
+        var b = dbCheckBytes(conn, v)
+        if len(b) > 8000 {
+            var out = [165, 255, 255]
+            bytesAppend(out, _msLong(b))
+            return ["varbinary(max)", out]
+        }
+        var small = [165, 64, 31]
+        bytesAppend(small, u16le(len(b)))
+        bytesAppend(small, b)
+        return ["varbinary(8000)", small]
+    }
+    throw "SQL Server: параметр - рядок, число, true/false, null або масив байтів"
+}
+
+func _msRun(conn, sql, params, onRow) {
+    if mapGet(conn, "inTx") && !_msInTran(conn) {
+        throw "SQL Server: через попередню помилку сервер скасував усю транзакцію - цей запит не виконано"
+    }
+    var bound = _msBind(sql, params)
+    var values = bound[1]
+    var out = [22, 0, 0, 0, 18, 0, 0, 0, 2, 0]
+    bytesAppend(out, mapGet(conn, "tran"))
+    bytesAppend(out, [1, 0, 0, 0])
+    var type = 1
+    if len(values) == 0 {
+        bytesAppend(out, _msUtf16(bound[0]))
+    } else {
+        // sp_executesql(запит, оголошення, значення...)
+        type = 3
+        var decl = []
+        var tail = []
+        for i in 0..len(values) {
+            var p = _msParam(conn, values[i])
+            append(decl, "@p" + toString(i + 1) + " " + p[0])
+            bytesAppend(tail, [0, 0])
+            bytesAppend(tail, p[1])
+        }
+        bytesAppend(out, [255, 255, 10, 0, 0, 0, 0, 0])
+        bytesAppend(out, _msWideParam(bound[0])[1])
+        bytesAppend(out, [0, 0])
+        bytesAppend(out, _msWideParam(join(decl, ", "))[1])
+        bytesAppend(out, tail)
+    }
+    dbBegin(conn)
+    try {
+        _msSend(conn, type, out)
+        return _msReply(conn, onRow)
+    } catch (e) {
+        if mapGet(conn, "busy") && !mapGet(conn, "broken") {
+            // відповідь не дочитано: наступний запит дістав би чужі рядки
+            dbBreak(conn)
+        }
+        throw e
+    }
+}
+
+func _msMap(names, row) {
+    var m = newMap()
+    for i in 0..len(names) {
+        mapSet(m, names[i], row[i])
+    }
+    return m
+}
+
+func mssqlQuery(conn, sql, params) {
+    var out = []
+    _msRun(conn, sql, params, func(names, row) {
+        append(out, _msMap(names, row))
+    })
+    return out
+}
+
+// Рядки по одному, без накопичення в пам'яті
+func mssqlEach(conn, sql, params, fn) {
+    _msRun(conn, sql, params, func(names, row) {
+        fn(_msMap(names, row))
+    })
+}
+
+func mssqlExec(conn, sql, params) {
+    return _msRun(conn, sql, params, null)[0]
+}
+
+// INSERT -> значення IDENTITY нового рядка (null, якщо такої колонки нема)
+func mssqlInsert(conn, sql, params) {
+    var r = mssqlQuery(conn, sql + "; SELECT CONVERT(bigint, SCOPE_IDENTITY()) AS id", params)
+    return mapGet(r[len(r) - 1], "id")
+}
+
+func _msInTran(conn) {
+    return _msLe(mapGet(conn, "tran"), 0, 8) != 0
+}
+
+// Транзакція частинами (mssqlTx - зручніше). Помилка SQL інколи скасовує всю транзакцію на сервері - тоді решта
+// запитів до mssqlRollback дає помилку, а не виконується поза транзакцією
+func mssqlBegin(conn) {
+    if mapGet(conn, "inTx") || _msInTran(conn) {
+        throw "SQL Server: транзакція в транзакції не підтримується"
+    }
+    mssqlExec(conn, "BEGIN TRANSACTION", [])
+    mapSet(conn, "inTx", true)
+}
+
+func mssqlCommit(conn) {
+    mssqlExec(conn, "COMMIT TRANSACTION", [])
+    mapSet(conn, "inTx", false)
+}
+
+func mssqlRollback(conn) {
+    mapSet(conn, "inTx", false)
+    if _msInTran(conn) {
+        mssqlExec(conn, "ROLLBACK TRANSACTION", [])
+    }
+}
+
+func mssqlTx(conn, fn) {
+    mssqlBegin(conn)
+    var r = null
+    try {
+        r = fn(conn)
+        mssqlCommit(conn)
+    } catch (e) {
+        try {
+            if !mapGet(conn, "broken") {
+                mssqlRollback(conn)
+            }
+        } catch (e2) {
+            // важливіша перша помилка
+        }
+        throw e
+    }
+    return r
+}
+
+// Назва в дужках: mssqlIdent("моя таблиця") -> [моя таблиця]
+func mssqlIdent(name) {
+    if name == "" || contains(name, fromCharCode(0)) {
+        throw "SQL Server: недопустима назва"
+    }
+    return "[" + replace(name, "]", "]]") + "]"
+}
+
+// Таблиці схеми користувача (типово dbo)
+func mssqlTables(conn) {
+    var out = []
+    for r in mssqlQuery(conn, "SELECT name FROM sys.tables WHERE schema_id = SCHEMA_ID() AND is_ms_shipped = 0 ORDER BY name", []) {
+        append(out, mapGet(r, "name"))
+    }
+    return out
+}
+
+[код 0]

@@ -1,0 +1,464 @@
+// lib/redis.nx — клієнт Redis (і сумісних: Valkey, KeyDB, Dragonfly) на чистій NyxilumLang, протокол RESP2.
+//
+//   var r = redisConnect("redis://:пароль@host:6379/0")
+//   redisSet(r, "ім'я", "Привіт", 60)                    // 60 - скільки секунд жити (0 - вічно)
+//   print(redisGet(r, "ім'я"))                           // null - нема
+//   redisCommand(r, ["HSET", "u:1", "name", "Оля", "age", 12])   -> 2
+//   redisPipeline(r, [["INCR", "a"], ["INCR", "b"]])     -> [1, 1]
+//   redisClose(r)
+//
+// Адреса: redis://користувач:пароль@host:порт/номер_бази; rediss:// - TLS з перевіркою сертифіката
+// (або ?tls=true; ?tls=insecure - TLS без перевірки, лише для себе самого). ?socket=/шлях - unix-сокет. ?timeout=секунди - найдовше очікування
+// відповіді; ?maxMessage=байти - межа однієї відповіді (типово 64 МБ); ?exact=true - цілі поза 2^53 рядками.
+//
+// Аргументи команди - рядки, числа або масиви байтів (0..255), кожен іде окремо: вміст не може стати командою.
+// Відповіді: рядок (UTF-8; байти без втрат - redisBytes), число, null, масив. Помилка сервера - виняток
+// "Redis: WRONGTYPE ...", redisErrorCode(e) - її перше слово. З'єднання після неї придатне далі.
+import "bytes.nx"
+import "url.nx"
+
+extern func unixConnect(path)
+
+var RD_ERR_TEXT = null
+var RD_ERR_CODE = ""
+
+func redisConnect(url) {
+    var cfg = dbParseUrl(url, 6379, "")
+    var conn = dbConnState("Redis", cfg)
+    dbKnownParams(conn, cfg, ["tls", "socket"])
+    var tls = "false"
+    if startsWith(toLower(url), "rediss://") {
+        tls = "true"
+    }
+    if mapHas(cfg, "tls") {
+        if tls == "true" && mapGet(cfg, "tls") == "false" {
+            throw "Redis: rediss:// і ?tls=false суперечать одне одному"
+        }
+        tls = mapGet(cfg, "tls")
+    }
+    if tls != "true" && tls != "insecure" && tls != "false" {
+        throw "Redis: ?tls= - true, insecure або false (маємо \"" + tls + "\")"
+    }
+    var base = mapGet(cfg, "database")
+    if base == mapGet(cfg, "user") {
+        // dbParseUrl: нема шляху - база = користувач
+        base = "0"
+    }
+    if !regexTest(base, "^[0-9]{1,9}$") {
+        throw "Redis: база - це номер (маємо \"" + base + "\")"
+    }
+    if mapHas(cfg, "socket") {
+        mapSet(conn, "sock", unixConnect(mapGet(cfg, "socket")))
+    } else {
+        mapSet(conn, "sock", tcpConnect(mapGet(cfg, "host"), mapGet(cfg, "port")))
+    }
+    var limit = mapGet(conn, "timeoutMs")
+    mapSet(conn, "timeoutMs", 30000)
+    try {
+        if tls != "false" {
+            tcpStartTls(mapGet(conn, "sock"), mapGet(cfg, "host"), tls == "true")
+        }
+        if mapGet(cfg, "password") != "" {
+            var auth = ["AUTH"]
+            if mapGet(cfg, "user") != "" {
+                append(auth, mapGet(cfg, "user"))
+            }
+            append(auth, mapGet(cfg, "password"))
+            redisCommand(conn, auth)
+        }
+        if toInt(base) != 0 {
+            redisCommand(conn, ["SELECT", base])
+        } else {
+            // чи пускає нас сервер - краще дізнатись одразу
+            redisCommand(conn, ["PING"])
+        }
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+    mapSet(conn, "timeoutMs", limit)
+    return conn
+}
+
+func redisClose(conn) {
+    if !mapGet(conn, "broken") {
+        dbBreak(conn)
+    }
+}
+
+// Перше слово помилки сервера ("WRONGTYPE", "NOAUTH"...), якщо e - саме її текст; інакше ""
+func redisErrorCode(e) {
+    if RD_ERR_TEXT != null && toString(e) == RD_ERR_TEXT {
+        return RD_ERR_CODE
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------- протокол
+
+func _rdArg(conn, out, v) {
+    var b = null
+    if isArray(v) {
+        b = dbCheckBytes(conn, v)
+    } else if isString(v) || isNumber(v) {
+        b = utf8Encode(toString(v))
+    } else {
+        throw "Redis: аргумент команди - рядок, число або масив байтів (маємо " + toString(v) + ")"
+    }
+    bytesAppend(out, asciiBytes("$" + toString(len(b)) + "\r\n"))
+    bytesAppend(out, b)
+    append(out, 13)
+    append(out, 10)
+}
+
+func _rdPack(conn, out, args) {
+    if !isArray(args) || len(args) == 0 {
+        throw "Redis: команда - масив, перший елемент - її назва"
+    }
+    bytesAppend(out, asciiBytes("*" + toString(len(args)) + "\r\n"))
+    for a in args {
+        _rdArg(conn, out, a)
+    }
+}
+
+func _rdBad(conn, what) {
+    dbBreak(conn)
+    throw "Redis: хибна відповідь сервера (" + what + ")"
+}
+
+// Рядок до \r\n
+func _rdLine(conn) {
+    var out = []
+    while true {
+        var c = dbRecv(conn, 1, false)[0]
+        if c == 13 {
+            if dbRecv(conn, 1, false)[0] != 10 {
+                _rdBad(conn, "рядок без \\n")
+            }
+            return out
+        }
+        append(out, c)
+        if len(out) > 65536 {
+            _rdBad(conn, "задовгий рядок")
+        }
+    }
+}
+
+func _rdCount(conn, line) {
+    var s = utf8Decode(line)
+    if !regexTest(s, "^(-1|[0-9]{1,10})$") {
+        _rdBad(conn, "довжина \"" + s + "\"")
+    }
+    return toDouble(s)
+}
+
+// Відповідь -> [значення, помилка або null]. left - масив з одним числом: скільки байтів і елементів ще дозволено
+func _rdReply(conn, bytes, first, left, depth) {
+    if depth > 64 {
+        _rdBad(conn, "завелика вкладеність")
+    }
+    var t = fromCharCode(dbRecv(conn, 1, first)[0])
+    var line = _rdLine(conn)
+    left[0] = left[0] - len(line) - 1
+    var n = 0
+    if t == "$" || t == "*" {
+        n = _rdCount(conn, line)
+        if n < 0 {
+            return [null, null]
+        }
+        left[0] = left[0] - n
+    }
+    if left[0] < 0 {
+        dbBreak(conn)
+        throw "Redis: відповідь більша за maxMessage = " + toString(mapGet(conn, "maxMessage")) + " байтів"
+    }
+    if t == "+" {
+        return [utf8Decode(line), null]
+    }
+    if t == "-" {
+        return [null, utf8Decode(line)]
+    }
+    if t == ":" {
+        var s = utf8Decode(line)
+        if !regexTest(s, "^[+-]?[0-9]{1,19}$") {
+            _rdBad(conn, "число \"" + s + "\"")
+        }
+        if mapGet(conn, "exact") && !dbSafeInt(s) {
+            return [s, null]
+        }
+        return [toDouble(s), null]
+    }
+    if t == "$" {
+        var body = dbRecv(conn, n + 2, false)
+        if body[n] != 13 || body[n + 1] != 10 {
+            _rdBad(conn, "кінець рядка")
+        }
+        body = slice(body, 0, n)
+        if bytes {
+            return [body, null]
+        }
+        return [utf8Decode(body), null]
+    }
+    if t != "*" {
+        _rdBad(conn, "тип \"" + t + "\"")
+    }
+    var out = []
+    var i = 0
+    while i < n {
+        var r = _rdReply(conn, bytes, false, left, depth + 1)
+        if r[1] != null {
+            // помилка всередині масиву (EXEC) - мапою, щоб решту відповідей не втратити
+            append(out, _rdErrMap(r[1]))
+        } else {
+            append(out, r[0])
+        }
+        i = i + 1
+    }
+    return [out, null]
+}
+
+func _rdErrMap(text) {
+    var m = newMap()
+    mapSet(m, "error", text)
+    return m
+}
+
+func _rdIsErr(x) {
+    return x != null && !isString(x) && !isNumber(x) && !isArray(x)
+}
+
+func _rdThrow(text) {
+    RD_ERR_TEXT = "Redis: " + text
+    RD_ERR_CODE = split(text, " ")[0]
+    throw RD_ERR_TEXT
+}
+
+func _rdRead(conn, bytes) {
+    return _rdReply(conn, bytes, true, [mapGet(conn, "maxMessage")], 0)
+}
+
+// Команди, після яких сервер відповідає не "одна команда - одна відповідь"
+func _rdPlain(args) {
+    if isArray(args) && len(args) > 0 && isString(args[0]) {
+        var c = toUpper(args[0])
+        if contains(["SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE", "MONITOR", "HELLO"], c) {
+            throw "Redis: " + c + " - не через redisCommand; підписка - redisSubscribe"
+        }
+        if c == "CLIENT" && len(args) > 1 && isString(args[1]) && toUpper(args[1]) == "REPLY" {
+            throw "Redis: CLIENT REPLY збиває порядок відповідей - не підтримується"
+        }
+    }
+}
+
+func _rdRun(conn, args, bytes) {
+    _rdPlain(args)
+    var out = []
+    _rdPack(conn, out, args)
+    dbBegin(conn)
+    dbSend(conn, out)
+    var r = _rdRead(conn, bytes)
+    mapSet(conn, "busy", false)
+    if r[1] != null {
+        _rdThrow(r[1])
+    }
+    return r[0]
+}
+
+// ---------------------------------------------------------------- для програм
+
+// Будь-яка команда масивом: ["SET", "k", "v"]
+func redisCommand(conn, args) {
+    return _rdRun(conn, args, false)
+}
+
+// Те саме, але рядки відповіді - масивами байтів (картинки, стиснене)
+func redisBytes(conn, args) {
+    return _rdRun(conn, args, true)
+}
+
+// Багато команд за один обмін -> масив відповідей; помилка окремої команди - мапа {error: текст}
+func redisPipeline(conn, commands) {
+    var all = []
+    for c in commands {
+        _rdPlain(c)
+        var one = []
+        _rdPack(conn, one, c)
+        append(all, one)
+    }
+    dbBegin(conn)
+    var out = []
+    var sent = 0
+    // частинами: інакше сервер і ми чекали б одне одного з повними буферами
+    while sent < len(all) {
+        var part = []
+        var from = sent
+        while sent < len(all) && (sent == from || (len(part) + len(all[sent]) < 65536 && sent - from < 1000)) {
+            bytesAppend(part, all[sent])
+            sent = sent + 1
+        }
+        dbSend(conn, part)
+        while from < sent {
+            var r = _rdRead(conn, false)
+            if r[1] != null {
+                append(out, _rdErrMap(r[1]))
+            } else {
+                append(out, r[0])
+            }
+            from = from + 1
+        }
+    }
+    mapSet(conn, "busy", false)
+    return out
+}
+
+// Команди однією транзакцією (MULTI ... EXEC): усі поспіль, чужі не вклиняться. Помилка в самій команді
+// (не та назва, не та кількість аргументів) - виняток, і не виконується жодна. null - змінився ключ із WATCH
+func redisTx(conn, commands) {
+    var list = [["MULTI"]]
+    for c in commands {
+        append(list, c)
+    }
+    append(list, ["EXEC"])
+    var r = redisPipeline(conn, list)
+    // перша помилка - найточніша; в кінці стоїть загальне EXECABORT
+    for x in r {
+        if _rdIsErr(x) {
+            _rdThrow(mapGet(x, "error"))
+        }
+    }
+    return r[len(r) - 1]
+}
+
+func redisGet(conn, key) {
+    return redisCommand(conn, ["GET", key])
+}
+
+// seconds - скільки жити (0 або нема - вічно); дробове - з точністю до мілісекунди
+func redisSet(conn, key, value, seconds) {
+    var cmd = ["SET", key, value]
+    if seconds != null && seconds != 0 {
+        append(cmd, "PX")
+        append(cmd, max([1, floor(seconds * 1000)]))
+    }
+    redisCommand(conn, cmd)
+}
+
+// -> скільки ключів справді було
+func redisDel(conn, keys) {
+    var cmd = ["DEL"]
+    if !isArray(keys) {
+        keys = [keys]
+    }
+    if len(keys) == 0 {
+        return 0
+    }
+    for k in keys {
+        append(cmd, k)
+    }
+    return redisCommand(conn, cmd)
+}
+
+// Хеш -> мапа {поле: значення}
+func redisHash(conn, key) {
+    var r = redisCommand(conn, ["HGETALL", key])
+    var m = newMap()
+    var i = 0
+    while i + 1 < len(r) {
+        mapSet(m, r[i], r[i + 1])
+        i = i + 2
+    }
+    return m
+}
+
+// Усі ключі за шаблоном ("user:*"), не зупиняючи сервер (SCAN); fn(ключ) поверне true - досить.
+// Ключ, що змінюється під час обходу, може трапитись двічі або жодного разу
+func redisScan(conn, pattern, fn) {
+    var cursor = "0"
+    while true {
+        var r = redisCommand(conn, ["SCAN", cursor, "MATCH", pattern, "COUNT", 500])
+        for k in r[1] {
+            if fn(k) == true {
+                return null
+            }
+        }
+        cursor = r[0]
+        if cursor == "0" {
+            return null
+        }
+    }
+}
+
+// Слухати канали: fn(канал, повідомлення) на кожне; поверне true - кінець. Канал із "*" - шаблон.
+// Поки слухаємо, з'єднання зайняте: для інших команд (і PUBLISH) - друге. ?timeout= тут - найдовша тиша
+func redisSubscribe(conn, channels, fn) {
+    var plain = ["SUBSCRIBE"]
+    var masks = ["PSUBSCRIBE"]
+    if !isArray(channels) {
+        channels = [channels]
+    }
+    if len(channels) == 0 {
+        throw "Redis: redisSubscribe - хоча б один канал"
+    }
+    for c in channels {
+        if contains(c, "*") {
+            append(masks, c)
+        } else {
+            append(plain, c)
+        }
+    }
+    var out = []
+    if len(plain) > 1 {
+        _rdPack(conn, out, plain)
+    }
+    if len(masks) > 1 {
+        _rdPack(conn, out, masks)
+    }
+    dbBegin(conn)
+    dbSend(conn, out)
+    var stop = false
+    while !stop {
+        var r = _rdRead(conn, false)
+        if r[1] != null {
+            dbBreak(conn)
+            _rdThrow(r[1])
+        }
+        var m = r[0]
+        if !isArray(m) || len(m) < 3 {
+            _rdBad(conn, "повідомлення підписки")
+        }
+        try {
+            if m[0] == "message" {
+                stop = fn(m[1], m[2]) == true
+            } else if m[0] == "pmessage" {
+                stop = fn(m[2], m[3]) == true
+            }
+        } catch (e) {
+            _rdUnsubscribe(conn)
+            throw e
+        }
+    }
+    _rdUnsubscribe(conn)
+}
+
+// Відписатись і вичитати все, що встигло прийти: далі з'єднання звичайне
+func _rdUnsubscribe(conn) {
+    var out = []
+    _rdPack(conn, out, ["UNSUBSCRIBE"])
+    _rdPack(conn, out, ["PUNSUBSCRIBE"])
+    _rdPack(conn, out, ["PING", "nx-end"])
+    dbSend(conn, out)
+    while true {
+        var r = _rdRead(conn, false)
+        if r[1] != null {
+            dbBreak(conn)
+            _rdThrow(r[1])
+        }
+        // повідомлення підписки - масиви, а відповідь на PING - сам текст
+        if isString(r[0]) && r[0] == "nx-end" {
+            break
+        }
+    }
+    mapSet(conn, "busy", false)
+}
+
+[код 0]
