@@ -61,6 +61,10 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"Content-Length: 5\r\n\r\nhints")
         elif p == "/twocl":     # дві різні довжини - межі непевні
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 3\r\n\r\ntwo")
+        elif p == "/oddhead":   # пробіл перед двокрапкою
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length : 9\r\nContent-Length: 3\r\n\r\nodd")
+        elif p == "/lfchunk":   # рядки chunked без CR
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\nlf\r\n0\n\n")
         elif p == "/badchunk":  # після шматка не CRLF
             self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nbadXX0\r\n\r\n")
         elif p == "/extra":     # зайві байти після відповіді: наступний запит не має їх побачити
@@ -133,7 +137,7 @@ run("повільна відповідь - один запит, без повт�
 print(g("/slow") + mapGet(httpFetch(B + "/slow", "GET", null, null, 13), "body") + "|" + g("/s"))
 ''', "slowslow|1 0 2", (1, 1))
 run("1xx і заголовок шматками", GET + 'print(g("/hints") + g("/hints"))', "hintshints", (1, 1))
-run("дві Content-Length, кривий chunk - без запасу", GET + 'print(g("/twocl") + g("/badchunk") + g("/nema"))', "twobadno", (3, 3))
+run("дві Content-Length, кривий chunk - без запасу", GET + 'print(g("/twocl") + g("/badchunk") + g("/oddhead") + g("/lfchunk") + g("/nema"))', "twobadoddlfno", (5, 5))
 run("свій заголовок Connection - без запасу", '''
 var h = newMap()
 mapSet(h, "Connection", "close")
