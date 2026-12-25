@@ -54,6 +54,7 @@ struct XWin {
     onTop: bool
     skipTb: bool
     sticky: bool
+    unshown: bool       // вікно створено, але ще не показано (xwShow)
     panel: bool         // вікно-панель (_NET_WM_WINDOW_TYPE_DOCK)
     aStrut: int64       // _NET_WM_STRUT і _NET_WM_STRUT_PARTIAL (surfaceReserve)
     aStrutP: int64
@@ -135,6 +136,7 @@ func xwManaged(xw: ptr<XWin>) -> bool {
 
 // _NET_WM_STATE: додати (on) чи прибрати атоми a1, a2 (0 - нема)
 func xwSetState(xw: ptr<XWin>, a1: int64, a2: int64, on: bool) {
+    xwShow(xw)
     if xw.aState == 0 || a1 == 0 {
         return
     }
@@ -196,6 +198,7 @@ func xwSetSkipTaskbar(xw: ptr<XWin>, on: bool) {
 
 // на всіх робочих столах: _NET_WM_STATE_STICKY і _NET_WM_DESKTOP = 0xFFFFFFFF (вимкнути - поточний стіл)
 func xwSetAllDesktops(xw: ptr<XWin>, on: bool) {
+    xwShow(xw)
     xwIslandAtoms(xw)
     xw.sticky = on
     xwSetState(xw, xw.aSticky, 0, on)
@@ -245,6 +248,7 @@ func xwSetPanel(xw: ptr<XWin>, on: bool) {
 // де вікно на екрані насправді (менеджер вікон міг посунути його, наприклад з-під своєї панелі): ліве верхнє
 // місце клієнтської області в координатах кореня
 func xwScreenPos(xw: ptr<XWin>, ox: ptr<int64>, oy: ptr<int64>) -> bool {
+    xwShow(xw)
     return x11TranslateCoords(xw.x, xw.wid, xw.x.root, ox, oy)
 }
 
@@ -252,6 +256,7 @@ func xwScreenPos(xw: ptr<XWin>, ox: ptr<int64>, oy: ptr<int64>) -> bool {
 // edge: 0 - нічого, 1 - зверху, 2 - знизу, 3 - зліва, 4 - справа; size - пікселі від краю екрана.
 // _NET_WM_STRUT (старі менеджери вікон) і _NET_WM_STRUT_PARTIAL на всю довжину краю; 0 - прибрати
 func xwReserve(xw: ptr<XWin>, edge: int64, size: int64) {
+    xwShow(xw)
     xwIslandAtoms(xw)
     if xw.aStrut == 0 || xw.aStrutP == 0 {
         return
@@ -300,6 +305,7 @@ func xwReserve(xw: ptr<XWin>, edge: int64, size: int64) {
 // вікон не ставив вікно на свій розсуд, а ConfigureWindow - саме переміщення (менеджер вікон отримає його
 // як ConfigureRequest); новий розмір прийде звичайною подією resize
 func xwSetBounds(xw: ptr<XWin>, x: int64, y: int64, w: int64, h: int64) {
+    xwShow(xw)
     var hints: ptr<uint8> = asptr(stackbuf(72))
     memset(hints, 0, 72)
     var hv: ptr<int64> = asptr(stackbuf(40))
@@ -466,6 +472,7 @@ func xwSetFrameless(xw: ptr<XWin>, on: bool) {
 
 // напрямок _NET_WM_MOVERESIZE: 0 ↖ 1 ↑ 2 ↗ 3 → 4 ↘ 5 ↓ 6 ↙ 7 ← 8 - перетягування
 func xwMoveResize(xw: ptr<XWin>, dir: int64) {
+    xwShow(xw)
     xwWmAtoms(xw)
     var a = xw.aMoveResize
     if a == 0 {
@@ -476,6 +483,7 @@ func xwMoveResize(xw: ptr<XWin>, dir: int64) {
 }
 
 func xwMinimize(xw: ptr<XWin>) {
+    xwShow(xw)
     xwWmAtoms(xw)
     var a = xw.aChangeState
     if a != 0 {
@@ -484,6 +492,7 @@ func xwMinimize(xw: ptr<XWin>) {
 }
 
 func xwMaximize(xw: ptr<XWin>, on: bool) {
+    xwShow(xw)
     xwWmAtoms(xw)
     var st = xw.aState
     var v = xw.aMaxV
@@ -502,6 +511,7 @@ func xwMaximize(xw: ptr<XWin>, on: bool) {
 // розгорнуте: з менеджером вікон за EWMH (на корені є _NET_SUPPORTING_WM_CHECK) - за _NET_WM_STATE вікна
 // (менеджер міг розгорнути сам, Super+↑, чи не виконати запит); без такого менеджера - за останнім surfaceMaximize
 func xwIsMaximized(xw: ptr<XWin>) -> bool {
+    xwShow(xw)
     xwWmAtoms(xw)
     var chk = xw.aWmCheck
     var st = xw.aState
@@ -701,13 +711,24 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
     xwDndAware(xw)
     x11EnableXkb(x)
     xwLoadKeymap(xw)
-    x11MapWindow(x, xw.wid)
+    xw.unshown = true
     if x.closed {
         err[0] = hDup("surfaceOpen: X-сервер розірвав з'єднання під час створення вікна")
         xwClose(xw)
         return asptr(0)
     }
     return xw
+}
+
+// показати вікно, якщо ще ні. Не одразу в xwOpen: surfaceFrameless, клас і іконка мають бути відомі менеджерові вікон
+// ДО показу. Інакше GNOME (mutter-x11-frames) береться робити рамку, вона тут же стає непотрібна - і вікну
+// лишається область введення тієї рамки, 24x24: видно, а кліки йдуть крізь нього (Nyx Isle, 26.12).
+// Кличуть усі дії, яким потрібне показане вікно, показ кадру і читання подій
+func xwShow(xw: ptr<XWin>) {
+    if xw.unshown {
+        xw.unshown = false
+        x11MapWindow(xw.x, xw.wid)
+    }
 }
 
 func xwClose(xw: ptr<XWin>) {
@@ -774,6 +795,7 @@ func xwCornerAlpha(xw: ptr<XWin>, px: int64, py: int64) -> int64 {
 
 // показати полотно: лише змінені рядки (повний кадр 1280x800 - 4 МБ через сокет)
 func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
+    xwShow(xw)
     if xw.x.closed {
         return
     }
@@ -1849,6 +1871,7 @@ func xwActivate(xw: ptr<XWin>, wid: int64, cur: int64) {
 
 // фокус - вікну xw; повертає вікно, що мало фокус до того (0 - нема чи це саме xw)
 func xwFocus(xw: ptr<XWin>) -> int64 {
+    xwShow(xw)
     var prev = xwActiveWindow(xw)
     if prev == xw.wid {
         prev = 0
@@ -1895,6 +1918,7 @@ func xwFocusEvent(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, p: ptr<uint8>, isIn:
 }
 
 func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
+    xwShow(xw)
     if xw.shDirty && !xw.x.closed {
         xwRepresent(xw)
     }

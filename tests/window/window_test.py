@@ -65,6 +65,10 @@ def x11_part():
             while d.pending_events():
                 ev = d.next_event()
                 if ev.type == X.MapRequest:
+                    # «без рамки» має бути відомо ДО показу: інакше GNOME береться робити рамку, і вікно не ловить кліків
+                    early = ev.window.get_full_property(d.intern_atom("_MOTIF_WM_HINTS"), X.AnyPropertyType)
+                    if win is None:
+                        check("без рамки ще до показу", list(early.value) if early else None, [2, 0, 0, 0, 0])
                     ev.window.map()
                     win = ev.window
                     d.sync()
