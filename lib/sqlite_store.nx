@@ -229,17 +229,20 @@ func _sqF64Bytes(x) {
             exp = 1023
         }
         // логарифм округлюється: поправити на одиницю
-        while exp > -1022 && x < pow(2, exp) {
+        var base = pow(2, exp)
+        while exp > -1022 && x < base {
             exp = exp - 1
+            base = base / 2
         }
-        while exp < 1023 && x >= pow(2, exp + 1) {
+        while exp < 1023 && x / 2 >= base {
             exp = exp + 1
+            base = base * 2
         }
-        if x < pow(2, -1022) {
+        if x < base {
             mant = x * pow(2, 1000) * pow(2, 74)
             exp = 0
         } else {
-            mant = (x / pow(2, exp) - 1) * 4503599627370496
+            mant = (x / base - 1) * 4503599627370496
             exp = exp + 1023
         }
     }
@@ -255,27 +258,15 @@ func _sqF64Read(b, o) {
 
 // ---------------------------------------------------------------- порівняння
 
-var SQ_SURROGATE = "[" + fromCharCode(55296) + "-" + fromCharCode(57343) + "]"
-
-// Як memcmp за UTF-8: рядки мови - UTF-16, порядок різний лише за наявності сурогатів (емодзі)
+// Як memcmp за UTF-8: "<" у мові порівнює рядки за кодовими точками - це той самий порядок
 func _sqCmpText(a, b) {
+    if a < b {
+        return -1
+    }
     if a == b {
         return 0
     }
-    if regexTest(a, SQ_SURROGATE) || regexTest(b, SQ_SURROGATE) {
-        return _sqCmpBytes(utf8Encode(a), utf8Encode(b))
-    }
-    var n = min([len(a), len(b)])
-    var i = 0
-    while i < n {
-        var x = charCode(substring(a, i, 1))
-        var y = charCode(substring(b, i, 1))
-        if x != y {
-            return x - y
-        }
-        i = i + 1
-    }
-    return len(a) - len(b)
+    return 1
 }
 
 func _sqCmpBytes(a, b) {
@@ -334,7 +325,28 @@ func _sqCmpNum(a, b) {
         }
         return a.lo - b.lo
     }
+    if _sqIsBig(a) {
+        return _sqCmpBigReal(a, _sqDouble(b))
+    }
+    if _sqIsBig(b) {
+        return 0 - _sqCmpBigReal(b, _sqDouble(a))
+    }
     return _sqCmpNum(_sqDouble(a), _sqDouble(b))
+}
+
+// Велике ціле з дробовим - точно, без округлення цілого до 53 бітів
+func _sqCmpBigReal(a, y) {
+    if y >= 9223372036854775808 {
+        return -1
+    }
+    if y < -9223372036854775808 {
+        return 1
+    }
+    var hi = floor(y / SQ_TWO32)
+    if a.hi != hi {
+        return a.hi - hi
+    }
+    return a.lo - (y - hi * SQ_TWO32)
 }
 
 // Клас значення за порядком SQLite: NULL < числа < текст < байти
@@ -390,16 +402,26 @@ func _sqCmp(a, b, coll) {
 
 // Порівняння ключів індексу за спільною довжиною; info - масив [coll, desc]
 func _sqCmpKeys(a, b, info) {
-    var n = min([len(a), len(b)])
+    var n = len(a)
+    if len(b) < n {
+        n = len(b)
+    }
     var i = 0
     while i < n {
+        var x = a[i]
+        var y = b[i]
+        if x == y && x != null && i < len(info) && !isArray(x) {
+            // однакові - найчастіше в довгих ключах
+            i = i + 1
+            continue
+        }
         var coll = null
         var desc = false
         if i < len(info) {
             coll = info[i][0]
             desc = info[i][1]
         }
-        var c = _sqCmp(a[i], b[i], coll)
+        var c = _sqCmp(x, y, coll)
         if c != 0 {
             if desc {
                 return 0 - c
@@ -1530,6 +1552,10 @@ func _sqLowerRow(n, key) {
     var keys = n[2]
     var lo = 0
     var hi = len(keys)
+    if hi > 0 && _sqCmpNum(keys[hi - 1], key) < 0 {
+        // дописування в кінець - найчастіша вставка
+        return hi
+    }
     while lo < hi {
         var mid = floor((lo + hi) / 2)
         if _sqCmpNum(keys[mid], key) < 0 {

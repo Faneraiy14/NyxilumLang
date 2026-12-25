@@ -275,6 +275,8 @@ func _sqArith(op, a, b) {
     if a == null || b == null {
         return null
     }
+    var wasA = a
+    var wasB = b
     if !isNumber(a) {
         a = _sqNum(a)
     }
@@ -282,7 +284,7 @@ func _sqArith(op, a, b) {
         b = _sqNum(b)
     }
     if op == "%" && !(_sqIsInt(a) && _sqIsInt(b)) {
-        var rem = _sqArith("%", _sqCast(a, "INT"), _sqCast(b, "INT"))
+        var rem = _sqArith("%", _sqCast(wasA, "INT"), _sqCast(wasB, "INT"))
         if rem == null {
             return null
         }
@@ -301,16 +303,29 @@ func _sqArith(op, a, b) {
                 return null
             }
             if op == "%" {
-                return a % b + 0
+                r = a % b
+                if r == 0 {
+                    return 0
+                }
+                return r
             }
             r = a / b
             if r < 0 {
-                return 0 - floor(0 - r)
+                r = 0 - floor(0 - r)
+            } else {
+                r = floor(r)
             }
-            return floor(r)
+            if r == 0 {
+                // не -0
+                return 0
+            }
+            return r
         }
         if r < SQ_SAFE && r > -SQ_SAFE {
-            return r + 0
+            if r == 0 {
+                return 0
+            }
+            return r
         }
         return _sqArith64(op, a, b)
     }
@@ -470,8 +485,8 @@ func _sqBits(op, a, b) {
     if a == null || b == null {
         return null
     }
-    a = _sqCast(_sqNum(a), "INT")
-    b = _sqCast(_sqNum(b), "INT")
+    a = _sqCast(a, "INT")
+    b = _sqCast(b, "INT")
     var x = _sqHalves(a)
     var hi = x[0]
     var lo = x[1]
@@ -669,6 +684,8 @@ func _sqWild(text, parts, match, many, one) {
 func _sqChars(s) {
     return regexFindAll(s, "[\\ud800-\\udbff][\\udc00-\\udfff]|(?:.|\\n)")
 }
+
+var SQ_SURROGATE = "[" + fromCharCode(55296) + "-" + fromCharCode(57343) + "]"
 
 func _sqLen(s) {
     if utf8ByteCount(s) == len(s) || !regexTest(s, SQ_SURROGATE) {
@@ -995,7 +1012,116 @@ func _sqQuoteVal(v) {
     if isArray(v) {
         return "X'" + toUpper(bytesToHex(v)) + "'"
     }
-    return _sqText(v)
+    var s = _sqText(v)
+    if !_sqIsInt(v) && toDouble(s) != _sqDouble(v) && !contains(s, "Inf") {
+        // 15 цифр не досить, щоб прочитати те саме число
+        return _sqPrintf(["%!.20e", v])
+    }
+    return s
+}
+
+// |x| > 0 -> [n значущих цифр, порядок]: 0.00123, 2 -> ["12", -3].
+// Як SQLite: спершу обрізає до 18 цифр (від 1e18 - до 19), потім округлює до n
+func _sqDigits(x, n) {
+    // порядок - з найкоротшого запису (±1 не важить: нижче беремо цифри із запасом)
+    var short = toUpper(toString(x))
+    var guess = indexOf(short + ".", ".") - 1
+    if contains(short, "E") {
+        guess = toInt(replace(substring(short, indexOf(short, "E") + 1), "+", ""))
+    } else if startsWith(short, "0.") {
+        guess = 0 - len(regexMatch(short, "^0\\.0*")) + 1
+    }
+    var s = toFixed(x, max([0, min([400, 45 - guess])]))
+    var dot = indexOf(s, ".")
+    if dot < 0 {
+        dot = len(s)
+    }
+    var all = replace(s, ".", "")
+    var lead = len(regexMatch(all, "^0*"))
+    var exp = dot - lead - 1
+    var kept = 18
+    if x >= 1e18 {
+        kept = 19
+    }
+    var d = substring(substring(all, lead) + repeat("0", kept), 0, kept)
+    if n >= kept {
+        return [d, exp]
+    }
+    var up = toInt(substring(d, n, 1)) >= 5
+    d = substring(d, 0, n)
+    if up {
+        // +1 до останньої цифри, з перенесенням
+        var tail = len(regexMatch(d, "9*$"))
+        if tail == n {
+            return ["1" + repeat("0", n - 1), exp + 1]
+        }
+        d = substring(d, 0, n - tail - 1) + toString(toInt(substring(d, n - tail - 1, 1)) + 1) + repeat("0", tail)
+    }
+    return [d, exp]
+}
+
+// %e і %g з printf; prec - цифр після крапки (для %g - значущих)
+func _sqExpText(x, kind, prec, flags) {
+    var wide = contains(flags, "!")
+    var most = 16
+    if wide {
+        most = 26
+    }
+    if prec < 0 {
+        prec = 6
+    }
+    var g = toLower(kind) == "g"
+    if g {
+        prec = max([prec, 1]) - 1
+    }
+    if abs(x) > 1.7976931348623157e308 {
+        return _sqRealText(x)
+    }
+    var d = [repeat("0", prec + 1), 0]
+    if x != 0 {
+        d = _sqDigits(abs(x), min([prec + 1, most]))
+    }
+    var digits = d[0] + repeat("0", prec + 1 - len(d[0]))
+    var out = ""
+    var small = g && d[1] >= -4 && d[1] <= prec
+    if small {
+        // звичайний запис з prec + 1 значущою цифрою
+        if d[1] < 0 {
+            out = "0." + repeat("0", 0 - d[1] - 1) + digits
+        } else {
+            out = substring(digits, 0, d[1] + 1) + "." + substring(digits, d[1] + 1)
+        }
+    } else {
+        out = substring(digits, 0, 1) + "." + substring(digits, 1)
+    }
+    if (g && !contains(flags, "#")) || wide {
+        out = regexReplace(out, "0+$", "")
+    }
+    if endsWith(out, ".") {
+        if wide {
+            out = out + "0"
+        } else if !contains(flags, "#") {
+            out = substring(out, 0, len(out) - 1)
+        }
+    }
+    if !small {
+        var sign = "+"
+        if d[1] < 0 {
+            sign = "-"
+        }
+        var pow10 = toString(abs(d[1]))
+        if len(pow10) < 2 {
+            pow10 = "0" + pow10
+        }
+        out = out + "e" + sign + pow10
+    }
+    if x < 0 {
+        out = "-" + out
+    }
+    if kind == "E" || kind == "G" {
+        out = toUpper(out)
+    }
+    return out
 }
 
 func _sqPrintf(args) {
@@ -1066,6 +1192,9 @@ func _sqPrintf(args) {
                 prec = 6
             }
             s = _sqFixed(_sqDouble(_sqOr(_sqNum(next()), 0)), prec)
+            num = true
+        } else if contains(["e", "E", "g", "G"], kind) {
+            s = _sqExpText(_sqDouble(_sqOr(_sqNum(next()), 0)), kind, prec, flags)
             num = true
         } else if kind == "x" || kind == "X" || kind == "o" {
             var h = _sqHalves(_sqOr(_sqCast(next(), "INT"), 0))
@@ -1267,6 +1396,9 @@ func _sqFuncs() {
         var v = _sqNum(a[0])
         if v == null {
             return null
+        }
+        if isString(a[0]) || isArray(a[0]) {
+            v = _sqToReal(v)
         }
         if _sqDouble(v) < 0 {
             return _sqNegate(v)
@@ -1591,7 +1723,9 @@ func _sqPick(a, sign) {
         if v == null {
             return null
         }
-        if _sqCmp(v, best, null) * sign > 0 {
+        // серед рівних (0 і 0.0) min бере останнє, max - перше, як SQLite
+        var c = _sqCmp(v, best, null)
+        if c * sign > 0 || (c == 0 && sign < 0) {
             best = v
         }
     }
@@ -1619,10 +1753,11 @@ func _sqKeyText(vals, colls) {
             append(out, toString(v))
         } else if _sqIsBig(v) {
             append(out, "i" + _sqIntText(v))
-        } else if abs(v.v) >= SQ_SAFE && abs(v.v) < 9223372036854775808 {
-            append(out, "i" + _sqIntText(_sqRealToInt(v)))
+        } else if abs(v.v) >= SQ_SAFE && v.v >= -9223372036854775808 && v.v < 9223372036854775808 {
+            append(out, "i" + _sqIntText(_sqTruncInt(v.v)))
         } else {
-            append(out, toString(v.v))
+            // + 0: -0.0 і 0.0 - одне значення
+            append(out, toString(v.v + 0))
         }
         i = i + 1
     }
