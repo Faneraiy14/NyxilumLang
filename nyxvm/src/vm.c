@@ -1148,6 +1148,9 @@ Coro *coro_new(NyxVM *vm, Func *fn, const Val *args, int32_t nargs)
         memcpy(co->args, args, (size_t)nargs * sizeof(Val));
         co->nargs = nargs;
     }
+    /* під час позначення нова корутина одразу чорна: fn і аргументи - через бар'єр */
+    gc_barrier(co, MKPTR(TAG_FUNC, fn));
+    gc_barrier_n(co, co->args, co->nargs);
     return co;
 }
 
