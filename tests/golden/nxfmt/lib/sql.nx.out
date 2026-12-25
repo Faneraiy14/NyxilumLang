@@ -673,7 +673,7 @@ func _sqlMsColumns(db, table) {
 // через varchar(8000) текст іде в кодуванні бази - можна, лише коли воно те саме. Інакше - помилка сервера з поясненням
 func _sqlVariantText(id) {
     var short = "CONVERT(nvarchar(4000), " + id + ")"
-    return "CASE WHEN DATALENGTH(" + short + ") < 7998 THEN CONVERT(nvarchar(max), " + short + ") WHEN CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation')) = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) ELSE CONVERT(nvarchar(max), CONVERT(int, CONCAT(N'sql_variant: varchar понад 4000 знаків у чужому кодуванні ', CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation'))))) END"
+    return "CASE WHEN DATALENGTH(" + short + ") < 7998 OR DATALENGTH(" + id + ") <= 4000 THEN CONVERT(nvarchar(max), " + short + ") WHEN CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation')) = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) ELSE CONVERT(nvarchar(max), CONVERT(int, CONCAT(N'sql_variant: varchar понад 4000 знаків у чужому кодуванні ', CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation'))))) END"
 }
 
 // Стовпці для SELECT: у SQL Server деякі типи треба звести до спільного вигляду ще на сервері
@@ -1636,7 +1636,7 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                     append(notes, table + "." + name + ": час зведено до UTC (зсув пояса не зберігся)")
                 }
             }
-            if !toLite && ((dt == "time" && (st == "datetime" || st == "timestamptz")) || (st == "time" && contains(["datetime", "timestamptz", "date"], dt))) {
+            if !toLite && ((dt == "time" && contains(["date", "datetime", "timestamptz"], st)) || (st == "time" && contains(["datetime", "timestamptz", "date"], dt))) {
                 throw "sqlCopy: " + table + "." + name + ": у приймачі " + mapGet(d, "native") + ", у джерелі " + mapGet(c, "native") + " - дата або час були б утрачені"
             }
             if !toLite && st == "timestamptz" && (dt == "datetime" || dt == "date") {
@@ -1644,6 +1644,10 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                 if mapGet(to, "kind") != "mysql" || dt == "date" {
                     append(notes, table + "." + name + ": у приймачі час без пояса - записано за Грінвічем (UTC)")
                 }
+            }
+            if !toLite && st == "text" && contains(["date", "datetime", "timestamptz", "time"], dt) {
+                mapSet(c, "textTime", dt)
+                mapSet(c, "digits", _sqlTimeDigits(mapGet(to, "kind"), d))
             }
             if mapGet(to, "kind") == "mssql" && mapGet(d, "dt") == "datetime" {
                 mapSet(c, "shortTime", true)
@@ -1688,7 +1692,11 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                 } else if lite && digits < 6 {
                     bad = "instr(" + bare + ", '.') > 0 AND substr(" + bare + ", instr(" + bare + ", '.') + " + toString(1 + digits) + ") GLOB '*[1-9]*'"
                 } else if dt == "date" {
-                    bad = id + " <> CAST(" + id + " AS DATE)"
+                    var utc = id
+                    if mapGet(c, "dt") == "datetimeoffset" {
+                        utc = "SWITCHOFFSET(" + id + ", 0)"
+                    }
+                    bad = utc + " <> CAST(" + utc + " AS DATE)"
                 } else if mapGet(from, "kind") == "mssql" && mapGet(to, "kind") == "mssql" {
                     if digits < 7 {
                         var at = id
@@ -1711,7 +1719,12 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                     }
                 }
             } else if (dt == "text" || dt == "bytes") && !isNull(mapGet(d, "size")) && (st == "text" || st == "bytes") {
-                bad = _sqlLenExpr(from, c) + " > " + toString(toInt(mapGet(d, "size")))
+                var long = _sqlLenExpr(from, c)
+                if mapGet(from, "kind") == "mssql" && mapGet(to, "kind") == "mssql" && contains(["varchar", "char", "text"], mapGet(c, "dt")) && contains(["varchar", "char"], mapGet(d, "dt")) && toString(mapGet(c, "coll")) == toString(mapGet(d, "coll")) {
+                    // межа varchar - у байтах: у східних кодуваннях знак займає два
+                    long = "DATALENGTH(" + id + ")"
+                }
+                bad = long + " > " + toString(toInt(mapGet(d, "size")))
             }
             if bad != "" && _sqlAny(from, _sqlFrom(from, table), bad) {
                 throw "sqlCopy: " + table + "." + name + ": у приймачі вужчий тип (" + mapGet(d, "native") + "), частина значень змінилась би - розшир колонку"
@@ -1735,7 +1748,39 @@ func _sqlFloatWord(v) {
     return v
 }
 
+// Текст -> наявна колонка часу. Сервер мовчки відкинув би пояс, годину чи зайві цифри або вгадав порядок дня й
+// місяця - тому лише однозначний запис ISO 8601, решта - помилка
+func _sqlTextTime(v, col, where, notes) {
+    var to = mapGet(col, "textTime")
+    var clock = "[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?"
+    var zone = " ?(Z|[+-][0-9]{2}:[0-9]{2})"
+    var ok = "^[0-9]{4}-[0-9]{2}-[0-9]{2}([ T]" + clock + "(" + zone + ")?)?$"
+    if to == "date" {
+        ok = "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    } else if to == "time" {
+        ok = "^" + clock + "$"
+    }
+    if !regexTest(v, ok) {
+        throw "sqlCopy: " + where + ": текст \"" + v + "\" не можна точно записати в колонку " + to + " (потрібно РРРР-ММ-ДД ГГ:ХХ:СС)"
+    }
+    var frac = regexMatch(v, "\\.[0-9]+")
+    if !isNull(frac) && len(regexReplace(frac, "0+$", "")) - 1 > mapGet(col, "digits") {
+        throw "sqlCopy: " + where + ": у тексті \"" + v + "\" секунди точніші, ніж тримає приймач"
+    }
+    if to == "datetime" && regexTest(v, ":[0-9.]+" + zone + "$") {
+        v = _sqlLiteValue(replace(v, " Z", "Z"), "timestamptz", "mysql")
+        var note = where + ": у приймачі час без пояса - записано за Грінвічем (UTC)"
+        if !contains(notes, note) {
+            append(notes, note)
+        }
+    }
+    return v
+}
+
 func _sqlValue(v, col, fromKind, toKind, where, notes) {
+    if isString(v) && mapHas(col, "textTime") {
+        v = _sqlTextTime(v, col, where, notes)
+    }
     if !isString(v) || !(mapHas(col, "bare") || mapHas(col, "shortTime")) {
         return _sqlValueAny(v, col, fromKind, toKind, where, notes)
     }
@@ -1748,7 +1793,7 @@ func _sqlValue(v, col, fromKind, toKind, where, notes) {
     if mapHas(col, "bare") && isString(v) {
         v = regexReplace(v, " ?\\+00(:00)?$", "")
     }
-    if mapHas(col, "shortTime") && isString(v) && contains(v, ".") {
+    if mapHas(col, "shortTime") && isString(v) && regexTest(v, ":[0-9]{2}\\.[0-9]+$") {
         // старий datetime не читає понад три цифри; що вони нулі - уже перевірено
         v = regexReplace(regexReplace(v, "0+$", ""), "\\.$", "")
     }
