@@ -372,7 +372,7 @@ extern func малюватиКуб(вікно, кут)
   ```
   Не забудь увімкнути "Message Content Intent" у Discord Developer Portal - без нього `content` завжди порожній.
 
-- **`lib/bytes.nx`** — байти як масив чисел 0..255 (той самий формат, що в `tcpSend`/`tcpReceive`): `utf8Encode(s)`/`utf8Decode(bytes)` (з емодзі; невалідний UTF-8 -> U+FFFD), `asciiBytes(s)`, `base64Encode`/`base64Decode`, `bytesToHex`/`hexToBytes`, `bytesConcat`, `bytesAppend` (на місці), `bytesEqual`, `bytesXor`, цілі числа BE/LE (`u16be`, `u32be`, `readU32be`, `readI32be`, `u16le`, `u24le`, `u32le`, `readU16le`/`readU24le`/`readU32le`/`readU64le`), IEEE-754 `readF32le`/`readF64le`.
+- **`lib/bytes.nx`** — байти як масив чисел 0..255 (той самий формат, що в `tcpSend`/`tcpReceive`): `utf8Encode(s)`/`utf8Decode(bytes)` (з емодзі; невалідний UTF-8 -> U+FFFD), `asciiBytes(s)`, `base64Encode`/`base64Decode`, `bytesToHex`/`hexToBytes`, `bytesConcat`, `bytesAppend` (на місці), `bytesEqual`, `bytesXor`, цілі числа BE/LE (`u16be`, `u32be`, `readU32be`, `readI32be`, `u16le`, `u24le`, `u32le`, `readU16le`/`readU24le`/`readU32le`/`readU64le`), IEEE-754 `readF32le`/`readF64le`/`f64be`.
 - **`lib/webcrypto.nx`** — крипта, сумісна з браузерним WebCrypto байт-у-байт (лише `nx`: функції `crypto*` дає господар, сталий час, свій код за стандартами): `sha384/sha512(data)`, `digest(alg, data)`, `hmac(alg, key, data)`, `hkdf(alg, ikm, salt, info, len)`, `pbkdf2(alg, pass, salt, iterations, len)`, `aesGcmEncrypt/aesGcmDecrypt(key, iv, data, aad)` (шифротекст || тег 16; підробка -> `null`), `ecGenerate(curve)`, `ecPublic(curve, priv)` (04||X||Y), `ecdh(curve, priv, pub)`, `ecdsaSign(curve, hash, priv, data)` (r||s, k за RFC 6979), `ecdsaVerify(curve, hash, pub, data, sig)`, `ecPkcs8Encode/ecPkcs8Decode`, `ecSpkiEncode/ecSpkiDecode`, `ecJwk`, `base64UrlEncode/Decode`, `argon2id(pass, salt, t, mKiB, p, len)`, `randomBytes(n)` (генератор ОС). Криві `"P-256"`, `"P-384"`; хеші `"SHA-256"`, `"SHA-384"`, `"SHA-512"`. `sha256` і `randomBytes` беруться з `lib/crypto.nx` (одні на обидві бібліотеки, тож webcrypto/webpush/acme підключаються разом із postgres/mysql); швидкий SHA-256 господаря - `digest("SHA-256", дані)`.
 - **`lib/html.nx`** — розбір HTML (для браузера Засліну й парсерів сторінок): `htmlParse(src)` -> дерево (`{type: "document"|"element"|"text"|"comment", tag, attrs, children, text}`; неявні html/head/body, порожні елементи, неявне закриття p/li/td/option/h1-6, глибина до `HTML_MAX_DEPTH`), `htmlTokenize(src)`, `htmlText(node)`, `htmlFind(node, "div.post a[href]")` / `htmlFindAll` (тег, `#id`, `.клас`, `[атрибут]`, нащадки через пробіл), `htmlAttr(el, ім'я)`, `htmlDecode(s)` (посилання на символи за WHATWG), `htmlEscape(s)`. Спрощено проти браузерів: без «adoption agency» (перехрещені `<b><i></b></i>`) і без перенесення тексту з таблиць.
 - **`lib/html_render.nx`** — HTML-дерево -> текст для термінала (текстовий браузер): `htmlRender(htmlParse(src), ширина)` -> `{text, links, title}`; `htmlRenderCss(doc, ширина, cssStyle(doc, ...))` — з CSS сторінки (display/visibility, маркери списків, white-space: pre, text-transform); переноси по словах, h1/h2 підкреслені, списки «• »/«N. », цитати «│ », `pre` як є, таблиця — рядок на `tr` (комірки через « | »), посилання — `[N]` у тексті й href у `links[N-1]`, script/style/head пропускаються.
@@ -417,6 +417,23 @@ extern func малюватиКуб(вікно, кут)
       var report = sqlCopy(from, to, null)      // джерело лише читається; помилка - приймач лишається як був
       print(mapGet(report, "tables"))           // {users: 120, notes: 4031}
       print(mapGet(report, "notes"))            // що не перенесено або змінено (подання, тригери, інші типи...)
+  }
+  ```
+- **`lib/redis.nx`** — клієнт Redis / Valkey / KeyDB (лише `nx`): `redisConnect("redis://:пароль@host:6379/0")` (TLS — `rediss://`), `redisCommand(db, ["SET", ключ, значення])` — будь-яка команда, `redisGet/Set/Del/Hash`, `redisPipeline` (багато команд одним заходом), `redisTx` (MULTI/EXEC), `redisScan`, `redisSubscribe`, `redisBytes` (двійкові значення), `redisErrorCode(e)`, `redisClose`.
+- **`lib/mongo.nx`** — клієнт MongoDB 3.6+ (лише `nx`): `mongoConnect("mongodb://user:pass@host/база?authSource=admin")` (кілька серверів через кому — набір реплік; `tls=true` — з перевіркою сертифіката; `mongodb+srv://` немає), `mongoInsert`, `mongoFind(db, колекція, фільтр, опції)`, `mongoEach`, `mongoOne`, `mongoUpdate`, `mongoDelete`, `mongoCount`, `mongoAggregate`, `mongoIndex`, `mongoTx`, `mongoCommand`, `mongoErrorCode(e)` (11000 — дубль), `mongoClose`. Документ — мапа, коротко: `mongoDoc(["n", mongoDoc(["$gt", 5])])`. Особливі типи (`MongoId`, `MongoDate`, байти, decimal128) — у `lib/bson.nx`; `mongoPlain(документ)` — усе звичайними значеннями.
+- **`lib/clickhouse.nx`** — клієнт ClickHouse через HTTP (лише `nx`): `clickConnect("clickhouse://user:pass@host:8123/база")`, `clickQuery(db, sql, params)` (параметри `?`), `clickExec`, `clickInsert(db, таблиця, рядки)`, `clickTable` (з назвами й типами колонок), `clickTables`, `clickErrorCode(e)`, `clickClose`.
+- **`lib/db_copy.nx`** — перенесення даних між будь-якими двома базами в будь-якому напрямку: MySQL, MariaDB, Postgres, CockroachDB, SQLite, MongoDB, ClickHouse. Джерело лише читається; наявна таблиця в приймачі — помилка до початку; усе, що змінено або не перенесено, — у `notes`:
+  ```nx
+  import "db_copy"
+
+  func main() {
+      var from = dbConnect("mongodb://user:pass@host/app")
+      var to = dbConnect("sqlite:app.db")
+      var report = dbCopy(from, to, null)       // або навпаки: dbCopy(to, from, null)
+      print(mapGet(report, "tables"))
+      print(mapGet(report, "notes"))
+      dbClose(from)
+      dbClose(to)
   }
   ```
 - **`lib/url.nx`** — `dbParseUrl(url, defaultPort, defaultUser)` і `urlPercentDecode(s)` (пароль з `@`/`:`/кирилицею - через `%40`, `%3A`, `%D0%9F`...).
