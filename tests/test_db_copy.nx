@@ -176,6 +176,98 @@ func click(url, clickUrl) {
     done(b)
 }
 
+// Аудит 25.12.2026: чуже в приймачі не чіпати, нічого не губити мовчки
+func audit(mongoUrl, clickUrl, pgUrl) {
+    var m = fresh(mongoUrl)
+    var mc = mapGet(m, "conn")
+    var ch = fresh(clickUrl)
+    var cc = mapGet(ch, "conn")
+    var l = dbConnect("sqlite::memory:")
+    // назва зайнята: іншим регістром, поданням, часовим рядом
+    mongoInsert(mc, "nx_c_Users", mongoDoc(["_id", 1]))
+    sqlExec(l, "CREATE TABLE nx_c_users (v)", [])
+    sqlExec(l, "INSERT INTO nx_c_users VALUES ('цінне')", [])
+    fails(func() { dbCopy(m, l, tables(["nx_c_Users"])) }, "вже є")
+    assertEqual(mapGet(sqlOne(l, "SELECT v FROM nx_c_users", []), "v"), "цінне", "таблиця з іншим регістром ціла")
+    clickExec(cc, "DROP VIEW IF EXISTS nx_c_view", [])
+    clickExec(cc, "CREATE VIEW nx_c_view AS SELECT 1 AS x", [])
+    mongoInsert(mc, "nx_c_view", mongoDoc(["_id", 1]))
+    fails(func() { dbCopy(m, ch, tables(["nx_c_view"])) }, "вже є")
+    assertEqual(len(clickQuery(cc, "SELECT * FROM nx_c_view", [])), 1, "подання ціле")
+    clickExec(cc, "DROP VIEW nx_c_view", [])
+    mongoCommand(mc, mongoDoc(["create", "nx_c_ts", "timeseries", mongoDoc(["timeField", "t"])]))
+    mongoInsert(mc, "nx_c_ts", mongoDoc(["t", MongoDate { ms: 1700000000000 }, "v", 42]))
+    sqlExec(l, "CREATE TABLE nx_c_ts (id INTEGER PRIMARY KEY)", [])
+    fails(func() { dbCopy(l, m, tables(["nx_c_ts"])) }, "вже є")
+    assertEqual(mongoCount(mc, "nx_c_ts", null), 1, "часовий ряд цілий")
+    // те саме, коли перевірка наперед його не бачила: прибирання не чіпає того, чого не створювало
+    fails(func() { _dbMongoCreate(null, mc, "nx_c_Users") }, "вже є")
+    assertEqual(mongoCount(mc, "nx_c_Users", null), 1, "колекція ціла")
+    // понад 100 000 рядків з NULL - частинами, усі
+    clickExec(cc, "CREATE TABLE nx_c_nulls (n UInt32, s Nullable(String)) ENGINE = MergeTree ORDER BY n", [])
+    clickExec(cc, "INSERT INTO nx_c_nulls SELECT number, if(number % 10 = 0, NULL, toString(number)) FROM numbers(120000)", [])
+    var rep = dbCopy(ch, l, tables(["nx_c_nulls"]))
+    eq(mapValues(sqlOne(l, "SELECT count(*) AS a, count(s) AS b, sum(n) AS c FROM nx_c_nulls", [])), [120000, 108000, 7199940000], "рядки з NULL")
+    assertTrue(noted(rep, "nx_c_nulls: рушій MergeTree"), "рушій - у notes")
+    // NULL у ключі ClickHouse став би порожнім рядком
+    mongoInsert(mc, "nx_c_null", [mongoDoc(["_id", null]), mongoDoc(["_id", ""])])
+    fails(func() { dbCopy(m, ch, tables(["nx_c_null"])) }, "у ключі є NULL")
+    assertTrue(!contains(dbTables(ch), "nx_c_null"), "створене прибрано")
+    fails(func() { clickInsert(cc, "nx_c_nulls", mongoDoc(["n", null])) }, "не приймає NULL")
+    // двійкове всередині масиву
+    clickExec(cc, "CREATE TABLE nx_c_arr (a Array(String)) ENGINE = MergeTree ORDER BY tuple()", [])
+    clickExec(cc, "INSERT INTO nx_c_arr SELECT [unhex('FF00FE'), 'ok']", [])
+    fails(func() { dbCopy(ch, l, tables(["nx_c_arr"])) }, "двійкові")
+    // decimal128 з експонентою і без числа
+    mongoInsert(mc, "nx_c_dec", [mongoDoc(["_id", 1, "d", mongoDecimal("1.5E-7"), "x", mongoDecimal("NaN")]), mongoDoc(["_id", 2, "d", mongoDecimal("-1E+3"), "x", mongoDecimal("2.5")])])
+    dbCopy(m, l, tables(["nx_c_dec"]))
+    eq(column(l, "nx_c_dec", "d", "_id"), [0.00000015, -1000], "експонента")
+    eq(column(l, "nx_c_dec", "x", "_id"), ["NaN", "2.5"], "NaN - текстом")
+    // складений ключ -> унікальний індекс
+    sqlExec(l, "CREATE TABLE nx_c_two (a INT, b INT, PRIMARY KEY (b, a))", [])
+    sqlExec(l, "INSERT INTO nx_c_two VALUES (1, 2)", [])
+    dbCopy(l, m, tables(["nx_c_two"]))
+    fails(func() { mongoInsert(mc, "nx_c_two", mongoDoc(["a", 1, "b", 2])) }, "E11000")
+    // властивості колекції та подання
+    mongoCommand(mc, mongoDoc(["create", "nx_c_cap", "capped", true, "size", 100000]))
+    mongoCommand(mc, mongoDoc(["create", "nx_c_v", "viewOn", "nx_c_cap", "pipeline", []]))
+    var d = fresh(replace(mongoUrl, "/nx_copy_c?", "/nx_copy_d?"))
+    rep = dbCopy(m, d, tables(["nx_c_cap", "nx_c_ts"]))
+    assertTrue(noted(rep, "подання nx_c_v"), "подання - у notes")
+    var kinds = newMap()
+    for c in _dbMongoList(mapGet(d, "conn")) {
+        mapSet(kinds, mapGet(c, "name"), [mapGet(c, "type"), _sqlGetOr(mapGet(c, "options"), "capped", false)])
+    }
+    eq([mapGet(kinds, "nx_c_cap"), mapGet(kinds, "nx_c_ts")], [["collection", true], ["timeseries", false]], "mongodb -> mongodb: властивості")
+    assertTrue(noted(dbCopy(m, l, tables(["nx_c_cap"])), "властивість колекції capped"), "capped - у notes")
+    done(d)
+    if pgUrl != null && pgUrl != "" {
+        var p = fresh(pgUrl)
+        sqlExec(p, "CREATE TABLE nx_c_types (id int PRIMARY KEY, a int[], iv interval, ts timestamptz, n numeric(5,2), d date)", [])
+        sqlExec(p, "INSERT INTO nx_c_types VALUES (1, '{1}', '1 day', 'infinity', 'NaN', '2026-01-02')", [])
+        rep = dbCopy(p, m, tables(["nx_c_types"]))
+        for part in ["nx_c_types.a: integer[] став текстом", "nx_c_types.iv: interval став текстом", "nx_c_types.d: date став текстом", "nx_c_types.ts: є час"] {
+            assertTrue(noted(rep, part), "pg -> mongodb, у notes: " + part)
+        }
+        assertEqual(mongoPlain(mapGet(mongoOne(mc, "nx_c_types", null), "n")), "NaN", "numeric NaN")
+        var wide = repeat("ї", 40)
+        mongoInsert(mc, "nx_c_long", mongoDoc(["_id", 1, wide, "a", wide + "2", "b"]))
+        rep = dbCopy(m, p, tables(["nx_c_long"]))
+        assertTrue(noted(rep, "nx_c_long." + wide + " стала "), "довга назва колонки - у notes")
+        eq(slice(mapValues(sqlOne(p, "SELECT * FROM nx_c_long", [])), 1, 3), ["a", "b"], "довгі назви: значення")
+        fails(func() { dbCopy(m, p, tables(["nx_c_" + wide])) }, "немає таблиці")
+        sqlExec(p, "CREATE TABLE nx_c_par (id int) PARTITION BY LIST (id)", [])
+        sqlExec(p, "CREATE TABLE nx_c_null PARTITION OF nx_c_par FOR VALUES IN (1)", [])
+        sqlExec(p, "INSERT INTO nx_c_par VALUES (1)", [])
+        fails(func() { dbCopy(m, p, tables(["nx_c_null"])) }, "вже є")
+        eq(sqlQuery(p, "SELECT * FROM nx_c_par", []), [mongoDoc(["id", 1])], "партиція ціла")
+        done(p)
+    }
+    dbClose(l)
+    done(m)
+    done(ch)
+}
+
 func main() {
     var mongo = osEnv("NX_TEST_MONGO_URL")
     var ch = osEnv("NX_TEST_CLICKHOUSE_URL")
@@ -200,10 +292,19 @@ func main() {
             click(u, ch)
         }
     }
+    audit(mongo, ch, osEnv("NX_TEST_PG_URL"))
     // MongoDB -> MongoDB: байт у байт, з індексом
     var a = filled(mongo)
     var b = fresh(replace(mongo, "/nx_copy_c?", "/nx_copy_d?"))
     dbCopy(a, b, null)
+    var docs = func(db) {
+        var c = mapGet(db, "conn")
+        mapSet(c, "exact", "docs")
+        var out = mongoFind(c, "nx_c_a", null, mongoDoc(["sort", mongoDoc(["_id", 1])]))
+        mapSet(c, "exact", false)
+        return [out[0].bytes, out[1].bytes]
+    }
+    eq(docs(b), docs(a), "mongodb -> mongodb: байти документів")
     var q = [mongoDoc(["$project", mongoDoc(["s", mongoDoc(["$bsonSize", "$$ROOT"])])]), mongoDoc(["$sort", mongoDoc(["_id", 1])])]
     eq(mongoAggregate(mapGet(b, "conn"), "nx_c_a", q), mongoAggregate(mapGet(a, "conn"), "nx_c_a", q), "mongodb -> mongodb: розміри документів")
     fails(func() { mongoInsert(mapGet(b, "conn"), "nx_c_many", mongoDoc(["v", "р5"])) }, "E11000")

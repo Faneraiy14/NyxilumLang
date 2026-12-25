@@ -52,12 +52,65 @@ func _dbIsSql(db) {
 
 func dbTables(db) {
     if mapGet(db, "kind") == "mongodb" {
-        return mongoCollections(mapGet(db, "conn"))
+        var out = []
+        for c in _dbMongoList(mapGet(db, "conn")) {
+            if mapGet(c, "type") != "view" {
+                append(out, mapGet(c, "name"))
+            }
+        }
+        return sort(out)
     }
     if mapGet(db, "kind") == "clickhouse" {
         return clickTables(mapGet(db, "conn"))
     }
     return sqlTables(db)
+}
+
+// Колекції, часові ряди й подання: [{name, type, options}, ...]
+func _dbMongoList(conn) {
+    var out = []
+    _mgCursor(conn, _mgRun(conn, mapGet(conn, "base"), mongoDoc(["listCollections", 1])), func(d) {
+        if !startsWith(mapGet(d, "name"), "system.") {
+            append(out, d)
+        }
+        return false
+    })
+    return out
+}
+
+// Чи база вважає такі назви однаковими: SQLite і (залежно від налаштувань) MySQL не розрізняють регістру
+func _dbSameCase(db) {
+    if mapGet(db, "kind") == "mysql" {
+        return toString(mapGet(sqlOne(db, "SELECT @@lower_case_table_names AS n", []), "n")) != "0"
+    }
+    return mapGet(db, "kind") == "sqlite"
+}
+
+// УСІ зайняті назви приймача, а не лише таблиці: подання, партиції, індекси, часові ряди...
+func _dbTaken(db) {
+    var kind = mapGet(db, "kind")
+    var rows = []
+    if kind == "mongodb" {
+        rows = _dbMongoList(mapGet(db, "conn"))
+    } else if kind == "clickhouse" {
+        rows = clickQuery(mapGet(db, "conn"), "SELECT name FROM system.tables WHERE database = ?", [mapGet(mapGet(db, "conn"), "database")])
+    } else if kind == "mysql" {
+        rows = sqlQuery(db, "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()", [])
+    } else if kind == "sqlite" {
+        rows = sqlQuery(db, "SELECT name FROM sqlite_master", [])
+    } else {
+        rows = sqlQuery(db, "SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema()", [])
+    }
+    var out = newMap()
+    var fold = _dbSameCase(db)
+    for r in rows {
+        var name = mapGet(r, "name")
+        if fold {
+            name = toLower(name)
+        }
+        mapSet(out, name, true)
+    }
+    return out
 }
 
 // ---------------------------------------------------------------- перенесення
@@ -153,11 +206,21 @@ func _dbCopyAll(from, to, opts) {
         }
         tables = mapGet(opts, "tables")
     }
-    var have = dbTables(to)
+    var have = _dbTaken(to)
+    var fold = _dbSameCase(to)
     for t in tables {
-        if contains(have, t) {
-            throw "dbCopy: у приймачі вже є таблиця \"" + t + "\" - нічого не змінено"
+        var key = t
+        if fold {
+            key = toLower(t)
         }
+        if mapGet(to, "kind") == "postgres" && len(utf8Encode(t)) > 63 {
+            throw "dbCopy: назва таблиці \"" + t + "\" довша за 63 байти - Postgres її обріже; перейменуй у джерелі"
+        }
+        if mapHas(have, key) {
+            throw "dbCopy: у приймачі вже є \"" + t + "\" - нічого не змінено"
+        }
+        // і дві назви джерела, що в приймачі стали б однією
+        mapSet(have, key, true)
     }
     var raw = mapGet(from, "kind") == "mongodb" && mapGet(to, "kind") == "mongodb"
     var info = newMap()
@@ -168,17 +231,21 @@ func _dbCopyAll(from, to, opts) {
             _dbFit(cols, from, to, t, notes)
             mapSet(info, t, cols)
         }
-        _dbExtras(from, to, tables, notes)
     }
+    _dbExtras(from, to, tables, raw, notes)
     var counts = newMap()
     var created = []
     try {
         for t in tables {
-            append(created, t)
+            // у created - лише після успішного створення: прибирання не має зачепити чужого
             if raw {
+                _dbMongoCreate(mapGet(from, "conn"), mapGet(to, "conn"), t)
+                append(created, t)
                 mapSet(counts, t, _dbRawMongo(mapGet(from, "conn"), mapGet(to, "conn"), t, progress))
             } else {
-                mapSet(counts, t, _dbCopyTable(from, to, t, mapGet(info, t), notes, progress))
+                var put = _dbWriter(to, t, mapGet(info, t), notes)
+                append(created, t)
+                mapSet(counts, t, _dbCopyTable(from, to, t, mapGet(info, t), put, notes, progress))
             }
         }
     } catch (e) {
@@ -204,7 +271,8 @@ func _dbDrop(db, table) {
     }
 }
 
-func _dbExtras(from, to, tables, notes) {
+func _dbExtras(from, to, tables, raw, notes) {
+    var conn = mapGet(from, "conn")
     if _dbIsSql(from) {
         _sqlExtras(from, notes)
         for t in tables {
@@ -216,9 +284,39 @@ func _dbExtras(from, to, tables, notes) {
             }
         }
     } else if mapGet(from, "kind") == "mongodb" {
-        for t in tables {
-            for ix in _dbMongoIndexes(mapGet(from, "conn"), t) {
-                append(notes, "індекс " + t + "." + mapGet(ix, "name") + " не перенесено")
+        for c in _dbMongoList(conn) {
+            var name = mapGet(c, "name")
+            if mapGet(c, "type") == "view" {
+                append(notes, "подання " + name + " не перенесено")
+            } else if contains(tables, name) && !raw {
+                for k in mapKeys(mapGet(c, "options")) {
+                    append(notes, name + ": властивість колекції " + k + " не перенесено")
+                }
+                for ix in _dbMongoIndexes(conn, name) {
+                    append(notes, "індекс " + name + "." + mapGet(ix, "name") + " не перенесено")
+                }
+            }
+        }
+    } else {
+        var base = mapGet(conn, "database")
+        for r in clickQuery(conn, "SELECT name, engine, partition_key AS part, position(create_table_query, ' TTL ') > 0 AS ttl FROM system.tables WHERE database = ? AND NOT is_temporary AND name NOT LIKE '.inner%' ORDER BY name", [base]) {
+            var name = mapGet(r, "name")
+            if endsWith(mapGet(r, "engine"), "View") {
+                append(notes, "подання " + name + " (" + mapGet(r, "engine") + ") не перенесено")
+            } else if contains(tables, name) {
+                var what = "рушій " + mapGet(r, "engine")
+                if mapGet(r, "part") != "" {
+                    what = what + ", PARTITION BY"
+                }
+                if toDouble(mapGet(r, "ttl")) != 0 {
+                    what = what + ", TTL"
+                }
+                append(notes, name + ": " + what + " не перенесено")
+            }
+        }
+        for r in clickQuery(conn, "SELECT table, name FROM system.data_skipping_indices WHERE database = ?", [base]) {
+            if contains(tables, mapGet(r, "table")) {
+                append(notes, "індекс " + mapGet(r, "table") + "." + mapGet(r, "name") + " не перенесено")
             }
         }
     }
@@ -242,8 +340,16 @@ func _dbColumns(db, table, notes) {
         _sqlLiteScan(db, table, cols, notes)
     }
     _sqlFixBools(db, table, cols)
+    var plain = ["text", "varchar", "bpchar", "name", "citext"]
     for c in cols {
         mapSet(c, "from", mapGet(c, "name"))
+        var where = table + "." + mapGet(c, "name")
+        if _sqlGetOr(c, "userType", false) || _sqlGetOr(c, "list", false) || (mapGet(db, "kind") == "postgres" && mapGet(c, "type") == "text" && !contains(plain, mapGet(c, "dt"))) {
+            append(notes, where + ": " + mapGet(c, "native") + " став текстом")
+        }
+        if mapGet(c, "generated") {
+            append(notes, where + ": обчислювана колонка стала звичайною (значення перенесено)")
+        }
         if mapGet(c, "auto") {
             append(notes, table + "." + mapGet(c, "name") + ": автонумерацію не перенесено")
         } else if mapGet(c, "default") != null {
@@ -251,6 +357,23 @@ func _dbColumns(db, table, notes) {
         }
     }
     return cols
+}
+
+func _dbColKey(name, kind) {
+    if kind == "postgres" {
+        return name
+    }
+    return toLower(name)
+}
+
+func _dbShort(name, kind) {
+    if kind == "mysql" && len(name) > 64 {
+        return substring(name, 0, 60)
+    }
+    while kind == "postgres" && len(utf8Encode(name)) > 63 {
+        name = substring(name, 0, len(name) - 1)
+    }
+    return name
 }
 
 // Підігнати типи під приймач
@@ -263,19 +386,19 @@ func _dbFit(cols, from, to, table, notes) {
         var type = mapGet(c, "type")
         var prec = mapGet(c, "prec")
         var scale = mapGet(c, "scale")
-        if kind == "mysql" || kind == "sqlite" {
-            // там назви колонок не розрізняють регістр
-            var fresh = name
+        if _dbIsSql(to) {
+            // MySQL і SQLite не розрізняють регістру колонок, Postgres обрізає назви до 63 байтів
+            var fresh = _dbShort(name, kind)
             var n = 2
-            while mapHas(seen, toLower(fresh)) {
-                fresh = name + "_" + toString(n)
+            while mapHas(seen, _dbColKey(fresh, kind)) {
+                fresh = _dbShort(substring(name, 0, min([len(name), 25])), kind) + "_" + toString(n)
                 n = n + 1
             }
             if fresh != name {
-                append(notes, where + " стала " + fresh + " (такі назви відрізняються лише регістром)")
+                append(notes, where + " стала " + fresh + " (" + kind + " не розрізняє таких назв або має межу довжини)")
                 mapSet(c, "name", fresh)
             }
-            mapSet(seen, toLower(fresh), true)
+            mapSet(seen, _dbColKey(fresh, kind), true)
         }
         var text = ""
         if type == "decimal" {
@@ -292,6 +415,8 @@ func _dbFit(cols, from, to, table, notes) {
             text = "SQLite зберігає точно лише цілі до 2^63"
         } else if type == "json" && kind == "mongodb" && _dbIsSql(from) {
             append(notes, where + ": JSON став вкладеним документом (де є числа понад 15 цифр - лишився текстом)")
+        } else if (type == "date" || type == "time") && kind == "mongodb" || type == "time" && kind == "clickhouse" {
+            append(notes, where + ": " + mapGet(c, "native") + " став текстом")
         } else if (type == "datetime" || type == "timestamptz") && kind == "mongodb" {
             append(notes, where + ": час став датою MongoDB - UTC, до мілісекунд")
         } else if type == "timestamptz" && kind == "mysql" {
@@ -368,19 +493,22 @@ func _dbRead(db, table, cols, notes, fn) {
 
 // ---------------------------------------------------------------- запис у приймач
 
-func _dbCopyTable(from, to, table, cols, notes, progress) {
-    var kind = mapGet(to, "kind")
+// Створити таблицю -> функція, що пише в неї пачку рядків
+func _dbWriter(to, table, cols, notes) {
     if len(cols) == 0 {
         throw "dbCopy: " + table + ": немає колонок"
     }
-    var put = null
-    if kind == "mongodb" {
-        put = _dbMongoWriter(mapGet(to, "conn"), table, cols, notes)
-    } else if kind == "clickhouse" {
-        put = _dbClickWriter(mapGet(to, "conn"), table, cols)
-    } else {
-        put = _dbSqlWriter(to, table, cols, notes)
+    if mapGet(to, "kind") == "mongodb" {
+        return _dbMongoWriter(mapGet(to, "conn"), table, cols, notes)
     }
+    if mapGet(to, "kind") == "clickhouse" {
+        return _dbClickWriter(mapGet(to, "conn"), table, cols)
+    }
+    return _dbSqlWriter(to, table, cols, notes)
+}
+
+func _dbCopyTable(from, to, table, cols, put, notes, progress) {
+    var kind = mapGet(to, "kind")
     var st = _sqlMap(["rows", [], "size", 0, "total", 0])
     var flush = func() {
         var rows = mapGet(st, "rows")
@@ -517,7 +645,7 @@ func _dbClickWriter(conn, table, cols) {
         for r in rows {
             var m = newMap()
             for i in 0..len(cols) {
-                mapSet(m, mapGet(cols[i], "name"), _dbToClick(r[i], mapGet(cols[i], "type"), table + "." + mapGet(cols[i], "name")))
+                mapSet(m, mapGet(cols[i], "name"), _dbToClick(r[i], cols[i], table + "." + mapGet(cols[i], "name")))
             }
             append(out, m)
         }
@@ -525,7 +653,11 @@ func _dbClickWriter(conn, table, cols) {
     }
 }
 
-func _dbToClick(v, type, where) {
+func _dbToClick(v, c, where) {
+    var type = mapGet(c, "type")
+    if v == null && mapGet(c, "pk") > 0 {
+        throw "dbCopy: " + where + ": у ключі є NULL, а ClickHouse в ключі його не приймає - виправ дані в джерелі"
+    }
     if v == null {
         return null
     }
@@ -551,6 +683,9 @@ func _dbClickColumns(conn, table, notes) {
         if mapGet(r, "dk") == "ALIAS" || mapGet(r, "dk") == "EPHEMERAL" {
             append(notes, table + "." + mapGet(r, "name") + ": " + mapGet(r, "dk") + " - колонку не перенесено")
             continue
+        }
+        if mapGet(r, "dk") != "" {
+            append(notes, table + "." + mapGet(r, "name") + ": " + mapGet(r, "dk") + " не перенесено (значення - так)")
         }
         var full = mapGet(r, "type")
         var type = full
@@ -620,6 +755,9 @@ func _dbClickColumns(conn, table, notes) {
         } else if type == "String" || startsWith(type, "FixedString(") {
             append(sums, "toString(ifNull(countIf(NOT isValidUTF8(ifNull(" + id + ", '')) OR position(ifNull(" + id + ", ''), '\\0') > 0), 0)) AS __nx_" + toString(i))
         }
+        if t == "json" {
+            append(sums, "toString(countIf(NOT isValidUTF8(" + expr + "))) AS __nx_" + toString(i))
+        }
         mapSet(c, "type", t)
         mapSet(c, "native", full)
         mapSet(c, "expr", expr)
@@ -634,6 +772,8 @@ func _dbClickColumns(conn, table, notes) {
             if mapGet(c, "type") == "uint64" && (len(fact) < 19 || (len(fact) == 19 && fact <= "9223372036854775807")) {
                 mapSet(c, "type", "int64")
                 append(notes, table + "." + mapGet(c, "name") + ": UInt64 став 64-бітним цілим зі знаком (усі значення вміщуються)")
+            } else if mapGet(c, "type") == "json" && fact != "0" {
+                throw "dbCopy: " + table + "." + mapGet(c, "name") + ": усередині " + mapGet(c, "native") + " є двійкові значення (не UTF-8) - JSON їх спотворив би; перетвори їх у джерелі, напр. hex()"
             } else if mapGet(c, "type") == "text" && fact != "0" {
                 mapSet(c, "type", "bytes")
                 mapSet(c, "expr", "hex(" + clickIdent(mapGet(c, "from")) + ")")
@@ -658,8 +798,10 @@ func _dbClickRead(conn, table, cols, fn) {
     var parts = max([1, floor(size / (mapGet(conn, "maxMessage") / 8)) + 1, floor(rows / 100000) + 1])
     var hash = []
     for c in cols {
-        append(hash, "toString(" + clickIdent(mapGet(c, "from")) + ")")
+        // NULL у будь-якій колонці дав би NULL замість хешу, і рядок не потрапив би в жодну частину
+        append(hash, "ifNull(toString(" + clickIdent(mapGet(c, "from")) + "), '')")
     }
+    var seen = 0
     var p = 0
     while p < parts {
         var where = ""
@@ -678,8 +820,12 @@ func _dbClickRead(conn, table, cols, fn) {
                 }
             }
             fn(r)
+            seen = seen + 1
         }
         p = p + 1
+    }
+    if seen != rows {
+        throw "dbCopy: " + table + ": у джерелі " + toString(rows) + " рядків, а прочитано " + toString(seen) + " - зупини запис у таблицю й повтори"
     }
 }
 
@@ -697,9 +843,27 @@ func _dbMongoIndexes(conn, coll) {
     return out
 }
 
+// Нова порожня колекція; з джерелом from - з тими самими властивостями (capped, validator, collation, timeseries...)
+func _dbMongoCreate(from, to, coll) {
+    var cmd = mongoDoc(["create", coll])
+    if from != null {
+        for c in _dbMongoList(from) {
+            if mapGet(c, "name") == coll {
+                for k in mapKeys(mapGet(c, "options")) {
+                    mapSet(cmd, k, mapGet(mapGet(c, "options"), k))
+                }
+            }
+        }
+    }
+    mongoCommand(to, cmd)
+    // однакову колекцію MongoDB 7 "створює" ще раз без помилки
+    if mongoCount(to, coll, null) != 0 {
+        throw "dbCopy: у приймачі вже є колекція \"" + coll + "\" - її не змінено"
+    }
+}
+
 // MongoDB -> MongoDB: документи байтами, як є, з індексами
 func _dbRawMongo(from, to, coll, progress) {
-    mongoCommand(to, mongoDoc(["create", coll]))
     var ixs = _dbMongoIndexes(from, coll)
     if len(ixs) > 0 {
         mongoCommand(to, mongoDoc(["createIndexes", coll, "indexes", ixs]))
@@ -730,6 +894,33 @@ func _dbRawMongo(from, to, coll, progress) {
     flush()
     mapSet(from, "exact", true)
     return mapGet(st, "total")
+}
+
+// decimal128 без експоненти: "1.5E-7" -> "0.00000015"
+func _dbDec(text) {
+    var e = indexOf(text, "E")
+    if e < 0 {
+        return text
+    }
+    var exp = toInt(replace(substring(text, e + 1), "+", ""))
+    var sign = ""
+    var m = substring(text, 0, e)
+    if startsWith(m, "-") {
+        sign = "-"
+        m = substring(m, 1)
+    }
+    if abs(exp) > 80 {
+        return repeat("9", 100)
+    }
+    var dot = indexOf(m + ".", ".") + exp
+    var digits = replace(m, ".", "")
+    if dot <= 0 {
+        return sign + "0." + repeat("0", 0 - dot) + digits
+    }
+    if dot >= len(digits) {
+        return sign + digits + repeat("0", dot - len(digits))
+    }
+    return sign + substring(digits, 0, dot) + "." + substring(digits, dot)
 }
 
 // Тип одного значення документа
@@ -768,8 +959,11 @@ func _dbMongoKind(v) {
         }
         return "bytes"
     }
-    if s == "MongoRaw" && v.type == 19 && regexTest(v.text, "^-?[0-9.]+$") {
-        return "decimal"
+    if s == "MongoRaw" && v.type == 19 {
+        if len(_dbDec(v.text)) <= 80 && regexTest(v.text, "^-?[0-9]") {
+            return "decimal"
+        }
+        return "decimal-текст"
     }
     return "json"
 }
@@ -802,10 +996,11 @@ func _dbMongoColumns(conn, coll, notes) {
             } else if kind == "int" && abs(v) > 2147483647 {
                 mapSet(f, "big", true)
             } else if kind == "decimal" {
-                var dot = indexOf(v.text, ".")
-                var digits = len(replace(v.text, "-", ""))
+                var dec = _dbDec(v.text)
+                var dot = indexOf(dec, ".")
+                var digits = len(replace(dec, "-", ""))
                 if dot >= 0 {
-                    var scale = len(v.text) - dot - 1
+                    var scale = len(dec) - dot - 1
                     mapSet(f, "scale", max([mapGet(f, "scale"), scale]))
                     digits = digits - scale - 1
                 }
@@ -828,6 +1023,8 @@ func _dbMongoColumns(conn, coll, notes) {
             append(notes, where + ": усюди null - колонка текстова")
         } else if len(kinds) == 1 {
             type = kinds[0]
+        } else if join(kinds, ",") == "decimal,decimal-текст" {
+            type = "decimal-текст"
         } else if join(kinds, ",") == "float64,int" {
             type = "float64"
         } else if join(kinds, ",") == "int,long" {
@@ -854,6 +1051,9 @@ func _dbMongoColumns(conn, coll, notes) {
             } else if len(kinds) == 1 {
                 append(notes, where + ": вкладені дані - колонка JSON")
             }
+        } else if type == "decimal-текст" {
+            mapSet(c, "type", "text")
+            append(notes, where + ": decimal128 став текстом (є NaN, нескінченність або понад 80 цифр)")
         } else if type == "int" {
             mapSet(c, "type", "int32")
             if mapGet(f, "big") {
@@ -946,13 +1146,16 @@ func _dbFromMongo(v, c, coll) {
         return _dbMongoJson(v)
     }
     var kind = _dbMongoKind(v)
-    if kind != native && !(kind == "int" && (native == "float64" || native == "long")) {
+    if kind != native && !(kind == "int" && (native == "float64" || native == "long")) && !(kind == "decimal" && native == "decimal-текст") {
         throw "dbCopy: " + coll + "." + mapGet(c, "from") + ": під час перенесення змінився тип значення - зупини запис у базу й повтори"
     }
     if kind == "id" {
         return v.hex
     }
-    if kind == "long" || kind == "decimal" {
+    if kind == "decimal" {
+        return _dbDec(v.text)
+    }
+    if kind == "long" || kind == "decimal-текст" {
         return v.text
     }
     if kind == "timestamptz" {
@@ -969,7 +1172,21 @@ func _dbFromMongo(v, c, coll) {
 }
 
 func _dbMongoWriter(conn, coll, cols, notes) {
-    mongoCommand(conn, mongoDoc(["create", coll]))
+    var unique = newMap()
+    for c in sort(cols, func(a, b) { return mapGet(a, "pk") - mapGet(b, "pk") }) {
+        if mapGet(c, "pk") > 0 {
+            mapSet(unique, mapGet(c, "name"), 1)
+        }
+    }
+    _dbMongoCreate(null, conn, coll)
+    if len(mapKeys(unique)) > 1 {
+        // складений ключ: _id MongoDB створює сама, а унікальність тримає індекс
+        try {
+            mongoIndex(conn, coll, unique, true)
+        } catch (e) {
+            append(notes, coll + ": унікальність складеного ключа не перенесено (" + toString(e) + ")")
+        }
+    }
     var key = null
     var keys = 0
     var own = false
@@ -988,10 +1205,10 @@ func _dbMongoWriter(conn, coll, cols, notes) {
         for r in rows {
             var d = newMap()
             if keys == 1 && !own {
-                mapSet(d, "_id", _dbToMongo(r[key], cols[key]))
+                mapSet(d, "_id", _dbToMongo(r[key], cols[key], coll, notes))
             }
             for i in 0..len(cols) {
-                mapSet(d, mapGet(cols[i], "name"), _dbToMongo(r[i], cols[i]))
+                mapSet(d, mapGet(cols[i], "name"), _dbToMongo(r[i], cols[i], coll, notes))
             }
             append(docs, d)
         }
@@ -999,7 +1216,7 @@ func _dbMongoWriter(conn, coll, cols, notes) {
     }
 }
 
-func _dbToMongo(v, c) {
+func _dbToMongo(v, c, coll, notes) {
     if v == null {
         return null
     }
@@ -1018,10 +1235,7 @@ func _dbToMongo(v, c) {
     }
     if t == "decimal" {
         var text = toString(v)
-        if regexTest(text, "^[+-]?[0-9.]+([eE][+-]?[0-9]+)?$") {
-            return mongoDecimal(text)
-        }
-        return text
+        return mongoDecimal(text)
     }
     if (t == "int64" || t == "uint64") && isString(v) {
         if len(regexReplace(v, "^-", "")) > 19 || (len(v) == 19 && v > "9223372036854775807") {
@@ -1032,6 +1246,11 @@ func _dbToMongo(v, c) {
     if t == "datetime" || t == "timestamptz" {
         var ms = _dbMs(v)
         if ms == null {
+            // "infinity", роки до нашої ери чи понад 9999
+            var note = coll + "." + mapGet(c, "name") + ": є час, якого дата MongoDB не вміщує, - такі значення лишились текстом"
+            if !contains(notes, note) {
+                append(notes, note)
+            }
             return v
         }
         return MongoDate { ms: ms }
