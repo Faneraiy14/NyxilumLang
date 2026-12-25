@@ -684,7 +684,7 @@ func _sqlPick(db, cols, names) {
                 id = "CONVERT(nvarchar(max), " + id + ") AS " + id
             } else if dt == "sql_variant" {
                 // кожен тип усередині - своїм стилем, інакше money й float губили б цифри
-                id = "CASE CONVERT(varchar(30), SQL_VARIANT_PROPERTY(" + id + ", 'BaseType')) WHEN 'money' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'smallmoney' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'float' THEN CONVERT(nvarchar(4000), CONVERT(float, " + id + "), 3) WHEN 'real' THEN CONVERT(nvarchar(4000), CONVERT(real, " + id + "), 3) WHEN 'binary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) WHEN 'varbinary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) ELSE CONVERT(nvarchar(4000), " + id + ", 121) END AS " + id
+                id = "CASE CONVERT(varchar(30), SQL_VARIANT_PROPERTY(" + id + ", 'BaseType')) WHEN 'money' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'smallmoney' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'float' THEN CONVERT(nvarchar(4000), CONVERT(float, " + id + "), 3) WHEN 'real' THEN CONVERT(nvarchar(4000), CONVERT(real, " + id + "), 3) WHEN 'varchar' THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) WHEN 'char' THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) WHEN 'binary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) WHEN 'varbinary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) ELSE CONVERT(nvarchar(4000), " + id + ", 121) END AS " + id
             } else if dt == "hierarchyid" {
                 id = id + ".ToString() AS " + id
             }
@@ -1592,7 +1592,7 @@ func _sqlTimeDigits(kind, col) {
 
 // Наявна таблиця приймача може бути вужчою: MySQL і Postgres мовчки округлюють дроби й секунди, відрізають пробіли.
 // Якщо в джерелі є значення, яке змінилось би, - помилка до перенесення
-func _sqlCheckNarrow(from, to, table, cols) {
+func _sqlCheckNarrow(from, to, table, cols, notes) {
     var pg = mapGet(from, "kind") == "postgres"
     var lite = mapGet(from, "kind") == "sqlite"
     var toLite = mapGet(to, "kind") == "sqlite"
@@ -1609,7 +1609,13 @@ func _sqlCheckNarrow(from, to, table, cols) {
             var id = sqlIdent(from, name)
             var bad = ""
             var frac = contains(["decimal", "float64", "float32"], st)
-            if mapGet(to, "kind") == "mssql" && mapGet(from, "kind") != "mssql" {
+            if mapHas(c, "keepZone") && mapGet(d, "dt") != "datetimeoffset" {
+                mapRemove(c, "keepZone")
+            }
+            if st == "timestamptz" && dt == "datetime" && mapGet(to, "kind") != "mysql" {
+                append(notes, table + "." + name + ": у приймачі час без пояса - записано за Грінвічем (UTC)")
+            }
+            if mapGet(to, "kind") == "mssql" {
                 if mapGet(d, "dt") == "smalldatetime" {
                     throw "sqlCopy: " + table + "." + name + ": у приймачі smalldatetime - секунди були б утрачені (зроби datetime2)"
                 }
@@ -1730,9 +1736,6 @@ func _sqlValue(v, col, fromKind, toKind, where, notes) {
             }
             return null
         }
-        if isString(v) && _sqlGetOr(col, "asciiOnly", false) && regexTest(v, "[^\\x00-\\x7f]") {
-            throw "sqlCopy: " + where + ": у приймачі varchar - літери поза ASCII могли б стати знаками питання (зроби nvarchar)"
-        }
     }
     return v
 }
@@ -1832,6 +1835,40 @@ func _sqlLiteValue(v, t, toKind) {
     return v
 }
 
+// Межі довжини колонок таблиці SQL Server: [скільки, чи в байтах UTF-8] або null. Перевіряємо самі: зайві пробіли в
+// кінці сервер відрізає мовчки
+func _sqlRooms(to, table, names) {
+    var out = []
+    for n in names {
+        append(out, null)
+    }
+    if mapGet(to, "kind") == "mssql" {
+        for c in sqlColumns(to, table) {
+            var at = indexOf(names, mapGet(c, "name"))
+            if at >= 0 && (mapGet(c, "type") == "text" || mapGet(c, "type") == "bytes") && !isNull(mapGet(c, "size")) {
+                out[at] = [mapGet(c, "size"), !startsWith(mapGet(c, "dt"), "n") && contains(toString(mapGet(c, "coll")), "_UTF8")]
+            }
+        }
+    }
+    return out
+}
+
+func _sqlFits(v, room, ascii, where) {
+    if isString(v) && ascii && regexTest(v, "[^\\x00-\\x7f]") {
+        throw "sqlCopy: " + where + ": у приймачі varchar - літери поза ASCII могли б стати знаками питання (зроби nvarchar)"
+    }
+    if room == null || !(isString(v) || isArray(v)) {
+        return null
+    }
+    var size = len(v)
+    if room[1] && isString(v) {
+        size = utf8ByteCount(v)
+    }
+    if size > room[0] {
+        throw "sqlCopy: " + where + ": значення довжиною " + toString(size) + " не вміщується в приймачі (межа " + toString(room[0]) + ") - розшир колонку"
+    }
+}
+
 func _sqlCopyRows(from, to, table, cols, notes, progress) {
     var names = []
     var marks = []
@@ -1851,11 +1888,7 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     if toKind == "mssql" {
         maxRows = min([200, max([1, floor(2000 / len(cols))])])
     }
-    // межа довжини в приймачі: зайві пробіли в кінці SQL Server відрізає мовчки
-    var room = []
-    for c in cols {
-        append(room, null)
-    }
+    var room = _sqlRooms(to, table, names)
     // стан у мапі: замикання змінює його з рядка в рядок
     var st = _sqlMap(["rows", 0, "size", 0, "params", [], "total", 0])
     var flush = func() {
@@ -1884,9 +1917,7 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
             var v = _sqlValue(mapGet(r, names[i]), cols[i], fromKind, toKind, table + "." + names[i], notes)
             append(params, v)
             if isString(v) || isArray(v) {
-                if room[i] != null && len(v) > room[i] {
-                    throw "sqlCopy: " + table + "." + names[i] + ": значення довжиною " + toString(len(v)) + " не вміщується в приймачі (межа " + toString(room[i]) + ") - розшир колонку"
-                }
+                _sqlFits(v, room[i], _sqlGetOr(cols[i], "asciiOnly", false), table + "." + names[i])
                 size = size + len(v)
             }
             i = i + 1
@@ -1902,10 +1933,6 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     if toKind == "mssql" {
         // свої значення лічильника - лише з дозволу, і лише для однієї таблиці за раз
         for c in sqlColumns(to, table) {
-            var at = indexOf(names, mapGet(c, "name"))
-            if at >= 0 && (mapGet(c, "type") == "text" || mapGet(c, "type") == "bytes") {
-                room[at] = mapGet(c, "size")
-            }
             own = own || (mapGet(c, "auto") && contains(names, mapGet(c, "name")))
         }
         if own {
@@ -2430,7 +2457,7 @@ func _sqlCopyAll(from, to, opts) {
     _sqlFixKeys(info, tables, notes)
     for t in tables {
         if contains(have, t) {
-            _sqlCheckNarrow(from, to, t, mapGet(mapGet(info, t), "cols"))
+            _sqlCheckNarrow(from, to, t, mapGet(mapGet(info, t), "cols"), notes)
         }
     }
     _sqlExtras(from, notes)
@@ -2580,12 +2607,19 @@ func _sqlSetNext(to, table, cols, next) {
     }
     if mapGet(to, "kind") == "mssql" {
         var now = _sqlNextId(to, table, cols)
-        if !isNull(now) && !isNull(next) && _sqlIsCount(next) && toDouble(next) > toDouble(now) {
+        var step = "1"
+        for c in cols {
+            if mapGet(c, "auto") {
+                step = mapGet(c, "step")
+            }
+        }
+        var down = startsWith(step, "-")
+        if !isNull(now) && !isNull(next) && regexTest(toString(next), "^-?[0-9]{1,38}$") && ((!down && toDouble(next) > toDouble(now)) || (down && toDouble(next) < toDouble(now))) {
             // після хоч одного рядка RESEED задає ПОПЕРЕДНЄ значення
             var used = !isNull(sqlOne(to, "SELECT 1 AS x FROM sys.identity_columns WHERE last_value IS NOT NULL AND object_id = " + SQL_MS_TABLE, [table]))
             var seed = toString(next)
             if used {
-                seed = mapGet(sqlOne(to, "SELECT CONVERT(varchar(40), CONVERT(decimal(38,0), ?) - 1) AS n", [seed]), "n")
+                seed = mapGet(sqlOne(to, "SELECT CONVERT(varchar(40), CONVERT(decimal(38,0), ?) - CONVERT(decimal(38,0), ?)) AS n", [seed, step]), "n")
             }
             sqlExec(to, "DBCC CHECKIDENT (" + _sqlQuote(to, sqlIdent(to, table)) + ", RESEED, " + seed + ") WITH NO_INFOMSGS", [])
         }
