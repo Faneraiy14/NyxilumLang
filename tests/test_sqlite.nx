@@ -107,6 +107,70 @@ func corners() {
     sqliteClose(db)
 }
 
+// Знахідки аудиту запитів 25.12.2026; еталон - справжній SQLite
+func auditQueries() {
+    var db = sqliteOpen("sqlite::memory:")
+    var each = func(setup, act, bad, check, want, what) {
+        var d = sqliteOpen("sqlite::memory:")
+        sqliteScript(d, setup)
+        var err = ""
+        try {
+            sqliteScript(d, act)
+        } catch (e) {
+            err = toString(e)
+        }
+        if bad == "" {
+            assertEqual(err, "", what)
+        } else {
+            assertTrue(contains(err, bad), what + ": помилка " + bad + ", а маємо \"" + err + "\"")
+        }
+        eq(rows(d, check, []), want, what)
+        sqliteClose(d)
+    }
+    var fk = "FOREIGN KEY constraint failed"
+    var low = "PRAGMA foreign_keys = ON; CREATE TABLE p (u TEXT PRIMARY KEY COLLATE NOCASE); CREATE TABLE c (r TEXT REFERENCES p"
+    each(low + "); INSERT INTO p VALUES ('abc'); INSERT INTO c VALUES ('ABC')", "DELETE FROM p", fk, "SELECT u FROM p", [["abc"]], "дитина 'ABC' батька 'abc' (NOCASE)")
+    each(low + " ON DELETE CASCADE); CREATE INDEX i ON c(r); INSERT INTO p VALUES ('abc'); INSERT INTO c VALUES ('ABC')", "DELETE FROM p", "", "SELECT count(*) FROM c", [[0]], "CASCADE за порядком батька")
+    each(low + " DEFERRABLE INITIALLY DEFERRED); INSERT INTO p VALUES ('x'); INSERT INTO c VALUES ('X')", "BEGIN; DELETE FROM p; COMMIT", fk, "SELECT count(*) FROM c", [[1]], "відкладений ключ, NOCASE")
+    var num = "PRAGMA foreign_keys = ON; CREATE TABLE p (id INT UNIQUE); CREATE TABLE c (r REFERENCES p(id)"
+    each(num + "); INSERT INTO p VALUES (1); INSERT INTO c VALUES ('1')", "DELETE FROM p", fk, "SELECT count(*) FROM p", [[1]], "дитина '1' батька 1")
+    each(num + " ON DELETE CASCADE); CREATE INDEX i ON c(r); INSERT INTO p VALUES (1); INSERT INTO c VALUES (1), ('1'), (1.0)", "DELETE FROM p", "", "SELECT count(*) FROM c", [[0]], "CASCADE: 1, '1' і 1.0")
+    each("PRAGMA foreign_keys = ON; CREATE TABLE p (u TEXT UNIQUE); CREATE TABLE c (r REFERENCES p(u)); INSERT INTO p VALUES ('2')", "INSERT INTO c VALUES (3)", fk, "SELECT count(*) FROM c", [[0]], "немає батька, дитина - число")
+    each("PRAGMA foreign_keys = ON; CREATE TABLE p (u); CREATE TABLE c (r REFERENCES p(u)); INSERT INTO p VALUES (1)", "INSERT INTO c VALUES (1)", "mismatch", "SELECT count(*) FROM c", [[0]], "ключ на неунікальну колонку")
+    // порядок перевірок: REPLACE - останнім
+    each("CREATE TABLE c (id INTEGER PRIMARY KEY ON CONFLICT REPLACE, b UNIQUE ON CONFLICT IGNORE); INSERT INTO c VALUES (1, 1), (2, 2)", "INSERT INTO c VALUES (1, 2)", "", "SELECT * FROM c", [[1, 1], [2, 2]], "IGNORE раніше за REPLACE")
+    each("CREATE TABLE c (a UNIQUE ON CONFLICT REPLACE, b, c, PRIMARY KEY (a, c)); INSERT INTO c VALUES (1, 1, 1)", "INSERT INTO c VALUES (1, 2, 1)", "UNIQUE", "SELECT b FROM c", [[1]], "ABORT раніше за REPLACE")
+    each("CREATE TABLE c (id INTEGER PRIMARY KEY, a UNIQUE, b UNIQUE, n); INSERT INTO c VALUES (1, 1, 1, 0), (2, 2, 2, 0)", "INSERT INTO c VALUES (3, 1, 2, 0) ON CONFLICT(b) DO UPDATE SET n = n + 10", "", "SELECT n FROM c", [[0], [10]], "спершу ціль ON CONFLICT")
+    each("CREATE TABLE c (id INTEGER PRIMARY KEY, b UNIQUE, n); INSERT INTO c VALUES (1, 1, 0)", "INSERT INTO c VALUES (7, 1, 0) ON CONFLICT(b) DO UPDATE SET n = excluded.id", "", "SELECT id, n FROM c", [[1, 7]], "excluded.id")
+    each("CREATE TABLE c (a UNIQUE, b NOT NULL ON CONFLICT IGNORE); INSERT INTO c VALUES (1, 1)", "INSERT INTO c VALUES (1, 2) ON CONFLICT(a) DO UPDATE SET b = NULL", "NOT NULL", "SELECT b FROM c", [[1]], "DO UPDATE: порушення - завжди помилка")
+    var one = [
+        "strftime('%l|%k|%G|%V|%g', '2024-01-01')", "12| 0|2024|01|24",
+        "strftime('%G-%V', '2027-01-03')", "2026-53",
+        "time('23:59:59.9999')", "23:59:59",
+        "date('2024-01-01 23:59:59.9999')", "2024-01-01",
+        "1_000 + 0x1_0", 1016,
+        "quote(1e400) || quote(-1e400)", "9.0e+999-9.0e+999",
+        "1 = NOT 0", 1,
+        "0 = NOT -1 << 3", 1
+    ]
+    for i in 0..len(one) / 2 {
+        eq(rows(db, "SELECT " + one[i * 2], []), [[one[i * 2 + 1]]], one[i * 2])
+    }
+    eq(rows(db, "WITH a AS (SELECT x + 1 AS y FROM b), b AS (SELECT 1 AS x) SELECT y FROM a", []), [[2]], "CTE бачить наступні")
+    sqliteScript(db, "CREATE TABLE p (id); CREATE TABLE c (pk, v); INSERT INTO p VALUES (1), (2); INSERT INTO c VALUES (1, 'a'), (2, 'b')")
+    eq(rows(db, "SELECT id, (WITH q AS (SELECT * FROM c WHERE pk = p.id) SELECT v FROM (SELECT v FROM q)) FROM p", []), [[1, "a"], [2, "b"]], "CTE в корельованому підзапиті")
+    for q in ["SELECT 1abc", "WITH p AS (SELECT * FROM p) SELECT * FROM p"] {
+        var got = ""
+        try {
+            sqliteQuery(db, q, [])
+        } catch (e) {
+            got = toString(e)
+        }
+        assertTrue(got != "", "мала бути помилка: " + q)
+    }
+    sqliteClose(db)
+}
+
 func constraints() {
     var db = sqliteOpen(":memory:")
     sqliteScript(db, "PRAGMA foreign_keys = ON; CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT UNIQUE COLLATE NOCASE, n INT CHECK (n > 0)); CREATE TABLE c (id INTEGER PRIMARY KEY, p INT NOT NULL REFERENCES p(id) ON DELETE CASCADE, q INT REFERENCES p(id) ON DELETE SET NULL); INSERT INTO p VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 1); INSERT INTO c VALUES (1, 1, 2), (2, 2, 1), (3, 3, 1);")
@@ -303,6 +367,7 @@ func main() {
     language()
     values()
     corners()
+    auditQueries()
     constraints()
     files(dir)
     failures(dir)

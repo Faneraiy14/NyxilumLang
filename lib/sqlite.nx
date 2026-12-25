@@ -472,7 +472,7 @@ func _sqPickAct(stmt, own) {
 }
 
 // Записати рядок. vals - значення всіх колонок, rowid - null для нового автоматичного; oldId/old - рядок, що змінюється.
-// onHit(rowid, індекс або null) -> true, якщо конфлікт залагоджено (upsert). -> rowid або null, якщо рядок пропущено
+// onHit(rowid, індекс або null) -> true, якщо конфлікт залагоджено (upsert); onHit(null, null) - перелік умов ON CONFLICT. -> rowid або null, якщо рядок пропущено
 func _sqStoreRow(db, tab, vals, rowid, act, oldId, old, onHit) {
     var w = _sqWriter(db, tab)
     var st = db.st
@@ -537,54 +537,53 @@ func _sqStoreRow(db, tab, vals, rowid, act, oldId, old, onHit) {
             _sqActFail(db, _sqPickAct(act, ""), "CHECK", tab.name + ": не виконано CHECK (" + c[1] + ") (CHECK constraint failed)")
         }
     }
-    // унікальність: rowid, тоді індекси
-    if (oldId == null || _sqCmpNum(oldId, rowid) != 0) && _sqFindRow(st, tab.root, rowid) != null {
-        if onHit != null && onHit(rowid, null) {
-            return null
-        }
-        var ra = _sqPickAct(act, tab.ipkAct)
-        if ra == "IGNORE" {
-            return null
-        }
-        if ra != "REPLACE" {
-            var kn = "rowid"
-            if tab.ipk >= 0 {
-                kn = tab.cols[tab.ipk].name
-            }
-            _sqActFail(db, ra, "UNIQUE", "рядок з " + tab.name + "." + kn + " = " + _sqIntText(rowid) + " уже є (UNIQUE constraint failed)")
-        }
-        _sqReplaceRow(db, tab, rowid)
-        fill()
-    }
+    // унікальність
     var keys = []
     for e in w.idx {
-        var key = _sqIndexKey(e)
-        append(keys, key)
-        if key != null && e[0].uniq {
-            var hit = _sqIndexHit(st, e[0], key)
-            if hit != null && (oldId == null || _sqCmpNum(hit, oldId) != 0) {
-                if onHit != null && onHit(hit, e[0]) {
-                    return null
-                }
-                var ua = _sqPickAct(act, e[0].act)
-                if ua == "IGNORE" {
-                    return null
-                }
-                if ua != "REPLACE" {
-                    var cn = []
-                    for c in e[0].cols {
-                        if c[0] >= 0 {
-                            append(cn, tab.name + "." + tab.cols[c[0]].name)
-                        } else {
-                            append(cn, "індекс " + e[0].name)
-                        }
-                    }
-                    _sqActFail(db, ua, "UNIQUE", "таке значення вже є: " + join(cn, ", ") + " (UNIQUE constraint failed)")
-                }
+        append(keys, _sqIndexKey(e))
+    }
+    for x in _sqCheckOrder(tab, w, keys, act, onHit) {
+            var hit = null
+            var ix = null
+            var own = tab.ipkAct
+            if x >= 0 {
+                ix = w.idx[x][0]
+                own = ix.act
+                hit = _sqIndexHit(st, ix, keys[x])
+            } else if _sqFindRow(st, tab.root, rowid) != null {
+                hit = rowid
+            }
+            if hit == null || (oldId != null && _sqCmpNum(hit, oldId) == 0) {
+                continue
+            }
+            if onHit != null && onHit(hit, ix) {
+                return null
+            }
+            var a = _sqPickAct(act, own)
+            if a == "IGNORE" {
+                return null
+            }
+            if a == "REPLACE" {
                 _sqReplaceRow(db, tab, hit)
                 fill()
+                continue
             }
-        }
+            if ix == null {
+                var kn = "rowid"
+                if tab.ipk >= 0 {
+                    kn = tab.cols[tab.ipk].name
+                }
+                _sqActFail(db, a, "UNIQUE", "рядок з " + tab.name + "." + kn + " = " + _sqIntText(rowid) + " уже є (UNIQUE constraint failed)")
+            }
+            var cn = []
+            for c in ix.cols {
+                if c[0] >= 0 {
+                    append(cn, tab.name + "." + tab.cols[c[0]].name)
+                } else {
+                    append(cn, "індекс " + ix.name)
+                }
+            }
+            _sqActFail(db, a, "UNIQUE", "таке значення вже є: " + join(cn, ", ") + " (UNIQUE constraint failed)")
     }
     if oldId != null {
         _sqDropRow(db, tab, oldId)
@@ -609,6 +608,66 @@ func _sqStoreRow(db, tab, vals, rowid, act, oldId, old, onHit) {
         }
     }
     return rowid
+}
+
+// Порядок перевірок унікальності, як у SQLite: номери в w.idx, -1 - rowid. Спершу цілі ON CONFLICT(...) DO, тоді те, що може
+// відмовити чи пропустити рядок (новіші індекси раніше), і лише потім оголошене REPLACE: інакше заміна видалила б рядки,
+// а новий так і не записався б
+func _sqCheckOrder(tab, w, keys, act, onHit) {
+    var plain = []
+    var late = []
+    var x = len(w.idx) - 1
+    while x >= 0 {
+        if w.idx[x][0].uniq && keys[x] != null {
+            if w.idx[x][0].act == "REPLACE" {
+                append(late, x)
+            } else {
+                append(plain, x)
+            }
+        }
+        x = x - 1
+    }
+    for y in late {
+        append(plain, y)
+    }
+    var ups = []
+    if onHit != null {
+        ups = onHit(null, null)
+    }
+    var out = []
+    if len(ups) == 0 || ups[0][0] == null {
+        if tab.ipkAct == "REPLACE" && act == "" && len(ups) == 0 {
+            append(plain, -1)
+            return plain
+        }
+        append(out, -1)
+    }
+    var isRow = func(u) { return len(u[0]) == 1 && u[0][0] == tab.ipk }
+    var i = 0
+    while i < len(ups) && ups[i][0] != null {
+        if isRow(ups[i]) {
+            if !contains(out, -1) {
+                append(out, -1)
+            }
+        } else {
+            for y in plain {
+                if !contains(out, y) && _sqSameCols(w.idx[y][0], ups[i][0]) {
+                    append(out, y)
+                    break
+                }
+            }
+            if !contains(out, -1) && (i + 1 >= len(ups) || ups[i + 1][0] == null || isRow(ups[i + 1])) {
+                append(out, -1)
+            }
+        }
+        i = i + 1
+    }
+    for y in plain {
+        if !contains(out, y) {
+            append(out, y)
+        }
+    }
+    return out
 }
 
 func _sqReplaceRow(db, tab, rowid) {
@@ -719,14 +778,30 @@ func _sqParent(db, fk) {
             append(cols, at)
         }
     }
-    if len(cols) != len(fk.cols) || contains(cols, -1) {
+    var ok = len(cols) == len(fk.cols) && !contains(cols, -1)
+    if ok && !(len(cols) == 1 && cols[0] == p.ipk) {
+        // батьківські колонки мають бути ключем чи унікальним індексом зі своїм порядком сортування
+        ok = false
+        for ix in p.idx {
+            if ix.uniq && ix.where == null && _sqSameCols(ix, cols) {
+                var same = true
+                for c in ix.cols {
+                    same = same && _sqOr(c[2], "BINARY") == _sqOr(p.cols[c[0]].coll, "BINARY")
+                }
+                ok = ok || same
+            }
+        }
+        ok = ok || p.worowid
+    }
+    if !ok {
         _sqFail("SQL", "зовнішній ключ на " + fk.ref + " не відповідає її колонкам (foreign key mismatch)")
     }
     return [p, cols]
 }
 
-// Рядки таблиці, де cols = vals: rowid у масиві (limit - скільки досить)
-func _sqRowsWhere(db, tab, cols, vals, limit) {
+// Рядки таблиці, де cols = vals: rowid у масиві (limit - скільки досить). par - [батько, його колонки], коли vals - значення
+// батька, а шукаємо дітей: порівнює порядок сортування (collation) батька, а числа й текст зводяться, як у "батько = дитина"
+func _sqRowsWhere(db, tab, cols, vals, limit, par) {
     var st = db.st
     var out = []
     for v in vals {
@@ -738,9 +813,24 @@ func _sqRowsWhere(db, tab, cols, vals, limit) {
         _sqUnsup("зовнішній ключ на таблицю WITHOUT ROWID")
     }
     var want = []
+    var colls = []
+    var conv = []
+    var plain = true        // значення в колонках порівнюються, як лежать
     var k = 0
     while k < len(cols) {
-        append(want, _sqAff(vals[k], tab.cols[cols[k]].aff))
+        var own = tab.cols[cols[k]]
+        if par == null {
+            append(want, _sqAff(vals[k], own.aff))
+            append(colls, own.coll)
+            append(conv, "")
+        } else {
+            var pc = par[0].cols[par[1][k]]
+            var cv = _sqConv(pc.aff, own.aff)
+            append(want, _sqAff(_sqAff(vals[k], pc.aff), cv[0]))
+            append(colls, pc.coll)
+            append(conv, cv[1])
+            plain = plain && cv[1] == ""
+        }
         k = k + 1
     }
     if len(cols) == 1 && cols[0] == tab.ipk {
@@ -751,12 +841,12 @@ func _sqRowsWhere(db, tab, cols, vals, limit) {
         return out
     }
     for ix in tab.idx {
-        if ix.where == null && len(ix.cols) >= len(cols) {
+        if plain && ix.where == null && len(ix.cols) >= len(cols) {
             var key = []
             k = 0
             while k < len(cols) {
                 var at = _sqFind(cols, ix.cols[k][0])
-                if at < 0 || ix.cols[k][2] != tab.cols[cols[at]].coll {
+                if at < 0 || _sqOr(ix.cols[k][2], "BINARY") != _sqOr(colls[at], "BINARY") {
                     break
                 }
                 append(key, want[at])
@@ -783,7 +873,7 @@ func _sqRowsWhere(db, tab, cols, vals, limit) {
         _sqLoad(st, tab, R, 0, rowid, cell, n)
         var j = 0
         while j < len(cols) {
-            if R[cols[j]] == null || _sqCmp(R[cols[j]], want[j], tab.cols[cols[j]].coll) != 0 {
+            if R[cols[j]] == null || _sqCmp(_sqAff(R[cols[j]], conv[j]), want[j], colls[j]) != 0 {
                 return false
             }
             j = j + 1
@@ -803,13 +893,13 @@ func _sqTake2(vals, cols) {
 }
 
 // Перевірка [таблиця-дитина, ключ, значення]: порушено, якщо дитина з таким значенням є, а батька немає
-func _sqLater(db, tab, fk, vals, now) {
+func _sqLater(db, tab, fk, vals, fromParent) {
     for v in vals {
         if v == null {
             return null
         }
     }
-    append(db.deferred, [tab, fk, vals, fk.deferred && !now])
+    append(db.deferred, [tab, fk, vals, fk.deferred, fromParent])
 }
 
 func _sqChildCheck(db, tab, vals) {
@@ -827,7 +917,12 @@ func _sqRunChecks(db, all) {
             append(keep, d)
         } else {
             var p = _sqParent(db, d[1])
-            if len(_sqRowsWhere(db, p[0], p[1], d[2], 1)) == 0 && len(_sqRowsWhere(db, d[0], d[1].cols, d[2], 1)) > 0 {
+            // значення батька шукаємо серед дітей за правилами батька, а своє дитина знає й так
+            var par = null
+            if d[4] {
+                par = p
+            }
+            if len(_sqRowsWhere(db, p[0], p[1], d[2], 1, null)) == 0 && len(_sqRowsWhere(db, d[0], d[1].cols, d[2], 1, par)) > 0 {
                 // відкладена перевірка на COMMIT: транзакція лишається відкритою, її можна виправити
                 db.deferred = list
                 _sqFail("FOREIGNKEY", d[0].name + ": немає рядка в " + d[1].ref + " (FOREIGN KEY constraint failed)")
@@ -854,7 +949,7 @@ func _sqChildren(db, tab) {
 
 func _sqParentGone(db, tab, old) {
     for c in _sqChildren(db, tab) {
-        _sqFkAction(db, c, _sqTake2(old, c[2]), null, c[1].del)
+        _sqFkAction(db, tab, c, _sqTake2(old, c[2]), null, c[1].del)
     }
 }
 
@@ -865,24 +960,24 @@ func _sqParentChanged(db, tab, old, vals) {
         var same = true
         var i = 0
         while i < len(a) {
-            if _sqCmp(a[i], b[i], null) != 0 {
+            if _sqCmp(a[i], b[i], tab.cols[c[2][i]].coll) != 0 {
                 same = false
             }
             i = i + 1
         }
         if !same {
-            _sqFkAction(db, c, a, b, c[1].upd)
+            _sqFkAction(db, tab, c, a, b, c[1].upd)
         }
     }
 }
 
-func _sqFkAction(db, c, old, new, act) {
+func _sqFkAction(db, tab, c, old, new, act) {
     var kid = c[0]
     var fk = c[1]
     if act == "NO ACTION" {
-        return _sqLater(db, kid, fk, old, false)
+        return _sqLater(db, kid, fk, old, true)
     }
-    var rows = _sqRowsWhere(db, kid, fk.cols, old, 1000000000)
+    var rows = _sqRowsWhere(db, kid, fk.cols, old, 1000000000, [tab, c[2]])
     if len(rows) == 0 {
         return null
     }
@@ -928,7 +1023,7 @@ func _sqDml(C, p) {
     var with = _sqWith(p)
     var ctes = null
     if len(with) > 0 {
-        ctes = [with, null]
+        ctes = [with, null, null]
     }
     if _sqIs(p, "INSERT") || _sqIs(p, "REPLACE") {
         return _sqInsertStmt(C, p, ctes)
@@ -1093,6 +1188,9 @@ func _sqInsertStmt(C, p, ctes) {
         var hit = null
         if len(ups) > 0 {
             hit = func(rowId, ix) {
+                if rowId == null {
+                    return ups
+                }
                 for u in ups {
                     var mine = u[0] == null || (ix == null && len(u[0]) == 1 && u[0][0] == tab.ipk) || (ix != null && _sqSameCols(ix, u[0]))
                     if mine {
@@ -1106,11 +1204,14 @@ func _sqInsertStmt(C, p, ctes) {
                             k = k + 1
                         }
                         S.R[2 * n + 1] = rowid
+                        if tab.ipk >= 0 {
+                            S.R[2 * n + 1] = vals[tab.ipk]
+                        }
                         var where = u[2]
                         if where != null && _sqTruth(where()) != true {
                             return true
                         }
-                        changed[0] = _sqApplySets(db, tab, S.R, u[1], rowId, "")
+                        changed[0] = _sqApplySets(db, tab, S.R, u[1], rowId, "ABORT")
                         return true
                     }
                 }

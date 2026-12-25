@@ -97,7 +97,11 @@ public static class NxJson
                 case '\n': sb.Append("\\n"); break;
                 case '\r': sb.Append("\\r"); break;
                 case '\t': sb.Append("\\t"); break;
-                default: sb.Append(c); break;
+                default:
+                    // решта керівних: у JSON дозволені лише як \u00XX
+                    if (c < 32) sb.Append("\\u").Append(((int)c).ToString("x4"));
+                    else sb.Append(c);
+                    break;
             }
         }
         sb.Append('"');

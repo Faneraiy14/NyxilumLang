@@ -600,7 +600,12 @@ static void json_str(SB *b, const Str *s)
         case '\n': sb_putc8(b, "\\n"); break;
         case '\r': sb_putc8(b, "\\r"); break;
         case '\t': sb_putc8(b, "\\t"); break;
-        default: sb_putc(b, c);
+        default:
+            if (c < 32) {   /* решта керівних: у JSON дозволені лише як \u00XX */
+                char u[8];
+                snprintf(u, sizeof u, "\\u%04x", c);
+                sb_putc8(b, u);
+            } else sb_putc(b, c);
         }
     }
     sb_putc(b, '"');
