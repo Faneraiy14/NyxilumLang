@@ -116,6 +116,48 @@ def x11_part():
         xv.wait()
         shutil.rmtree(tmp, ignore_errors=True)
 
+def first_frame():
+    """кадр, показаний перед довгою паузою, не губиться, хоч вікно з'являється лише з ним"""
+    if not shutil.which("Xvfb"):
+        return
+    try:
+        from Xlib import X, display
+    except ImportError:
+        return
+    rfd, wfd = os.pipe()
+    xv = subprocess.Popen(["Xvfb", "-displayfd", str(wfd), "-screen", "0", "800x600x24", "-nolisten", "tcp"], pass_fds=(wfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(wfd)
+    dn = ":" + os.read(rfd, 32).decode().strip()
+    os.close(rfd)
+    app = None
+    try:
+        d = display.Display(dn)
+        root = d.screen().root
+        root.change_attributes(event_mask=X.SubstructureRedirectMask)
+        d.sync()
+        e = dict(os.environ, DISPLAY=dn, XAUTHORITY="/nonexistent", NX_NO_CACHE="1")
+        e.pop("NX_HEADLESS", None)
+        app = subprocess.Popen([NX, os.path.join(HERE, "first.nx")], env=e)
+        px = None
+        end = time.time() + 10
+        while time.time() < end and px is None:
+            while d.pending_events():
+                ev = d.next_event()
+                if ev.type == X.MapRequest:
+                    time.sleep(0.05)   # менеджер вікон відповідає не миттю
+                    ev.window.map()
+                    d.sync()
+                    time.sleep(0.4)
+                    px = bytes(ev.window.get_image(50, 50, 1, 1, X.ZPixmap, 0xffffffff).data)[:3].hex()
+            time.sleep(0.02)
+        check("перший кадр видно без читання подій", px, "0000ff")
+    finally:
+        if app is not None:
+            app.kill()
+        xv.kill()
+        xv.wait()
+
 x11_part()
+first_frame()
 print("window_test:", "OK" if fails == 0 else "ПРОВАЛІВ %d" % fails)
 sys.exit(1 if fails else 0)
