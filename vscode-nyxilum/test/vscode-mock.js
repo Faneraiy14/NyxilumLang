@@ -28,6 +28,8 @@ class DocumentSymbol {
 }
 class Diagnostic { constructor(range, message, severity) { Object.assign(this, { range, message, severity }); } }
 
+class TextEdit { static replace(range, newText) { return { range, newText }; } }
+
 const Uri = {
     file(p) { return { scheme: 'file', fsPath: p, toString: () => 'file://' + p }; },
 };
@@ -57,7 +59,7 @@ function doc(file, text, languageId = 'nyxilum') {
 const enumOf = (names) => Object.fromEntries(names.map((n, i) => [n, i]));
 module.exports = {
     Position, Range, Location, MarkdownString, SnippetString, CompletionItem, Hover,
-    SignatureInformation, ParameterInformation, SignatureHelp, DocumentSymbol, Diagnostic, Uri,
+    SignatureInformation, ParameterInformation, SignatureHelp, DocumentSymbol, Diagnostic, TextEdit, Uri,
     CompletionItemKind: enumOf(['Text', 'Method', 'Function', 'Constructor', 'Field', 'Variable', 'Class', 'Interface', 'Module', 'Property', 'Unit', 'Value', 'Enum', 'Keyword', 'Snippet', 'Color', 'File', 'Reference', 'Folder', 'EnumMember', 'Constant', 'Struct']),
     SymbolKind: enumOf(['File', 'Module', 'Namespace', 'Package', 'Class', 'Method', 'Property', 'Field', 'Constructor', 'Enum', 'Interface', 'Function', 'Variable', 'Constant', 'String', 'Number', 'Boolean', 'Array', 'Object', 'Key', 'Null', 'EnumMember', 'Struct']),
     DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
