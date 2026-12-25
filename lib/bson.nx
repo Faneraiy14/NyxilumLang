@@ -1,0 +1,543 @@
+// lib/bson.nx — BSON (двійковий формат документів MongoDB): документ-мапа <-> байти, на чистій NyxilumLang.
+//
+// Відповідність: мапа - документ (порядок ключів зберігається), масив - масив, рядок, true/false, null - як є.
+// Число: ціле до 32 бітів - int32, до 2^53 - int64, решта - double. Типи, яких у мові нема, - структури:
+//   MongoId {hex}          _id документа; порівнюється через ==
+//   MongoDate {ms}         мілісекунди від 1970 (як timeMs())
+//   MongoBytes {bytes, sub} байти (звичайний масив чисел - це масив, а не байти)
+//   MongoLong {text}       ціле поза 2^53 (лише ?exact=true) або щоб примусити int64
+//   MongoDouble {value}    щоб ціле число записалось як double
+//   MongoRaw {type, bytes, text}  решта (decimal128, regex, timestamp, code...): незмінними байтами; text - для людини
+import "bytes.nx"
+
+struct MongoId {
+    hex: string
+}
+
+struct MongoDate {
+    ms: f64
+}
+
+struct MongoBytes {
+    bytes: any
+    sub: f64
+}
+
+struct MongoLong {
+    text: string
+}
+
+struct MongoDouble {
+    value: f64
+}
+
+struct MongoRaw {
+    type: f64
+    bytes: any
+    text: string
+}
+
+func MongoId.operator==(o) {
+    return structName(o) == "MongoId" && self.hex == o.hex
+}
+
+func MongoDate.operator==(o) {
+    return structName(o) == "MongoDate" && self.ms == o.ms
+}
+
+func MongoLong.operator==(o) {
+    return structName(o) == "MongoLong" && self.text == o.text
+}
+
+func _bsBad(what) {
+    throw "BSON: пошкоджені дані (" + what + ")"
+}
+
+// ---------------------------------------------------------------- запис
+
+func _bsKey(out, name) {
+    var b = utf8Encode(name)
+    if contains(b, 0) {
+        throw "BSON: у назві поля не може бути нульового символу"
+    }
+    bytesAppend(out, b)
+    append(out, 0)
+}
+
+// Ціле число |n| <= 2^53 -> 8 байтів LE
+func _bsI64(n) {
+    var hi = floor(n / 4294967296)
+    var lo = n - hi * 4294967296
+    if hi < 0 {
+        hi = hi + 4294967296
+    }
+    return bytesAppend(u32le(lo), u32le(hi))
+}
+
+// Десятковий рядок -> 8 байтів LE; поза межами int64 - помилка
+func _bsI64Text(text) {
+    if !regexTest(text, "^-?[0-9]{1,19}$") {
+        throw "BSON: MongoLong - ціле число рядком (маємо \"" + text + "\")"
+    }
+    var neg = startsWith(text, "-")
+    var hi = 0
+    var lo = 0
+    var i = 0
+    if neg {
+        i = 1
+    }
+    while i < len(text) {
+        lo = lo * 10 + charCode(substring(text, i, 1)) - 48
+        hi = hi * 10 + floor(lo / 4294967296)
+        lo = lo % 4294967296
+        i = i + 1
+    }
+    if hi > 2147483648 || (hi == 2147483648 && (!neg || lo > 0)) {
+        throw "BSON: число " + text + " не вміщується в int64"
+    }
+    if neg {
+        // доповнення до двох
+        if lo == 0 {
+            hi = (4294967296 - hi) % 4294967296
+        } else {
+            hi = 4294967295 - hi
+            lo = 4294967296 - lo
+        }
+    }
+    return bytesAppend(u32le(lo), u32le(hi))
+}
+
+func _bsF64(x) {
+    var b = f64be(x)
+    return [b[7], b[6], b[5], b[4], b[3], b[2], b[1], b[0]]
+}
+
+func _bsText(s) {
+    var b = utf8Encode(s)
+    var out = u32le(len(b) + 1)
+    bytesAppend(out, b)
+    append(out, 0)
+    return out
+}
+
+func _bsPut(out, name, v, depth) {
+    if depth > 100 {
+        throw "BSON: завелика вкладеність документа (понад 100)"
+    }
+    var t = 0
+    var body = []
+    if isNull(v) {
+        t = 10
+    } else if isString(v) {
+        t = 2
+        body = _bsText(v)
+    } else if isBool(v) {
+        t = 8
+        body = [0]
+        if v {
+            body = [1]
+        }
+    } else if isNumber(v) {
+        if v == floor(v) && abs(v) <= 9007199254740992 && !(v == 0 && 1 / v < 0) {
+            if v >= -2147483648 && v <= 2147483647 {
+                t = 16
+                body = u32le((v + 4294967296) % 4294967296)
+            } else {
+                t = 18
+                body = _bsI64(v)
+            }
+        } else {
+            t = 1
+            body = _bsF64(v)
+        }
+    } else if isArray(v) {
+        t = 4
+        body = _bsList(v, depth + 1)
+    } else {
+        var s = structName(v)
+        if isNull(s) || s == "" {
+            t = 3
+            try {
+                mapKeys(v)
+            } catch (e) {
+                throw "BSON: поле " + name + " - таке значення не записати (" + toString(v) + ")"
+            }
+            body = _bsDoc(v, depth + 1)
+        } else if s == "MongoId" {
+            t = 7
+            if !regexTest(v.hex, "^[0-9a-fA-F]{24}$") {
+                throw "BSON: MongoId - 24 шістнадцяткові цифри (маємо \"" + v.hex + "\")"
+            }
+            body = hexToBytes(v.hex)
+        } else if s == "MongoDate" {
+            t = 9
+            body = _bsI64(floor(v.ms))
+        } else if s == "MongoBytes" {
+            t = 5
+            body = u32le(len(v.bytes))
+            append(body, v.sub)
+            bytesAppend(body, v.bytes)
+        } else if s == "MongoLong" {
+            t = 18
+            body = _bsI64Text(v.text)
+        } else if s == "MongoDouble" {
+            t = 1
+            body = _bsF64(v.value)
+        } else if s == "MongoRaw" {
+            t = v.type
+            body = v.bytes
+        } else {
+            throw "BSON: поле " + name + " - структуру " + s + " не записати; зроби з неї мапу"
+        }
+    }
+    append(out, t)
+    _bsKey(out, name)
+    bytesAppend(out, body)
+}
+
+func _bsClose(out) {
+    append(out, 0)
+    var size = u32le(len(out))
+    for i in 0..4 {
+        out[i] = size[i]
+    }
+    return out
+}
+
+func _bsList(list, depth) {
+    var out = [0, 0, 0, 0]
+    var i = 0
+    while i < len(list) {
+        _bsPut(out, toString(i), list[i], depth)
+        i = i + 1
+    }
+    return _bsClose(out)
+}
+
+func _bsDoc(doc, depth) {
+    var out = [0, 0, 0, 0]
+    for k in mapKeys(doc) {
+        _bsPut(out, k, mapGet(doc, k), depth)
+    }
+    return _bsClose(out)
+}
+
+// Документ (мапа) -> масив байтів
+func bsonEncode(doc) {
+    return _bsDoc(doc, 0)
+}
+
+// ---------------------------------------------------------------- читання
+
+// Рядок до нульового байта: [рядок, зсув після]
+func _bsCString(b, o, end) {
+    var e = o
+    while e < end && b[e] != 0 {
+        e = e + 1
+    }
+    if e >= end {
+        _bsBad("рядок без кінця")
+    }
+    return [utf8Decode(slice(b, o, e)), e + 1]
+}
+
+// int64 LE -> число або, з exact, MongoLong поза 2^53
+func _bsReadI64(b, o, exact) {
+    var lo = readU32le(b, o)
+    var hi = readU32le(b, o + 4)
+    if hi >= 2147483648 {
+        hi = hi - 4294967296
+    }
+    var n = hi * 4294967296 + lo
+    if exact && (n > 9007199254740991 || n < -9007199254740991) {
+        return MongoLong { text: _bsI64Dec(hi, lo) }
+    }
+    return n
+}
+
+func _bsI64Dec(hi, lo) {
+    var neg = hi < 0
+    if neg {
+        // -(hi*2^32 + lo) додатними половинами
+        if lo == 0 {
+            hi = 0 - hi
+        } else {
+            hi = 0 - hi - 1
+            lo = 4294967296 - lo
+        }
+    }
+    // частинами по 9 цифр
+    var r = hi % 1000000000
+    var q = floor(hi / 1000000000)
+    var x = r * 4294967296 + lo
+    var low = _bsMod9(r, lo)
+    var high = q * 4294967296 + low[0]
+    var s = toFixed(high, 0) + substring(toFixed(1000000000 + low[1], 0), 1)
+    s = regexReplace(s, "^0+(?=.)", "")
+    if neg {
+        return "-" + s
+    }
+    return s
+}
+
+// (r*2^32 + lo) ділимо на 10^9 точно (r < 10^9): по 16 бітів
+func _bsMod9(r, lo) {
+    var a = r * 65536 + floor(lo / 65536)
+    var q1 = floor(a / 1000000000)
+    var b = (a % 1000000000) * 65536 + lo % 65536
+    return [q1 * 65536 + floor(b / 1000000000), b % 1000000000]
+}
+
+// Скільки байтів займає значення типу t від o
+func _bsRawSize(b, t, o, end) {
+    if t == 255 || t == 127 || t == 6 {
+        return 0
+    }
+    if t == 17 {
+        return 8
+    }
+    if t == 19 {
+        return 16
+    }
+    if t == 11 {
+        return _bsCString(b, _bsCString(b, o, end)[1], end)[1] - o
+    }
+    if t == 13 || t == 14 {
+        return 4 + readU32le(b, o)
+    }
+    if t == 12 {
+        return 4 + readU32le(b, o) + 12
+    }
+    if t == 15 {
+        return readU32le(b, o)
+    }
+    _bsBad("тип поля " + toString(t))
+}
+
+func _bsRawText(b, t) {
+    if t == 19 {
+        return _bsDecimal(b)
+    }
+    if t == 11 {
+        var p = _bsCString(b, 0, len(b))
+        return "/" + p[0] + "/" + _bsCString(b, p[1], len(b))[0]
+    }
+    if t == 17 {
+        return toString(readU32le(b, 4)) + ":" + toString(readU32le(b, 0))
+    }
+    if t == 13 || t == 14 {
+        return utf8Decode(slice(b, 4, len(b) - 1))
+    }
+    if t == 255 {
+        return "MinKey"
+    }
+    if t == 127 {
+        return "MaxKey"
+    }
+    return "BSON " + toString(t)
+}
+
+// decimal128 (BID) -> десятковий запис
+func _bsDecimal(b) {
+    var hi = readU32le(b, 12)
+    var sign = ""
+    if hi >= 2147483648 {
+        sign = "-"
+        hi = hi - 2147483648
+    }
+    if hi >= 2080374784 {
+        return "NaN"
+    }
+    if hi >= 2013265920 {
+        return sign + "Infinity"
+    }
+    var exp = floor(hi / 131072) - 6176
+    var limbs = [hi % 131072, readU32le(b, 8), readU32le(b, 4), readU32le(b, 0)]
+    if hi >= 1610612736 {
+        // неканонічна форма: коефіцієнт завеликий - за стандартом це нуль
+        exp = floor(hi % 536870912 / 32768) - 6176
+        limbs = [0, 0, 0, 0]
+    }
+    var digits = ""
+    while limbs[0] + limbs[1] + limbs[2] + limbs[3] > 0 {
+        var r = 0
+        for i in 0..4 {
+            var cur = r * 4294967296 + limbs[i]
+            limbs[i] = floor(cur / 10000)
+            r = cur - limbs[i] * 10000
+        }
+        digits = substring(toString(10000 + r), 1) + digits
+    }
+    digits = regexReplace(digits, "^0+", "")
+    if digits == "" {
+        digits = "0"
+    }
+    var point = len(digits) + exp
+    if exp > 0 || point < -5 {
+        // як у MongoDB: 1.23E+45
+        var e10 = point - 1
+        var m = substring(digits, 0, 1)
+        if len(digits) > 1 {
+            m = m + "." + substring(digits, 1)
+        }
+        if e10 < 0 {
+            return sign + m + "E" + toString(e10)
+        }
+        return sign + m + "E+" + toString(e10)
+    }
+    if exp == 0 {
+        return sign + digits
+    }
+    if point <= 0 {
+        return sign + "0." + repeat("0", 0 - point) + digits
+    }
+    return sign + substring(digits, 0, point) + "." + substring(digits, point)
+}
+
+// "12.340" -> MongoRaw decimal128, до 34 значущих цифр
+func mongoDecimal(text) {
+    var m = regexMatch(text, "^[+-]?[0-9]*\\.?[0-9]*([eE][+-]?[0-9]{1,5})?$")
+    if m == null || !regexTest(text, "^[+-]?\\.?[0-9]") {
+        throw "BSON: mongoDecimal - десяткове число рядком (маємо \"" + text + "\")"
+    }
+    var s = toUpper(text)
+    var top = 0
+    if startsWith(s, "-") {
+        top = 2147483648
+    }
+    s = regexReplace(s, "^[+-]", "")
+    var exp = 0
+    var e = indexOf(s, "E")
+    if e >= 0 {
+        exp = toInt(replace(substring(s, e + 1), "+", ""))
+        s = substring(s, 0, e)
+    }
+    var dot = indexOf(s, ".")
+    if dot >= 0 {
+        exp = exp - (len(s) - dot - 1)
+        s = replace(s, ".", "")
+    }
+    s = regexReplace(s, "^0+(?=.)", "")
+    while len(s) > 34 && endsWith(s, "0") {
+        s = substring(s, 0, len(s) - 1)
+        exp = exp + 1
+    }
+    if len(s) > 34 || exp < -6176 || exp > 6111 {
+        throw "BSON: " + text + " не вміщується в decimal128 (34 цифри, порядок -6176..6111)"
+    }
+    var limbs = [0, 0, 0, 0]
+    for i in 0..len(s) {
+        var c = charCode(substring(s, i, 1)) - 48
+        var j = 3
+        while j >= 0 {
+            var cur = limbs[j] * 10 + c
+            limbs[j] = cur % 4294967296
+            c = floor(cur / 4294967296)
+            j = j - 1
+        }
+    }
+    var out = u32le(limbs[3])
+    bytesAppend(out, u32le(limbs[2]))
+    bytesAppend(out, u32le(limbs[1]))
+    bytesAppend(out, u32le(top + (exp + 6176) * 131072 + limbs[0]))
+    return MongoRaw { type: 19, bytes: out, text: _bsDecimal(out) }
+}
+
+// [документ (або масив), зсув після]. exact: true, false або "wire" - точно лише службові поля відповіді сервера
+// (номер курсора - випадкові 64 біти)
+func _bsRead(b, start, limit, list, exact, depth) {
+    if depth > 200 {
+        _bsBad("завелика вкладеність")
+    }
+    if start + 5 > limit {
+        _bsBad("обірваний документ")
+    }
+    var end = start + readU32le(b, start)
+    if end > limit || end < start + 5 || b[end - 1] != 0 {
+        _bsBad("довжина документа")
+    }
+    var o = start + 4
+    var last = end - 1
+    var doc = null
+    var arr = []
+    if !list {
+        doc = newMap()
+    }
+    while o < last {
+        var t = b[o]
+        var kr = _bsCString(b, o + 1, last)
+        o = kr[1]
+        var v = null
+        var size = 0
+        if t == 16 {
+            size = 4
+        } else if t == 1 || t == 9 || t == 18 {
+            size = 8
+        } else if t == 8 {
+            size = 1
+        } else if t == 7 {
+            size = 12
+        } else if t == 2 || t == 3 || t == 4 || t == 5 {
+            if o + 4 > last {
+                _bsBad("обірване поле")
+            }
+            size = readU32le(b, o)
+            if t == 2 {
+                size = size + 4
+            } else if t == 5 {
+                size = size + 5
+            }
+        } else if t != 10 {
+            if t != 255 && t != 127 && t != 6 && o + 4 > last {
+                _bsBad("обірване поле")
+            }
+            size = _bsRawSize(b, t, o, last)
+        }
+        if o + size > last {
+            _bsBad("поле " + kr[0] + " виходить за документ")
+        }
+        if t == 16 {
+            v = readU32le(b, o)
+            if v >= 2147483648 {
+                v = v - 4294967296
+            }
+        } else if t == 2 {
+            if size < 5 || b[o + size - 1] != 0 {
+                _bsBad("рядок " + kr[0])
+            }
+            v = utf8Decode(slice(b, o + 4, o + size - 1))
+        } else if t == 3 || t == 4 {
+            v = _bsRead(b, o, last, t == 4, exact, depth + 1)[0]
+        } else if t == 7 {
+            v = MongoId { hex: bytesToHex(slice(b, o, o + 12)) }
+        } else if t == 1 {
+            v = readF64le(b, o)
+        } else if t == 8 {
+            v = b[o] == 1
+        } else if t == 9 {
+            v = MongoDate { ms: _bsReadI64(b, o, false) }
+        } else if t == 18 {
+            v = _bsReadI64(b, o, exact == true || (exact == "wire" && depth <= 1))
+        } else if t == 5 {
+            v = MongoBytes { bytes: slice(b, o + 5, o + size), sub: b[o + 4] }
+        } else if t != 10 {
+            var raw = slice(b, o, o + size)
+            v = MongoRaw { type: t, bytes: raw, text: _bsRawText(raw, t) }
+        }
+        if list {
+            append(arr, v)
+        } else {
+            mapSet(doc, kr[0], v)
+        }
+        o = o + size
+    }
+    if list {
+        return [arr, end]
+    }
+    return [doc, end]
+}
+
+// Байти -> документ. exact - цілі поза 2^53 структурою MongoLong, інакше числом (з округленням)
+func bsonDecode(bytes, exact) {
+    return _bsRead(bytes, 0, len(bytes), false, exact == true, 0)[0]
+}
