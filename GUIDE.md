@@ -955,6 +955,22 @@ above can only be written where a `uint64` is expected (`var u: uint64 = 1844674
 An enum is a type of its own: neither a number nor a variant of another enum can be assigned to its variable or field,
 stored through a pointer, or compared with it. Conversions are explicit: `Day(1)`, `int64(day)`.
 
+### Private names: `private` (system mode)
+
+`import` merges all files into one program, so two files with a `helper` each used to collide. A top-level declaration
+marked `private` is visible only in its own file, like `static` in C:
+
+```nx
+private var count = 0
+private const STEP = 2
+private struct Buf { n: int64 }
+private func helper(x: int64) -> int64 { return x + STEP }
+```
+
+Works for `func`, `unsafe func`, `struct`, `var`, `const` and `enum`. Another file may have its own `count`, `helper` or
+`Buf`, private or not. A single method cannot be private (make the struct private), neither can `main`. `private` is not
+a reserved word: a variable, field or function named `private` still works.
+
 ### Unsafe operations: `unsafe { }` and `nxc --safe` (system mode)
 System mode has raw pointers, and a mistake with them (out of bounds, use after free) breaks a program silently.
 This is the first step towards memory safety by default: such places can be marked, and the compiler finds the ones
