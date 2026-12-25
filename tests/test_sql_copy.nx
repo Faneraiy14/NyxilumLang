@@ -77,6 +77,7 @@ func pgToMy(pgUrl, myUrl) {
         "INSERT INTO t(b, free, tiny, j, tags, ip, m, iv, doc) VALUES ('\\x005c41ff', 1.25, 1e-40, '{\"n\":123456789012345678901234567890,\"s\":\"12345678901234567890\"}', '{a,b}', '10.0.0.1', 'ok', '1 day', repeat('д', 3000))",
         "INSERT INTO t(id) VALUES (50)", "SELECT setval('t_id_seq', 99)", "DELETE FROM t WHERE id = 50",
         "CREATE TABLE p (id int PRIMARY KEY)", "CREATE TABLE a_kid (p int CONSTRAINT fk_p REFERENCES p)", "CREATE TABLE b_kid (p int CONSTRAINT fk_p REFERENCES p DEFERRABLE)",
+        "CREATE TABLE usr (id text PRIMARY KEY)", "CREATE TABLE post (id text PRIMARY KEY, author text REFERENCES usr)", "INSERT INTO usr VALUES ('c1')", "INSERT INTO post VALUES ('p1', 'c1')",
         "CREATE TABLE par (x int)", "CREATE TABLE kid (y int) INHERITS (par)", "INSERT INTO kid VALUES (1, 2)",
         "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x", "CREATE SEQUENCE lone", "COMMENT ON TABLE p IS 'щось'"])
     var rep = sqlCopy(a, b, null)
@@ -101,8 +102,16 @@ func myToPg(myUrl, pgUrl) {
     var a = fresh(myUrl, "nx_copy_a")
     var b = fresh(pgUrl, "nx_copy_b")
     run(a, ["CREATE TABLE u (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50) UNIQUE COLLATE utf8mb4_general_ci DEFAULT 'l1\\nl2\\'q\\\\', b VARBINARY(8) DEFAULT 'ab', bits BIT(8) DEFAULT b'101', one BIT(1) DEFAULT b'1', body TEXT, KEY pre (body(20))) COMMENT 'люди'",
-        "INSERT INTO u(id, name) VALUES (1, 'a')", "INSERT INTO u(id, name) VALUES (40, 'b')", "DELETE FROM u WHERE id = 40"])
+        "CREATE TABLE posts (id BIGINT UNSIGNED PRIMARY KEY, user_id BIGINT UNSIGNED, KEY byuser (user_id DESC), CONSTRAINT posts_user FOREIGN KEY (user_id) REFERENCES u(id))",
+        "INSERT INTO u(id, name) VALUES (1, 'a')", "INSERT INTO posts VALUES (18446744073709551615, 1)", "INSERT INTO u(id, name) VALUES (40, 'b')", "DELETE FROM u WHERE id = 40"])
     var rep = sqlCopy(a, b, null)
+    assertEqual(toString(val(b, "SELECT id::text FROM posts WHERE user_id = 1")), "18446744073709551615", "ключ на BIGINT UNSIGNED (Laravel)")
+    // MariaDB до 10.8 саме слово DESC мовчки пропускає
+    var desc = false
+    for ix in sqlIndexes(a, "posts") {
+        desc = desc || (mapGet(ix, "n") == "byuser" && mapGet(ix, "descs")[0])
+    }
+    assertEqual(contains(val(b, "SELECT indexdef FROM pg_indexes WHERE schemaname = 'nx_copy_b' AND indexname LIKE '%byuser'"), "DESC"), desc, "індекс за спаданням")
     assertEqual(sqlInsert(b, "u", newMap()), 41, "BIGINT UNSIGNED AUTO_INCREMENT -> identity, лічильник джерела")
     var r = sqlOne(b, "SELECT name, bits, one FROM u WHERE id = 41", [])
     assertEqual(mapGet(r, "name"), "l1\nl2'q\\", "DEFAULT з переносом, лапкою й рискою")
@@ -177,6 +186,27 @@ func appending(urlA, urlB) {
     var rep = sqlCopy(a, b, one("append", true))
     eq([mapGet(mapGet(rep, "tables"), "a_kid"), mapGet(mapGet(rep, "tables"), "z_par"), mapGet(mapGet(rep, "tables"), "new_t")], [1, 1, 1], k + "дописано")
     assertEqual(sqlInsert(b, "z_par", newMap()), 1000, k + "лічильник не пішов назад")
+    // нова таблиця з посиланням на себе - разом з дописуванням; лічильник джерела - і в наявну
+    run(a, ["DELETE FROM a_kid", "DELETE FROM z_par", "INSERT INTO z_par VALUES (2000)", "DROP TABLE new_t",
+        "CREATE TABLE cat (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES cat(id))", "INSERT INTO cat VALUES (1, NULL)", "INSERT INTO cat VALUES (2, 1)", "UPDATE cat SET parent = 2 WHERE id = 1"])
+    sqlCopy(a, b, one("append", true))
+    assertEqual(toInt(val(b, "SELECT COUNT(*) FROM cat")), 2, k + "нова таблиця з посиланням на себе")
+    assertEqual(sqlInsert(b, "z_par", newMap()), 2001, k + "лічильник пішов уперед")
+    // вужча колонка приймача: помилка, а не тихе округлення
+    for pair in [["DECIMAL(10,4)", "DECIMAL(10,1)", "1.555"], ["TIMESTAMP(6)", "TIMESTAMP(0)", "2026-01-01 10:00:00.9"], ["VARCHAR(10)", "VARCHAR(3)", "abc  "], ["DOUBLE PRECISION", "INT", "1.5"]] {
+        for d in [a, b] {
+            for t in sqlTables(d) {
+                if t == "nar" {
+                    sqlExec(d, "DROP TABLE nar", [])
+                }
+            }
+        }
+        run(a, ["CREATE TABLE nar (v " + pair[0] + ")", "INSERT INTO nar VALUES ('" + pair[2] + "')"])
+        run(b, ["CREATE TABLE nar (v " + pair[1] + ")"])
+        var opt = one("append", true)
+        mapSet(opt, "tables", ["nar"])
+        assertTrue(contains(fails(func() { sqlCopy(a, b, opt) }), "вужчий тип"), k + "вужча колонка " + pair[1])
+    }
     done(a, "nx_copy_a")
     done(b, "nx_copy_b")
 }
