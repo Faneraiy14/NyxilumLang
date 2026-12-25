@@ -1,5 +1,5 @@
-// lib/db_copy.nx - перенесення даних між будь-якими двома базами: MySQL, MariaDB, Postgres, CockroachDB, SQLite, MongoDB,
-// ClickHouse - у кожному напрямку.
+// lib/db_copy.nx - перенесення даних між будь-якими двома базами: MySQL, MariaDB, Postgres, CockroachDB, SQLite,
+// MS SQL Server, MongoDB, ClickHouse - у кожному напрямку.
 //
 //   var a = dbConnect("mongodb://user:pass@host/база")
 //   var b = dbConnect("mysql://user:pass@host/база")
@@ -83,7 +83,8 @@ func _dbSameCase(db) {
     if mapGet(db, "kind") == "mysql" {
         return toString(mapGet(sqlOne(db, "SELECT @@lower_case_table_names AS n", []), "n")) != "0"
     }
-    return mapGet(db, "kind") == "sqlite"
+    // у SQL Server залежить від зіставлення бази; типове - не розрізняє
+    return mapGet(db, "kind") == "sqlite" || mapGet(db, "kind") == "mssql"
 }
 
 // УСІ зайняті назви приймача, а не лише таблиці: подання, партиції, індекси, часові ряди...
@@ -98,6 +99,8 @@ func _dbTaken(db) {
         rows = sqlQuery(db, "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()", [])
     } else if kind == "sqlite" {
         rows = sqlQuery(db, "SELECT name FROM sqlite_master", [])
+    } else if kind == "mssql" {
+        rows = sqlQuery(db, "SELECT name FROM sys.objects WHERE schema_id = SCHEMA_ID()", [])
     } else {
         rows = sqlQuery(db, "SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema()", [])
     }
@@ -173,14 +176,7 @@ func _dbSession(db, target) {
     var undo = _sqlCopySession(db, target)
     if !target {
         try {
-            if mapGet(db, "kind") == "mysql" {
-                sqlExec(db, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", [])
-                sqlExec(db, "START TRANSACTION WITH CONSISTENT SNAPSHOT", [])
-            } else if mapGet(db, "kind") == "sqlite" {
-                sqlExec(db, "BEGIN", [])
-            } else {
-                sqlExec(db, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", [])
-            }
+            _sqlSnapshot(db)
         } catch (e) {
             undo()
             throw e
@@ -188,7 +184,7 @@ func _dbSession(db, target) {
     }
     return func() {
         if !target {
-            sqlExec(db, "ROLLBACK", [])
+            _sqlEnd(db, "ROLLBACK")
         }
         undo()
     }
@@ -404,6 +400,8 @@ func _dbFit(cols, from, to, table, notes) {
         if type == "decimal" {
             if kind == "mysql" && (prec == null || prec > 65 || scale > 30 || scale < 0) {
                 text = "не вміщується в DECIMAL"
+            } else if kind == "mssql" && (prec == null || prec > 38 || scale < 0 || scale > prec) {
+                text = "не вміщується в decimal(38)"
             } else if kind == "sqlite" && (prec == null || prec > 15 || scale < 0) {
                 text = "SQLite зберігає точно лише 15 цифр дробових"
             } else if kind == "clickhouse" && (prec == null || prec > 76 || scale < 0 || scale > prec) {
@@ -455,7 +453,7 @@ func _dbRead(db, table, cols, notes, fn) {
         }
         fn(out)
     }
-    var sql = "SELECT " + _sqlIdents(db, names) + " FROM " + _sqlFrom(db, table)
+    var sql = "SELECT " + _sqlPick(db, cols, names) + " FROM " + _sqlFrom(db, table)
     if kind == "sqlite" {
         _sqRun(mapGet(db, "conn"), sql, [], func(row, nm) {
             onRow(func(i) {
@@ -528,6 +526,8 @@ func _dbCopyTable(from, to, table, cols, put, notes, progress) {
         most = min([200, max([1, floor(60000 / len(cols))])])
         if kind == "sqlite" {
             most = min([200, max([1, floor(30000 / len(cols))])])
+        } else if kind == "mssql" {
+            most = min([200, max([1, floor(2000 / len(cols))])])
         }
     }
     _dbRead(from, table, cols, notes, func(row) {
@@ -570,7 +570,7 @@ func _dbSqlWriter(to, table, cols, notes) {
         var def = sqlIdent(to, name) + " " + _sqlTypeFor(to, "", c, mapGet(c, "pk") > 0)
         if !mapGet(c, "nullable") || mapGet(c, "pk") > 0 {
             def = def + " NOT NULL"
-        } else if kind == "mysql" {
+        } else if kind == "mysql" || kind == "mssql" {
             def = def + " NULL"
         }
         append(defs, def)

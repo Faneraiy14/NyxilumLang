@@ -1,7 +1,7 @@
 // lib/sql.nx - одні й ті самі функції для різних баз даних і перенесення таблиць між ними.
 //
 //   import "sql"
-//   var db = sqlConnect("mysql://user:pass@host/база")        // mysql, mariadb, postgres, postgresql, cockroachdb
+//   var db = sqlConnect("mysql://user:pass@host/база")        // mysql, mariadb, postgres, postgresql, cockroachdb, mssql, sqlserver
 //   var db = sqlConnect("sqlite:notes.db")                    // файл SQLite (lib/sqlite.nx); "sqlite::memory:" - у пам'яті
 //   sqlExec(db, "UPDATE notes SET title = ? WHERE id = ?", ["Привіт", 1])          // -> змінено рядків
 //   for r in sqlQuery(db, "SELECT id, title FROM notes WHERE id > ?", [0]) { print(mapGet(r, "title")) }
@@ -31,6 +31,7 @@
 import "mysql.nx"
 import "postgres.nx"
 import "sqlite.nx"
+import "mssql.nx"
 
 // ---------------------------------------------------------------- підключення
 
@@ -54,8 +55,11 @@ func sqlConnect(url) {
         var conn = pgConnect(url)
         pgByteaBytes(conn)
         mapSet(db, "conn", conn)
+    } else if scheme == "mssql" || scheme == "sqlserver" {
+        mapSet(db, "kind", "mssql")
+        mapSet(db, "conn", mssqlConnect(url))
     } else {
-        throw "sql: невідома база \"" + scheme + "\" (є mysql, mariadb, postgres, cockroachdb, sqlite)"
+        throw "sql: невідома база \"" + scheme + "\" (є mysql, mariadb, postgres, cockroachdb, mssql, sqlite)"
     }
     return db
 }
@@ -65,12 +69,14 @@ func sqlClose(db) {
         mysqlClose(mapGet(db, "conn"))
     } else if mapGet(db, "kind") == "sqlite" {
         sqliteClose(mapGet(db, "conn"))
+    } else if mapGet(db, "kind") == "mssql" {
+        mssqlClose(mapGet(db, "conn"))
     } else {
         pgClose(mapGet(db, "conn"))
     }
 }
 
-// Вид бази: "mysql", "postgres" або "sqlite"
+// Вид бази: "mysql", "postgres", "mssql" або "sqlite"
 func sqlKind(db) {
     return mapGet(db, "kind")
 }
@@ -82,6 +88,9 @@ func sqlIdent(db, name) {
     }
     if mapGet(db, "kind") == "mysql" {
         return "`" + replace(name, "`", "``") + "`"
+    }
+    if mapGet(db, "kind") == "mssql" {
+        return mssqlIdent(name)
     }
     return "\"" + replace(name, "\"", "\"\"") + "\""
 }
@@ -189,6 +198,9 @@ func sqlQuery(db, sql, params) {
     if mapGet(db, "kind") == "sqlite" {
         return sqliteQuery(mapGet(db, "conn"), sql, params)
     }
+    if mapGet(db, "kind") == "mssql" {
+        return mssqlQuery(mapGet(db, "conn"), sql, params)
+    }
     return pgQuery(mapGet(db, "conn"), _sqlDollar(sql), params)
 }
 
@@ -207,6 +219,9 @@ func sqlExec(db, sql, params) {
     if mapGet(db, "kind") == "sqlite" {
         return sqliteExec(mapGet(db, "conn"), sql, params)
     }
+    if mapGet(db, "kind") == "mssql" {
+        return mssqlExec(mapGet(db, "conn"), sql, params)
+    }
     return pgExec(mapGet(db, "conn"), _sqlDollar(sql), params)
 }
 
@@ -216,6 +231,9 @@ func sqlEach(db, sql, params, fn) {
     }
     if mapGet(db, "kind") == "sqlite" {
         return sqliteEach(mapGet(db, "conn"), sql, params, fn)
+    }
+    if mapGet(db, "kind") == "mssql" {
+        return mssqlEach(mapGet(db, "conn"), sql, params, fn)
     }
     return pgEach(mapGet(db, "conn"), _sqlDollar(sql), params, fn)
 }
@@ -227,6 +245,9 @@ func sqlIsDuplicate(db, e) {
     }
     if mapGet(db, "kind") == "sqlite" {
         return sqliteErrorCode(e) == "UNIQUE"
+    }
+    if mapGet(db, "kind") == "mssql" {
+        return mssqlErrorCode(e) == 2627 || mssqlErrorCode(e) == 2601
     }
     return pgErrorCode(e) == "23505"
 }
@@ -245,7 +266,11 @@ func sqlInsert(db, table, row) {
     if !mapHas(pks, table) {
         var pk = null
         var count = 0
+        mapSet(pks, table + "/auto", false)
         for c in sqlColumns(db, table) {
+            if mapGet(c, "pk") > 0 && mapGet(c, "auto") {
+                mapSet(pks, table + "/auto", true)
+            }
             if mapGet(c, "pk") > 0 {
                 pk = mapGet(c, "name")
                 count = count + 1
@@ -278,6 +303,19 @@ func sqlInsert(db, table, row) {
         sqlExec(db, sql, params)
         return null
     }
+    if mapGet(db, "kind") == "mssql" {
+        if mapHas(row, key) {
+            sqlExec(db, sql, params)
+            return mapGet(row, key)
+        }
+        if mapGet(pks, table + "/auto") {
+            return mssqlInsert(mapGet(db, "conn"), sql, params)
+        }
+        // ключ дає DEFAULT (напр. NEWID())
+        sql = replace(sql, ") VALUES (", ") OUTPUT INSERTED." + sqlIdent(db, key) + " AS id VALUES (")
+        sql = replace(sql, " DEFAULT VALUES", " OUTPUT INSERTED." + sqlIdent(db, key) + " AS id DEFAULT VALUES")
+        return mapGet(sqlQuery(db, sql, params)[0], "id")
+    }
     return mapGet(sqlQuery(db, sql + " RETURNING " + sqlIdent(db, key) + " AS id", params)[0], "id")
 }
 
@@ -288,6 +326,12 @@ func sqlTx(db, fn) {
     if depth == 0 && mapGet(db, "kind") == "sqlite" {
         // одразу з замком на запис: інакше дві програми, що спершу читають, а тоді пишуть, заблокують одна одну
         sqlExec(db, "BEGIN IMMEDIATE", [])
+    } else if mapGet(db, "kind") == "mssql" {
+        if depth == 0 {
+            mssqlBegin(mapGet(db, "conn"))
+        } else {
+            sqlExec(db, "SAVE TRANSACTION " + name, [])
+        }
     } else if depth == 0 {
         sqlExec(db, "BEGIN", [])
     } else {
@@ -301,7 +345,12 @@ func sqlTx(db, fn) {
             // Postgres на COMMIT після помилки мовчки робить ROLLBACK
             throw "sqlTx: усередині була помилка SQL, тож Postgres скасував транзакцію (щоб пережити помилку, оберни той запит у вкладений sqlTx)"
         }
-        if depth == 0 {
+        if mapGet(db, "kind") == "mssql" {
+            // точку збереження там не звільняють
+            if depth == 0 {
+                mssqlCommit(mapGet(db, "conn"))
+            }
+        } else if depth == 0 {
             sqlExec(db, "COMMIT", [])
         } else {
             sqlExec(db, "RELEASE SAVEPOINT " + name, [])
@@ -309,7 +358,13 @@ func sqlTx(db, fn) {
     } catch (e) {
         mapSet(db, "depth", depth)
         try {
-            if depth == 0 {
+            if mapGet(db, "kind") == "mssql" {
+                if depth == 0 {
+                    mssqlRollback(mapGet(db, "conn"))
+                } else {
+                    sqlExec(db, "ROLLBACK TRANSACTION " + name, [])
+                }
+            } else if depth == 0 {
                 sqlExec(db, "ROLLBACK", [])
             } else {
                 sqlExec(db, "ROLLBACK TO SAVEPOINT " + name, [])
@@ -336,6 +391,9 @@ func _sqlMap(pairs) {
 }
 
 func sqlTables(db) {
+    if mapGet(db, "kind") == "mssql" {
+        return mssqlTables(mapGet(db, "conn"))
+    }
     // без розділів (partition): їхні рядки видно через головну таблицю
     var sql = "SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition ORDER BY c.relname"
     if mapGet(db, "kind") == "mysql" {
@@ -477,6 +535,8 @@ func sqlColumns(db, table) {
         }
     } else if mapGet(db, "kind") == "sqlite" {
         out = _sqlLiteColumns(mapGet(db, "conn"), table)
+    } else if mapGet(db, "kind") == "mssql" {
+        out = _sqlMsColumns(db, table)
     } else {
         var sql = "SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS ct, t.typname AS dt, t.typtype AS tk, a.attnotnull AS nn, pg_get_expr(d.adbin, d.adrelid) AS def, a.attidentity AS ident, a.attgenerated AS gen, information_schema._pg_char_max_length(a.atttypid, a.atttypmod) AS size, information_schema._pg_numeric_precision(a.atttypid, a.atttypmod) AS prec, information_schema._pg_numeric_scale(a.atttypid, a.atttypmod) AS scale, COALESCE((SELECT array_position(i.indkey::int2[], a.attnum) FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary), -1) AS pk FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind IN ('r', 'p')) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         var types = _sqlMap(["bool", "bool", "int2", "int16", "int4", "int32", "int8", "int64", "oid", "int64", "float4", "float32", "float8", "float64", "numeric", "decimal", "bytea", "bytes", "date", "date", "timestamp", "datetime", "timestamptz", "timestamptz", "time", "time", "json", "json", "jsonb", "json", "uuid", "uuid"])
@@ -512,6 +572,134 @@ func _sqlGetOr(m, key, other) {
         return mapGet(m, key)
     }
     return other
+}
+
+// Зайві дужки навколо виразу: "((1))" -> "1"
+func _sqlPeel(s) {
+    s = trim(s)
+    while startsWith(s, "(") && endsWith(s, ")") {
+        // чи перша дужка закривається саме останньою
+        var level = 0
+        var quoted = false
+        for i in 0..len(s) - 1 {
+            var ch = substring(s, i, 1)
+            if ch == "'" {
+                quoted = !quoted
+            } else if !quoted && ch == "(" {
+                level = level + 1
+            } else if !quoted && ch == ")" {
+                level = level - 1
+                if level == 0 {
+                    return s
+                }
+            }
+        }
+        s = trim(substring(s, 1, len(s) - 2))
+    }
+    return s
+}
+
+var SQL_MS_TABLE = "(SELECT object_id FROM sys.tables WHERE schema_id = SCHEMA_ID() AND name = ?)"
+
+func _sqlMsColumns(db, table) {
+    var types = _sqlMap(["bit", "bool", "tinyint", "int16", "smallint", "int16", "int", "int32", "bigint", "int64", "real", "float32", "float", "float64", "decimal", "decimal", "numeric", "decimal",
+        "money", "decimal", "smallmoney", "decimal", "date", "date", "datetime", "datetime", "datetime2", "datetime", "smalldatetime", "datetime", "datetimeoffset", "timestamptz", "time", "time",
+        "binary", "bytes", "varbinary", "bytes", "image", "bytes", "timestamp", "bytes", "geometry", "bytes", "geography", "bytes", "uniqueidentifier", "uuid", "json", "json"])
+    var out = []
+    var sql = "SELECT c.name, CASE WHEN c.system_type_id = 240 THEN TYPE_NAME(c.user_type_id) ELSE TYPE_NAME(c.system_type_id) END AS dt, c.max_length AS size, c.precision AS prec, c.scale, c.is_nullable AS nul, c.is_identity AS ident, c.is_computed AS gen, c.collation_name AS coll, d.definition AS def, COALESCE((SELECT x.key_ordinal FROM sys.index_columns x JOIN sys.indexes i ON i.object_id = x.object_id AND i.index_id = x.index_id WHERE i.is_primary_key = 1 AND x.object_id = c.object_id AND x.column_id = c.column_id), 0) AS pk FROM sys.columns c LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id WHERE c.object_id = " + SQL_MS_TABLE + " ORDER BY c.column_id"
+    for r in sqlQuery(db, sql, [table]) {
+        var dt = mapGet(r, "dt")
+        var type = _sqlGetOr(types, dt, "text")
+        var native = dt
+        var size = null
+        var prec = null
+        var scale = null
+        if contains(["char", "varchar", "nchar", "nvarchar", "binary", "varbinary"], dt) {
+            size = mapGet(r, "size")
+            if size < 0 {
+                size = null
+                native = dt + "(max)"
+            } else {
+                if startsWith(dt, "n") {
+                    size = size / 2
+                }
+                native = dt + "(" + toString(size) + ")"
+            }
+        } else if type == "decimal" {
+            prec = mapGet(r, "prec")
+            scale = mapGet(r, "scale")
+            if !contains(dt, "money") {
+                native = dt + "(" + toString(prec) + "," + toString(scale) + ")"
+            }
+        } else if contains(["datetime2", "datetimeoffset", "time"], dt) {
+            native = dt + "(" + toString(mapGet(r, "scale")) + ")"
+        } else if dt == "timestamp" {
+            // rowversion: значення дає лише сервер
+            native = "binary(8)"
+            size = 8
+        }
+        if !isNull(mapGet(r, "coll")) {
+            native = native + " COLLATE " + mapGet(r, "coll")
+        }
+        var def = mapGet(r, "def")
+        var known = null
+        if !isNull(def) {
+            def = _sqlPeel(def)
+            if regexTest(def, "^(?i)(getdate|sysdatetime|sysutcdatetime|getutcdate|sysdatetimeoffset|current_timestamp)(\\(\\))?$") {
+                known = _sqlMap(["now", true])
+            } else {
+                var text = def
+                if startsWith(text, "N'") {
+                    text = substring(text, 1)
+                }
+                // -(5) - від'ємне число
+                known = _sqlDefault(replace(replace(text, "-(", "-"), "- (", "-"), false)
+                if regexTest(text, "^-?\\(-?[0-9.]+\\)$") {
+                    known = _sqlMap(["value", replace(replace(text, "(", ""), ")", "")])
+                }
+            }
+            if !isNull(known) {
+                mapSet(known, "raw", def)
+            }
+        }
+        append(out, _sqlMap(["name", mapGet(r, "name"), "type", type, "native", native, "size", size, "prec", prec, "scale", scale,
+            "nullable", mapGet(r, "nul") || dt == "timestamp", "pk", mapGet(r, "pk"), "auto", mapGet(r, "ident"), "default", known, "generated", mapGet(r, "gen"),
+            "onUpdate", false, "bit", false, "dt", dt, "coll", mapGet(r, "coll")]))
+    }
+    return out
+}
+
+// Стовпці для SELECT: у SQL Server деякі типи треба звести до спільного вигляду ще на сервері
+func _sqlPick(db, cols, names) {
+    var out = []
+    var i = 0
+    for c in cols {
+        var id = sqlIdent(db, names[i])
+        if mapGet(db, "kind") == "mssql" {
+            var dt = _sqlGetOr(c, "dt", "")
+            if dt == "datetimeoffset" {
+                id = "SWITCHOFFSET(" + id + ", 0) AS " + id
+            } else if dt == "varchar" || dt == "char" || dt == "text" {
+                // кодування колонки знає сервер
+                id = "CONVERT(nvarchar(max), " + id + ") AS " + id
+            } else if dt == "sql_variant" {
+                id = "CONVERT(nvarchar(4000), " + id + ", 121) AS " + id
+            } else if dt == "hierarchyid" {
+                id = id + ".ToString() AS " + id
+            }
+        }
+        append(out, id)
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+
+// Чи є в таблиці бодай один рядок за умовою
+func _sqlAny(db, from, where) {
+    if mapGet(db, "kind") == "mssql" {
+        return !isNull(sqlOne(db, "SELECT TOP 1 1 AS x FROM " + from + " WHERE " + where, []))
+    }
+    return !isNull(sqlOne(db, "SELECT 1 AS x FROM " + from + " WHERE " + where + " LIMIT 1", []))
 }
 
 // Таблиця SQLite: SqTab з lib/sqlite.nx або null
@@ -674,9 +862,41 @@ func sqlIndexes(db, table) {
         }
         return lite
     }
+    if mapGet(db, "kind") == "mssql" {
+        return _sqlMsIndexes(db, table)
+    }
     var pg = pgQuery(mapGet(db, "conn"), "SELECT ic.relname AS n, a.attname AS c, i.indisunique AS uniq, (i.indpred IS NULL AND i.indexprs IS NULL AND am.amname = 'btree' AND COALESCE(to_jsonb(i) ->> 'indnullsnotdistinct', 'false') = 'false') AS simple, (i.indoption[k] & 1) = 1 AS dsc FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam JOIN pg_class tc ON tc.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = tc.relnamespace CROSS JOIN LATERAL generate_series(0, i.indnkeyatts - 1) AS k LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k] AND i.indkey[k] <> 0 WHERE ns.nspname = current_schema() AND tc.relname = $1 AND NOT i.indisprimary ORDER BY ic.relname, k", [table])
     var list = _sqlGroup(pg)
     _sqlDescs(list, pg)
+    return list
+}
+
+func _sqlMsIndexes(db, table) {
+    var rows = sqlQuery(db, "SELECT i.name AS n, c.name AS c, i.is_unique AS uniq, i.type AS it, i.filter_definition AS filt, x.is_descending_key AS dsc, c.is_nullable AS nul FROM sys.indexes i JOIN sys.index_columns x ON x.object_id = i.object_id AND x.index_id = i.index_id JOIN sys.columns c ON c.object_id = x.object_id AND c.column_id = x.column_id WHERE i.object_id = " + SQL_MS_TABLE + " AND i.is_primary_key = 0 AND i.is_hypothetical = 0 AND i.name IS NOT NULL AND (x.is_included_column = 0 OR i.type > 2) ORDER BY i.name, x.key_ordinal", [table])
+    var list = _sqlGroup(rows)
+    _sqlDescs(list, rows)
+    for ix in list {
+        var empty = 0
+        for r in rows {
+            if mapGet(r, "n") == mapGet(ix, "n") && mapGet(r, "nul") {
+                empty = empty + 1
+            }
+        }
+        var filt = mapGet(ix, "filt")
+        var simple = isNull(filt)
+        if !simple && mapGet(ix, "uniq") {
+            // "[a] IS NOT NULL AND ..." для всіх, що бувають NULL, - звичайна унікальність інших баз
+            var parts = regexFindAll(filt, "\\[([^\\]]|\\]\\])+\\] IS NOT NULL")
+            var rest = filt
+            for x in parts {
+                rest = replace(rest, x, "")
+            }
+            simple = regexTest(rest, "^(AND|[() ])*$") && len(parts) == empty
+        }
+        mapSet(ix, "simple", simple && mapGet(ix, "it") <= 2)
+        // UNIQUE без умови в SQL Server дозволяє лише один NULL
+        mapSet(ix, "oneNull", mapGet(ix, "uniq") && isNull(filt) && empty > 0)
+    }
     return list
 }
 
@@ -739,6 +959,13 @@ func sqlForeignKeys(db, table) {
         }
         return out
     }
+    if mapGet(db, "kind") == "mssql" {
+        var ms = _sqlGroup(sqlQuery(db, "SELECT f.name AS n, a.name AS c, OBJECT_NAME(f.referenced_object_id) AS ref, b.name AS rc, REPLACE(f.delete_referential_action_desc, '_', ' ') AS del, REPLACE(f.update_referential_action_desc, '_', ' ') AS upd, CONVERT(bit, CASE WHEN OBJECT_SCHEMA_NAME(f.referenced_object_id) <> SCHEMA_NAME() THEN 1 ELSE 0 END) AS away FROM sys.foreign_keys f JOIN sys.foreign_key_columns k ON k.constraint_object_id = f.object_id JOIN sys.columns a ON a.object_id = k.parent_object_id AND a.column_id = k.parent_column_id JOIN sys.columns b ON b.object_id = k.referenced_object_id AND b.column_id = k.referenced_column_id WHERE f.parent_object_id = " + SQL_MS_TABLE + " AND f.is_disabled = 0 ORDER BY f.name, k.constraint_column_id", [table]))
+        for f in ms {
+            mapSet(f, "lazy", false)
+        }
+        return ms
+    }
     var fks = _sqlGroup(pgQuery(mapGet(db, "conn"), "SELECT c.conname AS n, a.attname AS c, rt.relname AS ref, ra.attname AS rc, c.confdeltype AS del, c.confupdtype AS upd, rt.relnamespace <> t.relnamespace AS away, c.condeferrable AS lazy FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_class rt ON rt.oid = c.confrelid CROSS JOIN LATERAL generate_series(1, array_length(c.conkey, 1)) AS k JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[k] JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = c.confkey[k] WHERE c.contype = 'f' AND ns.nspname = current_schema() AND t.relname = $1 ORDER BY c.conname, k", [table]))
     var rules = _sqlMap(["a", "NO ACTION", "r", "RESTRICT", "c", "CASCADE", "n", "SET NULL", "d", "SET DEFAULT"])
     for f in fks {
@@ -800,6 +1027,33 @@ func _sqlTypeFor(to, fromKind, col, indexed) {
         return mapGet(_sqlMap(["bool", "TINYINT(1)", "int16", "SMALLINT", "int32", "INT", "int64", "BIGINT", "uint64", "BIGINT UNSIGNED",
             "float32", "FLOAT", "float64", "DOUBLE", "date", "DATE", "datetime", "DATETIME(6)", "timestamptz", "DATETIME(6)", "time", "TIME(6)", "json", "JSON", "uuid", "CHAR(36)"]), t)
     }
+    if kind == "mssql" {
+        if t == "text" {
+            // як у Postgres: розрізняти регістр і наголоси
+            var coll = " COLLATE Latin1_General_100_BIN2"
+            if indexed && (isNull(size) || size > 450) {
+                return "nvarchar(450)" + coll
+            }
+            if !isNull(size) && size > 0 && size <= 4000 {
+                return "nvarchar(" + toString(size) + ")" + coll
+            }
+            return "nvarchar(max)" + coll
+        }
+        if t == "bytes" {
+            if indexed && (isNull(size) || size > 900) {
+                return "varbinary(900)"
+            }
+            if !isNull(size) && size > 0 && size <= 8000 {
+                return "varbinary(" + toString(size) + ")"
+            }
+            return "varbinary(max)"
+        }
+        if t == "decimal" {
+            return "decimal" + dec
+        }
+        return mapGet(_sqlMap(["bool", "bit", "int16", "smallint", "int32", "int", "int64", "bigint", "uint64", "decimal(20,0)", "float32", "real", "float64", "float",
+            "date", "date", "datetime", "datetime2(6)", "timestamptz", "datetimeoffset(6)", "time", "time(6)", "json", "nvarchar(max) COLLATE Latin1_General_100_BIN2", "uuid", "uniqueidentifier"]), t)
+    }
     if kind == "sqlite" {
         // DATE, TIME, DECIMAL там - лише назви; JSON TEXT і UUID TEXT - щоб текст, схожий на число, лишився текстом
         if t == "text" && !isNull(size) {
@@ -836,6 +1090,9 @@ func _sqlQuote(db, s) {
     if mapGet(db, "kind") == "mysql" {
         v = replace(v, "\\", "\\\\")
     }
+    if mapGet(db, "kind") == "mssql" {
+        return "N'" + v + "'"
+    }
     return "'" + v + "'"
 }
 
@@ -845,6 +1102,11 @@ func _sqlDefaultFor(to, col, table, type, notes) {
         return ""
     }
     var where = table + "." + mapGet(col, "name")
+    var ms = mapGet(to, "kind") == "mssql"
+    if ms && regexTest(_sqlGetOr(d, "raw", ""), "^(?i)(getdate|sysdatetime|sysutcdatetime|getutcdate|sysdatetimeoffset|newid|newsequentialid)\\(\\)$") {
+        // SQL Server -> SQL Server
+        return " DEFAULT " + mapGet(d, "raw")
+    }
     if mapHas(d, "other") {
         append(notes, where + ": DEFAULT " + mapGet(d, "other") + " не перенесено")
         return ""
@@ -858,6 +1120,12 @@ func _sqlDefaultFor(to, col, table, type, notes) {
         }
         if lite && mapGet(col, "type") == "timestamptz" {
             return " DEFAULT (" + SQL_LITE_NOW + ")"
+        }
+        if ms {
+            if mapGet(col, "type") == "timestamptz" {
+                return " DEFAULT SYSDATETIMEOFFSET()"
+            }
+            return " DEFAULT SYSDATETIME()"
         }
         var frac = regexMatch(type, "(?i)\\([0-6]\\)$")
         if mysql && !isNull(frac) {
@@ -876,7 +1144,7 @@ func _sqlDefaultFor(to, col, table, type, notes) {
             num = num * 2 + toInt(substring(bits, at, 1))
         }
         if mapGet(col, "type") == "bool" {
-            if lite {
+            if lite || ms {
                 return " DEFAULT " + toString(min([num, 1]))
             }
             if num > 0 {
@@ -893,9 +1161,12 @@ func _sqlDefaultFor(to, col, table, type, notes) {
     if mysql && mapGet(col, "type") == "timestamptz" && endsWith(v, "+00") {
         v = substring(v, 0, len(v) - 3)
     }
+    if ms && mapGet(col, "type") == "timestamptz" && endsWith(v, "+00") {
+        v = v + ":00"
+    }
     if mapGet(col, "type") == "bool" {
         var yes = v == "1" || v == "true" || v == "b'1'"
-        if mysql || lite {
+        if mysql || lite || ms {
             if yes {
                 return " DEFAULT 1"
             }
@@ -947,6 +1218,9 @@ func _sqlFixBools(from, table, cols) {
 func _sqlLenExpr(from, col) {
     var name = sqlIdent(from, mapGet(col, "name"))
     if mapGet(col, "type") == "bytes" {
+        if mapGet(from, "kind") == "mssql" {
+            return "DATALENGTH(" + name + ")"
+        }
         return "length(" + name + ")"
     }
     if mapGet(from, "kind") == "postgres" {
@@ -955,17 +1229,32 @@ func _sqlLenExpr(from, col) {
     if mapGet(from, "kind") == "sqlite" {
         return "length(" + name + ")"
     }
+    if mapGet(from, "kind") == "mssql" {
+        // LEN не рахує пробілів у кінці
+        return "CONVERT(bigint, LEN(CONCAT(CONVERT(nvarchar(max), " + name + "), N'.')) - 1)"
+    }
     return "char_length(" + name + ")"
 }
 
-// Індексовані тексти без межі довжини в MySQL стають VARCHAR(255): довше значення - помилка ДО перенесення
-func _sqlCheckLong(from, table, col, indexed) {
+// Індексовані тексти без межі довжини в MySQL стають VARCHAR(255), у SQL Server - nvarchar(450): довше значення - помилка ДО перенесення
+func _sqlCheckLong(from, to, table, col, indexed) {
     if !indexed || (mapGet(col, "type") != "text" && mapGet(col, "type") != "bytes") {
         return null
     }
+    var most = 255
+    var whole = 768
+    var who = "MySQL"
+    if mapGet(to, "kind") == "mssql" {
+        who = "SQL Server"
+        most = 450
+        if mapGet(col, "type") == "bytes" {
+            most = 900
+        }
+        whole = most
+    }
     var m = mapGet(sqlOne(from, "SELECT MAX(" + _sqlLenExpr(from, col) + ") AS m FROM " + _sqlFrom(from, table), []), "m")
-    if !isNull(m) && m > 255 && (isNull(mapGet(col, "size")) || mapGet(col, "size") > 768) {
-        throw "sqlCopy: " + table + "." + mapGet(col, "name") + " входить в індекс, а найдовше значення - " + toString(m) + " (MySQL індексує до 255 символів). Прибери індекс у джерелі або не переноси цю таблицю"
+    if !isNull(m) && toDouble(m) > most && (isNull(mapGet(col, "size")) || mapGet(col, "size") > whole) {
+        throw "sqlCopy: " + table + "." + mapGet(col, "name") + " входить в індекс, а найдовше значення - " + toString(m) + " (" + who + " індексує до " + toString(most) + "). Прибери індекс у джерелі або не переноси цю таблицю"
     }
 }
 
@@ -983,12 +1272,13 @@ func _sqlFrom(db, table) {
 // Чи всі значення decimal/uint64 SQLite збереже точно: ціле до 2^63-1 або дріб до 15 цифр
 func _sqlLiteFits(from, table, col) {
     var id = sqlIdent(from, mapGet(col, "name"))
-    var src = " FROM " + _sqlFrom(from, table)
+    var tab = _sqlFrom(from, table)
+    var src = " FROM " + tab
     var pg = mapGet(from, "kind") == "postgres"
     var scale = mapGet(col, "scale")
     if mapGet(col, "type") == "uint64" || scale == 0 {
         // порівнює сама база - точно
-        return isNull(sqlOne(from, "SELECT 1 AS x" + src + " WHERE " + id + " > 9223372036854775807 OR " + id + " < -9223372036854775807 LIMIT 1", []))
+        return !_sqlAny(from, tab, id + " > 9223372036854775807 OR " + id + " < -9223372036854775807")
     }
     if pg && !isNull(sqlOne(from, "SELECT 1 AS x" + src + " WHERE " + id + "::text IN ('NaN', 'Infinity', '-Infinity') LIMIT 1", [])) {
         return false
@@ -1002,7 +1292,7 @@ func _sqlLiteFits(from, table, col) {
     if scale > 15 || scale < 0 {
         return false
     }
-    return isNull(sqlOne(from, "SELECT 1 AS x" + src + " WHERE ABS(" + id + ") >= 1" + repeat("0", 15 - scale) + " LIMIT 1", []))
+    return !_sqlAny(from, tab, "ABS(" + id + ") >= 1" + repeat("0", 15 - scale))
 }
 
 // Джерело SQLite: оголошений тип колонки нічого не гарантує, тому дивимось на самі значення. Якщо вони не такі,
@@ -1179,6 +1469,41 @@ func _sqlFixTypes(from, to, table, cols, notes) {
         if !same && fk == "mysql" && regexTest(toString(mapGet(c, "coll")), "_ci$") && _sqlGetOr(c, "inUnique", false) {
             append(notes, where + ": UNIQUE розрізнятиме великі й малі літери (у джерелі " + mapGet(c, "coll") + " - ні)")
         }
+        if fk == "mssql" {
+            if contains(["xml", "sql_variant", "hierarchyid"], dt) && (!same || dt != "xml") {
+                append(notes, where + ": " + dt + " став текстом")
+                mapSet(c, "foreign", true)
+            } else if dt == "timestamp" {
+                append(notes, where + ": rowversion став звичайними байтами")
+            } else if !same && (dt == "geometry" || dt == "geography") {
+                append(notes, where + ": " + dt + " - байти у внутрішньому вигляді SQL Server")
+            } else if dt == "datetimeoffset" {
+                append(notes, where + ": час зведено до UTC (зсув пояса не зберігся)")
+            }
+            if !same && regexTest(toString(mapGet(c, "coll")), "_CI_") && _sqlGetOr(c, "inUnique", false) {
+                append(notes, where + ": UNIQUE розрізнятиме великі й малі літери (у джерелі " + mapGet(c, "coll") + " - ні)")
+            }
+        }
+        if tk == "mssql" && !same && mapGet(c, "type") == "decimal" {
+            var mp = mapGet(c, "prec")
+            var ms = mapGet(c, "scale")
+            if isNull(mp) {
+                var mid = sqlIdent(from, name)
+                var mm = sqlOne(from, "SELECT COALESCE(MAX(scale(" + mid + ")), 0) AS s, COALESCE(MAX(length(trunc(abs(" + mid + "))::text)), 1) AS i, COALESCE(bool_or(" + mid + "::text IN ('NaN', 'Infinity', '-Infinity')), false) AS odd FROM " + _sqlFrom(from, table), [])
+                if mapGet(mm, "s") + mapGet(mm, "i") <= 38 && !mapGet(mm, "odd") {
+                    mapSet(c, "prec", 38)
+                    mapSet(c, "scale", mapGet(mm, "s"))
+                    append(notes, where + ": numeric без меж став decimal(38," + toString(mapGet(mm, "s")) + ")")
+                } else {
+                    mp = 99
+                }
+            }
+            if !isNull(mp) && (mp > 38 || ms < 0 || ms > mp) {
+                mapSet(c, "type", "text")
+                mapSet(c, "size", null)
+                append(notes, where + ": " + mapGet(c, "native") + " не вміщується в decimal(38) - став текстом")
+            }
+        }
         if tk == "mysql" && !same && mapGet(c, "type") == "decimal" {
             var prec = mapGet(c, "prec")
             var scale = mapGet(c, "scale")
@@ -1247,12 +1572,16 @@ func _sqlColumn(info, table, name) {
 
 // Скільки цифр після коми в секундах тримає колонка
 func _sqlTimeDigits(kind, col) {
-    var m = regexMatch(mapGet(col, "native"), "\\([0-6]\\)")
+    var m = regexMatch(mapGet(col, "native"), "\\([0-7]\\)")
     if !isNull(m) {
         return toInt(substring(m, 1, 1))
     }
     if kind == "postgres" {
         return 6
+    }
+    if kind == "mssql" && mapGet(col, "dt") == "datetime" {
+        // крок 1/300 секунди: точно лежать лише соті
+        return 2
     }
     return 0
 }
@@ -1276,6 +1605,15 @@ func _sqlCheckNarrow(from, to, table, cols) {
             var id = sqlIdent(from, name)
             var bad = ""
             var frac = contains(["decimal", "float64", "float32"], st)
+            if mapGet(to, "kind") == "mssql" && mapGet(from, "kind") != "mssql" {
+                if mapGet(d, "dt") == "smalldatetime" {
+                    throw "sqlCopy: " + table + "." + name + ": у приймачі smalldatetime - секунди були б утрачені (зроби datetime2)"
+                }
+                if contains(["varchar", "char", "text"], mapGet(d, "dt")) && !contains(toString(mapGet(d, "coll")), "_UTF8") {
+                    // літер, яких немає в кодуванні колонки, сервер мовчки замінив би на "?"
+                    mapSet(c, "asciiOnly", true)
+                }
+            }
             if toLite {
                 // SQLite нічого не обрізає; втратити можна лише точність чисел, що не вміщуються в 64 біти чи 15 цифр
                 if !lite && !contains(["text", "json", "uuid", "bytes"], dt) && (st == "uint64" || st == "decimal" || (st == "text" && contains(["uint64", "decimal"], _sqlGetOr(c, "was", "")))) && !_sqlLiteFits(from, table, c) {
@@ -1313,13 +1651,17 @@ func _sqlCheckNarrow(from, to, table, cols) {
                     if pg {
                         bad = "(extract(microseconds from " + id + "))::bigint % " + step + " <> 0"
                     } else {
-                        bad = "MICROSECOND(" + id + ") % " + step + " <> 0"
+                        if mapGet(from, "kind") == "mssql" {
+                            bad = "DATEPART(MICROSECOND, " + id + ") % " + step + " <> 0"
+                        } else {
+                            bad = "MICROSECOND(" + id + ") % " + step + " <> 0"
+                        }
                     }
                 }
             } else if (dt == "text" || dt == "bytes") && !isNull(mapGet(d, "size")) && (st == "text" || st == "bytes") {
                 bad = _sqlLenExpr(from, c) + " > " + toString(toInt(mapGet(d, "size")))
             }
-            if bad != "" && !isNull(sqlOne(from, "SELECT 1 AS x FROM " + _sqlFrom(from, table) + " WHERE " + bad + " LIMIT 1", [])) {
+            if bad != "" && _sqlAny(from, _sqlFrom(from, table), bad) {
                 throw "sqlCopy: " + table + "." + name + ": у приймачі вужчий тип (" + mapGet(d, "native") + "), частина значень змінилась би - розшир колонку"
             }
         }
@@ -1345,6 +1687,44 @@ func _sqlValue(v, col, fromKind, toKind, where, notes) {
     if isNull(v) || fromKind == toKind {
         return v
     }
+    var kind = mapGet(col, "type")
+    if fromKind == "mssql" && isString(v) && (kind == "datetime" || kind == "timestamptz" || kind == "time") {
+        if endsWith(v, "+00:00") {
+            v = substring(v, 0, len(v) - 3)
+        }
+        // сім цифр секунди є лише в SQL Server
+        var long = regexMatch(v, "\\.[0-9]{7}")
+        if !isNull(long) {
+            v = replace(v, long, substring(long, 0, 7))
+            var cut = where + ": час обрізано до мікросекунд"
+            if !contains(notes, cut) {
+                append(notes, cut)
+            }
+        }
+    }
+    v = _sqlValueFor(v, col, fromKind, toKind, where, notes)
+    if toKind == "mssql" {
+        if isString(v) && kind == "timestamptz" && endsWith(v, "+00") {
+            return v + ":00"
+        }
+        if isNumber(v) && (v != v || abs(v) > 1.7976931348623157e308) {
+            var odd = where + ": NaN і нескінченності у SQL Server немає"
+            if !mapGet(col, "nullable") {
+                throw "sqlCopy: " + odd + ", а колонка NOT NULL - виправ дані в джерелі"
+            }
+            if !contains(notes, odd + " - стали NULL") {
+                append(notes, odd + " - стали NULL")
+            }
+            return null
+        }
+        if isString(v) && _sqlGetOr(col, "asciiOnly", false) && regexTest(v, "[^\\x00-\\x7f]") {
+            throw "sqlCopy: " + where + ": у приймачі varchar - літери поза ASCII могли б стати знаками питання (зроби nvarchar)"
+        }
+    }
+    return v
+}
+
+func _sqlValueFor(v, col, fromKind, toKind, where, notes) {
     var t = mapGet(col, "type")
     if fromKind == "sqlite" {
         return _sqlLiteValue(v, t, toKind)
@@ -1455,6 +1835,9 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     var fromKind = mapGet(from, "kind")
     var toKind = mapGet(to, "kind")
     var maxRows = min([200, max([1, floor(60000 / len(cols))])])
+    if toKind == "mssql" {
+        maxRows = min([200, max([1, floor(2000 / len(cols))])])
+    }
     // стан у мапі: замикання змінює його з рядка в рядок
     var st = _sqlMap(["rows", 0, "size", 0, "params", [], "total", 0])
     var flush = func() {
@@ -1493,7 +1876,17 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
             flush()
         }
     }
-    var sql = "SELECT " + _sqlIdents(from, names) + " FROM " + _sqlFrom(from, table)
+    var sql = "SELECT " + _sqlPick(from, cols, names) + " FROM " + _sqlFrom(from, table)
+    var own = false
+    if toKind == "mssql" {
+        // свої значення лічильника - лише з дозволу, і лише для однієї таблиці за раз
+        for c in sqlColumns(to, table) {
+            own = own || (mapGet(c, "auto") && contains(names, mapGet(c, "name")))
+        }
+        if own {
+            sqlExec(to, "SET IDENTITY_INSERT " + sqlIdent(to, table) + " ON", [])
+        }
+    }
     if fromKind == "mysql" {
         // бінарний протокол: FLOAT у текстовому має лише 6 цифр
         myRunPrepared(mapGet(from, "conn"), sql, [], onRow)
@@ -1513,6 +1906,9 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
         sqlEach(from, sql, [], onRow)
     }
     flush()
+    if own {
+        sqlExec(to, "SET IDENTITY_INSERT " + sqlIdent(to, table) + " OFF", [])
+    }
     return mapGet(st, "total")
 }
 
@@ -1535,6 +1931,13 @@ func _sqlNextId(db, table, cols) {
             return null
         }
         return mapGet(seq, "n")
+    }
+    if mapGet(db, "kind") == "mssql" {
+        var ident = sqlOne(db, "SELECT CONVERT(varchar(40), CASE WHEN last_value IS NULL THEN CONVERT(decimal(38,0), seed_value) ELSE CONVERT(decimal(38,0), last_value) + CONVERT(decimal(38,0), increment_value) END) AS n FROM sys.identity_columns WHERE object_id = " + SQL_MS_TABLE, [table])
+        if isNull(ident) {
+            return null
+        }
+        return mapGet(ident, "n")
     }
     for c in cols {
         if mapGet(c, "auto") {
@@ -1569,6 +1972,8 @@ func _sqlCanIndex(from, to, ix) {
 func _sqlCreateTable(from, to, table, cols, indexes, next, foreign, notes) {
     var toMy = mapGet(to, "kind") == "mysql"
     var toLite = mapGet(to, "kind") == "sqlite"
+    var toMs = mapGet(to, "kind") == "mssql"
+    var counter = ""
     var same = mapGet(from, "kind") == mapGet(to, "kind")
     var defs = []
     var pk = []
@@ -1599,8 +2004,8 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, foreign, notes) {
         var name = mapGet(c, "name")
         var where = table + "." + name
         var indexed = mapHas(keyed, name)
-        if toMy && !same {
-            _sqlCheckLong(from, table, c, indexed)
+        if (toMy || toMs) && !same {
+            _sqlCheckLong(from, to, table, c, indexed)
         }
         var type = _sqlTypeFor(to, mapGet(from, "kind"), c, indexed)
         if _sqlGetOr(c, "userType", false) {
@@ -1621,7 +2026,7 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, foreign, notes) {
         var def = sqlIdent(to, name) + " " + type
         if !mapGet(c, "nullable") {
             def = def + " NOT NULL"
-        } else if toMy {
+        } else if toMy || toMs {
             def = def + " NULL"
         }
         def = def + _sqlDefaultFor(to, c, table, type, notes)
@@ -1641,6 +2046,17 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, foreign, notes) {
                 // MySQL вимагає, щоб лічильник був першим у якомусь ключі
                 if len(pkNames) == 0 || pkNames[0] != name {
                     autoKey = ", KEY (" + sqlIdent(to, name) + ")"
+                }
+            } else if toMs {
+                if counter != "" {
+                    append(notes, where + ": автонумерацію не перенесено (у SQL Server вона одна на таблицю: " + counter + ")")
+                } else {
+                    counter = name
+                    var start = "1"
+                    if !isNull(next) && _sqlIsCount(next) {
+                        start = toString(next)
+                    }
+                    def = def + " IDENTITY(" + start + ",1)"
                 }
             } else {
                 def = def + " GENERATED BY DEFAULT AS IDENTITY"
@@ -1695,6 +2111,18 @@ func _sqlExtras(from, notes) {
             "поділ на розділи таблиці", "SELECT DISTINCT TABLE_NAME AS n FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() AND PARTITION_NAME IS NOT NULL",
             "коментар таблиці", "SELECT TABLE_NAME AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_COMMENT <> ''",
             "коментар колонки", "SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_COMMENT <> ''"]
+    } else if mapGet(from, "kind") == "mssql" {
+        q = ["подання", "SELECT name AS n FROM sys.views WHERE schema_id = SCHEMA_ID() AND is_ms_shipped = 0",
+            "тригер", "SELECT name AS n FROM sys.triggers WHERE is_ms_shipped = 0",
+            "процедуру чи функцію", "SELECT name AS n FROM sys.objects WHERE schema_id = SCHEMA_ID() AND type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT', 'AF') AND is_ms_shipped = 0",
+            "CHECK", "SELECT name AS n FROM sys.check_constraints WHERE schema_id = SCHEMA_ID() AND is_ms_shipped = 0",
+            "вимкнений зовнішній ключ", "SELECT name AS n FROM sys.foreign_keys WHERE schema_id = SCHEMA_ID() AND is_disabled = 1",
+            "послідовність", "SELECT name AS n FROM sys.sequences WHERE schema_id = SCHEMA_ID()",
+            "синонім", "SELECT name AS n FROM sys.synonyms WHERE schema_id = SCHEMA_ID()",
+            "таблицю іншої схеми", "SELECT SCHEMA_NAME(schema_id) + '.' + name AS n FROM sys.tables WHERE schema_id <> SCHEMA_ID() AND is_ms_shipped = 0",
+            "історію змін таблиці", "SELECT name AS n FROM sys.tables WHERE schema_id = SCHEMA_ID() AND temporal_type = 2",
+            "додаткові (INCLUDE) колонки індексу", "SELECT DISTINCT i.name AS n FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id JOIN sys.index_columns x ON x.object_id = i.object_id AND x.index_id = i.index_id WHERE x.is_included_column = 1 AND i.type = 2 AND t.schema_id = SCHEMA_ID() AND t.is_ms_shipped = 0",
+            "опис", "SELECT OBJECT_NAME(p.major_id) + COALESCE('.' + c.name, '') AS n FROM sys.extended_properties p JOIN sys.tables t ON t.object_id = p.major_id LEFT JOIN sys.columns c ON c.object_id = p.major_id AND c.column_id = p.minor_id AND p.minor_id > 0 WHERE p.class = 1 AND p.name = 'MS_Description' AND t.schema_id = SCHEMA_ID()"]
     } else if mapGet(from, "kind") == "sqlite" {
         q = ["подання", "SELECT name AS n FROM sqlite_schema WHERE type = 'view'", "тригер", "SELECT name AS n FROM sqlite_schema WHERE type = 'trigger'",
             "віртуальну таблицю", "SELECT name AS n FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL%'"]
@@ -1762,6 +2190,17 @@ func _sqlCopySession(db, target) {
             // 0 у колонці з лічильником - це 0, а не «наступний номер»; завелике значення - помилка, а не обрізання
             sqlExec(db, "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES'", [])
         }
+    } else if mapGet(db, "kind") == "mssql" {
+        append(undo, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        sqlExec(db, "SET DATEFORMAT ymd", [])
+        if !target {
+            // знімок, якщо база його дозволяє; інакше - замки: запис у ці таблиці на час перенесення чекатиме
+            if mapGet(sqlOne(db, "SELECT snapshot_isolation_state AS s FROM sys.databases WHERE database_id = DB_ID()", []), "s") == 1 {
+                sqlExec(db, "SET TRANSACTION ISOLATION LEVEL SNAPSHOT", [])
+            } else {
+                sqlExec(db, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", [])
+            }
+        }
     } else {
         var pgOld = mapGet(sqlOne(db, "SELECT current_setting('TimeZone') AS tz", []), "tz")
         append(undo, "SET TimeZone = " + _sqlQuote(db, pgOld))
@@ -1787,6 +2226,21 @@ func _sqlCopySession(db, target) {
     }
 }
 
+// Почати читання джерела одним знімком
+func _sqlSnapshot(db) {
+    var kind = mapGet(db, "kind")
+    if kind == "mysql" {
+        sqlExec(db, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", [])
+        sqlExec(db, "START TRANSACTION WITH CONSISTENT SNAPSHOT", [])
+    } else if kind == "sqlite" {
+        sqlExec(db, "BEGIN", [])
+    } else if kind == "mssql" {
+        mssqlBegin(mapGet(db, "conn"))
+    } else {
+        sqlExec(db, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", [])
+    }
+}
+
 func sqlCopy(from, to, opts) {
     if isNull(opts) {
         opts = newMap()
@@ -1803,20 +2257,13 @@ func sqlCopy(from, to, opts) {
     var err = null
     try {
         undoTo = _sqlCopySession(to, true)
-        if mapGet(from, "kind") == "mysql" {
-            sqlExec(from, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", [])
-            sqlExec(from, "START TRANSACTION WITH CONSISTENT SNAPSHOT", [])
-        } else if mapGet(from, "kind") == "sqlite" {
-            sqlExec(from, "BEGIN", [])
-        } else {
-            sqlExec(from, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", [])
-        }
+        _sqlSnapshot(from)
         res = _sqlCopyAll(from, to, opts)
     } catch (e) {
         err = e
     }
     // відновлення сеансу не має затирати першу помилку
-    for step in [func() { sqlExec(from, "ROLLBACK", []) }, undoFrom, undoTo] {
+    for step in [func() { _sqlEnd(from, "ROLLBACK") }, undoFrom, undoTo] {
         if !isNull(step) {
             try {
                 step()
@@ -1831,6 +2278,62 @@ func sqlCopy(from, to, opts) {
         throw err
     }
     return res
+}
+
+// Усе, до чого можна дійти від start за парами [звідки, куди] (разом із самим start)
+func _sqlReach(edges, start, back) {
+    var out = [start]
+    var i = 0
+    while i < len(out) {
+        for e in edges {
+            var from = e[0]
+            var to = e[1]
+            if back {
+                from = e[1]
+                to = e[0]
+            }
+            if from == out[i] && !contains(out, to) {
+                append(out, to)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// SQL Server не приймає каскадів, що ходять колом або двома шляхами (навіть посилання таблиці на саму себе), а його
+// помилка скасовує всю транзакцію - тож перевіряємо наперед
+func _sqlAddKey(to, table, f, notes) {
+    if mapGet(to, "kind") == "mssql" && regexTest(f, " ON DELETE (CASCADE|SET)| ON UPDATE (CASCADE|SET)") {
+        var ref = regexMatch(f, " REFERENCES \\[([^\\]]|\\]\\])+\\]")
+        ref = replace(substring(ref, 13, len(ref) - 14), "]]", "]")
+        var edges = []
+        for r in sqlQuery(to, "SELECT OBJECT_NAME(referenced_object_id) AS p, OBJECT_NAME(parent_object_id) AS c FROM sys.foreign_keys WHERE delete_referential_action + update_referential_action > 0", []) {
+            append(edges, [toLower(mapGet(r, "p")), toLower(mapGet(r, "c"))])
+        }
+        var below = _sqlReach(edges, toLower(table), false)
+        var clash = false
+        for up in _sqlReach(edges, toLower(ref), true) {
+            for x in _sqlReach(edges, up, false) {
+                clash = clash || contains(below, x)
+            }
+        }
+        if clash {
+            f = regexReplace(f, " ON DELETE [A-Z ]+$", "")
+            append(notes, "зовнішній ключ " + table + " -> " + ref + ": каскад ходить колом або двома шляхами - у SQL Server такого не можна, став NO ACTION")
+        }
+    }
+    sqlExec(to, "ALTER TABLE " + sqlIdent(to, table) + " ADD " + f, [])
+}
+
+func _sqlEnd(db, how) {
+    if mapGet(db, "kind") != "mssql" {
+        sqlExec(db, how, [])
+    } else if how == "COMMIT" {
+        mssqlCommit(mapGet(db, "conn"))
+    } else {
+        mssqlRollback(mapGet(db, "conn"))
+    }
 }
 
 func _sqlCopyAll(from, to, opts) {
@@ -1921,6 +2424,8 @@ func _sqlCopyAll(from, to, opts) {
     }
     if liteTo {
         sqlExec(to, "BEGIN IMMEDIATE", [])
+    } else if mapGet(to, "kind") == "mssql" {
+        mssqlBegin(mapGet(to, "conn"))
     } else if !myTo {
         sqlExec(to, "BEGIN", [])
     }
@@ -1931,7 +2436,7 @@ func _sqlCopyAll(from, to, opts) {
         if !liteTo {
             for t in created {
                 for f in _sqlForeign(to, t, mapGet(mapGet(info, t), "fk"), tables, have, fkNames, notes) {
-                    sqlExec(to, "ALTER TABLE " + sqlIdent(to, t) + " ADD " + f, [])
+                    _sqlAddKey(to, t, f, notes)
                 }
             }
         }
@@ -1984,10 +2489,10 @@ func _sqlCopyAll(from, to, opts) {
                 _sqlLiteOrphans(from, to, tables, notes)
             }
         }
-        sqlExec(to, "COMMIT", [])
+        _sqlEnd(to, "COMMIT")
     } catch (e) {
         try {
-            sqlExec(to, "ROLLBACK", [])
+            _sqlEnd(to, "ROLLBACK")
             if myTo && len(created) > 0 {
                 sqlExec(to, "SET foreign_key_checks = 0", [])
                 for t in created {
@@ -2012,6 +2517,9 @@ func _sqlCopyAll(from, to, opts) {
 }
 
 func _sqlCount(db, table) {
+    if mapGet(db, "kind") == "mssql" {
+        return toDouble(mapGet(sqlOne(db, "SELECT COUNT_BIG(*) AS n FROM " + sqlIdent(db, table), []), "n"))
+    }
     return toDouble(mapGet(sqlOne(db, "SELECT COUNT(*) AS n FROM " + _sqlFrom(db, table), []), "n"))
 }
 
@@ -2024,6 +2532,19 @@ func _sqlSetNext(to, table, cols, next) {
             if sqlExec(to, "UPDATE sqlite_sequence SET seq = max(seq, " + seq + ") WHERE name = ?", [toString(next), table]) == 0 {
                 sqlExec(to, "INSERT INTO sqlite_sequence(name, seq) VALUES (?, " + seq + ")", [table, toString(next)])
             }
+        }
+        return null
+    }
+    if mapGet(to, "kind") == "mssql" {
+        var now = _sqlNextId(to, table, cols)
+        if !isNull(now) && !isNull(next) && _sqlIsCount(next) && toDouble(next) > toDouble(now) {
+            // після хоч одного рядка RESEED задає ПОПЕРЕДНЄ значення
+            var used = !isNull(sqlOne(to, "SELECT 1 AS x FROM sys.identity_columns WHERE last_value IS NOT NULL AND object_id = " + SQL_MS_TABLE, [table]))
+            var seed = toString(next)
+            if used {
+                seed = mapGet(sqlOne(to, "SELECT CONVERT(varchar(40), CONVERT(decimal(38,0), ?) - 1) AS n", [seed]), "n")
+            }
+            sqlExec(to, "DBCC CHECKIDENT (" + _sqlQuote(to, sqlIdent(to, table)) + ", RESEED, " + seed + ") WITH NO_INFOMSGS", [])
         }
         return null
     }
@@ -2142,7 +2663,22 @@ func _sqlCopyIndexes(from, to, table, indexes, notes) {
                 append(parts, part)
                 i = i + 1
             }
-            sqlExec(to, "CREATE " + uniq + "INDEX " + sqlIdent(to, _sqlIndexName(to, from, table, mapGet(ix, "n"))) + " ON " + sqlIdent(to, table) + " (" + join(parts, ", ") + ")", [])
+            var filter = ""
+            if uniq != "" && mapGet(to, "kind") == "mssql" && !_sqlGetOr(ix, "oneNull", false) {
+                // решта баз дозволяє в UNIQUE скільки завгодно NULL
+                var some = []
+                for c in sqlColumns(to, table) {
+                    if mapGet(c, "nullable") && contains(mapGet(ix, "cols"), mapGet(c, "name")) {
+                        append(some, sqlIdent(to, mapGet(c, "name")) + " IS NOT NULL")
+                    }
+                }
+                if len(some) > 0 {
+                    filter = " WHERE " + join(some, " AND ")
+                }
+            } else if _sqlGetOr(ix, "oneNull", false) && mapGet(to, "kind") != "mssql" {
+                append(notes, "індекс " + table + "." + mapGet(ix, "n") + ": UNIQUE у SQL Server дозволяв один NULL, тепер - скільки завгодно")
+            }
+            sqlExec(to, "CREATE " + uniq + "INDEX " + sqlIdent(to, _sqlIndexName(to, from, table, mapGet(ix, "n"))) + " ON " + sqlIdent(to, table) + " (" + join(parts, ", ") + ")" + filter, [])
         }
     }
 }
@@ -2183,6 +2719,14 @@ func _sqlForeign(to, table, fks, tables, have, fkNames, notes) {
                     }
                 }
                 mapSet(fkNames, toLower(name), true)
+            }
+            if mapGet(to, "kind") == "mssql" {
+                // RESTRICT там зветься NO ACTION, а назви ключів - спільні на схему
+                del = replace(del, "RESTRICT", "NO ACTION")
+                upd = replace(upd, "RESTRICT", "NO ACTION")
+                if !startsWith(name, "fk_" + table) && !startsWith(name, table) {
+                    name = table + "_" + name
+                }
             }
             append(out, "CONSTRAINT " + sqlIdent(to, name) + " FOREIGN KEY (" + _sqlIdents(to, mapGet(f, "cols")) + ") REFERENCES " + sqlIdent(to, ref) + " (" + _sqlIdents(to, mapGet(f, "refCols")) + ") ON DELETE " + del + " ON UPDATE " + upd)
         }
