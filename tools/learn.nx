@@ -9,37 +9,41 @@ var TASKS_DIR = scriptDir() + "/learn"
 var RUN_MS = 10000          // довше програма завдання не працює: цикл без кінця
 var OUT_MAX = 1000000       // і більше не друкує
 
+// власний main людини стає learnOwnMain, а справжній - наш: у кінці друкує цю мітку. Нема мітки - програма вийшла раніше
+// (exit), і видно, коли вивід дочитано весь
+var MARK = "\n@learn "
+
 // дописується до коду людини, коли завдання перевіряє її функції
 var HARNESS = "
-func expect(what: ptr<uint8>, got: int64, want: int64) {
+func learnExpect(what: ptr<uint8>, got: int64, want: int64) {
     if got != want {
-        print(\"\${what} дає \${got}, а має бути \${want}\")
+        print(\"\n@learn \${what} дає \${got}, а має бути \${want}\")
         exit(3)
     }
 }
 
-func expectBool(what: ptr<uint8>, got: bool, want: bool) {
+func learnExpectBool(what: ptr<uint8>, got: bool, want: bool) {
     if got != want {
-        print(\"\${what} дає \${got}, а має бути \${want}\")
+        print(\"\n@learn \${what} дає \${got}, а має бути \${want}\")
         exit(3)
     }
 }
 
-func expectFloat(what: ptr<uint8>, got: float64, want: float64) {
+func learnExpectFloat(what: ptr<uint8>, got: float64, want: float64) {
     var d = got - want
     if d > 0.000001 || d < -0.000001 {
-        print(\"\${what} дає \${got}, а має бути \${want}\")
+        print(\"\n@learn \${what} дає \${got}, а має бути \${want}\")
         exit(3)
     }
 }
 
-func expectText(what: ptr<uint8>, got: ptr<uint8>, want: ptr<uint8>) {
+func learnExpectText(what: ptr<uint8>, got: ptr<uint8>, want: ptr<uint8>) {
     if got == null {
-        print(\"\${what} дає null, а має бути «\${want}»\")
+        print(\"\n@learn \${what} дає null, а має бути «\${want}»\")
         exit(3)
     }
     if !strEq(got, want) {
-        print(\"\${what} дає «\${got}», а має бути «\${want}»\")
+        print(\"\n@learn \${what} дає «\${got}», а має бути «\${want}»\")
         exit(3)
     }
 }
@@ -74,6 +78,7 @@ func loadTask(id) {
     mapSet(t, "id", id)
     mapSet(t, "need", [])
     mapSet(t, "ban", [])
+    mapSet(t, "raw", [])
     mapSet(t, "hints", [])
     var part = ""
     var buf = []
@@ -97,6 +102,8 @@ func loadTask(id) {
             mapSet(t, "chapter", substring(l, 8, len(l) - 8))
         } else if startsWith(l, "треба: ") {
             append(mapGet(t, "need"), split(substring(l, 7, len(l) - 7), " :: "))
+        } else if startsWith(l, "у тексті: ") {
+            append(mapGet(t, "raw"), split(substring(l, 10, len(l) - 10), " :: "))
         } else if startsWith(l, "не треба: ") {
             append(mapGet(t, "ban"), split(substring(l, 10, len(l) - 10), " :: "))
         }
@@ -125,11 +132,18 @@ var IDS = taskIds()
 
 func loadState() {
     var st = null
-    if fileExists(DIR + "/progress.json") {
+    var p = DIR + "/progress.json"
+    if !fileExists(p) && fileExists(p + ".new") {
+        // запис обірвався між видаленням старого і перейменуванням нового
+        p = p + ".new"
+    }
+    if fileExists(p) {
+        var text = readFile(p)
         try {
-            st = fromJson(readFile(DIR + "/progress.json"))
+            st = fromJson(text)
         } catch (e) {
-            print("progress.json зіпсовано - починаю поступ спочатку (твій код на місці)")
+            writeFile(DIR + "/progress.json.bad", text)
+            print("progress.json зіпсовано - починаю поступ спочатку (твій код на місці, старий поступ - progress.json.bad)")
         }
     }
     if st == null || typeOf(st) != typeOf(newMap()) {
@@ -148,12 +162,23 @@ func loadState() {
 }
 
 func saveState(st) {
-    // спершу поруч, потім на місце: обрив посеред запису не з'їсть поступ
-    writeFile(DIR + "/progress.json.new", toJson(st))
-    if fileExists(DIR + "/progress.json") {
-        deleteFile(DIR + "/progress.json")
+    // спершу поруч, потім на місце; обрив посередині - loadState прочитає .new
+    var why = ""
+    for i in 0..10 {
+        try {
+            writeFile(DIR + "/progress.json.new", toJson(st))
+            if fileExists(DIR + "/progress.json") {
+                deleteFile(DIR + "/progress.json")
+            }
+            movePath(DIR + "/progress.json.new", DIR + "/progress.json")
+            return
+        } catch (e) {
+            // саме зараз пише інший nx learn
+            why = toString(e)
+            sleep(30)
+        }
     }
-    movePath(DIR + "/progress.json.new", DIR + "/progress.json")
+    print("Поступ не записався: " + why)
 }
 
 func isDone(st, id) {
@@ -198,8 +223,8 @@ func ensureCode(t) {
 
 // код без коментарів і рядків: вимоги «треба» і «не треба» дивляться лише на саму програму
 func bareCode(src) {
-    var s = regexReplace(src, "\"([^\"\\\\\\n]|\\\\.)*\"", "\"\"")
-    return regexReplace(s, "//[^\n]*", "")
+    // одним проходом: лапки в коментарі чи // у рядку не збивають
+    return regexReplace(src, "\"([^\"\\\\\\n]|\\\\.)*\"|//[^\\n]*|/\\*([^*]|\\*+[^*/])*\\*+/|'(\\\\.|[^'\\\\\\n])'", "\"\"")
 }
 
 func lineEnds(s) {
@@ -213,23 +238,22 @@ func lineEnds(s) {
     return r
 }
 
-// запустити зібрану програму: {code, out, err, why}; why - "" / "time" / "flood"
+// запустити зібрану програму: {code, out, err, why, end}; why - "" / "time" / "flood"; end - чи дійшла до мітки
 func runProgram(exe, input) {
     var opt = newMap()
     mapSet(opt, "cwd", DIR + "/.check")
-    if input != "" {
-        mapSet(opt, "interactive", true)
-    }
+    // і без «вхід»: інакше програма, що чекає вводу, забрала б клавіатуру в термінала
+    mapSet(opt, "interactive", true)
     var r = newMap()
     mapSet(r, "why", "")
     var h = procStart(exe, [], opt)
-    if input != "" {
-        try {
+    try {
+        if input != "" {
             procWrite(h, input)
-        } catch (e) {
-            // програма скінчилась, не дочитавши ввід, - це не помилка
         }
         procCloseInput(h)
+    } catch (e) {
+        // програма скінчилась, не дочитавши ввід, - це не помилка
     }
     var until = timeMs() + RUN_MS
     while procIsRunning(h) {
@@ -246,15 +270,25 @@ func runProgram(exe, input) {
         sleep(10)
     }
     mapSet(r, "code", procWait(h))
-    if input != "" {
-        // з відкритим вводом procWait не чекає, поки дочитається вивід: ще трохи, доки перестане рости
-        var was = -1
-        while len(procOutput(h)) != was {
-            was = len(procOutput(h))
-            sleep(80)
+    // з відкритим вводом procWait не чекає, поки дочитається вивід: чекаємо мітку, а потім - доки перестане рости
+    if mapGet(r, "why") == "" && mapGet(r, "code") == 0 {
+        until = timeMs() + 1000
+        while indexOf(procOutput(h), MARK + "end") < 0 && timeMs() < until {
+            sleep(10)
         }
     }
-    mapSet(r, "out", procOutput(h))
+    var was = -1
+    while len(procOutput(h)) + len(procErrorOutput(h)) != was {
+        was = len(procOutput(h)) + len(procErrorOutput(h))
+        sleep(80)
+    }
+    var out = procOutput(h)
+    var k = indexOf(out, MARK + "end")
+    mapSet(r, "end", k >= 0)
+    if k >= 0 {
+        out = substring(out, 0, k)
+    }
+    mapSet(r, "out", out)
     mapSet(r, "err", procErrorOutput(h))
     return r
 }
@@ -290,11 +324,14 @@ func checkTask(t) {
     var src = readFile(ensureCode(t))
     var bare = bareCode(src)
     var tested = mapHas(t, "тест")
-    var code = src
+    // main людини лишається (для своїх проб), але перевірку запускає наш
+    var code = regexReplace(src, "\\bfunc[ \t]+main[ \t]*\\(", "func learnOwnMain(") + "\n"
+    var run = "learnOwnMain"
     if tested {
-        // main людини лишається (для своїх проб), але запускається перевірка
-        code = regexReplace(src, "\\bfunc[ \t]+main[ \t]*\\(", "func learnOwnMain(") + "\n" + HARNESS + mapGet(t, "тест")
+        code = code + HARNESS + regexReplace(mapGet(t, "тест"), "\\bfunc main\\(", "func learnTest(")
+        run = "learnTest"
     }
+    code = code + "\nfunc main() {\n    " + run + "()\n    print(\"\\n@learn end\")\n}\n"
     var work = DIR + "/.check"
     makeDir(work)
     var file = work + "/" + id + ".nx"
@@ -308,7 +345,17 @@ func checkTask(t) {
     writeFile(file, code)
     var c = procRun(NX, ["compile-native", file, "-o", exe, "--check"])
     if c.exitCode != 0 || !fileExists(exe) {
-        print(trim(c.stdout + c.stderr))
+        var msg = trim(c.stdout + c.stderr)
+        var ln = regexMatch(msg, "рядок [0-9]+")
+        if ln != null && toInt(substring(ln, 6, len(ln) - 6)) > len(split(src, "\n")) {
+            // помилка вже в дописаному: таких рядків у файлі людини нема
+            print(trim(regexReplace(split(msg, "\n")[0], "рядок [0-9]+: ", "")))
+            if tested {
+                return bad("Перевірка не може викликати твою функцію: звір із заготовкою назву, типи параметрів і результату")
+            }
+            return bad("Не бачу func main() без параметрів - з неї починається програма")
+        }
+        print(msg)
         return bad("Ще не збирається - прочитай повідомлення вище: там рядок і порада")
     }
     for b in mapGet(t, "ban") {
@@ -319,6 +366,11 @@ func checkTask(t) {
     for n in mapGet(t, "need") {
         if !regexTest(bare, n[0]) {
             return bad(n[1])
+        }
+    }
+    for w in mapGet(t, "raw") {
+        if !regexTest(src, w[0]) {
+            return bad(w[1])
         }
     }
     var input = ""
@@ -335,13 +387,25 @@ func checkTask(t) {
     }
     var err = trim(mapGet(r, "err"))
     if mapGet(r, "code") == 3 && tested {
-        return bad(trim(mapGet(r, "out")))
+        // що людина друкувала для себе - окремо від повідомлення
+        var o = mapGet(r, "out")
+        var k = indexOf(o, MARK)
+        if k >= 0 {
+            if trim(substring(o, 0, k)) != "" {
+                print("Твій вивід:\n" + trim(substring(o, 0, k)))
+            }
+            o = substring(o, k + len(MARK), len(o) - k - len(MARK))
+        }
+        return bad(trim(o))
     }
     if mapGet(r, "code") != 0 {
         if err != "" {
             print(err)
         }
         return bad("Програма впала (код " + toString(mapGet(r, "code")) + ")")
+    }
+    if tested && !mapGet(r, "end") {
+        return bad("Програма вийшла раніше, ніж перевірка скінчилась, - прибери exit(...) з функції")
     }
     if !tested && !compareOut(mapGet(r, "out"), mapGet(t, "вивід")) {
         return false
@@ -516,4 +580,8 @@ func main() {
     }
 }
 
-main()
+try {
+    main()
+} catch (e) {
+    fail("не вийшло: " + toString(e) + "\n(чи можна писати в теку " + DIR + "?)")
+}
