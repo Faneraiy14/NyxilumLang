@@ -213,6 +213,46 @@ func files(dir) {
 }
 
 // База, створена sqlite3 (сторінки 512, переповнення, вільні сторінки, WITHOUT ROWID, NOCASE, подання)
+// Незалежний аудит 25.12.2026: шляхи, де помилка посеред роботи псувала базу
+func failures(dir) {
+    var path = dir + "/a.db"
+    drop(path)
+    var a = sqliteOpen("sqlite:" + path + "?timeout=0.05")
+    var b = sqliteOpen("sqlite:" + path + "?timeout=0.05")
+    sqliteExec(a, "CREATE TABLE base (x)", [])
+    // скасований CREATE TABLE не лишається в пам'яті: на його місці - чужа таблиця
+    sqliteExec(b, "BEGIN", [])
+    rows(b, "SELECT * FROM base", [])
+    assertEqual(code(func() { sqliteExec(a, "CREATE TABLE mine (x, y)", []) }), "BUSY", "читач заважає")
+    assertEqual(code(func() { sqliteExec(a, "PRAGMA user_version = 7", []) }), "BUSY", "PRAGMA теж")
+    sqliteExec(b, "COMMIT", [])
+    sqliteExec(b, "CREATE TABLE other (z)", [])
+    assertEqual(code(func() { sqliteExec(a, "INSERT INTO mine VALUES (1, 2)", []) }), "SQL", "таблиці немає")
+    eq(rows(b, "PRAGMA user_version", []), [[0]], "зміна не дочекалась наступної команди")
+    sqliteScript(a, "BEGIN; CREATE TABLE gone (q); ROLLBACK")
+    assertEqual(code(func() { rows(a, "SELECT * FROM gone", []) }), "SQL", "ROLLBACK")
+    // перейменування дістається й CHECK, і часткового індексу
+    sqliteScript(a, "CREATE TABLE t (x CHECK (t.x > 0)); CREATE INDEX i ON t (x) WHERE t.x > 5; ALTER TABLE t RENAME TO u; INSERT INTO u VALUES (9)")
+    eq(rows(a, "SELECT sql FROM sqlite_schema WHERE tbl_name = 'u' ORDER BY type DESC", []), [["CREATE TABLE \"u\" (x CHECK (\"u\".x > 0))"], ["CREATE INDEX i ON \"u\" (x) WHERE \"u\".x > 5"]], "RENAME")
+    var no = ["CREATE TABLE z (a PRIMARY KEY, b PRIMARY KEY)", "CREATE INDEX z ON u (random())", "CREATE TABLE z (a CHECK (a IN (SELECT 1)))"]
+    for q in no {
+        assertEqual(code(func() { sqliteExec(a, q, []) }), "SQL", q)
+    }
+    sqliteClose(a)
+    sqliteClose(b)
+    // auto_vacuum: відмова - щоразу, а не лише вперше
+    var bytes = readFileBytes(path)
+    bytes[55] = 1
+    writeFileBytes(path, bytes)
+    a = sqliteOpen("sqlite:" + path)
+    sqliteExec(a, "BEGIN", [])
+    for i in 0..2 {
+        assertEqual(code(func() { sqliteExec(a, "INSERT INTO base VALUES (1)", []) }), "UNSUPPORTED", "auto_vacuum")
+    }
+    sqliteClose(a)
+    drop(path)
+}
+
 func fixture(dir) {
     var parts = []
     append(parts, "H4sIAAAAAAAC/+1cCXwU1Rn/vuxmk11ykARYkIRM7oRskr13k6wwgQSDiZRADHIVNskattlsINmEu7DB2iOlhz1oqSJWpfWoRa2tUMELW2mrhioV61GEtmorttrW2p/2175vJgdkZjFckuzOtzP/nd")
@@ -265,6 +305,7 @@ func main() {
     corners()
     constraints()
     files(dir)
+    failures(dir)
     fixture(dir)
     deleteDir(dir)
     print("sqlite: ок")

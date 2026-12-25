@@ -20,6 +20,7 @@ extern func fileIoSync(f)
 extern func fileIoSyncDir(dir)
 extern func fileIoLock(f, off, len, mode)
 extern func fileIoClose(f)
+extern func pathInfo(path)
 
 struct SqReal {
     v: f64
@@ -205,51 +206,6 @@ func _sqInt64Text(hi, lo) {
         return "-" + out
     }
     return out
-}
-
-// double -> 8 байтів big-endian (IEEE-754)
-func _sqF64Bytes(x) {
-    var sign = 0
-    if x < 0 || (x == 0 && 1 / x < 0) {
-        sign = 128
-        x = 0 - x
-    }
-    var exp = 0
-    var mant = 0
-    if x == 0 {
-        exp = 0
-    } else if x > 1.7976931348623157e308 {
-        exp = 2047
-    } else {
-        exp = floor(log(x) / log(2))
-        if exp < -1022 {
-            exp = -1022
-        }
-        if exp > 1023 {
-            exp = 1023
-        }
-        // логарифм округлюється: поправити на одиницю
-        var base = pow(2, exp)
-        while exp > -1022 && x < base {
-            exp = exp - 1
-            base = base / 2
-        }
-        while exp < 1023 && x / 2 >= base {
-            exp = exp + 1
-            base = base * 2
-        }
-        if x < base {
-            mant = x * pow(2, 1000) * pow(2, 74)
-            exp = 0
-        } else {
-            mant = (x / base - 1) * 4503599627370496
-            exp = exp + 1023
-        }
-    }
-    var hi = floor(mant / SQ_TWO32)
-    var lo = mant % SQ_TWO32
-    return [sign + floor(exp / 16), (exp % 16) * 16 + floor(hi / 65536), floor(hi / 256) % 256, hi % 256,
-        floor(lo / 16777216), floor(lo / 65536) % 256, floor(lo / 256) % 256, lo % 256]
 }
 
 func _sqF64Read(b, o) {
@@ -660,7 +616,7 @@ func _sqEncode(values) {
             }
         } else {
             append(types, 7)
-            bytesAppend(data, _sqF64Bytes(_sqDouble(v)))
+            bytesAppend(data, f64be(_sqDouble(v)))
         }
     }
     // довжина заголовка враховує власний varint
@@ -711,6 +667,10 @@ func _sqStoreOpen(path, ro, timeoutMs) {
     // ":memory:" - без файла: усе лише в nodes
     var file = null
     if path != ":memory:" {
+        if fileExists(path) && pathInfo(path).isLink {
+            // журнал лежить поруч зі справжнім файлом: через посилання інші програми його не знайшли б
+            _sqFail("UNSUPPORTED", "'" + path + "' - символічне посилання; відкрий сам файл бази")
+        }
         file = fileIoOpen(path, mode)
     }
     var st = SqStore { path: path, file: file, ro: ro, pageSize: 4096, usable: 4096, nPages: 0, diskPages: 0,
@@ -770,6 +730,9 @@ func _sqLockShared(st) {
     try {
         if !st.wal {
             _sqHotJournal(st)
+        } else if st.counter == -1 {
+            // наш запис обірвався помилкою; замок і так виключний
+            _sqReplay(st, st.path + "-journal")
         }
         _sqReadHead(st)
     } catch (e) {
@@ -813,10 +776,14 @@ func _sqLockWrite(st) {
         left = left - step
         step = min([50, step * 2])
     }
-    st.lock = 2
     if len(st.head) > 0 && readU32be(st.head, 52) != 0 {
+        // замок запису не лишається: інакше наступна команда вважала б, що писати вже можна
+        if !st.wal && st.file != null {
+            fileIoLock(st.file, SQ_RESERVED, 1, 0)
+        }
         _sqFail("UNSUPPORTED", "запис у базу з auto_vacuum не підтримується (у sqlite3: PRAGMA auto_vacuum = NONE; VACUUM)")
     }
+    st.lock = 2
 }
 
 // Виключний замок на час запису у файл
@@ -871,6 +838,9 @@ func _sqReadHead(st) {
     if ps < 512 || floor(log(ps) / log(2) + 0.5) != log(ps) / log(2) && pow(2, floor(log(ps) / log(2) + 0.5)) != ps {
         _sqCorrupt("розмір сторінки")
     }
+    if ps - h[20] < 480 {
+        _sqCorrupt("розмір сторінки")
+    }
     var enc = readU32be(h, 56)
     if enc > 1 {
         _sqFail("UNSUPPORTED", "база з кодуванням UTF-16")
@@ -906,14 +876,18 @@ func _sqDirOf(path) {
 // Журнал, що лишився після обриву: повернути старі сторінки
 func _sqHotJournal(st) {
     var jp = st.path + "-journal"
-    if !fileExists(jp) {
+    if !_sqJournalHot(jp) {
         return null
     }
-    // хтось саме пише - журнал його, не обірваний
-    if !fileIoLock(st.file, SQ_RESERVED, 1, 2) {
+    // хтось саме пише - журнал його, не обірваний (файл "лише для читання" виключного замка не дає)
+    var mode = 2
+    if st.ro {
+        mode = 1
+    }
+    if !fileIoLock(st.file, SQ_RESERVED, 1, mode) {
         return null
     }
-    if !fileExists(jp) {
+    if !_sqJournalHot(jp) {
         fileIoLock(st.file, SQ_RESERVED, 1, 0)
         return null
     }
@@ -922,6 +896,38 @@ func _sqHotJournal(st) {
         _sqFail("READONLY", "після обриву лишився журнал - відкрий базу із записом, щоб відновити її")
     }
     _sqLockExclusive(st)
+    _sqReplay(st, jp)
+    // назад до спільного замка
+    fileIoLock(st.file, SQ_SHARED, 510, 1)
+    fileIoLock(st.file, SQ_RESERVED, 1, 0)
+    fileIoLock(st.file, SQ_PENDING, 1, 0)
+}
+
+// Порожній або занулений на початку журнал (journal_mode TRUNCATE, PERSIST) - від завершеної транзакції
+func _sqJournalHot(jp) {
+    if !fileExists(jp) {
+        return false
+    }
+    var j = null
+    try {
+        j = fileIoOpen(jp, "r")
+    } catch (e) {
+        if !fileExists(jp) {
+            // саме щойно прибрали
+            return false
+        }
+        throw e
+    }
+    var b = fileIoRead(j, 0, 1)
+    fileIoClose(j)
+    return len(b) == 1 && b[0] != 0
+}
+
+// Повернути сторінки з журналу у файл і прибрати журнал. Замок уже виключний
+func _sqReplay(st, jp) {
+    if !_sqJournalHot(jp) {
+        return null
+    }
     var j = fileIoOpen(jp, "r")
     var size = fileIoSize(j)
     var off = 0
@@ -976,10 +982,6 @@ func _sqHotJournal(st) {
     deleteFile(jp)
     fileIoSyncDir(_sqDirOf(st.path))
     st.counter = -1
-    // назад до спільного замка
-    fileIoLock(st.file, SQ_SHARED, 510, 1)
-    fileIoLock(st.file, SQ_RESERVED, 1, 0)
-    fileIoLock(st.file, SQ_PENDING, 1, 0)
 }
 
 func _sqJournalSum(page, nonce) {
@@ -1455,11 +1457,19 @@ func _sqFreePage(st, pg) {
 // ---------------------------------------------------------------- вміст комірок
 
 // Байти запису: з комірки й ланцюжка переповнення. o - де починається вміст
+// Запис не довший за всю базу: інакше ланцюжок сторінок у зіпсованому файлі замкнений на себе
+func _sqChainFits(st, total) {
+    if total > st.nPages * st.usable {
+        _sqCorrupt("довжина запису")
+    }
+}
+
 func _sqPayload(st, cell, total, o, isTable) {
     var local = _sqLocal(st, total, isTable)
     if local == total {
         return slice(cell, o, o + total)
     }
+    _sqChainFits(st, total)
     var out = slice(cell, o, o + local)
     var pg = readU32be(cell, o + local)
     while len(out) < total {
@@ -1497,6 +1507,7 @@ func _sqFreeOverflow(st, cell, isTable) {
     if local == p[0] {
         return null
     }
+    _sqChainFits(st, p[0])
     var left = p[0] - local
     var pg = readU32be(cell, o + local)
     while left > 0 {
@@ -2282,11 +2293,12 @@ func _sqCommit(st) {
     _sqLockExclusive(st)
     var jp = st.path + "-journal"
     try {
-        if st.diskPages > 0 {
-            if fileExists(jp) {
-                deleteFile(jp)
-            }
-            var j = fileIoOpen(jp, "rwc")
+        // журнал потрібен і порожній базі: після обриву файл знову стане порожнім
+        if fileExists(jp) {
+            deleteFile(jp)
+        }
+        var j = fileIoOpen(jp, "rwc")
+        try {
             var old = []
             for pg in pages {
                 if pg <= st.diskPages {
@@ -2295,7 +2307,7 @@ func _sqCommit(st) {
             }
             var nonce = randomInt(1, 2000000000)
             var h = hexToBytes("d9d505f920a163d7")
-            bytesAppend(h, u32be(len(old)))
+            bytesAppend(h, [0, 0, 0, 0])
             bytesAppend(h, u32be(nonce))
             bytesAppend(h, u32be(st.diskPages))
             bytesAppend(h, u32be(512))
@@ -2313,10 +2325,18 @@ func _sqCommit(st) {
                 fileIoWrite(j, off, rec)
                 off = off + st.pageSize + 8
             }
+            // кількість записів - лише коли самі записи вже на диску: напівзаписаний ніхто не прочитає
             fileIoSync(j)
+            fileIoWrite(j, 8, u32be(len(old)))
+            fileIoSync(j)
+        } catch (e) {
+            // базу ще не чіпали
             fileIoClose(j)
-            fileIoSyncDir(_sqDirOf(st.path))
+            deleteFile(jp)
+            throw e
         }
+        fileIoClose(j)
+        fileIoSyncDir(_sqDirOf(st.path))
         for pg in pages {
             var bytes = null
             if !mapHas(st.nodes, pg) {
@@ -2332,10 +2352,8 @@ func _sqCommit(st) {
             fileIoWrite(st.file, (pg - 1) * st.pageSize, bytes)
         }
         fileIoSync(st.file)
-        if st.diskPages > 0 {
-            deleteFile(jp)
-            fileIoSyncDir(_sqDirOf(st.path))
-        }
+        deleteFile(jp)
+        fileIoSyncDir(_sqDirOf(st.path))
     } catch (e) {
         // записано частину: журнал на місці, наступне читання поверне старий стан
         st.counter = -1

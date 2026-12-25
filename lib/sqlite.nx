@@ -39,6 +39,8 @@ struct SqDb {
     keep: bool          // помилка з дією FAIL - зроблене цією командою лишається
     kill: bool          // помилка з дією ROLLBACK - скасувати всю транзакцію
     closed: bool
+    bumped: bool        // схему змінено в цій транзакції (після скасування - перечитати)
+    epoch: f64          // st.epoch, за якого схему прочитано чи змінено
 }
 
 func sqliteOpen(url) {
@@ -78,7 +80,7 @@ func sqliteOpen(url) {
         throw "SQLite: порожній шлях до бази"
     }
     return SqDb { st: _sqStoreOpen(path, ro, timeout), tabs: newMap(), idxs: newMap(), cookie: -1, version: 0, txn: false, saves: [], fk: false, exact: exact,
-        changes: 0, total: 0, lastId: 0, reading: 0, cache: newMap(), deferred: [], keep: false, kill: false, closed: false }
+        changes: 0, total: 0, lastId: 0, reading: 0, cache: newMap(), deferred: [], keep: false, kill: false, closed: false, bumped: false, epoch: 0 }
 }
 
 // Незавершена транзакція скасовується
@@ -113,9 +115,14 @@ func _sqLoadSchema(db) {
     if len(st.head) > 0 {
         cookie = readU32be(st.head, 40)
     }
+    // скасована зміна схеми: її номер міг узяти хтось інший
+    if db.bumped && st.epoch != db.epoch {
+        db.cookie = -1
+    }
     if db.cookie == cookie {
         return null
     }
+    db.epoch = st.epoch
     db.tabs = newMap()
     db.idxs = newMap()
     db.version = db.version + 1
@@ -1351,6 +1358,8 @@ func _sqBumpSchema(db) {
     var c = (readU32be(db.st.head, 40) + 1) % SQ_TWO32
     _sqHeadSet(db.st, 40, c)
     db.cookie = c
+    db.bumped = true
+    db.epoch = db.st.epoch
     db.version = db.version + 1
 }
 
@@ -1416,6 +1425,9 @@ func _sqCreate(C, p, sql) {
         if tab.worowid {
             _sqUnsup("CREATE TABLE ... WITHOUT ROWID")
         }
+        for c in tab.checks {
+            _sqOnlyRow(c[0], "CHECK")
+        }
         _sqWriter(db, tab)
         var text = "CREATE TABLE " + tail()
         return func(emit) {
@@ -1446,6 +1458,10 @@ func _sqCreate(C, p, sql) {
     var on = _sqWritable(db, ix.tab)
     _sqBindIndex(on, ix)
     // перевірити вирази до змін
+    for c in ix.cols {
+        _sqOnlyRow(c[1], "індексі")
+    }
+    _sqOnlyRow(ix.where, "індексі")
     var S = _sqTabScope(on, on.name)
     var fns = _sqIndexFns(C, S, on, ix)
     return func(emit) {
@@ -1668,6 +1684,9 @@ func _sqAlter(C, p, sql) {
     if len(probe.cols) != 1 || len(probe.uniques) > 0 || probe.ipk >= 0 {
         _sqFail("SQL", "ADD COLUMN: колонка не може бути PRIMARY KEY чи UNIQUE")
     }
+    for c in probe.checks {
+        _sqOnlyRow(c[0], "CHECK")
+    }
     var col = probe.cols[0]
     var has = false
     if col.dflt != null {
@@ -1755,6 +1774,35 @@ func _sqConstraintStart(p) {
     return -1
 }
 
+// Слово i - назва таблиці перед ".колонка"
+func _sqQualifies(p, i) {
+    return i + 1 < len(p.t) && contains(["w", "d", "q"], p.t[i]) && p.t[i + 1] == "o" && p.v[i + 1] == "." && !(i > 0 && p.t[i - 1] == "o" && p.v[i - 1] == ".")
+}
+
+// CHECK і вирази індексів мають залежати лише від рядка - інакше SQLite не відкриє таку базу
+func _sqOnlyRow(e, where) {
+    if !isArray(e) {
+        return null
+    }
+    if len(e) > 0 && isString(e[0]) {
+        if e[0] == "sub" || e[0] == "exists" || (e[0] == "in" && !isArray(e[2])) {
+            _sqFail("SQL", "підзапит у " + where + " заборонено")
+        }
+        if e[0] == "par" {
+            _sqFail("SQL", "параметр у " + where + " заборонено")
+        }
+        if e[0] == "fn" && (contains(["random", "randomblob", "changes", "total_changes", "last_insert_rowid"], toLower(e[1])) || _sqIsAgg(toLower(e[1]), len(e[2]), e[4])) {
+            _sqFail("SQL", "функцію " + e[1] + "() у " + where + " заборонено")
+        }
+        if e[0] == "lit" {
+            return null
+        }
+    }
+    for x in e {
+        _sqOnlyRow(x, where)
+    }
+}
+
 func _sqRenameTable(C, tab, new) {
     var db = C.db
     if toLower(new) != toLower(tab.name) {
@@ -1784,7 +1832,8 @@ func _sqRenameTable(C, tab, new) {
                 var i = 0
                 while i < len(p.t) {
                     var isRef = i > 0 && p.t[i - 1] == "w" && p.u[i - 1] == "REFERENCES"
-                    if p.t[i] != "e" && (isRef || (mine && i == 2)) && isString(p.v[i]) && toLower(p.v[i]) == low {
+                    var isOwn = mine && (i == 2 || _sqQualifies(p, i))
+                    if p.t[i] != "e" && (isRef || isOwn) && isString(p.v[i]) && toLower(p.v[i]) == low {
                         append(out, substring(v[4], from, p.at[i] - from))
                         append(out, _sqQuoteName(new))
                         from = p.to[i]
@@ -1799,7 +1848,15 @@ func _sqRenameTable(C, tab, new) {
                 while !(p2.t[j] == "w" && p2.u[j] == "ON") {
                     j = j + 1
                 }
-                v[4] = substring(v[4], 0, p2.at[j + 1]) + _sqQuoteName(new) + substring(v[4], p2.to[j + 1])
+                var parts = []
+                var done = 0
+                for k in 0..len(p2.t) {
+                    if k == j + 1 || (k > j && _sqQualifies(p2, k) && toLower(p2.v[k]) == low) {
+                        append(parts, substring(v[4], done, p2.at[k] - done) + _sqQuoteName(new))
+                        done = p2.to[k]
+                    }
+                }
+                v[4] = join(parts, "") + substring(v[4], done)
                 change = true
             }
             if mine {
@@ -2080,6 +2137,7 @@ func _sqCommitAll(db) {
         throw e
     }
     st.frames = []
+    db.bumped = false
     _sqEnd(db)
 }
 
@@ -2355,18 +2413,22 @@ func _sqRun(db, sql, params, onRow) {
 }
 
 func _sqControl(db, p, onRow) {
+    try {
+        return _sqControlRun(db, p, onRow)
+    } catch (e) {
+        // поза транзакцією після помилки не лишається ні замків, ні змін
+        if !db.txn && db.reading == 0 {
+            _sqAbortAll(db)
+        }
+        throw e
+    }
+}
+
+func _sqControlRun(db, p, onRow) {
     var st = db.st
     if _sqIs(p, "PRAGMA") {
-        var res = null
-        try {
-            _sqStart(db)
-            res = _sqPragma(db, p)
-        } catch (e) {
-            if !db.txn && db.reading == 0 {
-                _sqAbortAll(db)
-            }
-            throw e
-        }
+        _sqStart(db)
+        var res = _sqPragma(db, p)
         if !db.txn && db.reading == 0 {
             _sqCommitAll(db)
         }
