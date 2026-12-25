@@ -190,7 +190,7 @@ print(toString(ok) + " " + toString(rss() - a))
 ''' % PORT)
     r = subprocess.run([NX, f], capture_output=True, text=True, env=env, timeout=100)
     out = (r.stdout + r.stderr).split()
-    good = len(out) == 2 and out[0] == want and int(out[1]) < 2500
+    good = len(out) == 2 and out[0] == want and int(out[1]) < 1200
     if not good: fails += 1
     print(("  OK    " if good else "  ПРОВАЛ ") + f"{name}: 300 з'єднань, RSS +{out[-1] if out else '?'} КБ" + ("" if good else f"\n    є: {out}"))
 
