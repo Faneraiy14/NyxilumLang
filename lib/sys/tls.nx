@@ -72,6 +72,11 @@ struct Tls {
     nameBad: bool            // перевірка: ім'я хоста не збіглося із сертифікатом (t.err - про це)
     chainFlag: ptr<uint8>    // перевірка: що не так із ланцюжком - "UntrustedRoot", "NotTimeValid",
                              // "NotValidForUsage", "PartialChain" (як X509ChainStatusFlags); null - гаразд
+    hsCh: ptr<StrBuf>        // тимчасове рукостискання: ClientHello, стенограма, сертифікати сервера і їхні байти -
+    hsTr: ptr<Sha>           // звільняє tlsConnectCfg на будь-якому виході (_tlsHsFree)
+    hsCerts: ptr<ptr<X509>>
+    hsDers: ptr<ptr<uint8>>
+    hsCertN: int64
 
     // ---------- записи ----------
 
@@ -502,6 +507,77 @@ struct Tls {
         self.done = false
         self.failed = true
     }
+
+    // звільнити все (ключі й розшифроване спершу стираються); після цього Tls не чіпати. Сокет - справа викликача.
+    // Текст помилки (err) лишається: його могли взяти собі
+    func Tls.release() {
+        if self.rg != null {
+            self.rg.wipe()
+            free(self.rg)
+        }
+        if self.wg != null {
+            self.wg.wipe()
+            free(self.wg)
+        }
+        if self.rc != null {
+            self.rc.wipe()
+            free(self.rc)
+        }
+        if self.wc != null {
+            self.wc.wipe()
+            free(self.wc)
+        }
+        if self.riv != null {
+            memset(self.riv, 0, 12)
+            free(self.riv)
+        }
+        if self.wiv != null {
+            memset(self.wiv, 0, 12)
+            free(self.wiv)
+        }
+        memset(self.rsecret, 0, 64)
+        free(self.rsecret)
+        memset(self.wsecret, 0, 64)
+        free(self.wsecret)
+        memset(self.rec, 0, 16384 + 256 + 5 + 16)
+        free(self.rec)
+        memset(self.hs.data, 0, self.hs.len)
+        self.hs.release()
+        free(self)
+    }
+}
+
+// тимчасове рукостискання (сертифікати далі ніхто не тримає: перевірка ланцюжка вже минула)
+func _tlsHsFree(t: ptr<Tls>) {
+    if t.hsCh != null {
+        t.hsCh.release()
+        t.hsCh = null
+    }
+    if t.hsTr != null {
+        free(t.hsTr.h)
+        free(t.hsTr.buf)
+        free(t.hsTr)
+        t.hsTr = null
+    }
+    for i in 0..t.hsCertN {
+        var c = t.hsCerts[i]
+        if c.subjectCN != null {
+            c.subjectCN.release()
+        }
+        if c.sans != null {
+            c.sans.release()
+        }
+        if c.sanIps != null {
+            c.sanIps.release()
+        }
+        free(c)
+        free(t.hsDers[i])
+    }
+    t.hsCertN = 0
+    free(t.hsCerts)
+    free(t.hsDers)
+    t.hsCerts = null
+    t.hsDers = null
 }
 
 // ---------- кореневі CA ----------
@@ -1199,6 +1275,7 @@ func tlsConnectCfg(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     var t = _tlsHandshake(fd, host, timeoutMs, cfg, sec)
     memset(sec, 0, 3072)
     free(sec)
+    _tlsHsFree(t)
     return t
 }
 
@@ -1234,6 +1311,7 @@ func _tlsHandshake(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
     x25519Base(pq + 1184, hpriv)
     t.kgroup = 4588
     var ch = strBufNew()
+    t.hsCh = ch
     _tlsClientHello(ch, host, random, sid, pub, null, 29, pq)
     if !t.writeRecord(22, ch.data, ch.len) {
         return t
@@ -1265,6 +1343,7 @@ func _tlsHandshake(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
         t.keyLen = 32
     }
     var tr = shaNew(t.alg)
+    t.hsTr = tr
     var hadHrr = shi[1] == 1     // ChangeCipherSpec уже пішов перед CH2 - вдруге не слати (RFC 8446 §D.4)
     if shi[1] == 1 {
         // HelloRetryRequest: стенограма = message_hash(Hash(CH1)) || HRR, далі CH2 з cookie
@@ -1441,6 +1520,8 @@ func _tlsHandshake(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
         return t
     }
     var certs: ptr<ptr<X509>> = asptr(alloc(16 * 8))
+    t.hsCerts = certs
+    t.hsDers = asptr(alloc(16 * 8))
     var nc: int64 = 0
     var q: int64 = 4
     while q < cn {
@@ -1457,6 +1538,9 @@ func _tlsHandshake(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
         var der: ptr<uint8> = asptr(alloc(dl))
         memcpy(der, cp + q, dl)
         var c = new(X509)
+        certs[nc] = c
+        t.hsDers[nc] = der
+        t.hsCertN = nc + 1
         if !x509Parse(der, dl, c) {
             var sb = strBufNew()
             sb.add("сертифікат сервера не розібрано: ")
@@ -1464,7 +1548,6 @@ func _tlsHandshake(fd: int64, host: ptr<uint8>, timeoutMs: int64, cfg: ptr<TlsCo
             t.fail(sb.dup())
             return t
         }
-        certs[nc] = c
         nc = nc + 1
         q = q + dl
         var xl = int64(cp[q]) * 256 + int64(cp[q + 1])

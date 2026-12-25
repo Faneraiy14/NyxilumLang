@@ -164,6 +164,40 @@ for h in ws { bad = bad + workerJoin(h) }
 print(bad)
 ''', "0", (1, 16))
 assert all(open(P(f"w{i}"), "rb").read() == bytes([i % 251]) * (i * 37 + 1) for i in range(480)), "вміст файлів потоків"
+
+# пам'ять: нове з'єднання TLS щоразу (вдале й з недовіреним сертифікатом) - RSS не росте. До 25.12 текло ~50 КБ на з'єднання
+def leak(name, env, want):
+    global fails
+    f = P("lk.nx"); open(f, "w").write('''extern func httpFetch(url, method, body, headers, timeoutS)
+var h = newMap()
+mapSet(h, "Connection", "close")
+func rss() {
+    var s = readFile("/proc/self/status")
+    var t = trim(substring(s, indexOf(s, "VmRSS:") + 6, 24))
+    return toInt(substring(t, 0, indexOf(t, " ")))
+}
+var ok = 0
+func turn(n) {
+    for i in 0..n {
+        try { if mapGet(httpFetch("https://localhost:%d/f/1", "GET", null, h, 20), "status") == 200 { ok = ok + 1 } } catch (e) { }
+        if i %% 10 == 0 { gc_collect() }
+    }
+}
+turn(100)
+var a = rss()
+turn(300)
+print(toString(ok) + " " + toString(rss() - a))
+''' % PORT)
+    r = subprocess.run([NX, f], capture_output=True, text=True, env=env, timeout=100)
+    out = (r.stdout + r.stderr).split()
+    good = len(out) == 2 and out[0] == want and int(out[1]) < 2500
+    if not good: fails += 1
+    print(("  OK    " if good else "  ПРОВАЛ ") + f"{name}: 300 з'єднань, RSS +{out[-1] if out else '?'} КБ" + ("" if good else f"\n    є: {out}"))
+
+if sys.platform == "linux" and not NX.endswith(".sh"):
+    leak("пам'ять", ENV, "400")
+    leak("пам'ять, сертифікат недовірений", {k: v for k, v in ENV.items() if k != "SSL_CERT_FILE"}, "0")
+
 shutil.rmtree(T)
 print("keepalive_test: " + ("OK" if not fails else f"ПРОВАЛІВ {fails}"))
 sys.exit(1 if fails else 0)
