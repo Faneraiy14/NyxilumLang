@@ -1071,6 +1071,8 @@ NATIVE(n_removeAt)
         return vm_fail(vm, "Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')");
     memmove(a->items + i, a->items + i + 1, (size_t)(a->len - i - 1) * sizeof(Val));
     a->len--;
+    /* збирач переглядає масив шматками: зсув міг перенести непереглянутий елемент у вже переглянуте */
+    gc_barrier_n(a, a->items + i, a->len - i);
     *out = V_NULL;
     return true;
 }
