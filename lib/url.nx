@@ -1,7 +1,111 @@
 // lib/url.nx — розбір URL підключення до БД (postgres://, mysql://) з
 // percent-декодуванням (пароль з "@", ":" чи кирилицею пишеться як %40, %3A,
 // %D0%9F...). Спільний для lib/postgres.nx і lib/mysql.nx.
+//
+// Тут же - спільне читання з сокета для драйверів БД (dbRecv): запит може думати довше за 30 с тайм-ауту сокета,
+// а після обриву посеред відповіді з'єднання більше не вживається (інакше наступний запит отримав би чужу відповідь).
 import "bytes.nx"
+
+extern func tcpReadable(conn, ms)
+
+// Стан з'єднання драйвера: name - префікс помилок; ?timeout=секунди - найдовше очікування відповіді на запит
+// (0 або нема - без межі), ?maxMessage=байти - межа одного повідомлення сервера (типово 64 МБ)
+func dbConnState(name, cfg) {
+    var conn = newMap()
+    mapSet(conn, "name", name)
+    mapSet(conn, "busy", false)
+    mapSet(conn, "broken", false)
+    mapSet(conn, "timeoutMs", 0)
+    mapSet(conn, "maxMessage", 67108864)
+    // exact: цілі поза 2^53 і DECIMAL/NUMERIC - рядками, без втрати цифр (?exact=true)
+    mapSet(conn, "exact", mapHas(cfg, "exact") && mapGet(cfg, "exact") == "true")
+    if mapHas(cfg, "maxMessage") {
+        // до підключення: хибне значення - помилка без відкритого сокета
+        var mm = mapGet(cfg, "maxMessage")
+        if !regexTest(mm, "^[0-9]{1,10}$") || toDouble(mm) < 1024 || toDouble(mm) > 2147483647 {
+            throw name + ": ?maxMessage= - кількість байтів від 1024 до 2147483647 (маємо \"" + mm + "\")"
+        }
+        mapSet(conn, "maxMessage", toInt(mm))
+    }
+    if mapHas(cfg, "timeout") {
+        var ts = mapGet(cfg, "timeout")
+        if !regexTest(ts, "^[0-9]{1,6}$") {
+            throw name + ": ?timeout= - секунди, 0 - без межі (маємо \"" + ts + "\")"
+        }
+        mapSet(conn, "timeoutMs", toInt(ts) * 1000)
+    }
+    return conn
+}
+
+// З'єднання далі непридатне (обрив, тайм-аут, зіпсована відповідь): закрити
+func dbBreak(conn) {
+    mapSet(conn, "broken", true)
+    try {
+        tcpClose(mapGet(conn, "sock"))
+    } catch (e) {
+    }
+}
+
+// Початок запиту. busy лишається true, якщо попередній запит не дочитано
+func dbBegin(conn) {
+    if mapGet(conn, "broken") {
+        throw mapGet(conn, "name") + ": з'єднання закрите (обрив або помилка раніше) - підключись знову"
+    }
+    if mapGet(conn, "busy") {
+        throw mapGet(conn, "name") + ": попередній запит на цьому з'єднанні ще не завершено"
+    }
+    mapSet(conn, "busy", true)
+}
+
+// Рівно n байтів. Перед першими байтами повідомлення (first) чекає відповіді скільки треба (timeoutMs)
+func dbRecv(conn, n, first) {
+    var sock = mapGet(conn, "sock")
+    if first {
+        var left = mapGet(conn, "timeoutMs")
+        var limited = left > 0
+        while true {
+            var step = 1000000
+            if limited && left < step {
+                step = left
+            }
+            if tcpReadable(sock, step) {
+                break
+            }
+            left = left - step
+            if limited && left <= 0 {
+                dbBreak(conn)
+                throw mapGet(conn, "name") + ": сервер не відповів за " + toString(mapGet(conn, "timeoutMs") / 1000) + " с (?timeout=)"
+            }
+        }
+    }
+    try {
+        return tcpReceive(sock, n)
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+}
+
+func dbSend(conn, bytes) {
+    try {
+        tcpSend(mapGet(conn, "sock"), bytes)
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+}
+
+// Ціле (рядок цифр) точно вміщується в число? |n| <= 2^53
+func dbSafeInt(text) {
+    var d = text
+    if startsWith(d, "-") {
+        d = substring(d, 1)
+    }
+    if len(d) < 16 {
+        return true
+    }
+    return len(d) == 16 && toDouble(d) <= 9007199254740992 && d != "9007199254740993"
+}
 
 func urlPercentDecode(s) {
     if indexOf(s, "%") < 0 {

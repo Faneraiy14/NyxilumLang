@@ -6,6 +6,9 @@
 // й перевіряти сертифікат та ім'я хоста.
 // ?maxMessage=байти - межа одного повідомлення сервера (типово 64 МБ: рядок результату чи bytea більші -
 // збільш); захист від ворожого сервера, що оголошує гігабайтне повідомлення.
+// ?timeout=секунди - найдовше очікування відповіді на запит (типово без межі).
+// ?exact=true - numeric і int8 поза 2^53 рядками, без втрати цифр; ?bytea=bytes - bytea масивом байтів (типово
+// рядок "\\x..." або pgQueryBytes).
 // Запити - extended protocol з параметрами $1..$n (значення йдуть окремо від
 // SQL, тож SQL-ін'єкція через параметр неможлива).
 //
@@ -17,6 +20,8 @@
 //
 // Типи результату: bool -> true/false, int2/4/8, float4/8, numeric, oid ->
 // число (⚠️ int8/numeric точні лише до 2^53), NULL -> null, решта -> рядок.
+//
+// pgEach(db, sql, params, func(рядок) {...}) - рядки по одному, без накопичення в пам'яті.
 //
 // SCRAM: PBKDF2 рахує господар (pbkdf2Native, десятки мс), результат ще й кешується на весь процес.
 // Помилки сервера - виняток-рядок "Postgres: текст [SQLSTATE] - деталі {обмеження}"; pgErrorCode(e) дає
@@ -44,22 +49,18 @@ func pgMessage(type, body) {
 
 // {type, body} наступного повідомлення сервера
 func pgReceive(conn) {
-    var sock = mapGet(conn, "sock")
-    var head = tcpReceive(sock, 5)
+    var head = dbRecv(conn, 5, true)
     var length = readU32be(head, 1)
     // довжина включає саму себе (>= 4); межа - maxMessage (типово 64 МБ, ?maxMessage=байти в URL): тіло стає
     // масивом чисел VM (~10 байтів на байт), тож 1 ГБ від ворожого сервера - це ~10 ГБ пам'яті (аудити 13.12)
     var maxMsg = mapGet(conn, "maxMessage")
-    if isNull(maxMsg) {
-        maxMsg = 67108864
-    }
     if length < 4 || length > maxMsg + 4 {
-        tcpClose(sock)
+        dbBreak(conn)
         throw "postgres: хибна або завелика довжина повідомлення сервера (" + toString(length) + " байт; межа maxMessage = " + toString(maxMsg) + ")"
     }
     var body = []
     if length > 4 {
-        body = tcpReceive(sock, length - 4)
+        body = dbRecv(conn, length - 4, false)
     }
     var msg = newMap()
     mapSet(msg, "type", fromCharCode(head[0]))
@@ -226,21 +227,24 @@ func pgConnect(url) {
     if !mapHas(cfg, "sslmode") {
         mapSet(cfg, "sslmode", "disable")
     }
-    var maxMsg = 67108864
-    if mapHas(cfg, "maxMessage") {
-        // до підключення: хибне значення - помилка без відкритого сокета
-        var mm = mapGet(cfg, "maxMessage")
-        if !regexTest(mm, "^[0-9]{1,10}$") || toDouble(mm) < 1024 || toDouble(mm) > 2147483647 {
-            throw "postgres: ?maxMessage= - кількість байтів від 1024 до 2147483647 (маємо \"" + mm + "\")"
-        }
-        maxMsg = toInt(mm)
-    }
-    var sock = tcpConnect(mapGet(cfg, "host"), mapGet(cfg, "port"))
-    var conn = newMap()
-    mapSet(conn, "sock", sock)
+    var conn = dbConnState("postgres", cfg)
     mapSet(conn, "params", newMap())
-    mapSet(conn, "maxMessage", maxMsg)
+    mapSet(conn, "byteaBytes", mapHas(cfg, "bytea") && mapGet(cfg, "bytea") == "bytes")
+    mapSet(conn, "sock", tcpConnect(mapGet(cfg, "host"), mapGet(cfg, "port")))
+    var queryTimeout = mapGet(conn, "timeoutMs")
+    mapSet(conn, "timeoutMs", 30000)
+    try {
+        pgHandshake(conn, cfg)
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+    mapSet(conn, "timeoutMs", queryTimeout)
+    return conn
+}
 
+func pgHandshake(conn, cfg) {
+    var sock = mapGet(conn, "sock")
     var sslmode = mapGet(cfg, "sslmode")
     if sslmode == "require" || sslmode == "prefer" || sslmode == "verify-full" {
         // SSLRequest: Int32 8, Int32 80877103; відповідь - один байт S/N
@@ -251,7 +255,6 @@ func pgConnect(url) {
         if answer == "S" {
             tcpStartTls(sock, mapGet(cfg, "host"), sslmode == "verify-full")
         } else if sslmode != "prefer" {
-            tcpClose(sock)
             throw "Postgres: сервер не підтримує TLS, а sslmode=" + sslmode
         }
     }
@@ -275,7 +278,6 @@ func pgConnect(url) {
         // до ReadyForQuery сервер шле кілька десятків повідомлень; безкінечні N/K/S - ворожий сервер (аудит 13.12)
         nmsg = nmsg + 1
         if nmsg > 10000 {
-            tcpClose(sock)
             throw "Postgres: забагато повідомлень сервера до ReadyForQuery"
         }
         var msg = pgReceive(conn)
@@ -304,47 +306,53 @@ func pgConnect(url) {
             var value = pgReadCString(mbody, name[1])
             mapSet(mapGet(conn, "params"), name[0], value[0])
         } else if type == "E" {
-            tcpClose(sock)
             throw pgErrorText(mbody)
         } else if type == "Z" {
-            return conn
+            return null
         }
         // K (BackendKeyData), N (Notice) - пропускаємо
     }
 }
 
 func pgClose(conn) {
-    var sock = mapGet(conn, "sock")
-    try {
-        tcpSend(sock, pgMessage("X", []))
-    } catch (e) {
+    if !mapGet(conn, "broken") {
+        try {
+            tcpSend(mapGet(conn, "sock"), pgMessage("X", []))
+        } catch (e) {
+        }
     }
-    tcpClose(sock)
+    dbBreak(conn)
 }
 
 // ---------------------------------------------------------------- запити
 
 func pgParamBytes(value) {
-    if value == true {
-        return asciiBytes("true")
-    }
-    if value == false {
+    if isBool(value) {
+        if value {
+            return asciiBytes("true")
+        }
         return asciiBytes("false")
     }
     return utf8Encode(toString(value))
 }
 
 // Типи за OID: 16 bool; 20/21/23 int8/int2/int4; 26 oid; 700/701 float4/8;
-// 1700 numeric
-func pgConvert(text, oid) {
+// 1700 numeric; 17 bytea
+func pgConvert(conn, text, oid) {
     if oid == 16 {
         return text == "t"
     }
     if oid == 20 || oid == 21 || oid == 23 || oid == 26 || oid == 700 || oid == 701 || oid == 1700 {
-        if text == "NaN" {
+        if text == "NaN" || text == "Infinity" || text == "-Infinity" {
+            return text
+        }
+        if mapGet(conn, "exact") && (oid == 1700 || (oid == 20 && !dbSafeInt(text))) {
             return text
         }
         return toDouble(text)
+    }
+    if oid == 17 && mapGet(conn, "byteaBytes") && startsWith(text, "\\x") {
+        return hexToBytes(substring(text, 2))
     }
     return text
 }
@@ -352,13 +360,13 @@ func pgConvert(text, oid) {
 // Один цикл Parse/Bind/Describe/Execute/Sync. Повертає {rows, affected}.
 // Параметр-масив чисел 0..255 іде двійково (для bytea: без hex-тексту вдвічі більшого розміру).
 func pgRun(conn, sql, params) {
-    return _pgRun(conn, sql, params, false)
+    return _pgRun(conn, sql, params, false, null)
 }
 
 // Двійковий результат: кожне значення - сирі байти (масив), без перетворення типів. Для bytea:
 //   pgQueryBytes(db, "SELECT data FROM files WHERE id = $1", [id]) -> байти першого стовпця першого рядка або null
 func pgQueryBytes(conn, sql, params) {
-    var rows = mapGet(_pgRun(conn, sql, params, true), "rows")
+    var rows = mapGet(_pgRun(conn, sql, params, true, null), "rows")
     if len(rows) == 0 {
         return null
     }
@@ -369,7 +377,17 @@ func pgQueryBytes(conn, sql, params) {
     return v[0]
 }
 
-func _pgRun(conn, sql, params, binResults) {
+// Рядки по одному в fn(рядок), без накопичення в пам'яті. Усередині fn це ж з'єднання вживати не можна
+func pgEach(conn, sql, params, fn) {
+    _pgRun(conn, sql, params, false, fn)
+    return null
+}
+
+func _pgRun(conn, sql, params, binResults, onRow) {
+    dbBegin(conn)
+    if isNull(params) {
+        params = []
+    }
     var sock = mapGet(conn, "sock")
     var packet = []
 
@@ -446,11 +464,9 @@ func _pgRun(conn, sql, params, binResults) {
         // частину повідомлення вже відправлено (напр. у великому масиві не байт) - сервер чекає решту,
         // тож з'єднання непридатне: закрити, щоб наступний запит не завис (виняток - як обрив з'єднання)
         if sentPart {
-            try {
-                tcpClose(sock)
-            } catch (e2) {
-            }
+            dbBreak(conn)
         }
+        mapSet(conn, "busy", false)
         throw e
     }
     bytesAppend(packet, btail)
@@ -463,7 +479,16 @@ func _pgRun(conn, sql, params, binResults) {
     bytesAppend(execute, u32be(0))
     bytesAppend(packet, pgMessage("E", execute))
     bytesAppend(packet, pgMessage("S", []))
-    tcpSend(sock, packet)
+    try {
+        tcpSend(sock, packet)
+    } catch (e) {
+        // не байт у малому параметрі-масиві - нічого ще не відправлено; інакше (частину відправлено, обрив) - закрити
+        if sentPart || startsWith(toString(e), "Unable to write") {
+            dbBreak(conn)
+        }
+        mapSet(conn, "busy", false)
+        throw e
+    }
 
     var names = []
     var oids = []
@@ -500,12 +525,24 @@ func _pgRun(conn, sql, params, binResults) {
                     mapSet(row, names[c], slice(body, off2, off2 + clen))
                     off2 = off2 + clen
                 } else {
-                    mapSet(row, names[c], pgConvert(utf8Decode(slice(body, off2, off2 + clen)), oids[c]))
+                    mapSet(row, names[c], pgConvert(conn, utf8Decode(slice(body, off2, off2 + clen)), oids[c]))
                     off2 = off2 + clen
                 }
                 c = c + 1
             }
-            append(rows, row)
+            if isNull(onRow) {
+                append(rows, row)
+            } else if isNull(error) {
+                // виняток з onRow - після того, як відповідь дочитано (з'єднання лишається придатним)
+                try {
+                    onRow(row)
+                } catch (e) {
+                    error = e
+                }
+            }
+        } else if type == "G" {
+            // COPY ... FROM STDIN: даних не буде - інакше сервер чекав би їх вічно (Sync у цьому стані він ігнорує)
+            dbSend(conn, bytesConcat(pgMessage("f", pgCString("COPY FROM STDIN не підтримується")), pgMessage("S", [])))
         } else if type == "C" {
             // "INSERT 0 3" / "UPDATE 2" / "DELETE 1" / "SELECT 5" - число в кінці
             var tag = split(pgReadCString(body, 0)[0], " ")
@@ -517,6 +554,7 @@ func _pgRun(conn, sql, params, binResults) {
             // після помилки сервер пропускає все до Sync і шле Z - дочитуємо
             error = pgErrorText(body)
         } else if type == "Z" {
+            mapSet(conn, "busy", false)
             if !isNull(error) {
                 throw error
             }
