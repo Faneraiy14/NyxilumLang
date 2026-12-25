@@ -31,6 +31,7 @@ struct Token {
     len: int64
     line: int64
     col: int64
+    raw: ptr<uint8>   // число, записане не десятковими цифрами (0x1F, 'a'), - як у файлі (для nxfmt); інакше null
 }
 
 func tokenKindName(k: int64) -> ptr<uint8> {
@@ -323,6 +324,102 @@ struct Lexer {
         return int64(self.src[i])
     }
 
+    // число з записом у файлі від from до поточного місця
+    func Lexer.emitNum(p: ptr<uint8>, n: int64, from: int64) {
+        self.emit(TK_NUMBER, p, n)
+        var t: ptr<Token> = asptr(self.out.last())
+        t.raw = strNDup(self.src + from, self.pos - from)
+    }
+
+    func Lexer.chrFail() {
+        var b = strBufNew()
+        b.add("У одинарних лапках - рівно один символ, напр. 'a' чи '\\n' (рядок - у подвійних: \"abc\") на рядку ")
+        b.addInt(self.line)
+        b.add(", стовпець ")
+        b.addInt(self.col)
+        lexFail(b)
+    }
+
+    // довжина символьного літерала, що починається в p (from - початок тексту); 0 - це не він (напр. апостроф в імені)
+    func Lexer.chrSpan(p: int64, from: int64) -> int64 {
+        if self.at(p) != 39 || self.at(p + 1) < 32 || self.at(p + 1) == 39 {
+            return 0
+        }
+        if p > from {
+            var w = self.at(p - 1)
+            if w >= 128 || w == 95 || (w >= 48 && w <= 57) || ((w | 32) >= 97 && (w | 32) <= 122) {
+                return 0
+            }
+        }
+        var e = p + 2
+        if self.at(p + 1) == 92 {
+            e = p + 3
+        } else {
+            while self.at(e) >= 128 && self.at(e) < 192 {
+                e = e + 1
+            }
+        }
+        if self.at(e) != 39 {
+            return 0
+        }
+        return e - p + 1
+    }
+
+    // 'a', '\n', 'ї' - код символу (Unicode) як число; \n \t \r \0 \\ \' \"
+    func Lexer.chr() {
+        var st = self.pos
+        var c = self.at(st + 1)
+        var v = c
+        var len: int64 = 1
+        if c < 32 || c == 39 {
+            self.chrFail()
+        }
+        if c == 92 {
+            len = 2
+            var e = self.at(st + 2)
+            if e == 110 {
+                v = 10
+            } else if e == 116 {
+                v = 9
+            } else if e == 114 {
+                v = 13
+            } else if e == 48 {
+                v = 0
+            } else if e == 92 || e == 39 || e == 34 {
+                v = e
+            } else {
+                self.chrFail()
+            }
+        } else if c >= 192 {
+            // UTF-8: 2-4 байти
+            len = 2
+            v = c & 31
+            if c >= 240 {
+                len = 4
+                v = c & 7
+            } else if c >= 224 {
+                len = 3
+                v = c & 15
+            }
+            for i in 1..len {
+                var x = self.at(st + 1 + i)
+                if x < 128 || x > 191 {
+                    self.chrFail()
+                }
+                v = v * 64 + (x & 63)
+            }
+        }
+        // 65533 - на нього читач файлу міняє байти, що не є UTF-8
+        if self.at(st + 1 + len) != 39 || v == 65533 {
+            self.chrFail()
+        }
+        self.pos = st + len + 2
+        var buf = stackbuf(32)
+        var bn = fmtInt(buf, v)
+        self.emitNum(buf, bn, st)
+        self.col = self.col + utf8Chars(self.src + st, len + 2)
+    }
+
     func Lexer.emit(kind: int64, p: ptr<uint8>, n: int64) {
         var t = new(Token)
         t.kind = kind
@@ -330,6 +427,7 @@ struct Lexer {
         t.len = n
         t.line = self.line
         t.col = self.col
+        t.raw = asptr(0)
         self.out.pushPtr(t)
     }
 
@@ -418,8 +516,13 @@ struct Lexer {
                 }
                 var buf = stackbuf(32)
                 var bn = fmtInt(buf, v)
-                self.emit(TK_NUMBER, buf, bn)
+                self.emitNum(buf, bn, hs)
                 self.col = self.col + (self.pos - hs)
+                continue
+            }
+
+            if c == 39 {
+                self.chr()
                 continue
             }
 
@@ -582,6 +685,12 @@ struct Lexer {
                     if x == 10 {
                         self.line = self.line + 1
                         lastNl = self.pos
+                    }
+                    var lit = self.chrSpan(self.pos, es)
+                    if lit > 0 {
+                        // '{' і '}' - літерали, а не дужки
+                        self.pos = self.pos + lit
+                        continue
                     }
                     if x == 123 {
                         depth = depth + 1

@@ -39,7 +39,7 @@ NEXT_SKIP="test_pty.nx test_surface.nx test_surface_scale.nx test_surface_ttf.nx
 # test_redeclare.nx - 21.12: повторні var, присвоєння як вираз (C# має ті самі вади, що були й тут)
 # test_calls.nx - 22.12: a[f()] += 1 раз, кількість аргументів, змінна замість однойменної функції, межі for (C# - по-старому)
 # (var у блоці верхнього рівня, 12.12, виправлено й у C# 17.12 - звіряється)
-CS_SKIP="test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx test_calls.nx"
+CS_SKIP="test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx test_calls.nx test_char_literal.nx"
 # NX_EXTRA_SKIP - ще тести для пропуску (напр. перевірки швидкості під емуляцією qemu-aarch64)
 SKIP="${NX_EXTRA_SKIP:-} test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calculator.nx test_http_server.nx test_websocket_server.nx bench_loop.nx test_sandbox_symlink.nx test_db_sandbox_escape.nx ws_client_check.nx ws_timeout_recovery_check.nx test_ast_dump.nx test_try_loop_exit.nx"
 

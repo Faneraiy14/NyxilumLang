@@ -923,6 +923,30 @@ but with `-O` (which `nx compile-native` turns on) the optimized text of every u
 `--no-cache` turns it off, `--time` prints phase timings (parsing, code generation, assembler) to stderr. Without
 `--cache` and `NXC_CACHE` nxc works as before. The cache folder is never cleaned automatically: just delete it.
 
+### The `nx learn` course (system mode)
+Learn by solving tasks in the terminal (the course is in Ukrainian):
+```
+nx learn          # the current task: explanation, your file, how to run it
+nx learn check    # check your code
+nx learn hint     # a hint (the next one each time)
+nx learn list     # all tasks and progress;  nx learn go 14 - jump;  nx learn reset - start the task over
+```
+Your code and progress live in `~/nx-learn` (or `NX_LEARN_DIR`). The checks also catch out-of-bounds access, leaks and
+endless loops.
+
+`nx native file.nx [args]` builds a file in system mode and runs it at once with memory checks (`--check`);
+`nx native --fast file.nx` builds without them, optimized. With `--check`, division by zero and endless recursion (Linux)
+report the line as well.
+
+`import "sys/input"` reads the keyboard: `inputLine()` (a newly allocated line, or `null` at the end of input),
+`askInt("How many? ")` (asks until it gets an integer), `textToInt(s, addr(n))`, `inputEnded()`.
+
+### Character literals (`'a'`)
+`'a'`, `'\n'`, `'ї'` are the character's code as an ordinary number (both modes): `'c' - 'a'`, and in system mode `if s[i] == ' ' { ... }`.
+In dynamic mode `s[i]` is a one-character string, so write `s[i] == " "` or `charCode(s[i]) == ' '` there.
+Escapes: `\n \t \r \0 \\ \' \"`. In system mode the literal takes the type it is used with; a code above 255 in a `uint8`
+is a compile error.
+
 ### Numbers and enums: no silent substitutions (system mode)
 A constant that doesn't fit its type is a compile error for every size, `int64` included: `9223372036854775808` and
 above can only be written where a `uint64` is expected (`var u: uint64 = 18446744073709551615`,
