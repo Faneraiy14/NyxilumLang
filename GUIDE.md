@@ -942,7 +942,8 @@ report the line as well.
 `askInt("How many? ")` (asks until it gets an integer), `textToInt(s, addr(n))`, `inputEnded()`.
 
 ### Character literals (`'a'`)
-`'a'`, `'\n'`, `'ї'` are the character's code as an ordinary number (both modes): `if s[i] == ' ' { ... }`, `'c' - 'a'`.
+`'a'`, `'\n'`, `'ї'` are the character's code as an ordinary number (both modes): `'c' - 'a'`, and in system mode `if s[i] == ' ' { ... }`.
+In dynamic mode `s[i]` is a one-character string, so write `s[i] == " "` or `charCode(s[i]) == ' '` there.
 Escapes: `\n \t \r \0 \\ \' \"`. In system mode the literal takes the type it is used with; a code above 255 in a `uint8`
 is a compile error.
 

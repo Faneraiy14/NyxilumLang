@@ -19,5 +19,15 @@ one() {
 L=("$@"); [ $# = 0 ] && for f in "$ROOT"/tools/learn/[0-9]*.txt; do L+=("$(basename "${f%.txt}")"); done
 for t in "${L[@]}"; do one "$t"; done
 [ $# = 0 ] && [ "$(ls [0-9]*.nx | wc -l)" != "${#L[@]}" ] && bad "розв'язків і завдань не порівну" "$(ls [0-9]*.nx | wc -l) і ${#L[@]}"
+# nx native і sys/input: ввід дочитано не до кінця - --check не каже про витік; хибне число - питає ще раз
+if [ $# = 0 ]; then
+    printf 'import "sys/input"\nfunc main() {\n    var s = inputLine()\n    print(s)\n    free(s)\n    print(askInt("? "))\n}\n' > "$W/in.nx"
+    out=$(printf 'їжак\r\nабв\n 99999999999999999999\n-77\nще\n' | XDG_CACHE_HOME="$W/cache" "$NX" native "$W/in.nx" 2>&1; echo "код $?")
+    want=$'їжак\n? Це не ціле число - спробуй ще раз\n? Це не ціле число - спробуй ще раз\n? -77\nкод 0'
+    if [ "$out" = "$want" ]; then pass=$((pass + 1)); else bad "sys/input" "$out"; fi
+    # форматувач бачить коментар і після літерала '"'
+    printf "var q = '\"'\n// коментар\nprint(q)\n" > "$W/f.nx"
+    if "$NX" format "$W/f.nx" 2>/dev/null | grep -q '// коментар'; then pass=$((pass + 1)); else bad "nx format: коментар після '\"'" ""; fi
+fi
 echo "nx learn: $pass пройшло, $fail ні"
 [ $fail = 0 ]
