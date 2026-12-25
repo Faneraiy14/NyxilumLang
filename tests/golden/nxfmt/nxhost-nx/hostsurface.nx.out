@@ -676,6 +676,136 @@ func cvLine(c: ptr<Canvas>, ax: int64, ay: int64, x1: int64, y1: int64, color: i
     }
 }
 
+// відстань від точки до відрізка
+func cvSegDist(px: float64, py: float64, ax: float64, ay: float64, bx: float64, by: float64) -> float64 {
+    var dx = bx - ax
+    var dy = by - ay
+    var l = dx * dx + dy * dy
+    var t = 0.0
+    if l > 0.0 {
+        t = ((px - ax) * dx + (py - ay) * dy) / l
+        if t < 0.0 {
+            t = 0.0
+        }
+        if t > 1.0 {
+            t = 1.0
+        }
+    }
+    var ex = px - ax - t * dx
+    var ey = py - ay - t * dy
+    return sqrt(ex * ex + ey * ey)
+}
+
+// число в межі [lo, hi] як ціле (велетенські координати не переповнюють int64)
+func cvClampI(v: float64, lo: int64, hi: int64) -> int64 {
+    if v <= float64(lo) {
+        return lo
+    }
+    if v >= float64(hi) {
+        return hi
+    }
+    return int64(v)
+}
+
+// згладжена ламана: pts - пари double (x, y), n точок; кінці й згини круглі. Покриття збирається найбільшим
+// по всіх відрізках і лише тоді змішується - напівпрозора лінія не темнішає на згинах. false - нема пам'яті
+func cvPolyline(c: ptr<Canvas>, pts: ptr<float64>, n: int64, color: int64, width: float64) -> bool {
+    if n < 1 || c.cx1 <= c.cx0 || c.cy1 <= c.cy0 {
+        return true
+    }
+    var half = width / 2.0
+    var pad = half + 1.0
+    var minX = pts[0]
+    var maxX = pts[0]
+    var minY = pts[1]
+    var maxY = pts[1]
+    for i in 0..n {
+        var x = pts[i * 2]
+        var y = pts[i * 2 + 1]
+        if x < minX {
+            minX = x
+        }
+        if x > maxX {
+            maxX = x
+        }
+        if y < minY {
+            minY = y
+        }
+        if y > maxY {
+            maxY = y
+        }
+    }
+    var bx0 = cvClampI(minX - pad, c.cx0, c.cx1)
+    var by0 = cvClampI(minY - pad, c.cy0, c.cy1)
+    var bx1 = cvClampI(maxX + pad + 1.0, c.cx0, c.cx1)
+    var by1 = cvClampI(maxY + pad + 1.0, c.cy0, c.cy1)
+    var bw = bx1 - bx0
+    var bh = by1 - by0
+    if bw <= 0 || bh <= 0 {
+        return true
+    }
+    var cov: ptr<float32> = asptr(alloc(bw * bh * 4))
+    if cov == null {
+        return false
+    }
+    memset(cov, 0, bw * bh * 4)
+    var k: int64 = 0
+    var last = imax(1, n - 1)
+    while k < last {
+        var j = imin(k + 1, n - 1)
+        var ax = pts[k * 2]
+        var ay = pts[k * 2 + 1]
+        var bx = pts[j * 2]
+        var by = pts[j * 2 + 1]
+        var lx = ax
+        var hx = bx
+        if bx < ax {
+            lx = bx
+            hx = ax
+        }
+        var ly = ay
+        var hy = by
+        if by < ay {
+            ly = by
+            hy = ay
+        }
+        var x0 = cvClampI(lx - pad, bx0, bx1)
+        var x1 = cvClampI(hx + pad + 1.0, bx0, bx1)
+        var y1 = cvClampI(hy + pad + 1.0, by0, by1)
+        var yy = cvClampI(ly - pad, by0, by1)
+        while yy < y1 {
+            var xx = x0
+            while xx < x1 {
+                var v = half + 0.5 - cvSegDist(float64(xx) + 0.5, float64(yy) + 0.5, ax, ay, bx, by)
+                if v > 0.0 {
+                    if v > 1.0 {
+                        v = 1.0
+                    }
+                    var at = (yy - by0) * bw + xx - bx0
+                    if float64(cov[at]) < v {
+                        cov[at] = float32(v)
+                    }
+                }
+                xx = xx + 1
+            }
+            yy = yy + 1
+        }
+        k = k + 1
+    }
+    for y in 0..bh {
+        for x in 0..bw {
+            var v = float64(cov[y * bw + x])
+            if v >= 1.0 {
+                cvPlot(c, bx0 + x, by0 + y, color)
+            } else if v > 0.0 {
+                cvCover(c, bx0 + x, by0 + y, color, v)
+            }
+        }
+    }
+    free(cov)
+    return true
+}
+
 // многокутник: pts - пари double (x, y), n точок; парно-непарне правило
 func cvFillPolygon(c: ptr<Canvas>, pts: ptr<float64>, n: int64, color: int64) {
     if n < 3 {
@@ -1266,6 +1396,7 @@ func sfPump(vm: ptr<VM>, s: ptr<Surf>, ms: int64) {
 }
 
 var SF_SCALE: float64 = 1.0
+var SF_SCALE_SET = false   // програма сама поставила масштаб (surfaceScale) - системний не береться
 
 func sfFinalize(p: ptr<void>, ud: ptr<void>) {
     var s: ptr<Surf> = asptr(p)
@@ -1644,11 +1775,6 @@ func n_surfaceOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
     if !hNeed(vm, argc, 3) {
         return 2
     }
-    var w: int64 = 0
-    var h: int64 = 0
-    if !sfI(vm, argv[1], addr(w)) || !sfI(vm, argv[2], addr(h)) {
-        return 2
-    }
     var hl = envGet("NX_HEADLESS")
     var headless = hl != null && strEq(hl, "1")
     hEnvFree(hl)
@@ -1661,6 +1787,22 @@ func n_surfaceOpen(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, 
         headless = true
     }
     hEnvFree(sd)
+    // Windows: перше справжнє вікно - процес бере масштаб екрана (125%, 150%...) як масштаб інтерфейсу,
+    // якщо програма свого не ставила; розміри нижче вже в ньому
+    if isWindows() && !headless && !SF_SCALE_SET {
+        var k = wwDpiScale()
+        if k > 0.0 {
+            SF_SCALE = k
+        }
+    }
+    var w: int64 = 0
+    var h: int64 = 0
+    if !sfI(vm, argv[1], addr(w)) || !sfI(vm, argv[2], addr(h)) {
+        if stageDir != null {
+            free(stageDir)
+        }
+        return 2
+    }
     var cv = cvNew(w, h)
     if cv == null {
         return hRaise(vm, "surfaceOpen: полотно завелике чи бракує пам'яті (найбільше - 65536 на бік і 268435456 пікселів)")
@@ -1787,6 +1929,7 @@ func n_surfaceScale(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
             d = 4.0
         }
         SF_SCALE = d
+        SF_SCALE_SET = true
     }
     ret[0] = nyx_number(prev)
     return 0
@@ -3124,6 +3267,52 @@ func n_surfacePolygon(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64
     return 0
 }
 
+// surfacePolyline(s, [x1, y1, x2, y2, ...], колір, товщина): згладжена ламана з дробовими координатами (lib/window.nx)
+func n_surfacePolyline(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud: ptr<void>) -> int32 {
+    if !hNeed(vm, argc, 4) {
+        return 2
+    }
+    if nyx_type(argv[1]) != T_ARRAY {
+        return hRaise(vm, "surfacePolyline: другий аргумент - масив [x1, y1, x2, y2, ...]")
+    }
+    var s = sfGet(vm, argv[0])
+    if s == null {
+        return 2
+    }
+    var c: int64 = 0
+    var width: float64 = 0.0
+    if !sfC(vm, argv[2], addr(c)) || !hNum(vm, argv[3], addr(width)) {
+        return 2
+    }
+    if !(width > 0.0 && width <= 1000.0) {
+        return hRaise(vm, "surfacePolyline: товщина - більше 0 і до 1000")
+    }
+    var n = int64(nyx_array_len(argv[1]))
+    var np = n / 2
+    var pts: ptr<float64> = asptr(alloc(np * 16 + 16))
+    if pts == null {
+        return hRaise(vm, "surfacePolyline: замало пам'яті")
+    }
+    for i in 0..np * 2 {
+        var d: float64 = 0.0
+        if !hNum(vm, nyx_array_get(argv[1], int32(i)), addr(d)) {
+            free(pts)
+            return 2
+        }
+        if !(d > -1000000000.0 && d < 1000000000.0) {
+            free(pts)
+            return hRaise(vm, "surfacePolyline: координата - скінченне число")
+        }
+        pts[i] = d * SF_SCALE
+    }
+    var ok = cvPolyline(s.cv, pts, np, c, width * SF_SCALE)
+    free(pts)
+    if !ok {
+        return hRaise(vm, "surfacePolyline: замало пам'яті")
+    }
+    return 0
+}
+
 func sfSz(size: int64) -> int64 {
     if SF_SCALE == 1.0 {
         return size
@@ -3821,6 +4010,7 @@ func registerSurface(vm: ptr<VM>) {
     hReg(vm, "surfaceCircleLine", -1, funcaddr(n_surfaceCircleLine))
     hReg(vm, "surfaceLine", -1, funcaddr(n_surfaceLine))
     hReg(vm, "surfacePolygon", -1, funcaddr(n_surfacePolygon))
+    hReg(vm, "surfacePolyline", -1, funcaddr(n_surfacePolyline))
     hReg(vm, "surfaceText", -1, funcaddr(n_surfaceText))
     hReg(vm, "textWidth", -1, funcaddr(n_textWidth))
     hReg(vm, "textHeight", -1, funcaddr(n_textHeight))
