@@ -1,0 +1,2352 @@
+// lib/sqlite_store.nx - нижня половина lib/sqlite.nx: файл бази SQLite 3 (формат - https://sqlite.org/fileformat2.html),
+// сторінки, B-дерева, записи, замки й журнал відкату. Без чужих бібліотек. Програмам потрібен lib/sqlite.nx.
+//
+// Зміни живуть у пам'яті до COMMIT. Commit: старі сторінки - у «база-journal» (формат справжнього SQLite, тож
+// перервану транзакцію відкотить і він), fsync, нові сторінки - у базу, fsync, журнал видаляється.
+// Замки - ті самі байти файла, що й у SQLite: одну базу можна відкривати разом з іншими програмами.
+// База в режимі WAL: на час роботи береться виключний замок, WAL переноситься в базу (як робить останнє
+// з'єднання SQLite); якщо її тримає інша програма - помилка.
+//
+// Значення SQL у пам'яті: null; число - INTEGER, якщо ціле, інакше REAL; SqReal - REAL з цілим значенням (5.0);
+// SqBig - INTEGER поза 2^53 (дві половини по 32 біти); рядок - TEXT; масив 0..255 - BLOB.
+import "bytes.nx"
+
+extern func fileIoOpen(path, mode)
+extern func fileIoSize(f)
+extern func fileIoRead(f, off, n)
+extern func fileIoWrite(f, off, bytes)
+extern func fileIoTruncate(f, len)
+extern func fileIoSync(f)
+extern func fileIoSyncDir(dir)
+extern func fileIoLock(f, off, len, mode)
+extern func fileIoClose(f)
+
+struct SqReal {
+    v: f64
+}
+struct SqBig {
+    hi: f64
+    lo: f64
+}
+
+var SQ_ERR_TEXT = null
+var SQ_ERR_CODE = ""
+
+// code: UNIQUE, NOTNULL, CHECK, FOREIGNKEY, BUSY, CORRUPT, READONLY, SQL (помилка в запиті), UNSUPPORTED, TYPE
+func _sqFail(code, text) {
+    SQ_ERR_TEXT = "SQLite: " + text
+    SQ_ERR_CODE = code
+    throw SQ_ERR_TEXT
+}
+
+func _sqCorrupt(what) {
+    _sqFail("CORRUPT", "файл бази пошкоджено (" + what + ")")
+}
+
+// ---------------------------------------------------------------- числа
+
+var SQ_TWO32 = 4294967296
+var SQ_SAFE = 9007199254740992
+
+func _sqBig(hi, lo) {
+    var v = hi * SQ_TWO32 + lo
+    if v > -SQ_SAFE && v < SQ_SAFE {
+        return v
+    }
+    return SqBig { hi: hi, lo: lo }
+}
+
+// REAL з double: NaN у SQLite - NULL
+func _sqReal(x) {
+    if x != x {
+        return null
+    }
+    if floor(x) == x {
+        return SqReal { v: x }
+    }
+    return x
+}
+
+func _sqIsBig(v) {
+    return structName(v) == "SqBig"
+}
+
+func _sqIsNum(v) {
+    if isNumber(v) {
+        return true
+    }
+    var s = structName(v)
+    return s == "SqReal" || s == "SqBig"
+}
+
+func _sqIsInt(v) {
+    if isNumber(v) {
+        return floor(v) == v
+    }
+    return structName(v) == "SqBig"
+}
+
+// Числове значення -> double
+func _sqDouble(v) {
+    if isNumber(v) {
+        return v
+    }
+    if structName(v) == "SqReal" {
+        return v.v
+    }
+    return v.hi * SQ_TWO32 + v.lo
+}
+
+// Половини 64-бітного цілого: [hi зі знаком, lo]
+func _sqHalves(v) {
+    if isNumber(v) {
+        var hi = floor(v / SQ_TWO32)
+        return [hi, v - hi * SQ_TWO32]
+    }
+    return [v.hi, v.lo]
+}
+
+// Десятковий рядок цілих цифр (можливо, зі знаком) -> ціле або null, якщо не вміщується в 64 біти
+func _sqParseInt(text) {
+    var neg = startsWith(text, "-")
+    var d = text
+    if neg || startsWith(text, "+") {
+        d = substring(text, 1)
+    }
+    if len(d) < 16 {
+        var v = toDouble(d)
+        if neg {
+            return 0 - v
+        }
+        return v
+    }
+    // множення на 10 частинами по 16 бітів
+    var p = [0, 0, 0, 0]
+    var i = 0
+    while i < len(d) {
+        var carry = charCode(substring(d, i, 1)) - 48
+        var k = 3
+        while k >= 0 {
+            var cur = p[k] * 10 + carry
+            p[k] = cur % 65536
+            carry = floor(cur / 65536)
+            k = k - 1
+        }
+        if carry > 0 {
+            return null
+        }
+        i = i + 1
+    }
+    var hi = p[0] * 65536 + p[1]
+    var lo = p[2] * 65536 + p[3]
+    if neg {
+        if hi > 2147483648 || (hi == 2147483648 && lo > 0) {
+            return null
+        }
+        return _sqNeg64(hi, lo)
+    }
+    if hi >= 2147483648 {
+        return null
+    }
+    return _sqBig(hi, lo)
+}
+
+// -(hi:lo), hi:lo - без знака, до 2^63
+func _sqNeg64(hi, lo) {
+    if lo == 0 {
+        return _sqBig(0 - hi, 0)
+    }
+    return _sqBig(0 - hi - 1, SQ_TWO32 - lo)
+}
+
+func _sqIntText(v) {
+    if isNumber(v) {
+        if v >= 1000000000000000 || v <= -1000000000000000 {
+            var h = _sqHalves(v)
+            return _sqInt64Text(h[0], h[1])
+        }
+        return toString(v)
+    }
+    return _sqInt64Text(v.hi, v.lo)
+}
+
+func _sqInt64Text(hi, lo) {
+    var neg = hi < 0
+    if neg {
+        hi = 0 - hi
+        if lo > 0 {
+            hi = hi - 1
+            lo = SQ_TWO32 - lo
+        }
+    }
+    var p = [floor(hi / 65536), hi % 65536, floor(lo / 65536), lo % 65536]
+    var out = ""
+    while p[0] + p[1] + p[2] + p[3] > 0 {
+        var r = 0
+        var i = 0
+        while i < 4 {
+            var cur = r * 65536 + p[i]
+            p[i] = floor(cur / 1000000000)
+            r = cur % 1000000000
+            i = i + 1
+        }
+        var s = toString(r)
+        if p[0] + p[1] + p[2] + p[3] > 0 {
+            while len(s) < 9 {
+                s = "0" + s
+            }
+        }
+        out = s + out
+    }
+    if out == "" {
+        return "0"
+    }
+    if neg {
+        return "-" + out
+    }
+    return out
+}
+
+// double -> 8 байтів big-endian (IEEE-754)
+func _sqF64Bytes(x) {
+    var sign = 0
+    if x < 0 || (x == 0 && 1 / x < 0) {
+        sign = 128
+        x = 0 - x
+    }
+    var exp = 0
+    var mant = 0
+    if x == 0 {
+        exp = 0
+    } else if x > 1.7976931348623157e308 {
+        exp = 2047
+    } else {
+        exp = floor(log(x) / log(2))
+        if exp < -1022 {
+            exp = -1022
+        }
+        if exp > 1023 {
+            exp = 1023
+        }
+        // логарифм округлюється: поправити на одиницю
+        while exp > -1022 && x < pow(2, exp) {
+            exp = exp - 1
+        }
+        while exp < 1023 && x >= pow(2, exp + 1) {
+            exp = exp + 1
+        }
+        if x < pow(2, -1022) {
+            mant = x * pow(2, 1000) * pow(2, 74)
+            exp = 0
+        } else {
+            mant = (x / pow(2, exp) - 1) * 4503599627370496
+            exp = exp + 1023
+        }
+    }
+    var hi = floor(mant / SQ_TWO32)
+    var lo = mant % SQ_TWO32
+    return [sign + floor(exp / 16), (exp % 16) * 16 + floor(hi / 65536), floor(hi / 256) % 256, hi % 256,
+        floor(lo / 16777216), floor(lo / 65536) % 256, floor(lo / 256) % 256, lo % 256]
+}
+
+func _sqF64Read(b, o) {
+    return readF64le([b[o + 7], b[o + 6], b[o + 5], b[o + 4], b[o + 3], b[o + 2], b[o + 1], b[o]], 0)
+}
+
+// ---------------------------------------------------------------- порівняння
+
+var SQ_SURROGATE = "[" + fromCharCode(55296) + "-" + fromCharCode(57343) + "]"
+
+// Як memcmp за UTF-8: рядки мови - UTF-16, порядок різний лише за наявності сурогатів (емодзі)
+func _sqCmpText(a, b) {
+    if a == b {
+        return 0
+    }
+    if regexTest(a, SQ_SURROGATE) || regexTest(b, SQ_SURROGATE) {
+        return _sqCmpBytes(utf8Encode(a), utf8Encode(b))
+    }
+    var n = min([len(a), len(b)])
+    var i = 0
+    while i < n {
+        var x = charCode(substring(a, i, 1))
+        var y = charCode(substring(b, i, 1))
+        if x != y {
+            return x - y
+        }
+        i = i + 1
+    }
+    return len(a) - len(b)
+}
+
+func _sqCmpBytes(a, b) {
+    var n = min([len(a), len(b)])
+    var i = 0
+    while i < n {
+        if a[i] != b[i] {
+            return a[i] - b[i]
+        }
+        i = i + 1
+    }
+    return len(a) - len(b)
+}
+
+// Малі літери лише ASCII - так порівнює NOCASE і так працює lower()
+func _sqLower(s) {
+    var l = toLower(s)
+    if utf8ByteCount(s) == len(s) {
+        return l
+    }
+    var out = []
+    var i = 0
+    while i < len(s) {
+        var c = substring(s, i, 1)
+        if charCode(c) < 128 {
+            append(out, toLower(c))
+        } else {
+            append(out, c)
+        }
+        i = i + 1
+    }
+    return join(out, "")
+}
+
+func _sqRtrim(s) {
+    var n = len(s)
+    while n > 0 && substring(s, n - 1, 1) == " " {
+        n = n - 1
+    }
+    return substring(s, 0, n)
+}
+
+func _sqCmpNum(a, b) {
+    if isNumber(a) && isNumber(b) {
+        if a < b {
+            return -1
+        }
+        if a > b {
+            return 1
+        }
+        return 0
+    }
+    if _sqIsBig(a) && _sqIsBig(b) {
+        if a.hi != b.hi {
+            return a.hi - b.hi
+        }
+        return a.lo - b.lo
+    }
+    return _sqCmpNum(_sqDouble(a), _sqDouble(b))
+}
+
+// Клас значення за порядком SQLite: NULL < числа < текст < байти
+func _sqClass(v) {
+    if v == null {
+        return 0
+    }
+    if isNumber(v) {
+        return 1
+    }
+    if isString(v) {
+        return 2
+    }
+    if isArray(v) {
+        return 3
+    }
+    return 1
+}
+
+// coll: null (BINARY), "NOCASE", "RTRIM"
+func _sqCmp(a, b, coll) {
+    if isNumber(a) && isNumber(b) {
+        if a < b {
+            return -1
+        }
+        if a > b {
+            return 1
+        }
+        return 0
+    }
+    var ca = _sqClass(a)
+    var cb = _sqClass(b)
+    if ca != cb {
+        return ca - cb
+    }
+    if ca == 0 {
+        return 0
+    }
+    if ca == 1 {
+        return _sqCmpNum(a, b)
+    }
+    if ca == 2 {
+        if coll == "NOCASE" {
+            return _sqCmpText(_sqLower(a), _sqLower(b))
+        }
+        if coll == "RTRIM" {
+            return _sqCmpText(_sqRtrim(a), _sqRtrim(b))
+        }
+        return _sqCmpText(a, b)
+    }
+    return _sqCmpBytes(a, b)
+}
+
+// Порівняння ключів індексу за спільною довжиною; info - масив [coll, desc]
+func _sqCmpKeys(a, b, info) {
+    var n = min([len(a), len(b)])
+    var i = 0
+    while i < n {
+        var coll = null
+        var desc = false
+        if i < len(info) {
+            coll = info[i][0]
+            desc = info[i][1]
+        }
+        var c = _sqCmp(a[i], b[i], coll)
+        if c != 0 {
+            if desc {
+                return 0 - c
+            }
+            return c
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- varint і записи
+
+// [значення, зсув після]. Дев'ятибайтне - повні 64 біти
+func _sqVarint(b, o) {
+    var x = b[o]
+    if x < 128 {
+        return [x, o + 1]
+    }
+    var y = b[o + 1]
+    if y < 128 {
+        return [(x - 128) * 128 + y, o + 2]
+    }
+    var hi = 0
+    var lo = 0
+    var i = 0
+    while i < 8 {
+        x = b[o + i]
+        // (hi:lo) << 7 | 7 бітів
+        var low = lo * 128 + x % 128
+        lo = low % SQ_TWO32
+        hi = (hi * 128 + floor(low / SQ_TWO32)) % SQ_TWO32
+        i = i + 1
+        if x < 128 {
+            if hi >= 2147483648 {
+                hi = hi - SQ_TWO32
+            }
+            return [_sqBig(hi, lo), o + i]
+        }
+    }
+    var last = lo * 256 + b[o + 8]
+    lo = last % SQ_TWO32
+    hi = (hi * 256 + floor(last / SQ_TWO32)) % SQ_TWO32
+    if hi >= 2147483648 {
+        hi = hi - SQ_TWO32
+    }
+    return [_sqBig(hi, lo), o + 9]
+}
+
+func _sqPutVarint(out, v) {
+    if isNumber(v) && v >= 0 {
+        if v < 128 {
+            append(out, v)
+            return null
+        }
+        if v < 16384 {
+            append(out, 128 + floor(v / 128))
+            append(out, v % 128)
+            return null
+        }
+    }
+    var h = _sqHalves(v)
+    var hi = h[0]
+    var lo = h[1]
+    if hi < 0 {
+        hi = hi + SQ_TWO32
+    }
+    var g = []
+    if hi >= 16777216 {
+        // понад 56 бітів: останній байт - 8 бітів, перед ним 8 груп по 7
+        append(g, lo % 256)
+        lo = floor(lo / 256) + (hi % 256) * 16777216
+        hi = floor(hi / 256)
+        var k = 0
+        while k < 8 {
+            append(g, 128 + lo % 128)
+            lo = floor(lo / 128) + (hi % 128) * 33554432
+            hi = floor(hi / 128)
+            k = k + 1
+        }
+    } else {
+        var first = true
+        while first || hi > 0 || lo > 0 {
+            var d = lo % 128
+            lo = floor(lo / 128) + (hi % 128) * 33554432
+            hi = floor(hi / 128)
+            if first {
+                append(g, d)
+            } else {
+                append(g, 128 + d)
+            }
+            first = false
+        }
+    }
+    var i = len(g) - 1
+    while i >= 0 {
+        append(out, g[i])
+        i = i - 1
+    }
+}
+
+func _sqVarintLen(v) {
+    var t = []
+    _sqPutVarint(t, v)
+    return len(t)
+}
+
+func _sqReadInt(b, o, n) {
+    if n == 1 {
+        if b[o] >= 128 {
+            return b[o] - 256
+        }
+        return b[o]
+    }
+    if n == 8 {
+        return _sqBig(readI32be(b, o), readU32be(b, o + 4))
+    }
+    var v = b[o]
+    if v >= 128 {
+        v = v - 256
+    }
+    var i = 1
+    while i < n {
+        v = v * 256 + b[o + i]
+        i = i + 1
+    }
+    return v
+}
+
+// Запис -> масив значень (не більше want перших)
+func _sqDecode(p, want) {
+    var out = []
+    var h = _sqVarint(p, 0)
+    var end = h[0]
+    var o = h[1]
+    var d = end
+    if end > len(p) {
+        _sqCorrupt("заголовок запису")
+    }
+    while o < end && len(out) < want {
+        var t = p[o]
+        if t < 128 {
+            o = o + 1
+        } else {
+            var tv = _sqVarint(p, o)
+            t = tv[0]
+            o = tv[1]
+        }
+        if t == 0 {
+            append(out, null)
+        } else if t == 8 {
+            append(out, 0)
+        } else if t == 9 {
+            append(out, 1)
+        } else if t == 1 {
+            append(out, _sqReadInt(p, d, 1))
+            d = d + 1
+        } else if t < 7 {
+            var n = t
+            if t == 5 {
+                n = 6
+            } else if t == 6 {
+                n = 8
+            }
+            append(out, _sqReadInt(p, d, n))
+            d = d + n
+        } else if t == 7 {
+            append(out, _sqReal(_sqF64Read(p, d)))
+            d = d + 8
+        } else if t >= 12 {
+            var ln = floor((t - 12) / 2)
+            if d + ln > len(p) {
+                _sqCorrupt("довжина значення")
+            }
+            if t % 2 == 1 {
+                append(out, utf8Decode(slice(p, d, d + ln)))
+            } else {
+                append(out, slice(p, d, d + ln))
+            }
+            d = d + ln
+        } else {
+            _sqCorrupt("тип значення")
+        }
+    }
+    return out
+}
+
+func _sqEncode(values) {
+    var types = []
+    var data = []
+    for v in values {
+        if v == null {
+            append(types, 0)
+        } else if isString(v) {
+            var u = utf8Encode(v)
+            _sqPutVarint(types, len(u) * 2 + 13)
+            bytesAppend(data, u)
+        } else if isArray(v) {
+            _sqPutVarint(types, len(v) * 2 + 12)
+            bytesAppend(data, v)
+        } else if _sqIsInt(v) {
+            if v == 0 {
+                append(types, 8)
+            } else if v == 1 {
+                append(types, 9)
+            } else {
+                var h = _sqHalves(v)
+                var hi = h[0]
+                var lo = h[1]
+                var n = 8
+                var t = 6
+                if isNumber(v) {
+                    if v >= -128 && v < 128 {
+                        n = 1
+                        t = 1
+                    } else if v >= -32768 && v < 32768 {
+                        n = 2
+                        t = 2
+                    } else if v >= -8388608 && v < 8388608 {
+                        n = 3
+                        t = 3
+                    } else if v >= -2147483648 && v < 2147483648 {
+                        n = 4
+                        t = 4
+                    } else if v >= -140737488355328 && v < 140737488355328 {
+                        n = 6
+                        t = 5
+                    }
+                }
+                append(types, t)
+                if hi < 0 {
+                    hi = hi + SQ_TWO32
+                }
+                var all = [floor(hi / 16777216), floor(hi / 65536) % 256, floor(hi / 256) % 256, hi % 256, floor(lo / 16777216), floor(lo / 65536) % 256, floor(lo / 256) % 256, lo % 256]
+                bytesAppend(data, slice(all, 8 - n, 8))
+            }
+        } else {
+            append(types, 7)
+            bytesAppend(data, _sqF64Bytes(_sqDouble(v)))
+        }
+    }
+    // довжина заголовка враховує власний varint
+    var hl = len(types) + 1
+    if hl > 127 {
+        hl = len(types) + 2
+        if hl > 16383 {
+            hl = len(types) + 3
+        }
+    }
+    var out = []
+    _sqPutVarint(out, hl)
+    bytesAppend(out, types)
+    bytesAppend(out, data)
+    return out
+}
+
+// ---------------------------------------------------------------- сховище
+
+struct SqStore {
+    path: string
+    file: any
+    ro: bool
+    pageSize: f64
+    usable: f64
+    nPages: f64          // сторінок з урахуванням незбережених змін
+    diskPages: f64       // сторінок у файлі на початок транзакції
+    head: any            // 100 байтів заголовка (сторінка 1)
+    nodes: any           // кеш: номер сторінки -> вузол
+    dirty: any           // змінені в цій транзакції
+    frames: any          // точки збереження: [мапа старих вузлів, head, nPages]
+    lock: f64            // 0 нема, 1 спільний, 2 зарезервований на запис
+    wal: bool            // база в режимі WAL - виключний замок до закриття
+    counter: f64         // лічильник змін, за якого зібрано кеш (-1 - кешу нема)
+    timeoutMs: f64
+    epoch: f64           // росте щоразу, коли кеш скинуто (схему треба перечитати)
+}
+
+var SQ_PENDING = 1073741824
+var SQ_RESERVED = 1073741825
+var SQ_SHARED = 1073741826
+
+func _sqStoreOpen(path, ro, timeoutMs) {
+    var mode = "rwc"
+    if ro {
+        mode = "r"
+    }
+    // ":memory:" - без файла: усе лише в nodes
+    var file = null
+    if path != ":memory:" {
+        file = fileIoOpen(path, mode)
+    }
+    var st = SqStore { path: path, file: file, ro: ro, pageSize: 4096, usable: 4096, nPages: 0, diskPages: 0,
+        head: null, nodes: newMap(), dirty: newMap(), frames: [], lock: 0, wal: false, counter: -1, timeoutMs: timeoutMs, epoch: 0 }
+    return st
+}
+
+func _sqStoreClose(st) {
+    // закриття файла знімає всі замки
+    if st.file != null {
+        fileIoClose(st.file)
+    }
+}
+
+// Чекати замка до timeoutMs; false - так і не дочекались
+func _sqWaitLock(st, off, n, mode) {
+    var left = st.timeoutMs
+    var step = 1
+    while !fileIoLock(st.file, off, n, mode) {
+        if left <= 0 {
+            return false
+        }
+        sleep(step)
+        left = left - step
+        step = min([50, step * 2])
+    }
+    return true
+}
+
+func _sqBusy() {
+    _sqFail("BUSY", "база зайнята іншою програмою (database is locked)")
+}
+
+func _sqLockShared(st) {
+    if st.lock > 0 {
+        return null
+    }
+    if st.file == null {
+        if st.head == null {
+            st.head = []
+            st.counter = 0
+        }
+        st.lock = 1
+        return null
+    }
+    if !st.wal {
+        if !_sqWaitLock(st, SQ_PENDING, 1, 1) {
+            _sqBusy()
+        }
+        var got = _sqWaitLock(st, SQ_SHARED, 510, 1)
+        fileIoLock(st.file, SQ_PENDING, 1, 0)
+        if !got {
+            _sqBusy()
+        }
+    }
+    st.lock = 1
+    try {
+        if !st.wal {
+            _sqHotJournal(st)
+        }
+        _sqReadHead(st)
+    } catch (e) {
+        _sqUnlock(st)
+        throw e
+    }
+}
+
+func _sqUnlock(st) {
+    if !st.wal && st.file != null {
+        fileIoLock(st.file, SQ_RESERVED, 1, 0)
+        fileIoLock(st.file, SQ_SHARED, 510, 0)
+        fileIoLock(st.file, SQ_PENDING, 1, 0)
+    }
+    st.lock = 0
+}
+
+func _sqLockWrite(st) {
+    if st.lock >= 2 {
+        return null
+    }
+    if st.ro {
+        _sqFail("READONLY", "базу відкрито лише для читання")
+    }
+    // уже читаємо в цій транзакції: чекати не можна - той, хто пише, сам чекає, доки ми дочитаємо
+    var wait = st.lock == 0
+    var left = st.timeoutMs
+    var step = 1
+    while true {
+        _sqLockShared(st)
+        if st.wal || st.file == null || fileIoLock(st.file, SQ_RESERVED, 1, 2) {
+            break
+        }
+        if wait {
+            _sqUnlock(st)
+        }
+        if !wait || left <= 0 {
+            _sqBusy()
+        }
+        sleep(step)
+        left = left - step
+        step = min([50, step * 2])
+    }
+    st.lock = 2
+    if len(st.head) > 0 && readU32be(st.head, 52) != 0 {
+        _sqFail("UNSUPPORTED", "запис у базу з auto_vacuum не підтримується (у sqlite3: PRAGMA auto_vacuum = NONE; VACUUM)")
+    }
+}
+
+// Виключний замок на час запису у файл
+func _sqLockExclusive(st) {
+    if st.wal {
+        return null
+    }
+    if !_sqWaitLock(st, SQ_PENDING, 1, 2) {
+        _sqBusy()
+    }
+    if !_sqWaitLock(st, SQ_SHARED, 510, 2) {
+        // Windows: спроба зняла наш спільний замок - узяти знову
+        fileIoLock(st.file, SQ_SHARED, 510, 1)
+        fileIoLock(st.file, SQ_PENDING, 1, 0)
+        _sqBusy()
+    }
+}
+
+func _sqDropCache(st) {
+    st.nodes = newMap()
+    st.epoch = st.epoch + 1
+}
+
+func _sqReadHead(st) {
+    var size = fileIoSize(st.file)
+    if size == 0 {
+        if st.counter != 0 || st.head == null || len(st.head) > 0 {
+            _sqDropCache(st)
+        }
+        st.head = []
+        st.nPages = 0
+        st.diskPages = 0
+        st.counter = 0
+        return null
+    }
+    var h = fileIoRead(st.file, 0, 100)
+    if len(h) < 100 || utf8Decode(slice(h, 0, 15)) != "SQLite format 3" || h[15] != 0 {
+        _sqFail("CORRUPT", "'" + st.path + "' - не база SQLite 3 (або зашифрована)")
+    }
+    if (h[18] == 2 || h[19] == 2) && !st.wal {
+        _sqWalOpen(st, h)
+        h = fileIoRead(st.file, 0, 100)
+        size = fileIoSize(st.file)
+    }
+    if h[19] > 2 || h[18] > 2 {
+        _sqFail("UNSUPPORTED", "новіший формат бази")
+    }
+    var ps = readU16be(h, 16)
+    if ps == 1 {
+        ps = 65536
+    }
+    if ps < 512 || floor(log(ps) / log(2) + 0.5) != log(ps) / log(2) && pow(2, floor(log(ps) / log(2) + 0.5)) != ps {
+        _sqCorrupt("розмір сторінки")
+    }
+    var enc = readU32be(h, 56)
+    if enc > 1 {
+        _sqFail("UNSUPPORTED", "база з кодуванням UTF-16")
+    }
+    var counter = readU32be(h, 24)
+    var pages = floor(size / ps)
+    if readU32be(h, 28) > 0 && counter == readU32be(h, 92) {
+        pages = readU32be(h, 28)
+    }
+    if counter != st.counter || st.head == null || len(st.head) == 0 || st.pageSize != ps || st.diskPages != pages {
+        _sqDropCache(st)
+    }
+    st.head = h
+    st.pageSize = ps
+    st.usable = ps - h[20]
+    st.nPages = pages
+    st.diskPages = pages
+    st.counter = counter
+}
+
+func _sqDirOf(path) {
+    var i = len(path) - 1
+    while i >= 0 {
+        var c = substring(path, i, 1)
+        if c == "/" || c == "\\" {
+            return substring(path, 0, max([i, 1]))
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+// Журнал, що лишився після обриву: повернути старі сторінки
+func _sqHotJournal(st) {
+    var jp = st.path + "-journal"
+    if !fileExists(jp) {
+        return null
+    }
+    // хтось саме пише - журнал його, не обірваний
+    if !fileIoLock(st.file, SQ_RESERVED, 1, 2) {
+        return null
+    }
+    if !fileExists(jp) {
+        fileIoLock(st.file, SQ_RESERVED, 1, 0)
+        return null
+    }
+    if st.ro {
+        fileIoLock(st.file, SQ_RESERVED, 1, 0)
+        _sqFail("READONLY", "після обриву лишився журнал - відкрий базу із записом, щоб відновити її")
+    }
+    _sqLockExclusive(st)
+    var j = fileIoOpen(jp, "r")
+    var size = fileIoSize(j)
+    var off = 0
+    var orig = -1
+    var psize = 0
+    var stop = false
+    while !stop && off + 28 <= size {
+        var h = fileIoRead(j, off, 28)
+        if bytesToHex(slice(h, 0, 8)) != "d9d505f920a163d7" {
+            break
+        }
+        var nrec = readU32be(h, 8)
+        var nonce = readU32be(h, 12)
+        var sector = readU32be(h, 20)
+        if orig < 0 {
+            orig = readU32be(h, 16)
+            psize = readU32be(h, 24)
+            if psize < 512 || psize > 65536 || sector < 28 || sector > 65536 {
+                break
+            }
+        }
+        off = off + sector
+        if nrec == 4294967295 {
+            nrec = floor((size - off) / (psize + 8))
+        }
+        var i = 0
+        while i < nrec {
+            var rec = fileIoRead(j, off, psize + 8)
+            if len(rec) < psize + 8 {
+                stop = true
+                break
+            }
+            var page = slice(rec, 4, 4 + psize)
+            if _sqJournalSum(page, nonce) != readU32be(rec, psize + 4) {
+                stop = true
+                break
+            }
+            var pg = readU32be(rec, 0)
+            if pg > 0 && pg <= orig {
+                fileIoWrite(st.file, (pg - 1) * psize, page)
+            }
+            off = off + psize + 8
+            i = i + 1
+        }
+        off = ceil(off / sector) * sector
+    }
+    if orig >= 0 && psize >= 512 {
+        fileIoTruncate(st.file, orig * psize)
+    }
+    fileIoSync(st.file)
+    fileIoClose(j)
+    deleteFile(jp)
+    fileIoSyncDir(_sqDirOf(st.path))
+    st.counter = -1
+    // назад до спільного замка
+    fileIoLock(st.file, SQ_SHARED, 510, 1)
+    fileIoLock(st.file, SQ_RESERVED, 1, 0)
+    fileIoLock(st.file, SQ_PENDING, 1, 0)
+}
+
+func _sqJournalSum(page, nonce) {
+    var s = nonce
+    var i = len(page) - 200
+    while i > 0 {
+        s = s + page[i]
+        i = i - 200
+    }
+    return s % SQ_TWO32
+}
+
+// Контрольна сума WAL: 32-бітні слова парами; little - порядок байтів
+func _sqWalSum(b, from, to, s0, s1, little) {
+    var i = from
+    while i < to {
+        var x = 0
+        var y = 0
+        if little {
+            x = b[i] + b[i + 1] * 256 + b[i + 2] * 65536 + b[i + 3] * 16777216
+            y = b[i + 4] + b[i + 5] * 256 + b[i + 6] * 65536 + b[i + 7] * 16777216
+        } else {
+            x = b[i] * 16777216 + b[i + 1] * 65536 + b[i + 2] * 256 + b[i + 3]
+            y = b[i + 4] * 16777216 + b[i + 5] * 65536 + b[i + 6] * 256 + b[i + 7]
+        }
+        s0 = (s0 + x + s1) % SQ_TWO32
+        s1 = (s1 + y + s0) % SQ_TWO32
+        i = i + 8
+    }
+    return [s0, s1]
+}
+
+func _sqWalOpen(st, h) {
+    if st.ro {
+        _sqFail("READONLY", "база в режимі WAL - відкрий її із записом (?mode=ro для WAL не підтримується)")
+    }
+    // кожне з'єднання SQLite у режимі WAL тримає спільний замок: виключний - лише коли ми самі
+    var alone = fileIoLock(st.file, SQ_PENDING, 1, 2)
+    if alone {
+        alone = _sqWaitLock(st, SQ_SHARED, 510, 2)
+    }
+    if !alone {
+        fileIoLock(st.file, SQ_PENDING, 1, 0)
+        _sqFail("BUSY", "база в режимі WAL і відкрита іншою програмою - закрий її або переведи базу: PRAGMA journal_mode = DELETE")
+    }
+    var wp = st.path + "-wal"
+    if fileExists(wp) {
+        var w = fileIoOpen(wp, "r")
+        try {
+            _sqWalApply(st, w)
+        } catch (e) {
+            fileIoClose(w)
+            fileIoLock(st.file, SQ_SHARED, 510, 0)
+            fileIoLock(st.file, SQ_PENDING, 1, 0)
+            throw e
+        }
+        fileIoClose(w)
+        deleteFile(wp)
+        if fileExists(st.path + "-shm") {
+            deleteFile(st.path + "-shm")
+        }
+        fileIoSyncDir(_sqDirOf(st.path))
+    }
+    st.wal = true
+}
+
+func _sqWalApply(st, w) {
+    var size = fileIoSize(w)
+    if size < 32 {
+        return null
+    }
+    var h = fileIoRead(w, 0, 32)
+    var magic = readU32be(h, 0)
+    if magic != 931071618 && magic != 931071619 {
+        return null
+    }
+    var little = magic == 931071618
+    var ps = readU32be(h, 8)
+    var s = _sqWalSum(h, 0, 24, 0, 0, little)
+    if s[0] != readU32be(h, 24) || s[1] != readU32be(h, 28) || ps < 512 || ps > 65536 {
+        return null
+    }
+    // цілі кадри до останнього COMMIT: сторінка -> зсув найновішого вмісту
+    var pending = newMap()
+    var final = newMap()
+    var pages = 0
+    var off = 32
+    while off + 24 + ps <= size {
+        var f = fileIoRead(w, off, 24 + ps)
+        if !bytesEqual(slice(f, 8, 16), slice(h, 16, 24)) {
+            break
+        }
+        s = _sqWalSum(f, 0, 8, s[0], s[1], little)
+        s = _sqWalSum(f, 24, 24 + ps, s[0], s[1], little)
+        if s[0] != readU32be(f, 16) || s[1] != readU32be(f, 20) {
+            break
+        }
+        mapSet(pending, readU32be(f, 0), off + 24)
+        if readU32be(f, 4) > 0 {
+            pages = readU32be(f, 4)
+            for k in mapKeys(pending) {
+                mapSet(final, k, mapGet(pending, k))
+            }
+            pending = newMap()
+        }
+        off = off + 24 + ps
+    }
+    if pages == 0 {
+        return null
+    }
+    for pg in mapKeys(final) {
+        if pg <= pages {
+            fileIoWrite(st.file, (pg - 1) * ps, fileIoRead(w, mapGet(final, pg), ps))
+        }
+    }
+    fileIoTruncate(st.file, pages * ps)
+    fileIoSync(st.file)
+}
+
+// ---------------------------------------------------------------- вузли
+// Вузол B-дерева: [тип, комірки, ключі, діти, розмір]. Комірка - байти без номера дитини (він у масиві дітей, де
+// останній - «правий»). ключі: rowid для таблиць; для індексів - розібраний запис або null (ще не розбирали).
+// Сторінка іншого виду (переповнення, список вільних): [0, байти].
+
+func _sqTouch(st, pg) {
+    if len(st.frames) > 0 {
+        var f = st.frames[len(st.frames) - 1]
+        if !mapHas(f[0], pg) {
+            var old = null
+            if mapHas(st.nodes, pg) {
+                var n = mapGet(st.nodes, pg)
+                if n[0] == 0 {
+                    old = n
+                } else {
+                    old = [n[0], slice(n[1], 0, len(n[1])), slice(n[2], 0, len(n[2])), slice(n[3], 0, len(n[3])), n[4]]
+                }
+            }
+            mapSet(f[0], pg, [old, mapHas(st.dirty, pg)])
+        }
+    }
+    mapSet(st.dirty, pg, true)
+}
+
+func _sqPush(st) {
+    append(st.frames, [newMap(), slice(st.head, 0, len(st.head)), st.nPages])
+}
+
+// Прибрати верхню точку збереження, зміни лишити
+func _sqRelease(st) {
+    var f = pop(st.frames)
+    if len(st.frames) > 0 {
+        var under = st.frames[len(st.frames) - 1][0]
+        for pg in mapKeys(f[0]) {
+            if !mapHas(under, pg) {
+                mapSet(under, pg, mapGet(f[0], pg))
+            }
+        }
+    }
+}
+
+// Скасувати зміни верхньої точки (і прибрати її)
+func _sqUndo(st) {
+    var f = pop(st.frames)
+    for pg in mapKeys(f[0]) {
+        var o = mapGet(f[0], pg)
+        if o[0] == null {
+            mapRemove(st.nodes, pg)
+        } else {
+            mapSet(st.nodes, pg, o[0])
+        }
+        if o[1] {
+            // звільнена всередині сторінка втратила позначку - вона знову змінена
+            mapSet(st.dirty, pg, true)
+        } else {
+            mapRemove(st.dirty, pg)
+        }
+    }
+    st.head = f[1]
+    st.nPages = f[2]
+    st.epoch = st.epoch + 1
+}
+
+func _sqRaw(st, pg) {
+    if pg < 1 || pg > st.nPages {
+        _sqCorrupt("сторінка " + toString(pg) + " поза файлом")
+    }
+    var b = fileIoRead(st.file, (pg - 1) * st.pageSize, st.pageSize)
+    if len(b) < st.pageSize {
+        _sqCorrupt("обрізана сторінка " + toString(pg))
+    }
+    return b
+}
+
+// Сторінка переповнення чи списку вільних - байтами
+func _sqPlain(st, pg) {
+    if mapHas(st.nodes, pg) {
+        var n = mapGet(st.nodes, pg)
+        if n[0] != 0 {
+            _sqCorrupt("сторінка " + toString(pg) + " вживається двічі")
+        }
+        return n[1]
+    }
+    return _sqRaw(st, pg)
+}
+
+func _sqPutPlain(st, pg, bytes) {
+    _sqTouch(st, pg)
+    mapSet(st.nodes, pg, [0, bytes])
+}
+
+// Скільки байтів вмісту лишається в комірці, решта - на сторінках переповнення
+func _sqLocal(st, total, isTable) {
+    var u = st.usable
+    var x = u - 35
+    if !isTable {
+        x = floor((u - 12) * 64 / 255) - 23
+    }
+    if total <= x {
+        return total
+    }
+    var m = floor((u - 12) * 32 / 255) - 23
+    var k = m + (total - m) % (u - 4)
+    if k <= x {
+        return k
+    }
+    return m
+}
+
+func _sqNode(st, pg) {
+    if pg == 1 && len(st.head) == 0 {
+        // порожній файл - база без жодної таблиці
+        return [13, [], []]
+    }
+    if mapHas(st.nodes, pg) {
+        var c = mapGet(st.nodes, pg)
+        if c[0] == 0 {
+            _sqCorrupt("сторінка " + toString(pg) + " - не B-дерево")
+        }
+        return c
+    }
+    var b = _sqRaw(st, pg)
+    var h = 0
+    if pg == 1 {
+        h = 100
+    }
+    var kind = b[h]
+    if kind != 2 && kind != 5 && kind != 10 && kind != 13 {
+        _sqCorrupt("тип сторінки " + toString(pg))
+    }
+    var inner = kind == 2 || kind == 5
+    var count = readU16be(b, h + 3)
+    var ptr = h + 8
+    if inner {
+        ptr = h + 12
+    }
+    if ptr + count * 2 > st.usable {
+        _sqCorrupt("кількість комірок")
+    }
+    var cells = []
+    var keys = []
+    var kids = []
+    var size = ptr
+    var i = 0
+    while i < count {
+        var o = readU16be(b, ptr + i * 2)
+        if o < ptr || o >= st.usable {
+            _sqCorrupt("комірка поза сторінкою " + toString(pg))
+        }
+        if inner {
+            append(kids, readU32be(b, o))
+            o = o + 4
+            size = size + 4
+        }
+        var end = 0
+        if kind == 5 {
+            var r = _sqVarint(b, o)
+            append(keys, r[0])
+            end = r[1]
+        } else {
+            var p = _sqVarint(b, o)
+            end = p[1]
+            if kind == 13 {
+                var rid = _sqVarint(b, end)
+                append(keys, rid[0])
+                end = rid[1]
+            } else {
+                append(keys, null)
+            }
+            var local = _sqLocal(st, p[0], kind == 13)
+            end = end + local
+            if local < p[0] {
+                end = end + 4
+            }
+        }
+        if end > st.usable {
+            _sqCorrupt("довжина комірки, сторінка " + toString(pg))
+        }
+        append(cells, slice(b, o, end))
+        size = size + 2 + end - o
+        i = i + 1
+    }
+    if inner {
+        append(kids, readU32be(b, h + 8))
+    }
+    var n = [kind, cells, keys, kids, size]
+    mapSet(st.nodes, pg, n)
+    return n
+}
+
+func _sqNewNode(pg, kind, cells, keys, kids) {
+    var size = 8
+    if kind == 2 || kind == 5 {
+        size = 12 + 4 * len(cells)
+    }
+    if pg == 1 {
+        size = size + 100
+    }
+    for c in cells {
+        size = size + 2 + len(c)
+    }
+    return [kind, cells, keys, kids, size]
+}
+
+func _sqWriteNode(st, pg, n) {
+    var b = []
+    var h = 0
+    if pg == 1 {
+        h = 100
+        bytesAppend(b, st.head)
+    }
+    var kind = n[0]
+    var cells = n[1]
+    var inner = kind == 2 || kind == 5
+    var count = len(cells)
+    // вміст - з кінця сторінки до початку, вказівники - за заголовком
+    var ptrs = []
+    var top = st.usable
+    var extra = 0
+    if inner {
+        extra = 4
+    }
+    for c in cells {
+        top = top - max([len(c) + extra, 4])
+        append(ptrs, top)
+    }
+    append(b, kind)
+    bytesAppend(b, [0, 0])
+    bytesAppend(b, u16be(count))
+    bytesAppend(b, u16be(top % 65536))
+    append(b, 0)
+    if inner {
+        bytesAppend(b, u32be(n[3][count]))
+    }
+    for p in ptrs {
+        bytesAppend(b, u16be(p))
+    }
+    if len(b) > top {
+        _sqCorrupt("переповнена сторінка " + toString(pg))
+    }
+    while len(b) < top {
+        append(b, 0)
+    }
+    var i = count - 1
+    while i >= 0 {
+        if inner {
+            bytesAppend(b, u32be(n[3][i]))
+        }
+        bytesAppend(b, cells[i])
+        // найменша комірка - 4 байти
+        var want = st.usable
+        if i > 0 {
+            want = ptrs[i - 1]
+        }
+        while len(b) < want {
+            append(b, 0)
+        }
+        i = i - 1
+    }
+    while len(b) < st.pageSize {
+        append(b, 0)
+    }
+    return b
+}
+
+// ---------------------------------------------------------------- вільні сторінки
+
+func _sqHeadSet(st, off, v) {
+    var b = u32be(v)
+    st.head[off] = b[0]
+    st.head[off + 1] = b[1]
+    st.head[off + 2] = b[2]
+    st.head[off + 3] = b[3]
+    _sqNode(st, 1)
+    _sqTouch(st, 1)
+}
+
+func _sqAlloc(st) {
+    var trunk = readU32be(st.head, 32)
+    if trunk > 0 {
+        var t = _sqPlain(st, trunk)
+        var n = readU32be(t, 4)
+        if n > floor(st.usable / 4) - 2 {
+            _sqCorrupt("список вільних сторінок")
+        }
+        _sqHeadSet(st, 36, readU32be(st.head, 36) - 1)
+        if n == 0 {
+            _sqHeadSet(st, 32, readU32be(t, 0))
+            return _sqClaim(st, trunk)
+        }
+        var pg = readU32be(t, 8 + (n - 1) * 4)
+        var t2 = slice(t, 0, len(t))
+        var nb = u32be(n - 1)
+        t2[4] = nb[0]
+        t2[5] = nb[1]
+        t2[6] = nb[2]
+        t2[7] = nb[3]
+        _sqPutPlain(st, trunk, t2)
+        if pg < 2 || pg > st.nPages {
+            _sqCorrupt("вільна сторінка поза файлом")
+        }
+        return _sqClaim(st, pg)
+    }
+    st.nPages = st.nPages + 1
+    // сторінка із замками (байт 2^30) даних не містить
+    if st.nPages == floor(SQ_PENDING / st.pageSize) + 1 {
+        st.nPages = st.nPages + 1
+    }
+    return _sqClaim(st, st.nPages)
+}
+
+func _sqClaim(st, pg) {
+    _sqTouch(st, pg)
+    mapRemove(st.nodes, pg)
+    return pg
+}
+
+func _sqFreePage(st, pg) {
+    if pg < 2 || pg > st.nPages {
+        _sqCorrupt("звільнення сторінки " + toString(pg))
+    }
+    var trunk = readU32be(st.head, 32)
+    _sqHeadSet(st, 36, readU32be(st.head, 36) + 1)
+    if trunk > 0 {
+        var t = _sqPlain(st, trunk)
+        var n = readU32be(t, 4)
+        // останні 6 місць SQLite лишає порожніми для сумісності зі старими версіями
+        if n < floor(st.usable / 4) - 8 {
+            var t2 = slice(t, 0, len(t))
+            var nb = u32be(n + 1)
+            var pb = u32be(pg)
+            var k = 0
+            while k < 4 {
+                t2[4 + k] = nb[k]
+                t2[8 + n * 4 + k] = pb[k]
+                k = k + 1
+            }
+            _sqPutPlain(st, trunk, t2)
+            // вміст вільної сторінки неважливий: у файл її не пишемо
+            _sqTouch(st, pg)
+            mapRemove(st.nodes, pg)
+            mapRemove(st.dirty, pg)
+            return null
+        }
+    }
+    var b = u32be(trunk)
+    while len(b) < st.pageSize {
+        append(b, 0)
+    }
+    _sqPutPlain(st, pg, b)
+    _sqHeadSet(st, 32, pg)
+}
+
+// ---------------------------------------------------------------- вміст комірок
+
+// Байти запису: з комірки й ланцюжка переповнення. o - де починається вміст
+func _sqPayload(st, cell, total, o, isTable) {
+    var local = _sqLocal(st, total, isTable)
+    if local == total {
+        return slice(cell, o, o + total)
+    }
+    var out = slice(cell, o, o + local)
+    var pg = readU32be(cell, o + local)
+    while len(out) < total {
+        var p = _sqPlain(st, pg)
+        var take = min([total - len(out), st.usable - 4])
+        bytesAppend(out, slice(p, 4, 4 + take))
+        pg = readU32be(p, 0)
+    }
+    return out
+}
+
+func _sqTableRecord(st, cell, want) {
+    var p = _sqVarint(cell, 0)
+    var r = _sqVarint(cell, p[1])
+    return _sqDecode(_sqPayload(st, cell, p[0], r[1], true), want)
+}
+
+func _sqKeyAt(st, n, i) {
+    var k = n[2][i]
+    if k == null {
+        var p = _sqVarint(n[1][i], 0)
+        k = _sqDecode(_sqPayload(st, n[1][i], p[0], p[1], false), 100000)
+        n[2][i] = k
+    }
+    return k
+}
+
+func _sqFreeOverflow(st, cell, isTable) {
+    var p = _sqVarint(cell, 0)
+    var o = p[1]
+    if isTable {
+        o = _sqVarint(cell, o)[1]
+    }
+    var local = _sqLocal(st, p[0], isTable)
+    if local == p[0] {
+        return null
+    }
+    var left = p[0] - local
+    var pg = readU32be(cell, o + local)
+    while left > 0 {
+        var next = readU32be(_sqPlain(st, pg), 0)
+        _sqFreePage(st, pg)
+        left = left - (st.usable - 4)
+        pg = next
+    }
+}
+
+func _sqMakeCell(st, rowid, payload, isTable) {
+    var cell = []
+    _sqPutVarint(cell, len(payload))
+    if isTable {
+        _sqPutVarint(cell, rowid)
+    }
+    var local = _sqLocal(st, len(payload), isTable)
+    if local == len(payload) {
+        return bytesAppend(cell, payload)
+    }
+    bytesAppend(cell, slice(payload, 0, local))
+    // ланцюжок: кожна сторінка починається з номера наступної
+    var rest = []
+    var off = local
+    while off < len(payload) {
+        append(rest, _sqAlloc(st))
+        off = off + st.usable - 4
+    }
+    bytesAppend(cell, u32be(rest[0]))
+    off = local
+    var i = 0
+    while i < len(rest) {
+        var next = 0
+        if i + 1 < len(rest) {
+            next = rest[i + 1]
+        }
+        var b = u32be(next)
+        bytesAppend(b, slice(payload, off, min([len(payload), off + st.usable - 4])))
+        while len(b) < st.pageSize {
+            append(b, 0)
+        }
+        _sqPutPlain(st, rest[i], b)
+        off = off + st.usable - 4
+        i = i + 1
+    }
+    return cell
+}
+
+// ---------------------------------------------------------------- пошук
+
+// Перша позиція з ключем >= key
+func _sqLowerRow(n, key) {
+    var keys = n[2]
+    var lo = 0
+    var hi = len(keys)
+    while lo < hi {
+        var mid = floor((lo + hi) / 2)
+        if _sqCmpNum(keys[mid], key) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+func _sqLowerKey(st, n, key, info) {
+    var lo = 0
+    var hi = len(n[1])
+    while lo < hi {
+        var mid = floor((lo + hi) / 2)
+        if _sqCmpKeys(_sqKeyAt(st, n, mid), key, info) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+func _sqDeep(d) {
+    if d > 60 {
+        _sqCorrupt("дерево замкнене в коло")
+    }
+}
+
+// Комірка рядка таблиці або null
+func _sqFindRow(st, root, rowid) {
+    var pg = root
+    var d = 0
+    while true {
+        var n = _sqNode(st, pg)
+        var i = _sqLowerRow(n, rowid)
+        if n[0] == 13 {
+            if i < len(n[2]) && _sqCmpNum(n[2][i], rowid) == 0 {
+                return n[1][i]
+            }
+            return null
+        }
+        if n[0] != 5 {
+            _sqCorrupt("тип дерева")
+        }
+        pg = n[3][i]
+        d = d + 1
+        _sqDeep(d)
+    }
+}
+
+func _sqMaxRow(st, root) {
+    var pg = root
+    var d = 0
+    while true {
+        var n = _sqNode(st, pg)
+        if n[0] == 13 {
+            if len(n[2]) == 0 {
+                return null
+            }
+            return n[2][len(n[2]) - 1]
+        }
+        pg = n[3][len(n[3]) - 1]
+        d = d + 1
+        _sqDeep(d)
+    }
+}
+
+// Рядки таблиці від rowid >= from (null - усі) за зростанням: fn(rowid, комірка); true від fn - досить
+func _sqScanTable(st, pg, from, fn, d) {
+    _sqDeep(d)
+    var n = _sqNode(st, pg)
+    var i = 0
+    if from != null {
+        i = _sqLowerRow(n, from)
+    }
+    if n[0] == 13 {
+        // хто обходить дерево, той змінює його лише після обходу
+        _sqTrimCache(st)
+        var cells = n[1]
+        var keys = n[2]
+        while i < len(cells) {
+            if fn(keys[i], cells[i]) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    if n[0] != 5 {
+        _sqCorrupt("тип дерева")
+    }
+    var kids = n[3]
+    while i < len(kids) {
+        if _sqScanTable(st, kids[i], from, fn, d + 1) {
+            return true
+        }
+        from = null
+        i = i + 1
+    }
+    return false
+}
+
+// Ключі індексу від першого >= from (null - усі): fn(ключ); true - досить
+func _sqScanIndex(st, pg, from, info, fn, d) {
+    _sqDeep(d)
+    var n = _sqNode(st, pg)
+    var i = 0
+    if from != null {
+        i = _sqLowerKey(st, n, from, info)
+    }
+    var inner = n[0] == 2
+    if !inner && n[0] != 10 {
+        _sqCorrupt("тип дерева індексу")
+    }
+    if !inner {
+        _sqTrimCache(st)
+    }
+    var count = len(n[1])
+    while true {
+        if inner {
+            if _sqScanIndex(st, n[3][i], from, info, fn, d + 1) {
+                return true
+            }
+            from = null
+        }
+        if i >= count {
+            return false
+        }
+        if fn(_sqKeyAt(st, n, i)) {
+            return true
+        }
+        i = i + 1
+    }
+}
+
+// Те саме за спаданням: rowid <= to (null - від кінця)
+func _sqScanTableBack(st, pg, to, fn, d) {
+    _sqDeep(d)
+    var n = _sqNode(st, pg)
+    var i = len(n[1])
+    if to != null {
+        i = _sqLowerRow(n, to)
+    }
+    if n[0] == 13 {
+        _sqTrimCache(st)
+        var cells = n[1]
+        var keys = n[2]
+        if i >= len(cells) || _sqCmpNum(keys[i], to) > 0 {
+            i = i - 1
+        }
+        while i >= 0 {
+            if fn(keys[i], cells[i]) {
+                return true
+            }
+            i = i - 1
+        }
+        return false
+    }
+    var kids = n[3]
+    while i >= 0 {
+        if _sqScanTableBack(st, kids[i], to, fn, d + 1) {
+            return true
+        }
+        to = null
+        i = i - 1
+    }
+    return false
+}
+
+// Ключі індексу за спаданням, починаючи з останнього, що за спільною довжиною <= to
+func _sqScanIndexBack(st, pg, to, info, fn, d) {
+    _sqDeep(d)
+    var n = _sqNode(st, pg)
+    var i = len(n[1])
+    if to != null {
+        var lo = 0
+        while lo < i {
+            var mid = floor((lo + i) / 2)
+            if _sqCmpKeys(_sqKeyAt(st, n, mid), to, info) <= 0 {
+                lo = mid + 1
+            } else {
+                i = mid
+            }
+        }
+    }
+    var inner = n[0] == 2
+    if !inner {
+        _sqTrimCache(st)
+    }
+    while true {
+        if inner {
+            if _sqScanIndexBack(st, n[3][i], to, info, fn, d + 1) {
+                return true
+            }
+            to = null
+        }
+        i = i - 1
+        if i < 0 {
+            return false
+        }
+        if fn(_sqKeyAt(st, n, i)) {
+            return true
+        }
+    }
+}
+
+// Кількість рядків таблиці без розбору
+func _sqCountRows(st, pg, d) {
+    _sqDeep(d)
+    var n = _sqNode(st, pg)
+    if n[0] == 13 {
+        _sqTrimCache(st)
+        return len(n[1])
+    }
+    var sum = 0
+    for k in n[3] {
+        sum = sum + _sqCountRows(st, k, d + 1)
+    }
+    return sum
+}
+
+// ---------------------------------------------------------------- зміни дерева
+
+func _sqCap(st) {
+    return st.usable
+}
+
+// Поставити комірку на місце i (для вузла з дітьми kid - НОВА дитина ПРАВОРУЧ від комірки)
+func _sqPutCell(n, i, cell, key, kid) {
+    insert(n[1], i, cell)
+    insert(n[2], i, key)
+    n[4] = n[4] + 2 + len(cell)
+    if kid != null {
+        insert(n[3], i + 1, kid)
+        n[4] = n[4] + 4
+    }
+}
+
+// Прибрати комірку i і дитину ПРАВОРУЧ від неї
+func _sqCutCell(n, i) {
+    n[4] = n[4] - 2 - len(n[1][i])
+    removeAt(n[1], i)
+    removeAt(n[2], i)
+    if n[0] == 2 || n[0] == 5 {
+        removeAt(n[3], i + 1)
+        n[4] = n[4] - 4
+    }
+}
+
+func _sqCellCost(n, i) {
+    var c = 2 + len(n[1][i])
+    if n[0] == 2 || n[0] == 5 {
+        c = c + 4
+    }
+    return c
+}
+
+// Де поділити вузол: межі частин. Лист таблиці ділиться між комірками, решта - комірка на межі йде до батька
+func _sqSplitAt(st, n, tail) {
+    var count = len(n[1])
+    var cap = _sqCap(st) - 8
+    if n[0] == 2 || n[0] == 5 {
+        cap = _sqCap(st) - 12
+    }
+    var moves = n[0] != 13
+    var total = 0
+    var i = 0
+    while i < count {
+        total = total + _sqCellCost(n, i)
+        i = i + 1
+    }
+    // найрівніший поділ навпіл, де обидві частини вміщуються і не порожні
+    var best = -1
+    var bestDiff = 0
+    var left = 0
+    i = 0
+    while i < count {
+        var c = _sqCellCost(n, i)
+        // межа перед коміркою i (у листі таблиці) або сама комірка i йде вгору
+        var right = total - left
+        if moves {
+            right = right - c
+        }
+        var okRight = i < count
+        if moves {
+            okRight = i + 1 < count
+        }
+        if i > 0 && okRight && left <= cap && right <= cap {
+            var diff = abs(left - right)
+            if tail {
+                // дописування в кінець: ліву частину лишити повною
+                diff = right
+            }
+            if best < 0 || diff < bestDiff {
+                best = i
+                bestDiff = diff
+            }
+        }
+        left = left + c
+        i = i + 1
+    }
+    if best >= 0 {
+        return [best]
+    }
+    // великі комірки: частин більше - жадібно зліва
+    var cuts = []
+    left = 0
+    i = 0
+    while i < count {
+        var c2 = _sqCellCost(n, i)
+        if left + c2 > cap && left > 0 {
+            append(cuts, i)
+            left = 0
+            if !moves {
+                left = c2
+            }
+        } else {
+            left = left + c2
+        }
+        i = i + 1
+    }
+    return cuts
+}
+
+func _sqRowCell(rowid) {
+    var c = []
+    _sqPutVarint(c, rowid)
+    return c
+}
+
+// Частини вузла за межами: [[комірки, ключі, діти], ...] і роздільники [[комірка, ключ], ...]
+func _sqPieces(n, cuts) {
+    var parts = []
+    var divs = []
+    var from = 0
+    var inner = n[0] == 2 || n[0] == 5
+    var ends = slice(cuts, 0, len(cuts))
+    append(ends, len(n[1]))
+    var k = 0
+    while k < len(ends) {
+        var to = ends[k]
+        var kids = []
+        if inner {
+            kids = slice(n[3], from, to + 1)
+        }
+        append(parts, [slice(n[1], from, to), slice(n[2], from, to), kids])
+        if k < len(cuts) {
+            if n[0] == 13 {
+                var key = n[2][to - 1]
+                append(divs, [_sqRowCell(key), key])
+                from = to
+            } else {
+                append(divs, [n[1][to], n[2][to]])
+                from = to + 1
+            }
+        }
+        k = k + 1
+    }
+    return [parts, divs]
+}
+
+// Вирівняти дерево знизу вгору. path - [[сторінка, номер дитини], ...] від кореня до зміненого вузла
+func _sqBalance(st, path, tail) {
+    var lv = len(path) - 1
+    while lv >= 0 {
+        var pg = path[lv][0]
+        var n = _sqNode(st, pg)
+        if n[4] > _sqCap(st) {
+            var cut = _sqPieces(n, _sqSplitAt(st, n, tail))
+            var parts = cut[0]
+            var divs = cut[1]
+            var kind = n[0]
+            var upKind = 2
+            if kind == 13 || kind == 5 {
+                upKind = 5
+            }
+            if lv == 0 {
+                // корінь лишається на своїй сторінці: увесь вміст - у нові
+                var kids = []
+                for p in parts {
+                    var np = _sqAlloc(st)
+                    mapSet(st.nodes, np, _sqNewNode(np, kind, p[0], p[1], p[2]))
+                    append(kids, np)
+                }
+                var cells = []
+                var keys = []
+                for d in divs {
+                    append(cells, d[0])
+                    append(keys, d[1])
+                }
+                _sqTouch(st, pg)
+                mapSet(st.nodes, pg, _sqNewNode(pg, upKind, cells, keys, kids))
+                return null
+            }
+            _sqTouch(st, pg)
+            mapSet(st.nodes, pg, _sqNewNode(pg, kind, parts[0][0], parts[0][1], parts[0][2]))
+            var up = path[lv - 1][0]
+            var parent = _sqNode(st, up)
+            _sqTouch(st, up)
+            parent = mapGet(st.nodes, up)
+            var at = path[lv - 1][1]
+            var i = 1
+            while i < len(parts) {
+                var np2 = _sqAlloc(st)
+                mapSet(st.nodes, np2, _sqNewNode(np2, kind, parts[i][0], parts[i][1], parts[i][2]))
+                _sqPutCell(parent, at + i - 1, divs[i - 1][0], divs[i - 1][1], np2)
+                i = i + 1
+            }
+        } else if lv > 0 && (len(n[1]) == 0 || n[4] < _sqCap(st) / 3) {
+            _sqMerge(st, path, lv)
+        } else if lv == 0 && len(n[1]) == 0 && (n[0] == 2 || n[0] == 5) {
+            // корінь з однією дитиною: підняти її вміст
+            var only = n[3][0]
+            var child = _sqNode(st, only)
+            var lifted = _sqNewNode(pg, child[0], child[1], child[2], child[3])
+            // на сторінці 1 місця менше: тоді порожній корінь з однією дитиною дозволено
+            if lifted[4] <= _sqCap(st) {
+                _sqTouch(st, pg)
+                mapSet(st.nodes, pg, lifted)
+                _sqFreePage(st, only)
+            }
+        }
+        lv = lv - 1
+    }
+}
+
+// Замало в вузлі: злити з сусідом або поділити з ним порівну
+func _sqMerge(st, path, lv) {
+    var up = path[lv - 1][0]
+    var parent = _sqNode(st, up)
+    if len(parent[1]) == 0 {
+        // лише корінь на сторінці 1 може мати одну дитину
+        return null
+    }
+    var at = path[lv - 1][1]
+    if at == len(parent[1]) {
+        at = at - 1
+    }
+    var lp = parent[3][at]
+    var rp = parent[3][at + 1]
+    var a = _sqNode(st, lp)
+    var b = _sqNode(st, rp)
+    if a[0] != b[0] {
+        _sqCorrupt("сусідні вузли різного типу")
+    }
+    var cells = slice(a[1], 0, len(a[1]))
+    var keys = slice(a[2], 0, len(a[2]))
+    var kids = slice(a[3], 0, len(a[3]))
+    if a[0] != 13 {
+        append(cells, parent[1][at])
+        append(keys, parent[2][at])
+    }
+    for c in b[1] {
+        append(cells, c)
+    }
+    for k in b[2] {
+        append(keys, k)
+    }
+    for k2 in b[3] {
+        append(kids, k2)
+    }
+    var all = _sqNewNode(lp, a[0], cells, keys, kids)
+    _sqTouch(st, up)
+    _sqTouch(st, lp)
+    parent = mapGet(st.nodes, up)
+    if all[4] <= _sqCap(st) {
+        mapSet(st.nodes, lp, all)
+        _sqCutCell(parent, at)
+        _sqFreePage(st, rp)
+        return null
+    }
+    var cuts = _sqSplitAt(st, all, false)
+    if len(cuts) != 1 {
+        // поділити навпіл не вийшло (величезні комірки): лишити як було, порожніх вузлів тут не буває
+        return null
+    }
+    var cut = _sqPieces(all, cuts)
+    _sqTouch(st, rp)
+    var p0 = cut[0][0]
+    var p1 = cut[0][1]
+    mapSet(st.nodes, lp, _sqNewNode(lp, a[0], p0[0], p0[1], p0[2]))
+    mapSet(st.nodes, rp, _sqNewNode(rp, a[0], p1[0], p1[1], p1[2]))
+    parent[4] = parent[4] - len(parent[1][at]) + len(cut[1][0][0])
+    parent[1][at] = cut[1][0][0]
+    parent[2][at] = cut[1][0][1]
+}
+
+// Рядок таблиці: новий або замість наявного з тим самим rowid
+func _sqPutRow(st, root, rowid, values) {
+    var path = []
+    var pg = root
+    while true {
+        var n = _sqNode(st, pg)
+        var i = _sqLowerRow(n, rowid)
+        append(path, [pg, i])
+        if n[0] == 13 {
+            break
+        }
+        pg = n[3][i]
+        _sqDeep(len(path))
+    }
+    var cell = _sqMakeCell(st, rowid, _sqEncode(values), true)
+    _sqTouch(st, pg)
+    var leaf = _sqNode(st, pg)
+    var at = path[len(path) - 1][1]
+    var tail = false
+    if at < len(leaf[2]) && _sqCmpNum(leaf[2][at], rowid) == 0 {
+        _sqFreeOverflow(st, leaf[1][at], true)
+        leaf = _sqNode(st, pg)
+        leaf[4] = leaf[4] - len(leaf[1][at]) + len(cell)
+        leaf[1][at] = cell
+    } else {
+        tail = at == len(leaf[1])
+        _sqPutCell(leaf, at, cell, rowid, null)
+    }
+    if leaf[4] > _sqCap(st) || leaf[4] < _sqCap(st) / 3 {
+        _sqBalance(st, path, tail)
+    }
+}
+
+func _sqDeleteRow(st, root, rowid) {
+    var path = []
+    var pg = root
+    while true {
+        var n = _sqNode(st, pg)
+        var i = _sqLowerRow(n, rowid)
+        append(path, [pg, i])
+        if n[0] == 13 {
+            break
+        }
+        pg = n[3][i]
+        _sqDeep(len(path))
+    }
+    var leaf = _sqNode(st, pg)
+    var at = path[len(path) - 1][1]
+    if at >= len(leaf[2]) || _sqCmpNum(leaf[2][at], rowid) != 0 {
+        return false
+    }
+    _sqFreeOverflow(st, leaf[1][at], true)
+    _sqTouch(st, pg)
+    _sqCutCell(_sqNode(st, pg), at)
+    _sqBalance(st, path, false)
+    return true
+}
+
+func _sqPutKey(st, root, key, info) {
+    var path = []
+    var pg = root
+    while true {
+        var n = _sqNode(st, pg)
+        var i = _sqLowerKey(st, n, key, info)
+        append(path, [pg, i])
+        if n[0] == 10 {
+            break
+        }
+        pg = n[3][i]
+        _sqDeep(len(path))
+    }
+    var cell = _sqMakeCell(st, null, _sqEncode(key), false)
+    _sqTouch(st, pg)
+    var leaf = _sqNode(st, pg)
+    var at = path[len(path) - 1][1]
+    var tail = at == len(leaf[1])
+    _sqPutCell(leaf, at, cell, key, null)
+    if leaf[4] > _sqCap(st) {
+        _sqBalance(st, path, tail)
+    }
+}
+
+// key - повний ключ (з rowid у кінці)
+func _sqDeleteKey(st, root, key, info) {
+    var path = []
+    var pg = root
+    while true {
+        var n = _sqNode(st, pg)
+        var i = _sqLowerKey(st, n, key, info)
+        append(path, [pg, i])
+        if i < len(n[1]) && _sqCmpKeys(_sqKeyAt(st, n, i), key, info) == 0 {
+            break
+        }
+        if n[0] == 10 {
+            return false
+        }
+        pg = n[3][i]
+        _sqDeep(len(path))
+    }
+    var at = path[len(path) - 1][1]
+    var node = _sqNode(st, pg)
+    _sqFreeOverflow(st, node[1][at], false)
+    _sqTouch(st, pg)
+    node = _sqNode(st, pg)
+    if node[0] == 10 {
+        _sqCutCell(node, at)
+        _sqBalance(st, path, false)
+        return true
+    }
+    // ключ у внутрішньому вузлі: на його місце - найбільший з лівого піддерева
+    var down = node[3][at]
+    while true {
+        var m = _sqNode(st, down)
+        if m[0] == 10 {
+            append(path, [down, len(m[1]) - 1])
+            break
+        }
+        append(path, [down, len(m[1])])
+        down = m[3][len(m[1])]
+        _sqDeep(len(path))
+    }
+    var leaf = _sqNode(st, down)
+    var last = len(leaf[1]) - 1
+    var cell = leaf[1][last]
+    var lastKey = leaf[2][last]
+    _sqTouch(st, down)
+    _sqCutCell(_sqNode(st, down), last)
+    node[4] = node[4] - len(node[1][at]) + len(cell)
+    node[1][at] = cell
+    node[2][at] = lastKey
+    _sqBalance(st, path, false)
+    return true
+}
+
+func _sqNewTree(st, isTable) {
+    var pg = _sqAlloc(st)
+    var kind = 10
+    if isTable {
+        kind = 13
+    }
+    mapSet(st.nodes, pg, _sqNewNode(pg, kind, [], [], []))
+    return pg
+}
+
+// Звільнити всі сторінки дерева (keepRoot - лишити корінь порожнім)
+func _sqDropTree(st, pg, isTable, keepRoot, d) {
+    _sqDeep(d)
+    var n = _sqNode(st, pg)
+    var cells = slice(n[1], 0, len(n[1]))
+    var kids = slice(n[3], 0, len(n[3]))
+    var kind = n[0]
+    for k in kids {
+        _sqDropTree(st, k, isTable, false, d + 1)
+    }
+    if kind != 5 {
+        for c in cells {
+            _sqFreeOverflow(st, c, isTable)
+        }
+    }
+    if keepRoot {
+        _sqTouch(st, pg)
+        var leaf = 10
+        if isTable {
+            leaf = 13
+        }
+        mapSet(st.nodes, pg, _sqNewNode(pg, leaf, [], [], []))
+    } else {
+        _sqFreePage(st, pg)
+    }
+}
+
+// ---------------------------------------------------------------- транзакція
+
+// Порожній файл -> сторінка 1 з порожньою схемою
+func _sqInitFile(st) {
+    var h = utf8Encode("SQLite format 3")
+    append(h, 0)
+    bytesAppend(h, u16be(st.pageSize % 65535))
+    bytesAppend(h, [1, 1, 0, 64, 32, 32])
+    while len(h) < 100 {
+        append(h, 0)
+    }
+    h[47] = 4                      // формат схеми 4
+    h[59] = 1                      // UTF-8
+    _sqTouch(st, 1)
+    st.head = h
+    st.nPages = 1
+    mapSet(st.nodes, 1, _sqNewNode(1, 13, [], [], []))
+}
+
+func _sqBeginWrite(st) {
+    _sqLockWrite(st)
+    if len(st.head) == 0 {
+        _sqInitFile(st)
+    }
+}
+
+func _sqCommit(st) {
+    var pages = mapKeys(st.dirty)
+    if len(pages) == 0 {
+        return null
+    }
+    if st.file == null {
+        st.dirty = newMap()
+        st.diskPages = st.nPages
+        return null
+    }
+    var counter = (readU32be(st.head, 24) + 1) % SQ_TWO32
+    _sqNode(st, 1)
+    mapSet(st.dirty, 1, true)
+    var put = func(off, v) {
+        var b = u32be(v)
+        var i = 0
+        while i < 4 {
+            st.head[off + i] = b[i]
+            i = i + 1
+        }
+    }
+    put(24, counter)
+    put(28, st.nPages)
+    put(92, counter)
+    put(96, 3046001)
+    // останньою сторінкою файла не може бути ще не записана: виділену й одразу звільнену - нулями
+    if st.nPages > st.diskPages {
+        var x = st.diskPages + 1
+        while x <= st.nPages {
+            if !mapHas(st.dirty, x) && x != floor(SQ_PENDING / st.pageSize) + 1 {
+                mapSet(st.dirty, x, true)
+            }
+            x = x + 1
+        }
+    }
+    pages = sort(mapKeys(st.dirty), func(a, b) { return a - b })
+    _sqLockExclusive(st)
+    var jp = st.path + "-journal"
+    try {
+        if st.diskPages > 0 {
+            if fileExists(jp) {
+                deleteFile(jp)
+            }
+            var j = fileIoOpen(jp, "rwc")
+            var old = []
+            for pg in pages {
+                if pg <= st.diskPages {
+                    append(old, pg)
+                }
+            }
+            var nonce = randomInt(1, 2000000000)
+            var h = hexToBytes("d9d505f920a163d7")
+            bytesAppend(h, u32be(len(old)))
+            bytesAppend(h, u32be(nonce))
+            bytesAppend(h, u32be(st.diskPages))
+            bytesAppend(h, u32be(512))
+            bytesAppend(h, u32be(st.pageSize))
+            while len(h) < 512 {
+                append(h, 0)
+            }
+            fileIoWrite(j, 0, h)
+            var off = 512
+            for pg in old {
+                var raw = fileIoRead(st.file, (pg - 1) * st.pageSize, st.pageSize)
+                var rec = u32be(pg)
+                bytesAppend(rec, raw)
+                bytesAppend(rec, u32be(_sqJournalSum(raw, nonce)))
+                fileIoWrite(j, off, rec)
+                off = off + st.pageSize + 8
+            }
+            fileIoSync(j)
+            fileIoClose(j)
+            fileIoSyncDir(_sqDirOf(st.path))
+        }
+        for pg in pages {
+            var bytes = null
+            if !mapHas(st.nodes, pg) {
+                bytes = _sqZeros(st.pageSize)
+            } else {
+                var n = mapGet(st.nodes, pg)
+                if n[0] == 0 {
+                    bytes = n[1]
+                } else {
+                    bytes = _sqWriteNode(st, pg, n)
+                }
+            }
+            fileIoWrite(st.file, (pg - 1) * st.pageSize, bytes)
+        }
+        fileIoSync(st.file)
+        if st.diskPages > 0 {
+            deleteFile(jp)
+            fileIoSyncDir(_sqDirOf(st.path))
+        }
+    } catch (e) {
+        // записано частину: журнал на місці, наступне читання поверне старий стан
+        st.counter = -1
+        st.dirty = newMap()
+        st.frames = []
+        _sqDropCache(st)
+        throw e
+    }
+    st.counter = counter
+    st.diskPages = st.nPages
+    st.dirty = newMap()
+}
+
+func _sqZeros(n) {
+    var b = []
+    while len(b) < n {
+        append(b, 0)
+    }
+    return b
+}
+
+// Скасувати всі зміни транзакції
+func _sqRollback(st) {
+    while len(st.frames) > 0 {
+        _sqUndo(st)
+    }
+}
+
+// Не тримати в пам'яті всю базу: під час обходу чисті сторінки час від часу забувати
+func _sqTrimCache(st) {
+    if st.file != null && len(st.nodes) - len(st.dirty) > 1500 {
+        var keep = newMap()
+        for pg in mapKeys(st.dirty) {
+            if mapHas(st.nodes, pg) {
+                mapSet(keep, pg, mapGet(st.nodes, pg))
+            }
+        }
+        st.nodes = keep
+    }
+}

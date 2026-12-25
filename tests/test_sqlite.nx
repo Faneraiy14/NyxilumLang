@@ -1,0 +1,239 @@
+// lib/sqlite.nx без сторонніх програм: мова SQL, обмеження, транзакції, відновлення після обриву, замки між двома
+// підключеннями і файл, створений справжньою SQLite 3 (fixture). Ширше звірення з sqlite3 - лише в розробника.
+import "../lib/testing.nx" { assertEqual, assertTrue }
+import "../lib/sqlite.nx"
+import "../lib/gzip.nx" { gzipDecompress }
+import "../lib/bytes.nx" { base64Decode }
+
+func eq(a, b, what) {
+    assertEqual(toJson(a), toJson(b), what)
+}
+
+func rows(db, sql, params) {
+    var out = []
+    for r in sqliteQuery(db, sql, params) {
+        append(out, mapValues(r))
+    }
+    return out
+}
+
+// Код помилки, з якою впав fn, або "" - не впав
+func code(fn) {
+    try {
+        fn()
+    } catch (e) {
+        var c = sqliteErrorCode(e)
+        if c == "" {
+            throw e
+        }
+        return c
+    }
+    return ""
+}
+
+func drop(path) {
+    for end in ["", "-journal", "-wal", "-shm"] {
+        if fileExists(path + end) {
+            deleteFile(path + end)
+        }
+    }
+}
+
+func language() {
+    var db = sqliteOpen(":memory:")
+    sqliteScript(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INT, w REAL); CREATE INDEX t_age ON t(age, name); -- коментар; з крапкою\nCREATE TABLE o (id INTEGER PRIMARY KEY, t INT, sum DECIMAL(10,2));")
+    assertEqual(sqliteExec(db, "INSERT INTO t(name, age, w) VALUES (?, ?, ?), ('Б', 20, 2), ('В', NULL, 2.5)", ["А'\"; DROP", 30, 1.25]), 3, "вставлено")
+    sqliteExec(db, "INSERT INTO o(t, sum) VALUES (1, 10), (1, '5.50'), (2, 7), (9, 1)", [])
+    eq(rows(db, "SELECT name, w FROM t WHERE age > :a ORDER BY id", [10]), [["А'\"; DROP", 1.25], ["Б", 2]], "параметри")
+    eq(rows(db, "SELECT t.id, count(o.id) AS c, coalesce(sum(o.sum), 0) FROM t LEFT JOIN o ON o.t = t.id GROUP BY t.id HAVING t.id < 4 ORDER BY c DESC, 1", []), [[1, 2, 15.5], [2, 1, 7], [3, 0, 0]], "з'єднання й групи")
+    eq(rows(db, "WITH a AS (SELECT id FROM t UNION ALL SELECT 10 UNION SELECT 10) SELECT group_concat(id, '-') FROM (SELECT id FROM a ORDER BY id DESC)", []), [["10-3-2-1"]], "WITH і UNION")
+    eq(rows(db, "SELECT name FROM t WHERE EXISTS (SELECT 1 FROM o WHERE o.t = t.id AND sum > 8) OR age IS NULL ORDER BY name", []), [["А'\"; DROP"], ["В"]], "підзапит")
+    eq(rows(db, "SELECT 7/2, 7/2.0, '3' + 4, 1 = '1', 'a' || NULL, 5 % 3, 9223372036854775807 + 0 > 9223372036854775806, typeof(1e3), CASE 2 WHEN 1 THEN 'x' ELSE 'y' END, 2 BETWEEN 1 AND 3", []), [[3, 3.5, 7, 0, null, 2, 1, "real", "y", 1]], "вирази")
+    eq(rows(db, "SELECT upper('abc'), substr('Привіт', 2, 3), length('🐈й'), 'ABC' LIKE 'a%', 'ABC' GLOB 'a*', replace('aXa', 'X', '-'), printf('%05.1f|%s', 3.14159, 'z'), round(2.5), hex('я'), date('2024-02-28', '+2 days')", []), [["ABC", "рив", 2, 1, 0, "a-a", "003.1|z", 3, "D18F", "2024-03-01"]], "функції")
+    eq(rows(db, "UPDATE t SET age = age + 1 WHERE age IS NOT NULL RETURNING id, age", []), [[1, 31], [2, 21]], "RETURNING")
+    assertEqual(sqliteInsert(db, "INSERT INTO t(id, name) VALUES (1, 'дубль') ON CONFLICT(id) DO UPDATE SET name = excluded.name || '!'", []) >= 0, true, "upsert")
+    eq(rows(db, "SELECT name FROM t WHERE id = 1", []), [["дубль!"]], "upsert")
+    sqliteExec(db, "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'є'", [])
+    sqliteExec(db, "ALTER TABLE t RENAME TO people", [])
+    eq(rows(db, "SELECT extra FROM people LIMIT 1 OFFSET 1", []), [["є"]], "ALTER")
+    assertEqual(code(func() { sqliteQuery(db, "SELECT * FROM t", []) }), "SQL", "стара назва")
+    assertEqual(code(func() { sqliteQuery(db, "SELECT row_number() OVER () FROM people", []) }), "UNSUPPORTED", "чого немає, те помилка")
+    var seen = [0]
+    sqliteEach(db, "SELECT id FROM people ORDER BY id", [], func(r) {
+        seen[0] = seen[0] + mapGet(r, "id")
+        return seen[0] >= 3
+    })
+    assertEqual(seen[0], 3, "sqliteEach зупиняється")
+    sqliteClose(db)
+}
+
+func values() {
+    var db = sqliteOpen("sqlite::memory:?exact=true")
+    sqliteExec(db, "CREATE TABLE v (a, b)", [])
+    sqliteExec(db, "INSERT INTO v VALUES (?, ?), (?, ?), (?, ?)", [sqliteInt("-9223372036854775808"), sqliteReal(5), [0, 255, 10], true, 4503599627370497, "0012"])
+    eq(rows(db, "SELECT a, typeof(b), b FROM v", []), [["-9223372036854775808", "real", 5], [[0, 255, 10], "integer", 1], [4503599627370497, "text", "0012"]], "значення")
+    assertEqual(code(func() { sqliteExec(db, "INSERT INTO v VALUES (?, 1)", [[1, 256]]) }), "TYPE", "байти 0..255")
+    sqliteClose(db)
+}
+
+func constraints() {
+    var db = sqliteOpen(":memory:")
+    sqliteScript(db, "PRAGMA foreign_keys = ON; CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT UNIQUE COLLATE NOCASE, n INT CHECK (n > 0)); CREATE TABLE c (id INTEGER PRIMARY KEY, p INT NOT NULL REFERENCES p(id) ON DELETE CASCADE, q INT REFERENCES p(id) ON DELETE SET NULL); INSERT INTO p VALUES (1, 'a', 1), (2, 'b', 1), (3, 'c', 1); INSERT INTO c VALUES (1, 1, 2), (2, 2, 1), (3, 3, 1);")
+    var bad = ["INSERT INTO p VALUES (9, 'A', 1)", "UNIQUE", "INSERT INTO p VALUES (1, 'z', 1)", "UNIQUE", "UPDATE p SET n = 0", "CHECK", "INSERT INTO c(p) VALUES (NULL)", "NOTNULL",
+        "INSERT INTO c(p) VALUES (77)", "FOREIGNKEY", "INSERT INTO p VALUES ('x', 'y', 1)", "TYPE", "SELEKT", "SQL"]
+    var i = 0
+    while i < len(bad) {
+        var sql = bad[i]
+        assertEqual(code(func() { sqliteExec(db, sql, []) }), bad[i + 1], sql)
+        i = i + 2
+    }
+    // помилка посеред команди не лишає половини
+    assertEqual(code(func() { sqliteExec(db, "INSERT INTO p VALUES (10, 'k', 1), (11, 'k', 1)", []) }), "UNIQUE", "друга")
+    eq(rows(db, "SELECT count(*) FROM p", []), [[3]], "команда - вся або ніяк")
+    assertEqual(sqliteExec(db, "INSERT OR IGNORE INTO p VALUES (10, 'k', 1), (11, 'k', 1)", []), 1, "OR IGNORE")
+    sqliteExec(db, "DELETE FROM p WHERE id = 1", [])
+    eq(rows(db, "SELECT id, p, q FROM c ORDER BY id", []), [[2, 2, null], [3, 3, null]], "CASCADE і SET NULL")
+    sqliteClose(db)
+}
+
+func files(dir) {
+    var path = dir + "/a.db"
+    drop(path)
+    var db = sqliteOpen(path)
+    sqliteScript(db, "PRAGMA page_size = 512; CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT, b BLOB); CREATE INDEX tk ON t(k)")
+    sqliteTx(db, func(db) {
+        for i in 0..600 {
+            sqliteExec(db, "INSERT INTO t VALUES (?, ?, ?)", [i * 7 % 600, "ключ" + toString(i % 50), utf8Encode(repeat("я", i % 97 * 5))])
+        }
+    })
+    sqliteTx(db, func(db) {
+        sqliteExec(db, "DELETE FROM t WHERE id % 3 = 0", [])
+        try {
+            sqliteTx(db, func(db) {
+                sqliteExec(db, "DELETE FROM t", [])
+                throw "передумав"
+            })
+        } catch (e) {
+        }
+        sqliteExec(db, "UPDATE t SET k = 'новий' WHERE id < 100", [])
+    })
+    try {
+        sqliteTx(db, func(db) {
+            sqliteExec(db, "DROP TABLE t", [])
+            throw "назад"
+        })
+    } catch (e) {
+        assertEqual(e, "назад", "виняток іде далі")
+    }
+    sqliteClose(db)
+    db = sqliteOpen(path)
+    eq(rows(db, "SELECT count(*), sum(id), sum(length(b)) FROM t", []), rows(db, "SELECT count(id), sum(id + 0), sum(length(b) + 0) FROM t WHERE k >= ''", []), "таблиця й індекс - те саме")
+    eq(rows(db, "SELECT count(*) FROM t WHERE k = 'новий'", []), [[66]], "за індексом")
+    eq(rows(db, "SELECT count(*), sum(id) FROM t", []), [[400, 120000]], "вміст")
+
+    // друге підключення: бачить зміни; пише двоє - другий чекає й каже BUSY
+    var two = sqliteOpen("sqlite:" + path + "?timeout=0.2")
+    sqliteExec(db, "BEGIN IMMEDIATE", [])
+    sqliteExec(db, "INSERT INTO t(k) VALUES ('w')", [])
+    eq(rows(two, "SELECT count(*) FROM t", []), [[400]], "незавершеного не видно")
+    assertEqual(code(func() { sqliteExec(two, "DELETE FROM t", []) }), "BUSY", "двоє не пишуть")
+    sqliteExec(db, "COMMIT", [])
+    eq(rows(two, "SELECT count(*) FROM t", []), [[401]], "завершене видно")
+    sqliteClose(two)
+    var ro = sqliteOpen("sqlite:" + path + "?mode=ro")
+    assertEqual(code(func() { sqliteExec(ro, "DELETE FROM t", []) }), "READONLY", "лише читання")
+    sqliteClose(ro)
+    sqliteClose(db)
+
+    // обрив посеред запису: у файлі - сміття, поруч - журнал зі старими сторінками
+    var good = readFileBytes(path)
+    var hurt = slice(good, 0, len(good))
+    var j = hexToBytes("d9d505f920a163d7")
+    var pages = [1, 2, 3, 4]
+    for n in [len(pages), 77, len(good) / 512, 512, 512] {
+        bytesAppend(j, u32be(n))
+    }
+    while len(j) < 512 {
+        append(j, 0)
+    }
+    for pg in pages {
+        var page = slice(good, (pg - 1) * 512, pg * 512)
+        bytesAppend(j, u32be(pg))
+        bytesAppend(j, page)
+        var sum = 77
+        var at = 512 - 200
+        while at > 0 {
+            sum = sum + page[at]
+            at = at - 200
+        }
+        bytesAppend(j, u32be(sum))
+        for x in 0..512 {
+            hurt[(pg - 1) * 512 + x] = 170
+        }
+    }
+    writeFileBytes(path, hurt)
+    writeFileBytes(path + "-journal", j)
+    db = sqliteOpen(path)
+    eq(rows(db, "SELECT count(*) FROM t", []), [[401]], "відновлено з журналу")
+    assertTrue(!fileExists(path + "-journal"), "журнал прибрано")
+    sqliteClose(db)
+    assertTrue(toJson(readFileBytes(path)) == toJson(good), "файл - як до обриву")
+    drop(path)
+}
+
+// База, створена sqlite3 (сторінки 512, переповнення, вільні сторінки, WITHOUT ROWID, NOCASE, подання)
+func fixture(dir) {
+    var parts = []
+    append(parts, "H4sIAAAAAAAC/+1cCXwU1Rn/vuxmk11ykARYkIRM7oRskr13k6wwgQSDiZRADHIVNskattlsINmEu7DB2iOlhz1oqSJWpfWoRa2tUMELW2mrhioV61GEtmorttrW2p/2175vJgdkZjFckuzOtzP/nd")
+    append(parts, "k3773vvf97M9/33ptdWFfrDXi469s72twBzgJRgAg8xwFANNstbJ/Qf6zu3wcE4eMlGoo3rKHILGGSGFBkVEk0noAU3EGHFvwQ38d38W18FY/h8/gsHsZD+Cjux4dwL96De/A2vBl30Eept0sv5nIG")
+    append(parts, "pjIGxlIGJU4GxQ4GBXYG+VYGeWYGuUYGmcUMMgoZcAUM0vMYXJHDYEomA91goikZDOJTGMQlMhin1aEHTHAY8CP8N76Hp/BEP/tP45N4EPfhfXgX3oG34kpcig1Yh3OwAl3oQAPmYSamYTLGYyyq4A")
+    append(parts, "P4B7wDb8Fr8BK8AM/hG/gMPog1aEI9/BdOsizkPxetIasQXS61CrCcoIyglMBJIQ4HHdoJbARWAguFmM10aCIwEpQQFFNIUREdGggKCaYTFFBIfj4d5hHkEuQQZFNIVhYdZhJkEHAE6Uy9svMrFUVP")
+    append(parts, "IUgmSCIYT/kkJtJhAkE8QRzBOArR6ehQSxBLEEOgoZDoaDpUE6gIolQq0MbTjRz/BWxTJFJEiyo9+tsDnk5XFD4OKtxIv05nPX8j7lKq55OTxGnqkhjsu6Xv4JGevr1s39+3l7OYeMtWIZg651S5S0")
+    append(parts, "wO3iheMo7tqWfJIUEuutXBz3tMCC6gR0MUngQ8ie8pfISlJKhSNI3eli3/EyVelZbU90jfwb4H+vb611ET08AkQB6Psuf3HljJTqBao5mYkhK7udvrWcuism32gqqK+iquYW7VIo6dcu5OrtPj8zQF")
+    append(parts, "OG+zIeAN+JgP0dHexgl3FW7tKk+Hh/PPsBkrozX6pCTsCrgbfZ7W7tZuTX9K9RWzaqu41u78Vi7gWRfgVnd429wd67lWz3oD113ArfUGVrV3BbiO9rXe5jlqjT5Njy1ef7NnXeP6FUKGQlbR/cnNnV")
+    append(parts, "dZdR03EMS1+0VN8sXTZk9nk4HzF8xXafSFhbhY0KZzjY+5Pis6PWu6PP6m4afqM/QcFpjvd7d5DOysIJiMMXq9HntUQppCpgJEnRFfVMbbzHn9AU+Lp+P04nLurkC719/U4Wnz+AMGTlRZqBQWjfN3")
+    append(parts, "+XxcU7vP52Z+mr+9yd3pYUXhOjxun4FrdgfcXKOvvZFFc7dwXX4vU7CgIEqjv1KPIFRXv+piJux8haDLCpPwpaKnwRJFIlbIO1BqIaL5B6UWwpvfswk9/7XQAPgK7sft2IRF8CEchBvYTxcgvRu1MV")
+    append(parts, "AUs6MShtu2fKF4xWn6xTpjNVCCtcOvtdnjyElVR2tiYrW6cXHxCYnjk5JTJkycpJ885YqpqWnT0stjWMwYSS7WUj5nYJAydAJGDWXrkkQ2a0PFskZTdlaJwW7jp4XOLjpfTfkYhudjdmqGX16oovSz")
+    append(parts, "JVea+GRp+lwUJZs6/GKTVTVwVSZqGAkThl/hmPnBUGqi/ccBHsDVmAtHYAtwpzO5PDGGqRRUS1wIG2/f+rFVTBxxGZlZ2Tm5efkF0wsNRcUlRpPZYrXZHc7SsvLE+QlUiE2SZuKceL7JLoynOgxASK")
+    append(parts, "fqfBKujiM1fRJirMnnmlrNOFKvGUI6dOeSYIWO1Fom8Q6NiSNNRRcvDOrfDngnzsQkdqAfdf6LL0VogpJuYbLwrgtvgq4rZ8zkK2bNrqyac1X13KtregPJ7NaF0luXfar01jq+OUnQTdLHbKV86cXT")
+    append(parts, "bfF4lgsG4yS5mCdfaPI62AkJYIjC5XgSE8GAXdDE7gM98HeoYc+De/EQzqAPHAOQG0oYKmiSXl2CKNVwvGw0B79QvM9YZKNZZ05nYQ0XvzHJKmPhG0RlyiepiyTK2Kcmy+poj4uVHVwZfPjEyKXmnG")
+    append(parts, "UA2eSclkxZ5Ux8tThWkyEbzVhjTlMXSaPxV/NCrCxIZcHaUM8AHRxl/BsRjLALTkE1HMBodOET2In1eDe0YBrciK/TR7xeTgerfVGZbE1Y+AUrhVgm2XGuwcdmtFyqFnO9UzbVwSdPoqwyZq0Ge2Gy")
+    append(parts, "HPmy11uNnOzvRle+rNYW/hqxZvPk6LXOs8q2MYuDv0qMli5bWOfEBFbF6WdpubLR7NVG2dxK+WvFmqepo/Szd4kkxUqOaP8gWakFxf9XJMIc/9P8fxVMA3TDU+yr/MzQYHYG2bc9Uvt20Cq5mLZ37T")
+    append(parts, "XzPjW/bsHC+msbFl23eMnSZcs/vWKlu7Gp2XN9yyrvZ1p9bf721Ws6OgNd3WvXrd+wcdPmz27ZGuzZFpzCkYHcIzGQ2cP9cusXTE0XqlANIS2Cy6niwDoDtk9k+yQyNNg+WZk2U0QRRRRRRBFFFAlP")
+    append(parts, "iYcDgDAFaDvT9M/IFGxqyQSTzWkZDTb/DZ+78fPMcp6tUHiB/JP/5wOswyz2dUklaM0RXCGrZCanlK8ZPd4ktawvfPFLvV/e/pWvfu3rN32jtyubeoJ0Rshktkt87tSgIYumvnuyQ47Ij6YyZungYd")
+    append(parts, "BBHcD78CLuAy82sZPdEMQJ2DPwATNaWPjIRG6Y2mxNjpP93V6aKzd8PTThrZKNZq4qZhqln+M0j7mUr9sthJbIzZgMLk3Qyq64HWyiObgTjBc65WS28fWiLg65EpqcdXY8cs7TAWanhhz5knPrlmnK")
+    append(parts, "YFlEDxNOU2pBGf9XJDInAMj+i4LtgLUMLrcEXXmCgShdNjg46T4aDcRvfuvbO77z3Z3fC5pyBZdJsqSQ2TmjVW+R/03kSG36xOmuLBDoroeQ7yeNZrpvvmXXrbtv+/7twbJ8gfZamSUko13/fJF/P6")
+    append(parts, "CLwaVnvKZQcI6k6x/5+dyYIfyOO/f84Id33X1PsGK6QPwykC5fGyvlEP1/C6ANY4R/exgBiXXFQrElq3aZXzaW6Lv3R/f9eO/9Dzz4k4d++rPezUV0K9pRKfHEbPz846evWKcldcFqA60R7ZEsCHbO")
+    append(parts, "GmsVwIqTrdhKEW0l5ii1oPh/ioSpFI3E/2PP7QwG523WLTaSRbBNsv7KYq8eqxbBw/v2//yRAwcfDS4rIctgm2T91tBw8lguosi/FXAKWEdMd6NZoDtV5mWEsU73Y48/8eShp37xS3Ow2STwLln6OP")
+    append(parts, "RWQziUVeQ/FzCJQWjGV1nJ4N0meYnROi9cCH/68K9+/Ztnnn0u6LMIvEteNxt6ZSmciizy/zKglkF4SW+XPcS8rbNOYgQVBgM2gXfp5LSJX3g87Hinpt535LfP6/BNiMUEwMN4P96EG3ApzsYcTGA/")
+    append(parts, "RaDIvdFlXOKSmy4eHLEqlJ3ANSbqZKeRBxuTTTaa2Z4tG23wVdcU2WhWVZRstMHBC7ICQ63pNihGckT7f0VKLSj+vyKRO/+LOLI/cw5HCW52CGZfZegVWuFo9r1w9HcvHnvp9y87RP7VgOrIXQMbXO")
+    append(parts, "8UxjMk/0BkMdeHM/mvvPraHwT+4T9AW0RJj7pU6PiSxQdD/50Q7twff/3ESZH/j4C2SJMeLBP6vWT+3mpfFAnc//FPf35D5P9doC0ySI8rF/q9ZAnK0L8ARQr3b771l7+K/P8TaIuYfq91CaPZPulQ")
+    append(parts, "TyRR//apd/7m+j/lRAIaAGYAAA==")
+    var path = dir + "/f.db"
+    drop(path)
+    writeFileBytes(path, gzipDecompress(base64Decode(join(parts, ""))))
+    var db = sqliteOpen("sqlite:" + path + "?exact=true")
+    eq(rows(db, "SELECT count(*), sum(id), sum(n), sum(length(data)) FROM notes", []), [[49, 1555, 2332.5, 13072]], "підсумки")
+    eq(rows(db, "SELECT id FROM notes ORDER BY title, n LIMIT 5", []), [[60], [43], [10], [53], [36]], "порядок")
+    eq(rows(db, "SELECT count(*) FROM big", []), [[27]], "подання")
+    eq(rows(db, "SELECT v FROM kv WHERE k = 'big'", []), [["9223372036854775807"]], "WITHOUT ROWID")
+    eq(rows(db, "SELECT id FROM notes WHERE tag = 45", []), [[45]], "UNIQUE")
+    assertEqual(sqliteInsert(db, "INSERT INTO notes(title) VALUES ('НОТАТКА 1')", []), 61, "AUTOINCREMENT")
+    assertEqual(code(func() { sqliteExec(db, "INSERT INTO kv VALUES (1, 2)", []) }), "UNSUPPORTED", "запис у WITHOUT ROWID")
+    sqliteClose(db)
+    drop(path)
+}
+
+func main() {
+    var dir = "tmp_test_sqlite"
+    if !fileExists(dir) {
+        makeDir(dir)
+    }
+    language()
+    values()
+    constraints()
+    files(dir)
+    fixture(dir)
+    deleteDir(dir)
+    print("sqlite: ок")
+}

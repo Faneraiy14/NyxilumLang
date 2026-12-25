@@ -2,6 +2,7 @@
 //
 //   import "sql"
 //   var db = sqlConnect("mysql://user:pass@host/база")        // mysql, mariadb, postgres, postgresql, cockroachdb
+//   var db = sqlConnect("sqlite:notes.db")                    // файл SQLite (lib/sqlite.nx); "sqlite::memory:" - у пам'яті
 //   sqlExec(db, "UPDATE notes SET title = ? WHERE id = ?", ["Привіт", 1])          // -> змінено рядків
 //   for r in sqlQuery(db, "SELECT id, title FROM notes WHERE id > ?", [0]) { print(mapGet(r, "title")) }
 //   var one = sqlOne(db, "SELECT * FROM notes WHERE id = ?", [1])                  // перший рядок або null
@@ -29,13 +30,17 @@
 // у приймачі прибирається все, що створило саме це перенесення.
 import "mysql.nx"
 import "postgres.nx"
+import "sqlite.nx"
 
 // ---------------------------------------------------------------- підключення
 
 func sqlConnect(url) {
     var at = indexOf(url, "://")
+    if regexTest(url, "^(?i)sqlite:") {
+        return _sqlMap(["depth", 0, "pk", newMap(), "kind", "sqlite", "conn", sqliteOpen("sqlite:" + substring(url, 7))])
+    }
     if at < 0 {
-        throw "sql: адреса бази - схема://..., напр. mysql://user:pass@host/база"
+        throw "sql: адреса бази - схема://..., напр. mysql://user:pass@host/база або sqlite:файл"
     }
     var scheme = toLower(substring(url, 0, at))
     var db = newMap()
@@ -50,7 +55,7 @@ func sqlConnect(url) {
         pgByteaBytes(conn)
         mapSet(db, "conn", conn)
     } else {
-        throw "sql: невідома база \"" + scheme + "\" (є mysql, mariadb, postgres, cockroachdb)"
+        throw "sql: невідома база \"" + scheme + "\" (є mysql, mariadb, postgres, cockroachdb, sqlite)"
     }
     return db
 }
@@ -58,12 +63,14 @@ func sqlConnect(url) {
 func sqlClose(db) {
     if mapGet(db, "kind") == "mysql" {
         mysqlClose(mapGet(db, "conn"))
+    } else if mapGet(db, "kind") == "sqlite" {
+        sqliteClose(mapGet(db, "conn"))
     } else {
         pgClose(mapGet(db, "conn"))
     }
 }
 
-// Вид бази: "mysql" або "postgres"
+// Вид бази: "mysql", "postgres" або "sqlite"
 func sqlKind(db) {
     return mapGet(db, "kind")
 }
@@ -82,6 +89,9 @@ func sqlIdent(db, name) {
 // ---------------------------------------------------------------- запити
 
 var _SQL_CACHE = newMap()
+
+// Поточний час для колонки з поясом у SQLite (CURRENT_TIMESTAMP там - без пояса)
+var SQL_LITE_NOW = "strftime('%Y-%m-%d %H:%M:%f+00:00', 'now')"
 
 func _sqlIsWord(ch) {
     return regexTest(ch, "^[A-Za-z0-9_$]$")
@@ -176,6 +186,9 @@ func sqlQuery(db, sql, params) {
     if mapGet(db, "kind") == "mysql" {
         return mysqlQuery(mapGet(db, "conn"), sql, params)
     }
+    if mapGet(db, "kind") == "sqlite" {
+        return sqliteQuery(mapGet(db, "conn"), sql, params)
+    }
     return pgQuery(mapGet(db, "conn"), _sqlDollar(sql), params)
 }
 
@@ -191,12 +204,18 @@ func sqlExec(db, sql, params) {
     if mapGet(db, "kind") == "mysql" {
         return mysqlExec(mapGet(db, "conn"), sql, params)
     }
+    if mapGet(db, "kind") == "sqlite" {
+        return sqliteExec(mapGet(db, "conn"), sql, params)
+    }
     return pgExec(mapGet(db, "conn"), _sqlDollar(sql), params)
 }
 
 func sqlEach(db, sql, params, fn) {
     if mapGet(db, "kind") == "mysql" {
         return mysqlEach(mapGet(db, "conn"), sql, params, fn)
+    }
+    if mapGet(db, "kind") == "sqlite" {
+        return sqliteEach(mapGet(db, "conn"), sql, params, fn)
     }
     return pgEach(mapGet(db, "conn"), _sqlDollar(sql), params, fn)
 }
@@ -205,6 +224,9 @@ func sqlEach(db, sql, params, fn) {
 func sqlIsDuplicate(db, e) {
     if mapGet(db, "kind") == "mysql" {
         return mysqlErrorCode(e) == 1062
+    }
+    if mapGet(db, "kind") == "sqlite" {
+        return sqliteErrorCode(e) == "UNIQUE"
     }
     return pgErrorCode(e) == "23505"
 }
@@ -263,7 +285,10 @@ func sqlInsert(db, table, row) {
 func sqlTx(db, fn) {
     var depth = mapGet(db, "depth")
     var name = "nx_tx_" + toString(depth)
-    if depth == 0 {
+    if depth == 0 && mapGet(db, "kind") == "sqlite" {
+        // одразу з замком на запис: інакше дві програми, що спершу читають, а тоді пишуть, заблокують одна одну
+        sqlExec(db, "BEGIN IMMEDIATE", [])
+    } else if depth == 0 {
         sqlExec(db, "BEGIN", [])
     } else {
         sqlExec(db, "SAVEPOINT " + name, [])
@@ -315,6 +340,8 @@ func sqlTables(db) {
     var sql = "SELECT c.relname AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p') AND NOT c.relispartition ORDER BY c.relname"
     if mapGet(db, "kind") == "mysql" {
         sql = "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
+    } else if mapGet(db, "kind") == "sqlite" {
+        sql = "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name"
     }
     var out = []
     for r in sqlQuery(db, sql, []) {
@@ -448,6 +475,8 @@ func sqlColumns(db, table) {
                 "default", _sqlDefault(raw, literal), "generated", regexTest(extra, "(virtual|stored|persistent) generated"),
                 "onUpdate", contains(extra, "on update"), "bit", dt == "bit", "dt", dt, "coll", mapGet(r, "coll"), "cs", mapGet(r, "cs"), "list", dt == "enum" || dt == "set"]))
         }
+    } else if mapGet(db, "kind") == "sqlite" {
+        out = _sqlLiteColumns(mapGet(db, "conn"), table)
     } else {
         var sql = "SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS ct, t.typname AS dt, t.typtype AS tk, a.attnotnull AS nn, pg_get_expr(d.adbin, d.adrelid) AS def, a.attidentity AS ident, a.attgenerated AS gen, information_schema._pg_char_max_length(a.atttypid, a.atttypmod) AS size, information_schema._pg_numeric_precision(a.atttypid, a.atttypmod) AS prec, information_schema._pg_numeric_scale(a.atttypid, a.atttypmod) AS scale, COALESCE((SELECT array_position(i.indkey::int2[], a.attnum) FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary), -1) AS pk FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind IN ('r', 'p')) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         var types = _sqlMap(["bool", "bool", "int2", "int16", "int4", "int32", "int8", "int64", "oid", "int64", "float4", "float32", "float8", "float64", "numeric", "decimal", "bytea", "bytes", "date", "date", "timestamp", "datetime", "timestamptz", "timestamptz", "time", "time", "json", "json", "jsonb", "json", "uuid", "uuid"])
@@ -483,6 +512,91 @@ func _sqlGetOr(m, key, other) {
         return mapGet(m, key)
     }
     return other
+}
+
+// Таблиця SQLite: SqTab з lib/sqlite.nx або null
+func _sqlLiteTable(conn, table) {
+    _sqStart(conn)
+    if !conn.txn && conn.reading == 0 {
+        _sqUnlock(conn.st)
+    }
+    if !mapHas(conn.tabs, toLower(table)) {
+        return null
+    }
+    return _sqFindTable(conn, table)
+}
+
+// Оголошений тип SQLite - лише підказка (тип має кожне значення окремо): dynamic - з типу нічого не випливає
+func _sqlLiteColumns(conn, table) {
+    var t = _sqlLiteTable(conn, table)
+    var out = []
+    if isNull(t) {
+        return out
+    }
+    var i = 0
+    for c in t.cols {
+        var up = toUpper(c.type)
+        var type = "text"
+        var prec = null
+        var scale = null
+        var size = null
+        var dynamic = false
+        var dec = regexMatch(up, "^(DECIMAL|NUMERIC) *\\( *[0-9]+ *(, *[0-9]+ *)?\\)$")
+        if startsWith(up, "BOOL") {
+            type = "bool"
+        } else if contains(up, "INT") {
+            type = "int64"
+        } else if !isNull(dec) {
+            type = "decimal"
+            var nums = split(regexReplace(dec, "[^0-9,]", ""), ",")
+            prec = toInt(nums[0])
+            scale = 0
+            if len(nums) > 1 {
+                scale = toInt(nums[1])
+            }
+        } else if regexTest(up, "^TIMESTAMP *TZ|^TIMESTAMP.* WITH TIME ZONE") {
+            type = "timestamptz"
+        } else if regexTest(up, "^(DATETIME|TIMESTAMP)") {
+            type = "datetime"
+        } else if regexTest(up, "^DATE\\b") {
+            type = "date"
+        } else if regexTest(up, "^TIME\\b") {
+            type = "time"
+        } else if startsWith(up, "JSON") {
+            type = "json"
+        } else if startsWith(up, "UUID") {
+            type = "uuid"
+        } else if contains(up, "CHAR") || contains(up, "CLOB") || contains(up, "TEXT") {
+            var n = regexMatch(up, "\\( *[0-9]{1,9} *\\)")
+            if !isNull(n) {
+                size = toInt(regexReplace(n, "[^0-9]", ""))
+            }
+        } else if contains(up, "BLOB") {
+            type = "bytes"
+        } else if contains(up, "REAL") || contains(up, "FLOA") || contains(up, "DOUB") {
+            type = "float64"
+        } else {
+            dynamic = true
+        }
+        var native = c.type
+        if !isNull(c.coll) {
+            native = trim(native + " COLLATE " + c.coll)
+        }
+        var def = null
+        if !isNull(c.dfltText) {
+            def = trim(c.dfltText)
+            if def == SQL_LITE_NOW || def == "(" + SQL_LITE_NOW + ")" {
+                def = "CURRENT_TIMESTAMP"
+            } else if regexTest(def, "^(?i)(true|false)$") {
+                def = toLower(def)
+            }
+        }
+        append(out, _sqlMap(["name", c.name, "type", type, "native", native, "size", size, "prec", prec, "scale", scale,
+            "nullable", isNull(c.notnull) && c.pk == 0, "pk", c.pk, "auto", t.ipk == i, "default", _sqlDefault(def, false),
+            "generated", false, "onUpdate", false, "bit", false, "dt", toLower(c.type), "coll", c.coll, "dynamic", dynamic, "autoinc", t.autoinc]))
+        i = i + 1
+    }
+    return out
 }
 
 // Рядки {n: назва, c: колонка, ...} за порядком -> масив мап {name, cols: [...], ...поля першого рядка}
@@ -532,6 +646,34 @@ func sqlIndexes(db, table) {
         }
         return out
     }
+    if mapGet(db, "kind") == "sqlite" {
+        var lite = []
+        var t = _sqlLiteTable(mapGet(db, "conn"), table)
+        for x in t.idx {
+            var primary = x.auto && t.uniques[toInt(regexMatch(x.name, "[0-9]+$")) - 1][3]
+            if !primary {
+                var names = []
+                var descs = []
+                var simple = isNull(x.where)
+                for c in x.cols {
+                    if c[0] < 0 {
+                        simple = false
+                        append(names, null)
+                    } else {
+                        append(names, t.cols[c[0]].name)
+                        var own = t.cols[c[0]].coll
+                        if own == "BINARY" {
+                            own = null
+                        }
+                        simple = simple && c[2] == own
+                    }
+                    append(descs, c[3] == true)
+                }
+                append(lite, _sqlMap(["n", x.name, "cols", names, "descs", descs, "uniq", x.uniq, "simple", simple]))
+            }
+        }
+        return lite
+    }
     var pg = pgQuery(mapGet(db, "conn"), "SELECT ic.relname AS n, a.attname AS c, i.indisunique AS uniq, (i.indpred IS NULL AND i.indexprs IS NULL AND am.amname = 'btree' AND COALESCE(to_jsonb(i) ->> 'indnullsnotdistinct', 'false') = 'false') AS simple, (i.indoption[k] & 1) = 1 AS dsc FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam JOIN pg_class tc ON tc.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = tc.relnamespace CROSS JOIN LATERAL generate_series(0, i.indnkeyatts - 1) AS k LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k] AND i.indkey[k] <> 0 WHERE ns.nspname = current_schema() AND tc.relname = $1 AND NOT i.indisprimary ORDER BY ic.relname, k", [table])
     var list = _sqlGroup(pg)
     _sqlDescs(list, pg)
@@ -555,6 +697,47 @@ func _sqlDescs(list, rows) {
 func sqlForeignKeys(db, table) {
     if mapGet(db, "kind") == "mysql" {
         return _sqlGroup(mysqlQuery(mapGet(db, "conn"), "SELECT k.CONSTRAINT_NAME AS n, k.COLUMN_NAME AS c, k.REFERENCED_TABLE_NAME AS ref, k.REFERENCED_COLUMN_NAME AS rc, k.REFERENCED_TABLE_SCHEMA <> DATABASE() AS away, 0 AS lazy, r.DELETE_RULE AS del, r.UPDATE_RULE AS upd FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION", [table]))
+    }
+    if mapGet(db, "kind") == "sqlite" {
+        var conn = mapGet(db, "conn")
+        var t = _sqlLiteTable(conn, table)
+        var out = []
+        var num = 1
+        for f in t.fks {
+            var cols = []
+            for c in f.cols {
+                append(cols, t.cols[c].name)
+            }
+            // назви в REFERENCES можуть різнитись регістром, а колонки - бути не вказані (тоді це первинний ключ)
+            var ref = f.ref
+            var refCols = f.refCols
+            var parent = null
+            if mapHas(conn.tabs, toLower(ref)) {
+                parent = _sqFindTable(conn, ref)
+                ref = parent.name
+                var real = []
+                if isNull(refCols) {
+                    for k in parent.pk {
+                        append(real, parent.cols[k].name)
+                    }
+                } else {
+                    for name in refCols {
+                        for pc in parent.cols {
+                            if pc.low == toLower(name) {
+                                append(real, pc.name)
+                            }
+                        }
+                    }
+                }
+                refCols = real
+            }
+            if isNull(refCols) || len(refCols) != len(cols) {
+                refCols = cols
+            }
+            append(out, _sqlMap(["n", "fk_" + t.name + "_" + toString(num), "cols", cols, "ref", ref, "refCols", refCols, "del", f.del, "upd", f.upd, "away", false, "lazy", f.deferred]))
+            num = num + 1
+        }
+        return out
     }
     var fks = _sqlGroup(pgQuery(mapGet(db, "conn"), "SELECT c.conname AS n, a.attname AS c, rt.relname AS ref, ra.attname AS rc, c.confdeltype AS del, c.confupdtype AS upd, rt.relnamespace <> t.relnamespace AS away, c.condeferrable AS lazy FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_class rt ON rt.oid = c.confrelid CROSS JOIN LATERAL generate_series(1, array_length(c.conkey, 1)) AS k JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[k] JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = c.confkey[k] WHERE c.contype = 'f' AND ns.nspname = current_schema() AND t.relname = $1 ORDER BY c.conname, k", [table]))
     var rules = _sqlMap(["a", "NO ACTION", "r", "RESTRICT", "c", "CASCADE", "n", "SET NULL", "d", "SET DEFAULT"])
@@ -617,6 +800,20 @@ func _sqlTypeFor(to, fromKind, col, indexed) {
         return mapGet(_sqlMap(["bool", "TINYINT(1)", "int16", "SMALLINT", "int32", "INT", "int64", "BIGINT", "uint64", "BIGINT UNSIGNED",
             "float32", "FLOAT", "float64", "DOUBLE", "date", "DATE", "datetime", "DATETIME(6)", "timestamptz", "DATETIME(6)", "time", "TIME(6)", "json", "JSON", "uuid", "CHAR(36)"]), t)
     }
+    if kind == "sqlite" {
+        // DATE, TIME, DECIMAL там - лише назви; JSON TEXT і UUID TEXT - щоб текст, схожий на число, лишився текстом
+        if t == "text" && !isNull(size) {
+            return "VARCHAR(" + toString(size) + ")"
+        }
+        if t == "decimal" {
+            if isNull(dec) {
+                return "NUMERIC"
+            }
+            return "DECIMAL" + dec
+        }
+        return mapGet(_sqlMap(["bool", "BOOLEAN", "int16", "SMALLINT", "int32", "INTEGER", "int64", "BIGINT", "uint64", "BIGINT", "float32", "FLOAT", "float64", "DOUBLE",
+            "text", "TEXT", "bytes", "BLOB", "date", "DATE", "datetime", "DATETIME", "timestamptz", "TIMESTAMPTZ", "time", "TIME", "json", "JSON TEXT", "uuid", "UUID TEXT"]), t)
+    }
     if t == "text" {
         if !isNull(size) {
             return "varchar(" + toString(size) + ")"
@@ -653,7 +850,15 @@ func _sqlDefaultFor(to, col, table, type, notes) {
         return ""
     }
     var mysql = mapGet(to, "kind") == "mysql"
+    var lite = mapGet(to, "kind") == "sqlite"
     if mapHas(d, "now") {
+        if !contains(["datetime", "timestamptz", "date", "time", "text"], mapGet(col, "type")) || (mysql && !regexTest(type, "^(?i)(datetime|timestamp)")) {
+            append(notes, where + ": DEFAULT CURRENT_TIMESTAMP для " + type + " не перенесено")
+            return ""
+        }
+        if lite && mapGet(col, "type") == "timestamptz" {
+            return " DEFAULT (" + SQL_LITE_NOW + ")"
+        }
         var frac = regexMatch(type, "(?i)\\([0-6]\\)$")
         if mysql && !isNull(frac) {
             return " DEFAULT CURRENT_TIMESTAMP" + frac
@@ -671,6 +876,9 @@ func _sqlDefaultFor(to, col, table, type, notes) {
             num = num * 2 + toInt(substring(bits, at, 1))
         }
         if mapGet(col, "type") == "bool" {
+            if lite {
+                return " DEFAULT " + toString(min([num, 1]))
+            }
             if num > 0 {
                 return " DEFAULT true"
             }
@@ -687,7 +895,7 @@ func _sqlDefaultFor(to, col, table, type, notes) {
     }
     if mapGet(col, "type") == "bool" {
         var yes = v == "1" || v == "true" || v == "b'1'"
-        if mysql {
+        if mysql || lite {
             if yes {
                 return " DEFAULT 1"
             }
@@ -698,7 +906,10 @@ func _sqlDefaultFor(to, col, table, type, notes) {
         }
         return " DEFAULT false"
     }
-    if startsWith(v, "0000-00-00") {
+    if lite && mapGet(col, "type") != "text" && regexTest(v, "^-?[0-9]+(\\.[0-9]+)?$") {
+        return " DEFAULT " + v
+    }
+    if startsWith(v, "0000-00-00") && !lite {
         append(notes, where + ": DEFAULT '" + v + "' (нульова дата) не перенесено")
         return ""
     }
@@ -741,6 +952,9 @@ func _sqlLenExpr(from, col) {
     if mapGet(from, "kind") == "postgres" {
         return "char_length(" + name + "::text)"
     }
+    if mapGet(from, "kind") == "sqlite" {
+        return "length(" + name + ")"
+    }
     return "char_length(" + name + ")"
 }
 
@@ -764,6 +978,156 @@ func _sqlFrom(db, table) {
         }
     }
     return sqlIdent(db, table)
+}
+
+// Чи всі значення decimal/uint64 SQLite збереже точно: ціле до 2^63-1 або дріб до 15 цифр
+func _sqlLiteFits(from, table, col) {
+    var id = sqlIdent(from, mapGet(col, "name"))
+    var src = " FROM " + _sqlFrom(from, table)
+    var pg = mapGet(from, "kind") == "postgres"
+    var scale = mapGet(col, "scale")
+    if mapGet(col, "type") == "uint64" || scale == 0 {
+        // порівнює сама база - точно
+        return isNull(sqlOne(from, "SELECT 1 AS x" + src + " WHERE " + id + " > 9223372036854775807 OR " + id + " < -9223372036854775807 LIMIT 1", []))
+    }
+    if pg && !isNull(sqlOne(from, "SELECT 1 AS x" + src + " WHERE " + id + "::text IN ('NaN', 'Infinity', '-Infinity') LIMIT 1", [])) {
+        return false
+    }
+    if isNull(scale) {
+        if !pg {
+            return false
+        }
+        scale = mapGet(sqlOne(from, "SELECT COALESCE(MAX(scale(" + id + ")), 0) AS s" + src, []), "s")
+    }
+    if scale > 15 || scale < 0 {
+        return false
+    }
+    return isNull(sqlOne(from, "SELECT 1 AS x" + src + " WHERE ABS(" + id + ") >= 1" + repeat("0", 15 - scale) + " LIMIT 1", []))
+}
+
+// Джерело SQLite: оголошений тип колонки нічого не гарантує, тому дивимось на самі значення. Якщо вони не такі,
+// як обіцяє тип, - беремо той, що вміщує всі, і кажемо про це
+func _sqlLiteScan(from, table, cols, notes) {
+    var seen = []
+    var names = []
+    var kinds = []
+    for c in cols {
+        // int, real, text, blob, логічне 0/1, вигляд тексту відповідає типу, з поясом, без пояса, найбільша довжина, дріб вміщується
+        append(seen, [0, 0, 0, 0, true, true, 0, 0, 0, true])
+        append(names, mapGet(c, "name"))
+        append(kinds, mapGet(c, "type"))
+    }
+    var date = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    var time = "[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]{1,6})?)?"
+    var zone = "(Z|[+-][0-9]{2}:[0-9]{2})"
+    var looks = _sqlMap(["date", "^" + date + "$", "time", "^" + time + "$", "datetime", "^" + date + "([ T]" + time + zone + "?)?$",
+        "timestamptz", "^" + date + "([ T]" + time + zone + "?)?$", "uuid", "^(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"])
+    var n = len(cols)
+    _sqRun(mapGet(from, "conn"), "SELECT " + _sqlIdents(from, names) + " FROM " + sqlIdent(from, table), [], func(row, nm) {
+        var i = 0
+        while i < n {
+            var v = row[i]
+            var s = seen[i]
+            if v != null {
+                if isString(v) {
+                    s[2] = s[2] + 1
+                    s[8] = max([s[8], len(v)])
+                    if mapHas(looks, kinds[i]) {
+                        if !regexTest(v, mapGet(looks, kinds[i])) {
+                            s[5] = false
+                        } else if regexTest(v, "[0-9]" + zone + "$") && contains(v, ":") {
+                            s[6] = s[6] + 1
+                        } else {
+                            s[7] = s[7] + 1
+                        }
+                    }
+                } else if isArray(v) {
+                    s[3] = s[3] + 1
+                } else {
+                    var x = v
+                    if !isNumber(v) {
+                        x = _sqDouble(v)
+                    }
+                    if _sqIsInt(v) {
+                        s[0] = s[0] + 1
+                    } else {
+                        s[1] = s[1] + 1
+                    }
+                    s[4] = s[4] && (x == 0 || x == 1)
+                    if kinds[i] == "decimal" && s[9] {
+                        var scale = mapGet(cols[i], "scale")
+                        s[9] = scale <= 30 && abs(x) < pow(10, min([15, mapGet(cols[i], "prec")]) - scale) && toDouble(toFixed(x, scale)) == x
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return false
+    })
+    var i = 0
+    while i < n {
+        var c = cols[i]
+        var s = seen[i]
+        var want = mapGet(c, "type")
+        var nums = s[0] + s[1]
+        var total = nums + s[2] + s[3]
+        var type = want
+        mapSet(c, "empty", total == 0)
+        if total > 0 {
+            // найвужчий тип, що вміщує всі значення
+            var real = "text"
+            if s[3] > 0 {
+                real = "bytes"
+            } else if s[2] == 0 && s[1] == 0 {
+                real = "int64"
+            } else if s[2] == 0 {
+                real = "float64"
+            }
+            var ok = false
+            if want == "text" {
+                ok = s[3] == 0 && !mapGet(c, "dynamic")
+            } else if want == "bytes" {
+                ok = nums == 0
+            } else if want == "json" {
+                ok = s[3] == 0
+            } else if want == "bool" {
+                ok = s[4] && s[1] + s[2] + s[3] == 0
+            } else if want == "int64" {
+                ok = s[0] == total
+            } else if want == "float64" {
+                ok = nums == total
+            } else if want == "decimal" {
+                ok = nums == total && s[9]
+            } else {
+                ok = s[2] == total && s[5]
+                if ok && s[6] > 0 && s[7] > 0 {
+                    ok = false
+                } else if ok && s[6] > 0 {
+                    real = "timestamptz"
+                    ok = want == "timestamptz"
+                } else if ok && want == "timestamptz" {
+                    real = "datetime"
+                    ok = false
+                }
+            }
+            if !ok {
+                type = real
+            }
+        }
+        var where = table + "." + mapGet(c, "name")
+        if type != want {
+            mapSet(c, "type", type)
+            mapSet(c, "size", null)
+            if !mapGet(c, "dynamic") {
+                append(notes, where + ": оголошено " + mapGet(c, "native") + ", а значення інші - у приймачі " + type)
+            }
+        }
+        if !isNull(mapGet(c, "size")) && s[8] > mapGet(c, "size") {
+            mapSet(c, "size", null)
+            append(notes, where + ": є значення довші за " + mapGet(c, "native") + " - межу довжини знято")
+        }
+        i = i + 1
+    }
 }
 
 // Типи, яких приймач не вміє так само: підібрати інший і сказати про це
@@ -792,6 +1156,15 @@ func _sqlFixTypes(from, to, table, cols, notes) {
         }
         if !same && fk == "postgres" && mapGet(c, "type") == "text" && !contains(plain, dt) && !_sqlGetOr(c, "userType", false) {
             append(notes, where + ": " + mapGet(c, "native") + " став текстом")
+        }
+        if fk == "sqlite" && !same && !isNull(mapGet(c, "coll")) && mapGet(c, "coll") != "BINARY" && _sqlGetOr(c, "inUnique", false) {
+            append(notes, where + ": UNIQUE порівнюватиме точно (у джерелі COLLATE " + mapGet(c, "coll") + " - ні)")
+        }
+        if tk == "sqlite" && !same && (mapGet(c, "type") == "uint64" || mapGet(c, "type") == "decimal") && !_sqlLiteFits(from, table, c) {
+            mapSet(c, "was", mapGet(c, "type"))
+            mapSet(c, "type", "text")
+            mapSet(c, "size", null)
+            append(notes, where + ": " + mapGet(c, "native") + " став текстом (SQLite зберігає точно лише 64-бітні цілі й 15 цифр дробових)")
         }
         if tk == "postgres" && mapGet(c, "auto") && (mapGet(c, "type") == "uint64" || mapGet(c, "type") == "decimal") {
             // лічильник у Postgres - лише smallint, integer, bigint
@@ -845,6 +1218,12 @@ func _sqlFixKeys(info, tables, notes) {
                                 append(notes, pair[2] + "." + mapGet(pair[0], "name") + ": BIGINT UNSIGNED став bigint (до 9223372036854775807)")
                                 changed = true
                             }
+                            if _sqlGetOr(pair[0], "empty", false) && !_sqlGetOr(pair[1], "empty", false) && mapGet(pair[0], "type") != mapGet(pair[1], "type") {
+                                // порожня колонка SQLite: тип - як у тієї, з якою її з'єднує ключ
+                                mapSet(pair[0], "type", mapGet(pair[1], "type"))
+                                mapSet(pair[0], "size", mapGet(pair[1], "size"))
+                                changed = true
+                            }
                         }
                         k = k + 1
                     }
@@ -879,6 +1258,8 @@ func _sqlTimeDigits(kind, col) {
 // Якщо в джерелі є значення, яке змінилось би, - помилка до перенесення
 func _sqlCheckNarrow(from, to, table, cols) {
     var pg = mapGet(from, "kind") == "postgres"
+    var lite = mapGet(from, "kind") == "sqlite"
+    var toLite = mapGet(to, "kind") == "sqlite"
     var there = newMap()
     for c in sqlColumns(to, table) {
         mapSet(there, mapGet(c, "name"), c)
@@ -892,7 +1273,12 @@ func _sqlCheckNarrow(from, to, table, cols) {
             var id = sqlIdent(from, name)
             var bad = ""
             var frac = contains(["decimal", "float64", "float32"], st)
-            if frac && (dt == "decimal" || contains(["int16", "int32", "int64", "uint64", "bool"], dt)) {
+            if toLite {
+                // SQLite нічого не обрізає; втратити можна лише точність чисел, що не вміщуються в 64 біти чи 15 цифр
+                if !lite && !contains(["text", "json", "uuid", "bytes"], dt) && (st == "uint64" || st == "decimal" || (st == "text" && contains(["uint64", "decimal"], _sqlGetOr(c, "was", "")))) && !_sqlLiteFits(from, table, c) {
+                    throw "sqlCopy: " + table + "." + name + ": у приймачі " + mapGet(d, "native") + " - точність була б утрачена (зроби TEXT)"
+                }
+            } else if frac && (dt == "decimal" || contains(["int16", "int32", "int64", "uint64", "bool"], dt)) {
                 var scale = 0
                 if dt == "decimal" {
                     scale = mapGet(d, "scale")
@@ -911,7 +1297,13 @@ func _sqlCheckNarrow(from, to, table, cols) {
                 throw "sqlCopy: " + table + "." + name + ": у приймачі FLOAT - точність була б утрачена (зроби DOUBLE або DECIMAL)"
             } else if contains(["datetime", "timestamptz", "time"], st) && contains(["datetime", "timestamptz", "time", "date"], dt) {
                 var digits = _sqlTimeDigits(mapGet(to, "kind"), d)
-                if dt == "date" {
+                // текст SQLite без пояса
+                var bare = "(CASE WHEN " + id + " LIKE '%Z' THEN substr(" + id + ", 1, length(" + id + ") - 1) WHEN substr(" + id + ", -6, 1) IN ('+', '-') AND substr(" + id + ", -3, 1) = ':' THEN substr(" + id + ", 1, length(" + id + ") - 6) ELSE " + id + " END)"
+                if dt == "date" && lite {
+                    bad = "length(" + id + ") > 10"
+                } else if lite && digits < 6 {
+                    bad = "instr(" + bare + ", '.') > 0 AND substr(" + bare + ", instr(" + bare + ", '.') + " + toString(1 + digits) + ") GLOB '*[1-9]*'"
+                } else if dt == "date" {
                     bad = id + " <> CAST(" + id + " AS DATE)"
                 } else if digits < 6 {
                     var step = toString(toInt(pow(10, 6 - digits)))
@@ -937,6 +1329,28 @@ func _sqlValue(v, col, fromKind, toKind, where, notes) {
         return v
     }
     var t = mapGet(col, "type")
+    if fromKind == "sqlite" {
+        return _sqlLiteValue(v, t, toKind)
+    }
+    if toKind == "sqlite" {
+        if t == "timestamptz" && fromKind == "mysql" {
+            return v + "+00:00"
+        }
+        if t == "timestamptz" && endsWith(v, "+00") {
+            return v + ":00"
+        }
+        if isNumber(v) && v != v {
+            var nan = where + ": NaN у SQLite немає"
+            if !mapGet(col, "nullable") {
+                throw "sqlCopy: " + nan + ", а колонка NOT NULL - виправ дані в джерелі"
+            }
+            if !contains(notes, nan + " - став NULL") {
+                append(notes, nan + " - став NULL")
+            }
+            return null
+        }
+        return v
+    }
     if fromKind == "mysql" && (t == "date" || t == "datetime" || t == "timestamptz") {
         if regexTest(v, "-00") {
             // 0000-00-00 чи 2020-00-00: такої дати не існує, інші бази її не приймають
@@ -962,6 +1376,44 @@ func _sqlValue(v, col, fromKind, toKind, where, notes) {
     }
     if toKind == "mysql" && t == "timestamptz" && endsWith(v, "+00") {
         return substring(v, 0, len(v) - 3)
+    }
+    return v
+}
+
+// Значення SQLite (як воно лежить у базі) -> параметр іншої бази за типом t
+func _sqlLiteValue(v, t, toKind) {
+    if t == "bytes" {
+        if isString(v) {
+            return utf8Encode(v)
+        }
+        return v
+    }
+    if t == "text" || t == "json" {
+        return _sqText(v)
+    }
+    if t == "bool" {
+        return v == 1
+    }
+    if !isString(v) {
+        if isNumber(v) {
+            return v
+        }
+        if structName(v) == "SqReal" {
+            return v.v
+        }
+        return _sqIntText(v)
+    }
+    if t == "datetime" || t == "timestamptz" {
+        v = replace(v, "T", " ")
+        if toKind == "mysql" && t == "timestamptz" {
+            // MySQL пояса не знає: перевести в UTC, частки секунди - як були
+            var frac = _sqOr(regexMatch(v, "\\.[0-9]+"), "")
+            var ms = _sqDate([regexReplace(v, "\\.[0-9]+", "")])
+            if ms == null {
+                throw "sqlCopy: такої дати немає: " + v
+            }
+            return _sqStrftime("%Y-%m-%d %H:%M:%S", ms) + frac
+        }
     }
     return v
 }
@@ -1024,6 +1476,18 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     if fromKind == "mysql" {
         // бінарний протокол: FLOAT у текстовому має лише 6 цифр
         myRunPrepared(mapGet(from, "conn"), sql, [], onRow)
+    } else if fromKind == "sqlite" {
+        // значення такими, як лежать у базі: 5 і 5.0, цілі понад 2^53
+        _sqRun(mapGet(from, "conn"), sql, [], func(row, nm) {
+            var m = newMap()
+            var i = 0
+            while i < len(names) {
+                mapSet(m, names[i], row[i])
+                i = i + 1
+            }
+            onRow(m)
+            return false
+        })
     } else {
         sqlEach(from, sql, [], onRow)
     }
@@ -1039,6 +1503,17 @@ func _sqlIsCount(v) {
 func _sqlNextId(db, table, cols) {
     if mapGet(db, "kind") == "mysql" {
         return _sqlGetOr(sqlOne(db, "SELECT AUTO_INCREMENT AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", [table]), "n", null)
+    }
+    if mapGet(db, "kind") == "sqlite" {
+        var t = _sqlLiteTable(mapGet(db, "conn"), table)
+        if !t.autoinc {
+            return null
+        }
+        var seq = sqlOne(db, "SELECT CAST(seq + 1 AS TEXT) AS n FROM sqlite_sequence WHERE name = ?", [t.name])
+        if isNull(seq) {
+            return null
+        }
+        return mapGet(seq, "n")
     }
     for c in cols {
         if mapGet(c, "auto") {
@@ -1070,8 +1545,9 @@ func _sqlCanIndex(from, to, ix) {
 }
 
 // Таблиця без індексів і зовнішніх ключів. Повертає SQL
-func _sqlCreateTable(from, to, table, cols, indexes, next, notes) {
+func _sqlCreateTable(from, to, table, cols, indexes, next, foreign, notes) {
     var toMy = mapGet(to, "kind") == "mysql"
+    var toLite = mapGet(to, "kind") == "sqlite"
     var same = mapGet(from, "kind") == mapGet(to, "kind")
     var defs = []
     var pk = []
@@ -1129,7 +1605,17 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, notes) {
         }
         def = def + _sqlDefaultFor(to, c, table, type, notes)
         if mapGet(c, "auto") {
-            if toMy {
+            if toLite {
+                if len(pkNames) == 1 && pkNames[0] == name {
+                    def = sqlIdent(to, name) + " INTEGER PRIMARY KEY"
+                    if !same || _sqlGetOr(c, "autoinc", false) {
+                        def = def + " AUTOINCREMENT"
+                    }
+                    pkNames = []
+                } else {
+                    append(notes, where + ": автонумерацію не перенесено (у SQLite вона буває лише в єдиної колонки первинного ключа)")
+                }
+            } else if toMy {
                 def = def + " AUTO_INCREMENT"
                 // MySQL вимагає, щоб лічильник був першим у якомусь ключі
                 if len(pkNames) == 0 || pkNames[0] != name {
@@ -1144,6 +1630,9 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, notes) {
     var sql = "CREATE TABLE " + sqlIdent(to, table) + " (" + join(defs, ", ")
     if len(pkNames) > 0 {
         sql = sql + ", PRIMARY KEY (" + _sqlIdents(to, pkNames) + ")"
+    }
+    for f in foreign {
+        sql = sql + ", " + f
     }
     sql = sql + autoKey + ")"
     if toMy {
@@ -1161,7 +1650,10 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, notes) {
 
 // Назва індексу: у Postgres вони спільні на всю схему, тож з назвою таблиці; межа - 63 байти
 func _sqlIndexName(to, from, table, name) {
-    if mapGet(to, "kind") == "postgres" && mapGet(from, "kind") != "postgres" {
+    if startsWith(name, "sqlite_autoindex_") {
+        // індекс, який SQLite зробила для UNIQUE; назви sqlite_... - лише її власні
+        name = "uq_" + substring(name, 17)
+    } else if mapGet(to, "kind") != "mysql" && mapGet(from, "kind") == "mysql" {
         name = table + "_" + name
     }
     if utf8ByteCount(name) > 60 {
@@ -1182,6 +1674,18 @@ func _sqlExtras(from, notes) {
             "поділ на розділи таблиці", "SELECT DISTINCT TABLE_NAME AS n FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() AND PARTITION_NAME IS NOT NULL",
             "коментар таблиці", "SELECT TABLE_NAME AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_COMMENT <> ''",
             "коментар колонки", "SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_COMMENT <> ''"]
+    } else if mapGet(from, "kind") == "sqlite" {
+        q = ["подання", "SELECT name AS n FROM sqlite_schema WHERE type = 'view'", "тригер", "SELECT name AS n FROM sqlite_schema WHERE type = 'trigger'",
+            "віртуальну таблицю", "SELECT name AS n FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL%'"]
+        for t in sqlTables(from) {
+            var tab = _sqlLiteTable(mapGet(from, "conn"), t)
+            if len(tab.checks) > 0 {
+                append(notes, "не перенесено CHECK таблиці " + t)
+            }
+            if tab.strict || tab.worowid {
+                append(notes, "не перенесено STRICT чи WITHOUT ROWID таблиці " + t)
+            }
+        }
     } else {
         q = ["подання", "SELECT viewname AS n FROM pg_views WHERE schemaname = current_schema()",
             "тригер", "SELECT t.tgname AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = current_schema() AND NOT t.tgisinternal",
@@ -1207,6 +1711,18 @@ func _sqlExtras(from, notes) {
 // Налаштування сеансу на час перенесення; повертає функцію, що їх відновлює
 func _sqlCopySession(db, target) {
     var conn = mapGet(db, "conn")
+    if mapGet(db, "kind") == "sqlite" {
+        // посилання між таблицями перевіряються в кінці, коли всі рядки на місці
+        var was = [conn.fk, conn.exact]
+        conn.exact = true
+        if target {
+            conn.fk = false
+        }
+        return func() {
+            conn.fk = was[0]
+            conn.exact = was[1]
+        }
+    }
     var exact = mapGet(conn, "exact")
     var undo = []
     var pairs = []
@@ -1269,6 +1785,8 @@ func sqlCopy(from, to, opts) {
         if mapGet(from, "kind") == "mysql" {
             sqlExec(from, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", [])
             sqlExec(from, "START TRANSACTION WITH CONSISTENT SNAPSHOT", [])
+        } else if mapGet(from, "kind") == "sqlite" {
+            sqlExec(from, "BEGIN", [])
         } else {
             sqlExec(from, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", [])
         }
@@ -1334,6 +1852,9 @@ func _sqlCopyAll(from, to, opts) {
                 mapSet(c, "inUnique", true)
             }
         }
+        if mapGet(from, "kind") == "sqlite" && mapGet(to, "kind") != "sqlite" {
+            _sqlLiteScan(from, t, cols, notes)
+        }
         _sqlFixBools(from, t, cols)
         _sqlFixTypes(from, to, t, cols, notes)
         mapSet(info, t, _sqlMap(["cols", cols, "ix", ixs, "fk", sqlForeignKeys(from, t)]))
@@ -1349,6 +1870,7 @@ func _sqlCopyAll(from, to, opts) {
     tables = _sqlOrder(tables, info, have, to)
 
     var myTo = mapGet(to, "kind") == "mysql"
+    var liteTo = mapGet(to, "kind") == "sqlite"
     // Дописування в наявні таблиці має відкочуватись, а DDL у MySQL закриває транзакцію: тоді вся будова - до даних.
     // Інакше індекси й ключі - після даних (швидше), а при помилці нові таблиці видаляються
     var early = false
@@ -1376,21 +1898,32 @@ func _sqlCopyAll(from, to, opts) {
         }
         return true
     }
-    if !myTo {
+    if liteTo {
+        sqlExec(to, "BEGIN IMMEDIATE", [])
+    } else if !myTo {
         sqlExec(to, "BEGIN", [])
     }
     var structure = func() {
         for t in created {
             _sqlCopyIndexes(from, to, t, mapGet(mapGet(info, t), "ix"), notes)
         }
-        for t in created {
-            _sqlCopyForeign(to, t, mapGet(mapGet(info, t), "fk"), tables, have, fkNames, notes)
+        if !liteTo {
+            for t in created {
+                for f in _sqlForeign(to, t, mapGet(mapGet(info, t), "fk"), tables, have, fkNames, notes) {
+                    sqlExec(to, "ALTER TABLE " + sqlIdent(to, t) + " ADD " + f, [])
+                }
+            }
         }
     }
     try {
         for t in tables {
             if !contains(have, t) {
-                var ddl = _sqlCreateTable(from, to, t, mapGet(mapGet(info, t), "cols"), mapGet(mapGet(info, t), "ix"), mapGet(next, t), notes)
+                var foreign = []
+                if liteTo {
+                    // ALTER TABLE ADD CONSTRAINT у SQLite немає - ключі одразу в таблиці
+                    foreign = _sqlForeign(to, t, mapGet(mapGet(info, t), "fk"), tables, have, fkNames, notes)
+                }
+                var ddl = _sqlCreateTable(from, to, t, mapGet(mapGet(info, t), "cols"), mapGet(mapGet(info, t), "ix"), mapGet(next, t), foreign, notes)
                 sqlExec(to, ddl, [])
                 append(created, t)
             }
@@ -1425,6 +1958,9 @@ func _sqlCopyAll(from, to, opts) {
         if !myTo {
             for t in tables {
                 _sqlSetNext(to, t, sqlColumns(to, t), mapGet(next, t))
+            }
+            if liteTo {
+                _sqlLiteOrphans(from, to, tables, notes)
             }
         }
         sqlExec(to, "COMMIT", [])
@@ -1461,6 +1997,15 @@ func _sqlCount(db, table) {
 // Лічильник Postgres: лише вперед - не нижче свого, джерела і найбільшого id
 func _sqlSetNext(to, table, cols, next) {
     var conn = mapGet(to, "conn")
+    if mapGet(to, "kind") == "sqlite" {
+        if !isNull(next) && _sqlIsCount(next) && _sqlLiteTable(conn, table).autoinc {
+            var seq = "CAST(? AS INTEGER) - 1"
+            if sqlExec(to, "UPDATE sqlite_sequence SET seq = max(seq, " + seq + ") WHERE name = ?", [toString(next), table]) == 0 {
+                sqlExec(to, "INSERT INTO sqlite_sequence(name, seq) VALUES (?, " + seq + ")", [table, toString(next)])
+            }
+        }
+        return null
+    }
     for c in cols {
         if mapGet(c, "auto") {
             var seq = mapGet(pgQuery(conn, "SELECT pg_get_serial_sequence($1, $2) AS s", [sqlIdent(to, table), mapGet(c, "name")])[0], "s")
@@ -1470,6 +2015,44 @@ func _sqlSetNext(to, table, cols, next) {
                     from = toString(next)
                 }
                 pgQuery(conn, "SELECT setval($1::regclass, GREATEST((SELECT MAX(" + sqlIdent(to, mapGet(c, "name")) + ") + 1 FROM " + sqlIdent(to, table) + "), $2::numeric, (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM " + seq + "))::bigint, false)", [seq, from])
+            }
+        }
+    }
+}
+
+// Чи є в таблиці SQLite рядки, що посилаються за ключем f в нікуди
+func _sqlLiteOrphan(db, table, f) {
+    if !contains(sqlTables(db), mapGet(f, "ref")) {
+        return true
+    }
+    var parts = []
+    var full = []
+    var i = 0
+    for c in mapGet(f, "cols") {
+        append(parts, "p." + sqlIdent(db, mapGet(f, "refCols")[i]) + " = c." + sqlIdent(db, c))
+        append(full, "c." + sqlIdent(db, c) + " IS NOT NULL")
+        i = i + 1
+    }
+    return !isNull(sqlOne(db, "SELECT 1 AS x FROM " + sqlIdent(db, table) + " AS c WHERE " + join(full, " AND ") + " AND NOT EXISTS (SELECT 1 FROM " + sqlIdent(db, mapGet(f, "ref")) + " AS p WHERE " + join(parts, " AND ") + ") LIMIT 1", []))
+}
+
+// Під час перенесення SQLite посилань не перевіряла - перевірити тепер. Порушення - помилка; якщо таке саме було вже
+// в джерелі (SQLite, де перевірку вимкнено) - лише повідомлення
+func _sqlLiteOrphans(from, db, tables, notes) {
+    for t in tables {
+        for f in sqlForeignKeys(db, t) {
+            if _sqlLiteOrphan(db, t, f) {
+                var text = "у " + t + " є рядки, що посилаються на відсутні в " + mapGet(f, "ref")
+                var before = false
+                if mapGet(from, "kind") == "sqlite" {
+                    for g in sqlForeignKeys(from, t) {
+                        before = before || (toJson(mapGet(g, "cols")) == toJson(mapGet(f, "cols")) && _sqlLiteOrphan(from, t, g))
+                    }
+                }
+                if !before {
+                    throw "sqlCopy: " + text
+                }
+                append(notes, text)
             }
         }
     }
@@ -1550,7 +2133,9 @@ func _sqlRule(r) {
     return r
 }
 
-func _sqlCopyForeign(to, table, fks, tables, have, fkNames, notes) {
+// -> ["CONSTRAINT ... FOREIGN KEY ...", ...]
+func _sqlForeign(to, table, fks, tables, have, fkNames, notes) {
+    var out = []
     for f in fks {
         var ref = mapGet(f, "ref")
         var name = mapGet(f, "n")
@@ -1578,7 +2163,8 @@ func _sqlCopyForeign(to, table, fks, tables, have, fkNames, notes) {
                 }
                 mapSet(fkNames, toLower(name), true)
             }
-            sqlExec(to, "ALTER TABLE " + sqlIdent(to, table) + " ADD CONSTRAINT " + sqlIdent(to, name) + " FOREIGN KEY (" + _sqlIdents(to, mapGet(f, "cols")) + ") REFERENCES " + sqlIdent(to, ref) + " (" + _sqlIdents(to, mapGet(f, "refCols")) + ") ON DELETE " + del + " ON UPDATE " + upd, [])
+            append(out, "CONSTRAINT " + sqlIdent(to, name) + " FOREIGN KEY (" + _sqlIdents(to, mapGet(f, "cols")) + ") REFERENCES " + sqlIdent(to, ref) + " (" + _sqlIdents(to, mapGet(f, "refCols")) + ") ON DELETE " + del + " ON UPDATE " + upd)
         }
     }
+    return out
 }

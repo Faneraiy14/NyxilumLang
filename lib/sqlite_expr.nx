@@ -1,0 +1,1630 @@
+// lib/sqlite_expr.nx - значення, перетворення типів і функції SQL для lib/sqlite.nx (програмам потрібен саме він).
+import "sqlite_parse.nx"
+
+extern func nowMs()
+
+// ---------------------------------------------------------------- текст <-> числа
+
+var SQ_NUM = "^[ \\t\\n\\f\\r]*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+
+func _sqNumParse(t) {
+    if regexTest(t, "^[+-]?[0-9]+$") {
+        var i = _sqParseInt(t)
+        if i != null {
+            return i
+        }
+    }
+    return _sqReal(toDouble(t))
+}
+
+// Текст, що цілком схожий на число, - числом; інакше null
+func _sqWholeNum(s) {
+    var t = trim(s)
+    if !regexTest(t, SQ_NUM + "$") {
+        return null
+    }
+    return _sqNumParse(t)
+}
+
+// Число для арифметики: у тексту - найдовший числовий початок, інакше 0
+func _sqNum(v) {
+    if isNumber(v) || v == null {
+        return v
+    }
+    if isArray(v) {
+        v = utf8Decode(v)
+    }
+    if isString(v) {
+        var m = regexMatch(v, SQ_NUM)
+        if m == null {
+            return 0
+        }
+        return _sqNumParse(trim(m))
+    }
+    return v
+}
+
+func _sqRealText(x) {
+    if x > 1.7976931348623157e308 {
+        return "Inf"
+    }
+    if x < -1.7976931348623157e308 {
+        return "-Inf"
+    }
+    if x == 0 {
+        return "0.0"
+    }
+    var sign = ""
+    if x < 0 {
+        sign = "-"
+        x = 0 - x
+    }
+    // цифри й порядок із найкоротшого запису
+    var s = toUpper(toString(x))
+    var exp = 0
+    var e = indexOf(s, "E")
+    if e >= 0 {
+        exp = toInt(replace(substring(s, e + 1), "+", ""))
+        s = substring(s, 0, e)
+    }
+    var dot = indexOf(s, ".")
+    var digits = s
+    if dot >= 0 {
+        digits = substring(s, 0, dot) + substring(s, dot + 1)
+        exp = exp + dot - 1
+    } else {
+        exp = exp + len(s) - 1
+    }
+    var z = 0
+    while z < len(digits) - 1 && substring(digits, z, 1) == "0" {
+        z = z + 1
+        exp = exp - 1
+    }
+    digits = substring(digits, z)
+    if len(digits) > 15 {
+        var up = charCode(substring(digits, 15, 1)) >= 53
+        var n = toDouble(substring(digits, 0, 15))
+        if up {
+            n = n + 1
+        }
+        digits = _sqIntText(n)
+        if len(digits) > 15 {
+            exp = exp + 1
+        }
+    }
+    digits = regexReplace(digits, "0+$", "")
+    if exp < -4 || exp >= 15 {
+        var frac = substring(digits, 1)
+        if frac == "" {
+            frac = "0"
+        }
+        var es = "+"
+        if exp < 0 {
+            es = "-"
+        }
+        var en = toString(abs(exp))
+        if len(en) < 2 {
+            en = "0" + en
+        }
+        return sign + substring(digits, 0, 1) + "." + frac + "e" + es + en
+    }
+    if exp < 0 {
+        return sign + "0." + repeat("0", 0 - exp - 1) + digits
+    }
+    if len(digits) <= exp + 1 {
+        return sign + digits + repeat("0", exp + 1 - len(digits)) + ".0"
+    }
+    return sign + substring(digits, 0, exp + 1) + "." + substring(digits, exp + 1)
+}
+
+func _sqText(v) {
+    if v == null || isString(v) {
+        return v
+    }
+    if isArray(v) {
+        return utf8Decode(v)
+    }
+    if _sqIsInt(v) {
+        return _sqIntText(v)
+    }
+    return _sqRealText(_sqDouble(v))
+}
+
+// REAL з цілим значенням у межах 64 бітів -> INTEGER
+func _sqRealToInt(v) {
+    if structName(v) == "SqReal" && abs(v.v) < 9223372036854775808 {
+        var hi = floor(v.v / SQ_TWO32)
+        return _sqBig(hi, v.v - hi * SQ_TWO32)
+    }
+    return v
+}
+
+func _sqToReal(v) {
+    if isNumber(v) && floor(v) != v {
+        return v
+    }
+    return _sqReal(_sqDouble(v))
+}
+
+// Тип колонки (affinity) до значення: I і N - числа, R - дробові, T - текст, B - як є
+func _sqAff(v, aff) {
+    if v == null || aff == "B" || aff == "" || isArray(v) {
+        return v
+    }
+    if aff == "T" {
+        if isString(v) {
+            return v
+        }
+        return _sqText(v)
+    }
+    if isString(v) {
+        var n = _sqWholeNum(v)
+        if n == null {
+            return v
+        }
+        v = n
+    }
+    if aff == "R" {
+        return _sqToReal(v)
+    }
+    if isNumber(v) {
+        return v
+    }
+    return _sqRealToInt(v)
+}
+
+// Перетворення сторін перед порівнянням: [лівій, правій], "" - не треба
+func _sqConv(a, b) {
+    var na = a == "I" || a == "N" || a == "R"
+    var nb = b == "I" || b == "N" || b == "R"
+    if na && !nb {
+        return ["", "N"]
+    }
+    if nb && !na {
+        return ["N", ""]
+    }
+    if a == "T" && b == "" {
+        return ["", "T"]
+    }
+    if b == "T" && a == "" {
+        return ["T", ""]
+    }
+    return ["", ""]
+}
+
+func _sqCast(v, type) {
+    if v == null {
+        return null
+    }
+    var aff = _sqAffinity(type)
+    if type == "" {
+        aff = "N"
+    }
+    if aff == "B" {
+        if isArray(v) {
+            return v
+        }
+        return utf8Encode(_sqText(v))
+    }
+    if aff == "T" {
+        return _sqText(v)
+    }
+    if aff == "R" {
+        return _sqToReal(_sqNum(v))
+    }
+    if aff == "I" {
+        if isArray(v) {
+            v = utf8Decode(v)
+        }
+        if isString(v) {
+            var m = regexMatch(v, "^[ \\t\\n\\f\\r]*[+-]?[0-9]+")
+            if m == null {
+                return 0
+            }
+            var t = trim(m)
+            var n = _sqParseInt(t)
+            if n == null {
+                if startsWith(t, "-") {
+                    return SqBig { hi: -2147483648, lo: 0 }
+                }
+                return SqBig { hi: 2147483647, lo: 4294967295 }
+            }
+            return n
+        }
+        if _sqIsInt(v) {
+            return v
+        }
+        return _sqTruncInt(_sqDouble(v))
+    }
+    if isString(v) || isArray(v) {
+        return _sqRealToInt(_sqNum(v))
+    }
+    return v
+}
+
+func _sqTruncInt(x) {
+    if x >= 9223372036854775808 {
+        return SqBig { hi: 2147483647, lo: 4294967295 }
+    }
+    if x <= -9223372036854775808 {
+        return SqBig { hi: -2147483648, lo: 0 }
+    }
+    if x < 0 {
+        x = 0 - floor(0 - x)
+    } else {
+        x = floor(x)
+    }
+    var hi = floor(x / SQ_TWO32)
+    return _sqBig(hi, x - hi * SQ_TWO32)
+}
+
+// null - невідомо
+func _sqTruth(v) {
+    if v == null {
+        return null
+    }
+    if !isNumber(v) {
+        v = _sqDouble(_sqNum(v))
+    }
+    return v != 0
+}
+
+// ---------------------------------------------------------------- арифметика
+
+func _sqArith(op, a, b) {
+    if a == null || b == null {
+        return null
+    }
+    if !isNumber(a) {
+        a = _sqNum(a)
+    }
+    if !isNumber(b) {
+        b = _sqNum(b)
+    }
+    if op == "%" && !(_sqIsInt(a) && _sqIsInt(b)) {
+        var rem = _sqArith("%", _sqCast(a, "INT"), _sqCast(b, "INT"))
+        if rem == null {
+            return null
+        }
+        return _sqToReal(rem)
+    }
+    if isNumber(a) && isNumber(b) && floor(a) == a && floor(b) == b {
+        var r = 0
+        if op == "+" {
+            r = a + b
+        } else if op == "-" {
+            r = a - b
+        } else if op == "*" {
+            r = a * b
+        } else {
+            if b == 0 {
+                return null
+            }
+            if op == "%" {
+                return a % b + 0
+            }
+            r = a / b
+            if r < 0 {
+                return 0 - floor(0 - r)
+            }
+            return floor(r)
+        }
+        if r < SQ_SAFE && r > -SQ_SAFE {
+            return r + 0
+        }
+        return _sqArith64(op, a, b)
+    }
+    if _sqIsInt(a) && _sqIsInt(b) {
+        return _sqArith64(op, a, b)
+    }
+    var x = _sqDouble(a)
+    var y = _sqDouble(b)
+    if op == "+" {
+        return _sqReal(x + y)
+    }
+    if op == "-" {
+        return _sqReal(x - y)
+    }
+    if op == "*" {
+        return _sqReal(x * y)
+    }
+    if y == 0 {
+        return null
+    }
+    return _sqReal(x / y)
+}
+
+// Цілі поза 2^53: точно в межах 64 бітів, далі - REAL (як у SQLite)
+func _sqArith64(op, a, b) {
+    var x = _sqHalves(a)
+    var y = _sqHalves(b)
+    if op == "+" || op == "-" {
+        var lo = x[1] + y[1]
+        var hi = x[0] + y[0]
+        if op == "-" {
+            lo = x[1] - y[1]
+            hi = x[0] - y[0]
+        }
+        if lo >= SQ_TWO32 {
+            lo = lo - SQ_TWO32
+            hi = hi + 1
+        } else if lo < 0 {
+            lo = lo + SQ_TWO32
+            hi = hi - 1
+        }
+        if hi < -2147483648 || hi > 2147483647 {
+            if op == "+" {
+                return _sqReal(_sqDouble(a) + _sqDouble(b))
+            }
+            return _sqReal(_sqDouble(a) - _sqDouble(b))
+        }
+        return _sqBig(hi, lo)
+    }
+    if op == "*" {
+        // модулі частинами по 16 бітів
+        var p = _sqLimbs(a)
+        var q = _sqLimbs(b)
+        var r = [0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..4 {
+            for j in 0..4 {
+                r[i + j] = r[i + j] + p[i] * q[j]
+            }
+        }
+        var carry = 0
+        for i in 0..8 {
+            var cur = r[i] + carry
+            r[i] = cur % 65536
+            carry = floor(cur / 65536)
+        }
+        var neg = _sqDouble(a) < 0 != _sqDouble(b) < 0
+        var h = r[3] * 65536 + r[2]
+        var l = r[1] * 65536 + r[0]
+        if r[4] + r[5] + r[6] + r[7] > 0 || h > 2147483648 || (h == 2147483648 && (l > 0 || !neg)) {
+            return _sqReal(_sqDouble(a) * _sqDouble(b))
+        }
+        if neg {
+            return _sqNeg64(h, l)
+        }
+        return _sqBig(h, l)
+    }
+    if _sqDouble(b) == 0 {
+        return null
+    }
+    // ділення: модулі, по одному біту
+    var n = _sqLimbs(a)
+    var d = _sqLimbs(b)
+    var dh = d[3] * 65536 + d[2]
+    var dl = d[1] * 65536 + d[0]
+    var rh = 0
+    var rl = 0
+    var qh = 0
+    var ql = 0
+    var bit = 63
+    while bit >= 0 {
+        rh = rh * 2
+        rl = rl * 2 + floor(n[floor(bit / 16)] / pow(2, bit % 16)) % 2
+        if rl >= SQ_TWO32 {
+            rl = rl - SQ_TWO32
+            rh = rh + 1
+        }
+        qh = qh * 2
+        ql = ql * 2
+        if ql >= SQ_TWO32 {
+            ql = ql - SQ_TWO32
+            qh = qh + 1
+        }
+        if rh > dh || (rh == dh && rl >= dl) {
+            rh = rh - dh
+            rl = rl - dl
+            if rl < 0 {
+                rl = rl + SQ_TWO32
+                rh = rh - 1
+            }
+            ql = ql + 1
+        }
+        bit = bit - 1
+    }
+    if op == "%" {
+        if _sqDouble(a) < 0 {
+            return _sqNeg64(rh, rl)
+        }
+        return _sqBig(rh, rl)
+    }
+    if _sqDouble(a) < 0 != _sqDouble(b) < 0 {
+        return _sqNeg64(qh, ql)
+    }
+    if qh >= 2147483648 {
+        return _sqReal(_sqDouble(a) / _sqDouble(b))
+    }
+    return _sqBig(qh, ql)
+}
+
+// Модуль цілого: 4 частини по 16 бітів, молодша перша
+func _sqLimbs(v) {
+    var h = _sqHalves(v)
+    var hi = h[0]
+    var lo = h[1]
+    if hi < 0 {
+        hi = 0 - hi
+        if lo > 0 {
+            hi = hi - 1
+            lo = SQ_TWO32 - lo
+        }
+    }
+    return [lo % 65536, floor(lo / 65536), hi % 65536, floor(hi / 65536)]
+}
+
+func _sqNegate(v) {
+    if v == null {
+        return null
+    }
+    v = _sqNum(v)
+    if _sqIsInt(v) {
+        return _sqArith("-", 0, v)
+    }
+    return _sqReal(0 - _sqDouble(v))
+}
+
+// & | << >> ~ на 64 бітах
+func _sqBits(op, a, b) {
+    if a == null || b == null {
+        return null
+    }
+    a = _sqCast(_sqNum(a), "INT")
+    b = _sqCast(_sqNum(b), "INT")
+    var x = _sqHalves(a)
+    var hi = x[0]
+    var lo = x[1]
+    if hi < 0 {
+        hi = hi + SQ_TWO32
+    }
+    if op == "<<" || op == ">>" {
+        var n = _sqDouble(b)
+        if n < 0 {
+            n = 0 - n
+            if op == "<<" {
+                op = ">>"
+            } else {
+                op = "<<"
+            }
+        }
+        var neg = hi >= 2147483648
+        if n >= 64 {
+            if op == ">>" && neg {
+                return -1
+            }
+            return 0
+        }
+        while n > 0 {
+            if op == "<<" {
+                hi = (hi * 2 + floor(lo / 2147483648)) % SQ_TWO32
+                lo = lo * 2 % SQ_TWO32
+            } else {
+                lo = floor(lo / 2) + hi % 2 * 2147483648
+                hi = floor(hi / 2)
+                if neg {
+                    hi = hi + 2147483648
+                }
+            }
+            n = n - 1
+        }
+    } else {
+        var y = _sqHalves(b)
+        var yh = y[0]
+        if yh < 0 {
+            yh = yh + SQ_TWO32
+        }
+        hi = _sqBit32(op, hi, yh)
+        lo = _sqBit32(op, lo, y[1])
+    }
+    if hi >= 2147483648 {
+        hi = hi - SQ_TWO32
+    }
+    return _sqBig(hi, lo)
+}
+
+func _sqBit32(op, a, b) {
+    var ah = floor(a / 65536)
+    var al = a % 65536
+    var bh = floor(b / 65536)
+    var bl = b % 65536
+    if op == "&" {
+        return (ah & bh) * 65536 + (al & bl)
+    }
+    return (ah | bh) * 65536 + (al | bl)
+}
+
+// ---------------------------------------------------------------- LIKE і GLOB
+
+func _sqLike(text, pat, esc) {
+    text = _sqLower(text)
+    pat = _sqLower(pat)
+    if esc == null && indexOf(pat, "_") < 0 {
+        // найчастіше: слово, слово%, %слово, %слово%
+        var body = pat
+        var head = startsWith(body, "%")
+        if head {
+            body = substring(body, 1)
+        }
+        var tail = endsWith(body, "%")
+        if tail {
+            body = substring(body, 0, len(body) - 1)
+        }
+        if indexOf(body, "%") < 0 {
+            if head && tail {
+                return indexOf(text, body) >= 0
+            }
+            if head {
+                return endsWith(text, body)
+            }
+            if tail {
+                return startsWith(text, body)
+            }
+            return text == body
+        }
+    }
+    if esc != null {
+        esc = toLower(esc)
+    }
+    // частини шаблону: "%", "_" або рядок із символом у [ ]
+    var parts = []
+    var chars = _sqChars(pat)
+    var i = 0
+    while i < len(chars) {
+        var c = chars[i]
+        if c == esc {
+            i = i + 1
+            if i >= len(chars) {
+                return false
+            }
+            append(parts, [chars[i]])
+        } else if c == "%" || c == "_" {
+            append(parts, c)
+        } else {
+            append(parts, [c])
+        }
+        i = i + 1
+    }
+    return _sqWild(_sqChars(text), parts, func(c, part) { return c == part[0] }, "%", "_")
+}
+
+func _sqGlob(text, pat) {
+    var parts = []
+    var chars = _sqChars(pat)
+    var i = 0
+    while i < len(chars) {
+        var c = chars[i]
+        if c == "*" || c == "?" {
+            append(parts, c)
+        } else if c == "[" {
+            // [abc], [a-z], [^...]
+            var set = [false]
+            i = i + 1
+            if i < len(chars) && chars[i] == "^" {
+                set[0] = true
+                i = i + 1
+            }
+            var first = true
+            while i < len(chars) && (chars[i] != "]" || first) {
+                first = false
+                if i + 2 < len(chars) && chars[i + 1] == "-" && chars[i + 2] != "]" {
+                    append(set, [chars[i], chars[i + 2]])
+                    i = i + 3
+                } else {
+                    append(set, [chars[i], chars[i]])
+                    i = i + 1
+                }
+            }
+            if i >= len(chars) {
+                return false
+            }
+            append(parts, set)
+        } else {
+            append(parts, [false, [c, c]])
+        }
+        i = i + 1
+    }
+    var match = func(c, part) {
+        var k = 1
+        while k < len(part) {
+            if _sqCmpText(c, part[k][0]) >= 0 && _sqCmpText(c, part[k][1]) <= 0 {
+                return !part[0]
+            }
+            k = k + 1
+        }
+        return part[0]
+    }
+    return _sqWild(_sqChars(text), parts, match, "*", "?")
+}
+
+// Шаблон із «будь-скільки» (many) й «один» (one): повернення лише до останнього «будь-скільки»
+func _sqWild(text, parts, match, many, one) {
+    var t = 0
+    var p = 0
+    var starP = -1
+    var starT = 0
+    while t < len(text) {
+        if p < len(parts) && isString(parts[p]) && parts[p] == many {
+            starP = p
+            starT = t
+            p = p + 1
+        } else if p < len(parts) && ((isString(parts[p]) && parts[p] == one) || (isArray(parts[p]) && match(text[t], parts[p]))) {
+            p = p + 1
+            t = t + 1
+        } else if starP >= 0 {
+            starT = starT + 1
+            t = starT
+            p = starP + 1
+        } else {
+            return false
+        }
+    }
+    while p < len(parts) && isString(parts[p]) && parts[p] == many {
+        p = p + 1
+    }
+    return p == len(parts)
+}
+
+// Символи (емодзі - одним)
+func _sqChars(s) {
+    return regexFindAll(s, "[\\ud800-\\udbff][\\udc00-\\udfff]|(?:.|\\n)")
+}
+
+func _sqLen(s) {
+    if utf8ByteCount(s) == len(s) || !regexTest(s, SQ_SURROGATE) {
+        return len(s)
+    }
+    return len(_sqChars(s))
+}
+
+// ---------------------------------------------------------------- дати (мілісекунди від 1970 року, UTC)
+
+func _sqDays(y, m, d) {
+    if m <= 2 {
+        y = y - 1
+        m = m + 12
+    }
+    var era = floor(y / 400)
+    var yoe = y - era * 400
+    var doy = floor((153 * (m - 3) + 2) / 5) + d - 1
+    return era * 146097 + yoe * 365 + floor(yoe / 4) - floor(yoe / 100) + doy - 719468
+}
+
+// -> [рік, місяць, день]
+func _sqCivil(z) {
+    z = z + 719468
+    var era = floor(z / 146097)
+    var doe = z - era * 146097
+    var yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    var y = yoe + era * 400
+    var doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    var mp = floor((5 * doy + 2) / 153)
+    var d = doy - floor((153 * mp + 2) / 5) + 1
+    var m = mp + 3
+    if m > 12 {
+        m = m - 12
+        y = y + 1
+    }
+    return [y, m, d]
+}
+
+var SQ_DAY = 86400000
+
+func _sqFloatMs(x) {
+    return floor(x + 0.5)
+}
+
+func _sqTimePart(s) {
+    if !regexTest(s, "^[0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?$") {
+        return null
+    }
+    var h = toInt(substring(s, 0, 2))
+    var mi = toInt(substring(s, 3, 2))
+    var sec = 0
+    if len(s) > 5 {
+        sec = toDouble(substring(s, 6))
+    }
+    if h > 24 || mi > 59 || sec >= 60 {
+        return null
+    }
+    return h * 3600000 + mi * 60000 + _sqFloatMs(sec * 1000)
+}
+
+// Аргументи функцій дати -> мілісекунди або null
+func _sqDate(args) {
+    if len(args) == 0 {
+        return nowMs()
+    }
+    for a in args {
+        if a == null {
+            return null
+        }
+    }
+    var v = args[0]
+    var ms = null
+    var raw = null           // число: юліанський день, поки не сказано інше
+    if isString(v) {
+        var s = trim(v)
+        if toLower(s) == "now" {
+            ms = nowMs()
+        } else if regexTest(s, "^-?[0-9]{4}-[0-9]{2}-[0-9]{2}") {
+            var neg = startsWith(s, "-")
+            if neg {
+                s = substring(s, 1)
+            }
+            var y = toInt(substring(s, 0, 4))
+            var m = toInt(substring(s, 5, 2))
+            var d = toInt(substring(s, 8, 2))
+            if neg {
+                y = 0 - y
+            }
+            if m < 1 || m > 12 || d < 1 || d > 31 {
+                return null
+            }
+            ms = _sqDays(y, m, d) * SQ_DAY
+            var rest = trim(regexReplace(substring(s, 10), "^T", " "))
+            if rest != "" {
+                var zone = regexMatch(rest, "([+-][0-9]{2}:[0-9]{2}|[zZ])$")
+                if zone != null {
+                    rest = trim(substring(rest, 0, len(rest) - len(zone)))
+                    if len(zone) > 1 {
+                        var z = _sqTimePart(substring(zone, 1))
+                        if startsWith(zone, "-") {
+                            z = 0 - z
+                        }
+                        ms = ms - z
+                    }
+                }
+                var t = _sqTimePart(rest)
+                if t == null {
+                    return null
+                }
+                ms = ms + t
+            }
+        } else if _sqTimePart(s) != null {
+            ms = _sqDays(2000, 1, 1) * SQ_DAY + _sqTimePart(s)
+        } else {
+            v = _sqWholeNum(s)
+            if v == null {
+                return null
+            }
+        }
+    }
+    if ms == null {
+        raw = _sqDouble(_sqNum(v))
+        ms = _sqFloatMs((raw - 2440587.5) * SQ_DAY)
+    }
+    var i = 1
+    while i < len(args) {
+        var mod = toLower(trim(_sqText(args[i])))
+        if mod == "unixepoch" || (mod == "auto" && raw != null && (raw < 0 || raw >= 5373484.5)) {
+            if raw == null || i > 1 {
+                return null
+            }
+            ms = _sqFloatMs(raw * 1000)
+        } else if mod == "auto" || mod == "julianday" || mod == "subsec" || mod == "subsecond" {
+            i = i + 0
+        } else if mod == "localtime" {
+            ms = ms + _sqZone(ms)
+        } else if mod == "utc" {
+            ms = ms - _sqZone(ms - _sqZone(ms))
+        } else if mod == "start of day" {
+            ms = floor(ms / SQ_DAY) * SQ_DAY
+        } else if mod == "start of month" || mod == "start of year" {
+            var c = _sqCivil(floor(ms / SQ_DAY))
+            if mod == "start of year" {
+                c[1] = 1
+            }
+            ms = _sqDays(c[0], c[1], 1) * SQ_DAY
+        } else if regexTest(mod, "^weekday [0-6]$") {
+            var day = floor(ms / SQ_DAY)
+            var wd = (day % 7 + 11) % 7
+            ms = ms + (toInt(substring(mod, 8)) - wd + 7) % 7 * SQ_DAY
+        } else if regexTest(mod, "^[+-]?[0-9.]+ *(second|minute|hour|day|month|year)s?$") {
+            var n = toDouble(replace(regexMatch(mod, "^[+-]?[0-9.]+"), "+", ""))
+            if contains(mod, "second") {
+                ms = ms + _sqFloatMs(n * 1000)
+            } else if contains(mod, "minute") {
+                ms = ms + _sqFloatMs(n * 60000)
+            } else if contains(mod, "hour") {
+                ms = ms + _sqFloatMs(n * 3600000)
+            } else if contains(mod, "day") {
+                ms = ms + _sqFloatMs(n * SQ_DAY)
+            } else {
+                var whole = floor(n)
+                if n < 0 {
+                    whole = 0 - floor(0 - n)
+                }
+                var frac = n - whole
+                var c2 = _sqCivil(floor(ms / SQ_DAY))
+                var time = ms - floor(ms / SQ_DAY) * SQ_DAY
+                var y2 = c2[0]
+                var m2 = c2[1] - 1
+                if contains(mod, "month") {
+                    m2 = m2 + whole
+                    y2 = y2 + floor(m2 / 12)
+                    m2 = m2 - floor(m2 / 12) * 12
+                    time = time + _sqFloatMs(frac * 30 * SQ_DAY)
+                } else {
+                    y2 = y2 + whole
+                    time = time + _sqFloatMs(frac * 365 * SQ_DAY)
+                }
+                ms = _sqDays(y2, m2 + 1, c2[2]) * SQ_DAY + time
+            }
+        } else if regexTest(mod, "^[+-][0-9]{2}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?$") {
+            var tp = _sqTimePart(substring(mod, 1))
+            if tp == null {
+                return null
+            }
+            if startsWith(mod, "-") {
+                tp = 0 - tp
+            }
+            ms = ms + tp
+        } else {
+            return null
+        }
+        i = i + 1
+    }
+    // роки 0..9999, як у SQLite
+    if ms < -62167219200000 - 4714 * 366 * SQ_DAY || ms >= 253402300800000 {
+        return null
+    }
+    return ms
+}
+
+// Зсув місцевого часу в мілісекундах
+func _sqZone(ms) {
+    var z = formatDate(floor(ms / 1000), "zzz")
+    var v = toInt(substring(z, 1, 2)) * 3600000 + toInt(substring(z, 4, 2)) * 60000
+    if startsWith(z, "-") {
+        return 0 - v
+    }
+    return v
+}
+
+func _sqPad(n, w) {
+    var s = toString(n)
+    while len(s) < w {
+        s = "0" + s
+    }
+    return s
+}
+
+func _sqStrftime(fmt, ms) {
+    if ms == null || fmt == null {
+        return null
+    }
+    var day = floor(ms / SQ_DAY)
+    var c = _sqCivil(day)
+    var t = ms - day * SQ_DAY
+    var h = floor(t / 3600000)
+    var mi = floor(t / 60000) % 60
+    var sec = floor(t / 1000) % 60
+    var wd = (day % 7 + 11) % 7
+    var doy = day - _sqDays(c[0], 1, 1)
+    var year = _sqPad(abs(c[0]), 4)
+    if c[0] < 0 {
+        year = "-" + year
+    }
+    var h12 = (h + 11) % 12 + 1
+    var half = "AM"
+    if h >= 12 {
+        half = "PM"
+    }
+    var out = ""
+    var i = 0
+    while i < len(fmt) {
+        var ch = substring(fmt, i, 1)
+        if ch != "%" {
+            out = out + ch
+            i = i + 1
+            continue
+        }
+        i = i + 2
+        if i > len(fmt) {
+            return null
+        }
+        var f = substring(fmt, i - 1, 1)
+        if f == "d" {
+            out = out + _sqPad(c[2], 2)
+        } else if f == "e" {
+            out = out + regexReplace(_sqPad(c[2], 2), "^0", " ")
+        } else if f == "f" {
+            out = out + _sqPad(sec, 2) + "." + _sqPad(floor(t % 1000), 3)
+        } else if f == "H" {
+            out = out + _sqPad(h, 2)
+        } else if f == "I" {
+            out = out + _sqPad(h12, 2)
+        } else if f == "j" {
+            out = out + _sqPad(doy + 1, 3)
+        } else if f == "J" {
+            out = out + toString(ms / SQ_DAY + 2440587.5)
+        } else if f == "m" {
+            out = out + _sqPad(c[1], 2)
+        } else if f == "M" {
+            out = out + _sqPad(mi, 2)
+        } else if f == "p" {
+            out = out + half
+        } else if f == "P" {
+            out = out + toLower(half)
+        } else if f == "R" {
+            out = out + _sqPad(h, 2) + ":" + _sqPad(mi, 2)
+        } else if f == "s" {
+            out = out + _sqIntText(floor(ms / 1000))
+        } else if f == "S" {
+            out = out + _sqPad(sec, 2)
+        } else if f == "T" {
+            out = out + _sqPad(h, 2) + ":" + _sqPad(mi, 2) + ":" + _sqPad(sec, 2)
+        } else if f == "u" {
+            out = out + toString((wd + 6) % 7 + 1)
+        } else if f == "w" {
+            out = out + toString(wd)
+        } else if f == "W" {
+            out = out + _sqPad(floor((doy + 7 - (wd + 6) % 7) / 7), 2)
+        } else if f == "Y" {
+            out = out + year
+        } else if f == "F" {
+            out = out + year + "-" + _sqPad(c[1], 2) + "-" + _sqPad(c[2], 2)
+        } else if f == "%" {
+            out = out + "%"
+        } else {
+            return null
+        }
+    }
+    return out
+}
+
+func _sqSubsec(args) {
+    for a in args {
+        if isString(a) && startsWith(toLower(trim(a)), "subsec") {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- функції
+
+func _sqQuoteVal(v) {
+    if v == null {
+        return "NULL"
+    }
+    if isString(v) {
+        return "'" + replace(v, "'", "''") + "'"
+    }
+    if isArray(v) {
+        return "X'" + toUpper(bytesToHex(v)) + "'"
+    }
+    return _sqText(v)
+}
+
+func _sqPrintf(args) {
+    if len(args) == 0 || args[0] == null {
+        return null
+    }
+    var fmt = _sqText(args[0])
+    var out = []
+    var k = [1]
+    var next = func() {
+        k[0] = k[0] + 1
+        if k[0] - 1 < len(args) {
+            return args[k[0] - 1]
+        }
+        return null
+    }
+    for x in regexFindAll(fmt, "%[-+ 0,#!]*(?:[0-9]+|\\*)?(?:\\.(?:[0-9]+|\\*))?l{0,2}[a-zA-Z%]|[^%]+|%") {
+        if !startsWith(x, "%") || x == "%" {
+            append(out, x)
+            continue
+        }
+        var kind = substring(x, len(x) - 1, 1)
+        if kind == "%" {
+            append(out, "%")
+            continue
+        }
+        var flags = substring(regexMatch(x, "^%[-+ 0,#!]*"), 1)
+        var rest = substring(x, 1 + len(flags))
+        var width = 0
+        if startsWith(rest, "*") {
+            width = _sqDouble(_sqCast(next(), "INT"))
+            rest = substring(rest, 1)
+        } else {
+            var wm = regexMatch(rest, "^[0-9]+")
+            if wm != null {
+                width = toInt(wm)
+                rest = substring(rest, len(wm))
+            }
+        }
+        var prec = -1
+        if startsWith(rest, ".") {
+            if startsWith(rest, ".*") {
+                prec = _sqDouble(_sqCast(next(), "INT"))
+            } else {
+                prec = toInt(regexMatch(substring(rest, 1), "^[0-9]+"))
+            }
+        }
+        var s = ""
+        var num = false
+        if kind == "d" || kind == "i" || kind == "u" {
+            s = _sqIntText(_sqOr(_sqCast(next(), "INT"), 0))
+            num = true
+            if contains(flags, ",") {
+                var neg = startsWith(s, "-")
+                var d = replace(s, "-", "")
+                var g = ""
+                while len(d) > 3 {
+                    g = "," + substring(d, len(d) - 3) + g
+                    d = substring(d, 0, len(d) - 3)
+                }
+                s = d + g
+                if neg {
+                    s = "-" + s
+                }
+            }
+        } else if kind == "f" {
+            if prec < 0 {
+                prec = 6
+            }
+            s = _sqFixed(_sqDouble(_sqOr(_sqNum(next()), 0)), prec)
+            num = true
+        } else if kind == "x" || kind == "X" || kind == "o" {
+            var h = _sqHalves(_sqOr(_sqCast(next(), "INT"), 0))
+            if kind == "o" {
+                _sqUnsup("printf %o")
+            }
+            s = regexReplace(bytesToHex(u32be((h[0] + SQ_TWO32) % SQ_TWO32)) + bytesToHex(u32be(h[1])), "^0+(?=.)", "")
+            if kind == "X" {
+                s = toUpper(s)
+            }
+        } else if kind == "s" || kind == "z" {
+            s = _sqOr(_sqText(next()), "")
+            if prec >= 0 {
+                s = substring(s, 0, min([prec, len(s)]))
+            }
+        } else if kind == "c" {
+            s = substring(_sqOr(_sqText(next()), ""), 0, 1)
+        } else if kind == "q" {
+            s = replace(_sqOr(_sqText(next()), "(NULL)"), "'", "''")
+        } else if kind == "Q" {
+            var qv = _sqText(next())
+            s = _sqQuoteVal(qv)
+        } else if kind == "w" {
+            s = replace(_sqOr(_sqText(next()), "(NULL)"), "\"", "\"\"")
+        } else {
+            _sqUnsup("printf %" + kind)
+        }
+        if num && !startsWith(s, "-") {
+            if contains(flags, "+") {
+                s = "+" + s
+            } else if contains(flags, " ") {
+                s = " " + s
+            }
+        }
+        while len(s) < width {
+            if contains(flags, "-") {
+                s = s + " "
+            } else if contains(flags, "0") && kind != "s" {
+                var sg = regexMatch(s, "^[-+ ]")
+                if sg == null {
+                    sg = ""
+                }
+                s = sg + "0" + substring(s, len(sg))
+            } else {
+                s = " " + s
+            }
+        }
+        append(out, s)
+    }
+    return join(out, "")
+}
+
+func _sqOr(v, other) {
+    if v == null {
+        return other
+    }
+    return v
+}
+
+func _sqSubstr(args) {
+    var s = args[0]
+    if s == null || args[1] == null || (len(args) > 2 && args[2] == null) {
+        return null
+    }
+    var bytes = isArray(s)
+    if !bytes {
+        s = _sqText(s)
+    }
+    var chars = s
+    var n = 0
+    if bytes {
+        n = len(s)
+    } else {
+        n = _sqLen(s)
+        if n != len(s) {
+            chars = _sqChars(s)
+        }
+    }
+    var from = _sqDouble(_sqCast(args[1], "INT"))
+    var count = n + abs(from) + 1
+    if len(args) > 2 {
+        count = _sqDouble(_sqCast(args[2], "INT"))
+    }
+    // як у SQLite: від'ємна довжина - символи ПЕРЕД початком
+    if from < 0 {
+        from = from + n
+        if from < 0 {
+            if count > 0 {
+                count = max([0, count + from])
+            }
+            from = 0
+        }
+    } else if from > 0 {
+        from = from - 1
+    } else if count > 0 {
+        count = count - 1
+    }
+    if count < 0 {
+        count = 0 - count
+        from = from - count
+        if from < 0 {
+            count = count + from
+            from = 0
+        }
+    }
+    var to = min([n, from + count])
+    if from >= to {
+        if bytes {
+            return []
+        }
+        return ""
+    }
+    if bytes {
+        return slice(s, from, to)
+    }
+    if isArray(chars) {
+        return join(slice(chars, from, to), "")
+    }
+    return substring(s, from, to - from)
+}
+
+func _sqTrim(args, left, right) {
+    if args[0] == null || (len(args) > 1 && args[1] == null) {
+        return null
+    }
+    var s = _sqChars(_sqText(args[0]))
+    var set = [" "]
+    if len(args) > 1 {
+        set = _sqChars(_sqText(args[1]))
+    }
+    var a = 0
+    var b = len(s)
+    while left && a < b && contains(set, s[a]) {
+        a = a + 1
+    }
+    while right && b > a && contains(set, s[b - 1]) {
+        b = b - 1
+    }
+    return join(slice(s, a, b), "")
+}
+
+// Рівно посередині - від нуля (2.25 -> 2.3), як SQLite; toFixed округлює до парного
+func _sqFixed(x, prec) {
+    var s = toFixed(x, prec)
+    var y = abs(x) * pow(10, prec)
+    if y < 4503599627370496 && floor(y) + 0.5 == y && regexTest(toFixed(x, prec + 30), "50{29}$") {
+        s = toFixed((floor(y) + 1) / pow(10, prec), prec)
+        if x < 0 {
+            s = "-" + s
+        }
+    }
+    return s
+}
+
+func _sqRound(args) {
+    var v = _sqNum(args[0])
+    if v == null || (len(args) > 1 && args[1] == null) {
+        return null
+    }
+    var d = 0
+    if len(args) > 1 {
+        d = clamp(_sqDouble(_sqCast(args[1], "INT")), 0, 30)
+    }
+    var x = _sqDouble(v)
+    if abs(x) >= 4503599627370496 {
+        return _sqReal(x)
+    }
+    if d == 0 {
+        if x < 0 {
+            return _sqReal(0 - floor(0.5 - x))
+        }
+        return _sqReal(floor(x + 0.5))
+    }
+    return _sqReal(toDouble(_sqFixed(x, min([d, 15]))))
+}
+
+func _sqMath1(v, fn) {
+    if v == null || isArray(v) {
+        return null
+    }
+    if isString(v) {
+        v = _sqWholeNum(v)
+        if v == null {
+            return null
+        }
+    }
+    return _sqReal(fn(_sqDouble(v)))
+}
+
+// Назва -> [найменше аргументів, найбільше, функція(масив значень)]
+func _sqFuncs() {
+    var m = newMap()
+    var def = func(names, lo, hi, fn) {
+        for n in split(names, " ") {
+            mapSet(m, n, [lo, hi, fn])
+        }
+    }
+    def("abs", 1, 1, func(a) {
+        var v = _sqNum(a[0])
+        if v == null {
+            return null
+        }
+        if _sqDouble(v) < 0 {
+            return _sqNegate(v)
+        }
+        return v
+    })
+    def("lower", 1, 1, func(a) {
+        if a[0] == null {
+            return null
+        }
+        return _sqLower(_sqText(a[0]))
+    })
+    def("upper", 1, 1, func(a) {
+        if a[0] == null {
+            return null
+        }
+        var s = _sqText(a[0])
+        if utf8ByteCount(s) == len(s) {
+            return toUpper(s)
+        }
+        var out = []
+        for c in _sqChars(s) {
+            if utf8ByteCount(c) == 1 {
+                append(out, toUpper(c))
+            } else {
+                append(out, c)
+            }
+        }
+        return join(out, "")
+    })
+    def("length", 1, 1, func(a) {
+        if a[0] == null {
+            return null
+        }
+        if isArray(a[0]) {
+            return len(a[0])
+        }
+        return _sqLen(_sqText(a[0]))
+    })
+    def("octet_length", 1, 1, func(a) {
+        if a[0] == null {
+            return null
+        }
+        if isArray(a[0]) {
+            return len(a[0])
+        }
+        return utf8ByteCount(_sqText(a[0]))
+    })
+    def("typeof", 1, 1, func(a) {
+        var v = a[0]
+        if v == null {
+            return "null"
+        }
+        if isString(v) {
+            return "text"
+        }
+        if isArray(v) {
+            return "blob"
+        }
+        if _sqIsInt(v) {
+            return "integer"
+        }
+        return "real"
+    })
+    def("substr substring", 2, 3, _sqSubstr)
+    def("trim", 1, 2, func(a) { return _sqTrim(a, true, true) })
+    def("ltrim", 1, 2, func(a) { return _sqTrim(a, true, false) })
+    def("rtrim", 1, 2, func(a) { return _sqTrim(a, false, true) })
+    def("replace", 3, 3, func(a) {
+        if a[0] == null || a[1] == null || a[2] == null {
+            return null
+        }
+        var what = _sqText(a[1])
+        if what == "" {
+            return _sqText(a[0])
+        }
+        return replace(_sqText(a[0]), what, _sqText(a[2]))
+    })
+    def("instr", 2, 2, func(a) {
+        if a[0] == null || a[1] == null {
+            return null
+        }
+        if isArray(a[0]) && isArray(a[1]) {
+            var i = 0
+            while i + len(a[1]) <= len(a[0]) {
+                if bytesEqual(slice(a[0], i, i + len(a[1])), a[1]) {
+                    return i + 1
+                }
+                i = i + 1
+            }
+            return 0
+        }
+        var s = _sqText(a[0])
+        var at = indexOf(s, _sqText(a[1]))
+        if at <= 0 {
+            return at + 1
+        }
+        return _sqLen(substring(s, 0, at)) + 1
+    })
+    def("hex", 1, 1, func(a) {
+        if a[0] == null {
+            return ""
+        }
+        if isArray(a[0]) {
+            return toUpper(bytesToHex(a[0]))
+        }
+        return toUpper(bytesToHex(utf8Encode(_sqText(a[0]))))
+    })
+    def("unhex", 1, 1, func(a) {
+        if a[0] == null {
+            return null
+        }
+        var s = _sqText(a[0])
+        if len(s) % 2 != 0 || !regexTest(s, "^[0-9a-fA-F]*$") {
+            return null
+        }
+        return hexToBytes(s)
+    })
+    def("quote", 1, 1, func(a) { return _sqQuoteVal(a[0]) })
+    def("round", 1, 2, _sqRound)
+    def("nullif", 2, 2, func(a) {
+        if a[0] != null && a[1] != null && _sqCmp(a[0], a[1], null) == 0 {
+            return null
+        }
+        return a[0]
+    })
+    def("min", 2, 100, func(a) { return _sqPick(a, -1) })
+    def("max", 2, 100, func(a) { return _sqPick(a, 1) })
+    def("sign", 1, 1, func(a) {
+        if a[0] == null || isArray(a[0]) || (isString(a[0]) && _sqWholeNum(a[0]) == null) {
+            return null
+        }
+        var x = _sqDouble(_sqNum(a[0]))
+        if x > 0 {
+            return 1
+        }
+        if x < 0 {
+            return -1
+        }
+        return 0
+    })
+    def("char", 0, 100, func(a) {
+        var out = ""
+        for v in a {
+            var c = _sqDouble(_sqOr(_sqCast(v, "INT"), 0))
+            if c >= 65536 {
+                out = out + fromCharCode(55296 + floor((c - 65536) / 1024)) + fromCharCode(56320 + (c - 65536) % 1024)
+            } else {
+                out = out + fromCharCode(c)
+            }
+        }
+        return out
+    })
+    def("unicode", 1, 1, func(a) {
+        if a[0] == null || _sqText(a[0]) == "" {
+            return null
+        }
+        var c = _sqChars(_sqText(a[0]))[0]
+        if len(c) == 2 {
+            return (charCode(c) - 55296) * 1024 + charCode(substring(c, 1, 1)) - 56320 + 65536
+        }
+        return charCode(c)
+    })
+    def("random", 0, 0, func(a) {
+        var b = secureRandomBytes(8)
+        return _sqBig(readI32be(b, 0), readU32be(b, 4))
+    })
+    def("randomblob", 1, 1, func(a) { return secureRandomBytes(max([1, _sqDouble(_sqCast(a[0], "INT"))])) })
+    def("zeroblob", 1, 1, func(a) { return _sqZeros(_sqDouble(_sqCast(a[0], "INT"))) })
+    def("printf format", 0, 100, _sqPrintf)
+    def("concat", 1, 100, func(a) {
+        var out = ""
+        for v in a {
+            out = out + _sqOr(_sqText(v), "")
+        }
+        return out
+    })
+    def("concat_ws", 2, 100, func(a) {
+        if a[0] == null {
+            return null
+        }
+        var out = []
+        for v in slice(a, 1, len(a)) {
+            if v != null {
+                append(out, _sqText(v))
+            }
+        }
+        return join(out, _sqText(a[0]))
+    })
+    def("glob", 2, 2, func(a) {
+        if a[0] == null || a[1] == null {
+            return null
+        }
+        return _sqFlag(_sqGlob(_sqText(a[1]), _sqText(a[0])))
+    })
+    def("like", 2, 3, func(a) {
+        if a[0] == null || a[1] == null {
+            return null
+        }
+        var esc = null
+        if len(a) > 2 {
+            esc = _sqText(a[2])
+        }
+        return _sqFlag(_sqLike(_sqText(a[1]), _sqText(a[0]), esc))
+    })
+    def("likely unlikely", 1, 1, func(a) { return a[0] })
+    def("sqlite_version", 0, 0, func(a) { return "3.46.1" })
+    // дати
+    def("date", 0, 100, func(a) { return _sqStrftime("%Y-%m-%d", _sqDate(a)) })
+    def("time", 0, 100, func(a) {
+        if _sqSubsec(a) {
+            return _sqStrftime("%H:%M:%f", _sqDate(a))
+        }
+        return _sqStrftime("%H:%M:%S", _sqDate(a))
+    })
+    def("datetime", 0, 100, func(a) {
+        if _sqSubsec(a) {
+            return _sqStrftime("%Y-%m-%d %H:%M:%f", _sqDate(a))
+        }
+        return _sqStrftime("%Y-%m-%d %H:%M:%S", _sqDate(a))
+    })
+    def("julianday", 0, 100, func(a) {
+        var ms = _sqDate(a)
+        if ms == null {
+            return null
+        }
+        return _sqReal(ms / SQ_DAY + 2440587.5)
+    })
+    def("unixepoch", 0, 100, func(a) {
+        var ms = _sqDate(a)
+        if ms == null {
+            return null
+        }
+        if _sqSubsec(a) {
+            return _sqReal(ms / 1000)
+        }
+        return floor(ms / 1000)
+    })
+    def("strftime", 1, 100, func(a) { return _sqStrftime(_sqText(a[0]), _sqDate(slice(a, 1, len(a)))) })
+    // математика
+    def("sqrt", 1, 1, func(a) { return _sqMath1(a[0], sqrt) })
+    def("exp", 1, 1, func(a) { return _sqMath1(a[0], exp) })
+    def("ln", 1, 1, func(a) { return _sqMath1(a[0], _sqLn) })
+    def("log10", 1, 1, func(a) { return _sqMath1(a[0], func(x) { return _sqLn(x) / log(10) }) })
+    def("log2", 1, 1, func(a) { return _sqMath1(a[0], func(x) { return _sqLn(x) / log(2) }) })
+    def("log", 1, 2, func(a) {
+        if len(a) == 1 {
+            return _sqMath1(a[0], func(x) { return _sqLn(x) / log(10) })
+        }
+        var base = _sqMath1(a[0], _sqLn)
+        var val = _sqMath1(a[1], _sqLn)
+        if base == null || val == null {
+            return null
+        }
+        return _sqReal(_sqDouble(val) / _sqDouble(base))
+    })
+    def("sin", 1, 1, func(a) { return _sqMath1(a[0], sin) })
+    def("cos", 1, 1, func(a) { return _sqMath1(a[0], cos) })
+    def("tan", 1, 1, func(a) { return _sqMath1(a[0], tan) })
+    def("asin", 1, 1, func(a) { return _sqMath1(a[0], asin) })
+    def("acos", 1, 1, func(a) { return _sqMath1(a[0], acos) })
+    def("atan", 1, 1, func(a) { return _sqMath1(a[0], atan) })
+    def("atan2", 2, 2, func(a) {
+        if a[0] == null || a[1] == null {
+            return null
+        }
+        return _sqReal(atan2(_sqDouble(_sqNum(a[0])), _sqDouble(_sqNum(a[1]))))
+    })
+    def("pi", 0, 0, func(a) { return 3.141592653589793 })
+    def("radians", 1, 1, func(a) { return _sqMath1(a[0], func(x) { return x * 3.141592653589793 / 180 }) })
+    def("degrees", 1, 1, func(a) { return _sqMath1(a[0], func(x) { return x * 180 / 3.141592653589793 }) })
+    def("pow power", 2, 2, func(a) {
+        if a[0] == null || a[1] == null {
+            return null
+        }
+        return _sqReal(pow(_sqDouble(_sqNum(a[0])), _sqDouble(_sqNum(a[1]))))
+    })
+    def("mod", 2, 2, func(a) {
+        if a[0] == null || a[1] == null || _sqDouble(_sqNum(a[1])) == 0 {
+            return null
+        }
+        return _sqReal(_sqDouble(_sqNum(a[0])) % _sqDouble(_sqNum(a[1])))
+    })
+    def("floor", 1, 1, func(a) { return _sqWhole(a[0], floor) })
+    def("ceil ceiling", 1, 1, func(a) { return _sqWhole(a[0], ceil) })
+    def("trunc", 1, 1, func(a) {
+        return _sqWhole(a[0], func(x) {
+            if x < 0 {
+                return 0 - floor(0 - x)
+            }
+            return floor(x)
+        })
+    })
+    return m
+}
+
+func _sqWhole(v, fn) {
+    v = _sqNum(v)
+    if v == null || _sqIsInt(v) {
+        return v
+    }
+    return _sqReal(fn(_sqDouble(v)))
+}
+
+func _sqLn(x) {
+    if x <= 0 {
+        return 0 / 0.0
+    }
+    return log(x)
+}
+
+func _sqFlag(b) {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+func _sqPick(a, sign) {
+    var best = a[0]
+    for v in a {
+        if v == null {
+            return null
+        }
+        if _sqCmp(v, best, null) * sign > 0 {
+            best = v
+        }
+    }
+    return best
+}
+
+// Ключ для DISTINCT, GROUP BY і з'єднань: рівні за SQL значення - рівні рядки
+func _sqKeyText(vals, colls) {
+    var out = []
+    var i = 0
+    while i < len(vals) {
+        var v = vals[i]
+        if v == null {
+            append(out, "n")
+        } else if isString(v) {
+            if colls[i] == "NOCASE" {
+                v = _sqLower(v)
+            } else if colls[i] == "RTRIM" {
+                v = _sqRtrim(v)
+            }
+            append(out, "s" + toString(len(v)) + ":" + v)
+        } else if isArray(v) {
+            append(out, "b" + bytesToHex(v))
+        } else if isNumber(v) {
+            append(out, toString(v))
+        } else if _sqIsBig(v) {
+            append(out, "i" + _sqIntText(v))
+        } else if abs(v.v) >= SQ_SAFE && abs(v.v) < 9223372036854775808 {
+            append(out, "i" + _sqIntText(_sqRealToInt(v)))
+        } else {
+            append(out, toString(v.v))
+        }
+        i = i + 1
+    }
+    return join(out, "|")
+}
