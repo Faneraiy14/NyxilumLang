@@ -1,0 +1,521 @@
+// tools/learn.nx - `nx learn`: курс системного режиму. Скрипт виконує сам nx (nxhost-nx/main.nx, nhCmdLearn).
+// Аргументи від nx: шлях до nx, версія, платформа, далі - від людини.
+// Завдання - tools/learn/NN_назва.txt (формат - у tools/learn/README.txt), код людини - у теці ~/nx-learn
+// (NX_LEARN_DIR - інша), поступ - progress.json там само. Розв'язків тут нема навмисне: вони лише в tests/learn.
+
+var ARGS = scriptArgs()
+var NX = ARGS[0]
+var TASKS_DIR = scriptDir() + "/learn"
+var RUN_MS = 10000          // довше програма завдання не працює: цикл без кінця
+var OUT_MAX = 1000000       // і більше не друкує
+
+// дописується до коду людини, коли завдання перевіряє її функції
+var HARNESS = "
+func expect(what: ptr<uint8>, got: int64, want: int64) {
+    if got != want {
+        print(\"\${what} дає \${got}, а має бути \${want}\")
+        exit(3)
+    }
+}
+
+func expectBool(what: ptr<uint8>, got: bool, want: bool) {
+    if got != want {
+        print(\"\${what} дає \${got}, а має бути \${want}\")
+        exit(3)
+    }
+}
+
+func expectFloat(what: ptr<uint8>, got: float64, want: float64) {
+    var d = got - want
+    if d > 0.000001 || d < -0.000001 {
+        print(\"\${what} дає \${got}, а має бути \${want}\")
+        exit(3)
+    }
+}
+
+func expectText(what: ptr<uint8>, got: ptr<uint8>, want: ptr<uint8>) {
+    if got == null {
+        print(\"\${what} дає null, а має бути «\${want}»\")
+        exit(3)
+    }
+    if !strEq(got, want) {
+        print(\"\${what} дає «\${got}», а має бути «\${want}»\")
+        exit(3)
+    }
+}
+"
+
+func fail(msg) {
+    print("nx learn: " + msg)
+    exit(1)
+}
+
+func learnDir() {
+    var d = osEnv("NX_LEARN_DIR")
+    if d != null && d != "" {
+        return d
+    }
+    for k in ["HOME", "USERPROFILE"] {
+        var h = osEnv(k)
+        if h != null && h != "" {
+            return h + "/nx-learn"
+        }
+    }
+    fail("не знаю, де твоя домашня тека - задай NX_LEARN_DIR")
+}
+
+var DIR = learnDir()
+
+// ---------- завдання ----------
+
+// частини файлу: «--- назва» починає нову; до першої - «# Назва» і рядки «ключ: значення»
+func loadTask(id) {
+    var t = newMap()
+    mapSet(t, "id", id)
+    mapSet(t, "need", [])
+    mapSet(t, "ban", [])
+    mapSet(t, "hints", [])
+    var part = ""
+    var buf = []
+    var lines = split(replace(readFile(TASKS_DIR + "/" + id + ".txt"), "\r", ""), "\n")
+    append(lines, "--- кінець")
+    for l in lines {
+        if startsWith(l, "--- ") {
+            var text = join(buf, "\n")
+            if part == "підказка" {
+                append(mapGet(t, "hints"), trim(text))
+            } else if part != "" {
+                mapSet(t, part, text)
+            }
+            part = trim(substring(l, 4, len(l) - 4))
+            buf = []
+        } else if part != "" {
+            append(buf, l)
+        } else if startsWith(l, "# ") {
+            mapSet(t, "title", substring(l, 2, len(l) - 2))
+        } else if startsWith(l, "розділ: ") {
+            mapSet(t, "chapter", substring(l, 8, len(l) - 8))
+        } else if startsWith(l, "треба: ") {
+            append(mapGet(t, "need"), split(substring(l, 7, len(l) - 7), " :: "))
+        } else if startsWith(l, "не треба: ") {
+            append(mapGet(t, "ban"), split(substring(l, 10, len(l) - 10), " :: "))
+        }
+    }
+    return t
+}
+
+func taskIds() {
+    if !dirExists(TASKS_DIR) {
+        fail("нема теки із завданнями: " + TASKS_DIR)
+    }
+    var r = []
+    for f in listDir(TASKS_DIR) {
+        if regexTest(f, "^[0-9][0-9]_[a-z0-9_]+\\.txt$") {
+            append(r, substring(f, 0, len(f) - 4))
+        }
+    }
+    return sort(r, func(a, b) {
+        return toInt(substring(a, 0, 2)) - toInt(substring(b, 0, 2))
+    })
+}
+
+var IDS = taskIds()
+
+// ---------- поступ ----------
+
+func loadState() {
+    var st = null
+    if fileExists(DIR + "/progress.json") {
+        try {
+            st = fromJson(readFile(DIR + "/progress.json"))
+        } catch (e) {
+            print("progress.json зіпсовано - починаю поступ спочатку (твій код на місці)")
+        }
+    }
+    if st == null || typeOf(st) != typeOf(newMap()) {
+        st = newMap()
+    }
+    if !isArray(mapGet(st, "done")) {
+        mapSet(st, "done", [])
+    }
+    if mapGet(st, "hints") == null || typeOf(mapGet(st, "hints")) != typeOf(newMap()) {
+        mapSet(st, "hints", newMap())
+    }
+    if indexOf(IDS, mapGet(st, "now")) < 0 {
+        mapSet(st, "now", nextTask(st, IDS[0]))
+    }
+    return st
+}
+
+func saveState(st) {
+    // спершу поруч, потім на місце: обрив посеред запису не з'їсть поступ
+    writeFile(DIR + "/progress.json.new", toJson(st))
+    if fileExists(DIR + "/progress.json") {
+        deleteFile(DIR + "/progress.json")
+    }
+    movePath(DIR + "/progress.json.new", DIR + "/progress.json")
+}
+
+func isDone(st, id) {
+    return indexOf(mapGet(st, "done"), id) >= 0
+}
+
+func doneCount(st) {
+    var n = 0
+    for id in IDS {
+        if isDone(st, id) {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// перше незроблене від id далі, а як там усе - від початку; усе зроблено - саме id
+func nextTask(st, id) {
+    var k = indexOf(IDS, id)
+    for i in 0..len(IDS) {
+        var c = IDS[(k + i) % len(IDS)]
+        if !isDone(st, c) {
+            return c
+        }
+    }
+    return id
+}
+
+func codePath(id) {
+    return DIR + "/" + id + ".nx"
+}
+
+func ensureCode(t) {
+    var p = codePath(mapGet(t, "id"))
+    if !fileExists(p) {
+        writeFile(p, trim(mapGet(t, "код")) + "\n")
+    }
+    return p
+}
+
+// ---------- перевірка ----------
+
+// код без коментарів і рядків: вимоги «треба» і «не треба» дивляться лише на саму програму
+func bareCode(src) {
+    var s = regexReplace(src, "\"([^\"\\\\\\n]|\\\\.)*\"", "\"\"")
+    return regexReplace(s, "//[^\n]*", "")
+}
+
+func lineEnds(s) {
+    var r = []
+    for l in split(replace(s, "\r", ""), "\n") {
+        append(r, regexReplace(l, "[ \t]+$", ""))
+    }
+    while len(r) > 0 && r[len(r) - 1] == "" {
+        pop(r)
+    }
+    return r
+}
+
+// запустити зібрану програму: {code, out, err, why}; why - "" / "time" / "flood"
+func runProgram(exe, input) {
+    var opt = newMap()
+    mapSet(opt, "cwd", DIR + "/.check")
+    if input != "" {
+        mapSet(opt, "interactive", true)
+    }
+    var r = newMap()
+    mapSet(r, "why", "")
+    var h = procStart(exe, [], opt)
+    if input != "" {
+        try {
+            procWrite(h, input)
+        } catch (e) {
+            // програма скінчилась, не дочитавши ввід, - це не помилка
+        }
+        procCloseInput(h)
+    }
+    var until = timeMs() + RUN_MS
+    while procIsRunning(h) {
+        if timeMs() > until {
+            mapSet(r, "why", "time")
+            procKill(h)
+            break
+        }
+        if len(procOutput(h)) > OUT_MAX {
+            mapSet(r, "why", "flood")
+            procKill(h)
+            break
+        }
+        sleep(10)
+    }
+    mapSet(r, "code", procWait(h))
+    if input != "" {
+        // з відкритим вводом procWait не чекає, поки дочитається вивід: ще трохи, доки перестане рости
+        var was = -1
+        while len(procOutput(h)) != was {
+            was = len(procOutput(h))
+            sleep(80)
+        }
+    }
+    mapSet(r, "out", procOutput(h))
+    mapSet(r, "err", procErrorOutput(h))
+    return r
+}
+
+func bad(msg) {
+    print("✗ " + msg)
+    return false
+}
+
+// показати, де вивід розійшовся з потрібним
+func compareOut(got, want) {
+    var g = lineEnds(got)
+    var w = lineEnds(want)
+    for i in 0..max(len(g), len(w)) {
+        if i >= len(g) {
+            return bad("Програма надрукувала замало: рядка " + toString(i + 1) + " нема, а має бути «" + w[i] + "»")
+        }
+        if i >= len(w) {
+            return bad("Програма надрукувала зайве, рядок " + toString(i + 1) + ": «" + g[i] + "»")
+        }
+        if g[i] != w[i] {
+            print("✗ Рядок " + toString(i + 1) + " не такий:")
+            print("    є:         " + g[i])
+            print("    має бути:  " + w[i])
+            return false
+        }
+    }
+    return true
+}
+
+func checkTask(t) {
+    var id = mapGet(t, "id")
+    var src = readFile(ensureCode(t))
+    var bare = bareCode(src)
+    var tested = mapHas(t, "тест")
+    var code = src
+    if tested {
+        // main людини лишається (для своїх проб), але запускається перевірка
+        code = regexReplace(src, "\\bfunc[ \t]+main[ \t]*\\(", "func learnOwnMain(") + "\n" + HARNESS + mapGet(t, "тест")
+    }
+    var work = DIR + "/.check"
+    makeDir(work)
+    var file = work + "/" + id + ".nx"
+    var exe = work + "/" + id
+    if startsWith(ARGS[2], "win") {
+        exe = exe + ".exe"
+    }
+    if fileExists(exe) {
+        deleteFile(exe)
+    }
+    writeFile(file, code)
+    var c = procRun(NX, ["compile-native", file, "-o", exe, "--check"])
+    if c.exitCode != 0 || !fileExists(exe) {
+        print(trim(c.stdout + c.stderr))
+        return bad("Ще не збирається - прочитай повідомлення вище: там рядок і порада")
+    }
+    for b in mapGet(t, "ban") {
+        if regexTest(bare, b[0]) {
+            return bad(b[1])
+        }
+    }
+    for n in mapGet(t, "need") {
+        if !regexTest(bare, n[0]) {
+            return bad(n[1])
+        }
+    }
+    var input = ""
+    if mapHas(t, "вхід") {
+        input = mapGet(t, "вхід")
+    }
+    var r = runProgram(exe, input)
+    var why = mapGet(r, "why")
+    if why == "time" {
+        return bad("Програма не зупинилась за " + toString(RUN_MS / 1000) + " с - схоже на цикл без кінця: чи змінюється те, що в умові?")
+    }
+    if why == "flood" {
+        return bad("Програма друкує без зупину - схоже на цикл без кінця: чи змінюється те, що в умові?")
+    }
+    var err = trim(mapGet(r, "err"))
+    if mapGet(r, "code") == 3 && tested {
+        return bad(trim(mapGet(r, "out")))
+    }
+    if mapGet(r, "code") != 0 {
+        if err != "" {
+            print(err)
+        }
+        return bad("Програма впала (код " + toString(mapGet(r, "code")) + ")")
+    }
+    if !tested && !compareOut(mapGet(r, "out"), mapGet(t, "вивід")) {
+        return false
+    }
+    if err != "" {
+        print(err)
+        return bad("Результат правильний, але з пам'яттю ще не все - див. вище")
+    }
+    return true
+}
+
+// ---------- команди ----------
+
+func num(id) {
+    return toString(toInt(substring(id, 0, 2)))
+}
+
+func show(st, id) {
+    var t = loadTask(id)
+    var p = ensureCode(t)
+    print("")
+    print("Завдання " + num(id) + " з " + toString(len(IDS)) + " · " + mapGet(t, "chapter") + " · " + mapGet(t, "title"))
+    print("")
+    print(trim(mapGet(t, "про")))
+    print("")
+    print("Твій файл:   " + p)
+    print("Запустити:   nx native \"" + p + "\"")
+    print("Перевірити:  nx learn check      Підказка: nx learn hint")
+}
+
+func cmdCheck(st) {
+    var id = mapGet(st, "now")
+    var t = loadTask(id)
+    if !checkTask(t) {
+        exit(1)
+    }
+    if !isDone(st, id) {
+        append(mapGet(st, "done"), id)
+    }
+    var n = doneCount(st)
+    mapSet(st, "now", nextTask(st, id))
+    saveState(st)
+    print("✓ Правильно! Зроблено " + toString(n) + " з " + toString(len(IDS)))
+    if n == len(IDS) {
+        print("Це весь курс. Тепер - свій проєкт: GUIDE.uk.md, теки native-examples і lib/sys")
+        return
+    }
+    var nt = loadTask(mapGet(st, "now"))
+    if mapGet(nt, "chapter") != mapGet(t, "chapter") {
+        print("Новий розділ: " + mapGet(nt, "chapter"))
+    }
+    print("Далі - «" + mapGet(nt, "title") + "»: nx learn")
+}
+
+func cmdHint(st) {
+    var id = mapGet(st, "now")
+    var hs = mapGet(loadTask(id), "hints")
+    var seen = mapGet(mapGet(st, "hints"), id)
+    if !isNumber(seen) || seen < 0 {
+        seen = 0
+    }
+    if seen < len(hs) {
+        seen = seen + 1
+        mapSet(mapGet(st, "hints"), id, seen)
+        saveState(st)
+    }
+    for i in 0..min(seen, len(hs)) {
+        print(toString(i + 1) + ". " + hs[i])
+    }
+    if seen >= len(hs) {
+        print("(більше підказок нема)")
+    } else {
+        print("(є ще: nx learn hint)")
+    }
+}
+
+func cmdList(st) {
+    var ch = ""
+    for id in IDS {
+        var t = loadTask(id)
+        if mapGet(t, "chapter") != ch {
+            ch = mapGet(t, "chapter")
+            print("")
+            print(ch)
+        }
+        var mark = " "
+        if isDone(st, id) {
+            mark = "✓"
+        }
+        var now = ""
+        if id == mapGet(st, "now") {
+            now = "   ← зараз"
+        }
+        print("  " + mark + " " + substring(id, 0, 2) + "  " + mapGet(t, "title") + now)
+    }
+    print("")
+    print("Зроблено " + toString(doneCount(st)) + " з " + toString(len(IDS)))
+}
+
+func cmdGo(st, n) {
+    for id in IDS {
+        if num(id) == n || substring(id, 0, 2) == n {
+            mapSet(st, "now", id)
+            saveState(st)
+            show(st, id)
+            return
+        }
+    }
+    fail("завдання «" + n + "» нема - є 1.." + toString(len(IDS)))
+}
+
+// старий код не губиться: лягає поруч як .bak, .bak2...
+func cmdReset(st) {
+    var id = mapGet(st, "now")
+    var p = codePath(id)
+    if fileExists(p) {
+        var b = p + ".bak"
+        var k = 2
+        while fileExists(b) {
+            b = p + ".bak" + toString(k)
+            k = k + 1
+        }
+        movePath(p, b)
+        print("Твій код збережено: " + b)
+    }
+    show(st, id)
+}
+
+func help() {
+    print("nx learn         - поточне завдання")
+    print("nx learn check   - перевірити свій код")
+    print("nx learn hint    - підказка (щоразу наступна)")
+    print("nx learn list    - усі завдання й поступ")
+    print("nx learn go N    - перейти до завдання N")
+    print("nx learn reset   - почати завдання наново (твій код лишиться поруч як .bak)")
+    print("Код і поступ - у теці " + DIR)
+}
+
+func main() {
+    var cmd = ""
+    if len(ARGS) > 3 {
+        cmd = ARGS[3]
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        help()
+        return
+    }
+    if len(IDS) == 0 {
+        fail("у " + TASKS_DIR + " нема завдань")
+    }
+    makeDir(DIR)
+    var st = loadState()
+    if cmd == "" || cmd == "show" {
+        if doneCount(st) == 0 {
+            print("Вчимось писати на NyxilumLang у системному режимі: завдання за завданням, код пишеш ти.")
+        }
+        saveState(st)
+        show(st, mapGet(st, "now"))
+    } else if cmd == "check" {
+        cmdCheck(st)
+    } else if cmd == "hint" {
+        cmdHint(st)
+    } else if cmd == "list" {
+        cmdList(st)
+    } else if cmd == "go" && len(ARGS) > 4 {
+        cmdGo(st, ARGS[4])
+    } else if cmd == "reset" {
+        cmdReset(st)
+    } else {
+        help()
+        exit(1)
+    }
+}
+
+main()
+
+[код 0]
