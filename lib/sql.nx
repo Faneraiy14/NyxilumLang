@@ -24,7 +24,7 @@
 // Опції (мапа): tables - масив назв (типово всі); append - true: дописати в НАЯВНІ таблиці (типово наявна таблиця -
 // помилка, нічого не чіпається); progress - функція(таблиця, рядків).
 // Переносяться: таблиці, типи, NOT NULL, прості DEFAULT, первинні ключі, автонумерація, індекси, зовнішні ключі, дані.
-// НЕ переносяться (кожне - рядком у notes): подання, тригери, процедури, CHECK, часткові й обчислювані індекси.
+// НЕ переносяться (кожне - рядком у notes): подання, тригери, процедури, CHECK, коментарі, часткові й обчислювані індекси.
 // Джерело читається одним знімком (транзакція лише для читання) й не змінюється. Помилка посеред перенесення -
 // у приймачі прибирається все, що створило саме це перенесення.
 import "mysql.nx"
@@ -47,7 +47,7 @@ func sqlConnect(url) {
     } else if scheme == "postgres" || scheme == "postgresql" || scheme == "cockroachdb" {
         mapSet(db, "kind", "postgres")
         var conn = pgConnect(url)
-        mapSet(conn, "byteaBytes", true)
+        pgByteaBytes(conn)
         mapSet(db, "conn", conn)
     } else {
         throw "sql: невідома база \"" + scheme + "\" (є mysql, mariadb, postgres, cockroachdb)"
@@ -272,6 +272,10 @@ func sqlTx(db, fn) {
     var res = null
     try {
         res = fn(db)
+        if mapGet(db, "kind") == "postgres" && mapGet(mapGet(db, "conn"), "tx") == "E" {
+            // Postgres на COMMIT після помилки мовчки робить ROLLBACK
+            throw "sqlTx: усередині була помилка SQL, тож Postgres скасував транзакцію (щоб пережити помилку, оберни той запит у вкладений sqlTx)"
+        }
         if depth == 0 {
             sqlExec(db, "COMMIT", [])
         } else {
@@ -346,6 +350,9 @@ func _sqlDefault(raw, isLiteral) {
     if regexTest(s, "^(?i)(now\\(\\)|current_timestamp(\\([0-6]?\\))?|localtimestamp(\\([0-6]?\\))?|\\('now'::text\\)::timestamp.*)$") {
         return _sqlMap(["now", true])
     }
+    if regexTest(s, "^b'[01]+'$") {
+        return _sqlMap(["value", s])
+    }
     // Postgres: 'текст'::тип
     var cast = regexReplace(s, "::[a-z_ ]+(\\([0-9, ]*\\))?$", "")
     var q = _sqlUnquote(cast)
@@ -361,8 +368,22 @@ func _sqlDefault(raw, isLiteral) {
     return _sqlMap(["other", s])
 }
 
-func _sqlHasI(s, part) {
-    return indexOf(toLower(toString(s)), part) >= 0
+// Літерал так, як його показує MariaDB: \\n, \\\\, \\' ... -> самі символи (лапка - подвоєною)
+func _sqlMariaText(raw) {
+    var esc = _sqlMap(["n", "\n", "r", "\r", "t", "\t", "0", fromCharCode(0), "Z", fromCharCode(26), "b", fromCharCode(8), "'", "''"])
+    var out = []
+    var i = 0
+    while i < len(raw) {
+        var c = substring(raw, i, 1)
+        if c == "\\" && i + 1 < len(raw) {
+            i = i + 1
+            c = substring(raw, i, 1)
+            c = _sqlGetOr(esc, c, c)
+        }
+        append(out, c)
+        i = i + 1
+    }
+    return join(out, "")
 }
 
 // Колонки таблиці. type - спільна назва: bool, int16, int32, int64, uint64, float32, float64, decimal, text, bytes,
@@ -415,8 +436,7 @@ func sqlColumns(db, table) {
             // MariaDB віддає вираз SQL ('a', NULL), MySQL - саме значення, а вирази позначає в EXTRA
             var literal = !maria && !contains(extra, "default_generated") && !regexTest(toString(raw), "^(?i)current_timestamp")
             if maria && !isNull(raw) && startsWith(raw, "'") {
-                // MariaDB показує зворотну риску екранованою
-                raw = replace(raw, "\\\\", "\\")
+                raw = _sqlMariaText(raw)
             }
             var native = mapGet(r, "ct")
             if !isNull(mapGet(r, "coll")) {
@@ -426,7 +446,7 @@ func sqlColumns(db, table) {
                 "prec", mapGet(r, "prec"), "scale", mapGet(r, "scale"), "nullable", mapGet(r, "nul") == "YES",
                 "pk", _sqlGetOr(pk, mapGet(r, "name"), 0), "auto", contains(extra, "auto_increment"),
                 "default", _sqlDefault(raw, literal), "generated", regexTest(extra, "(virtual|stored|persistent) generated"),
-                "onUpdate", contains(extra, "on update"), "bit", dt == "bit", "list", dt == "enum" || dt == "set"]))
+                "onUpdate", contains(extra, "on update"), "bit", dt == "bit", "dt", dt, "coll", mapGet(r, "coll"), "cs", mapGet(r, "cs"), "list", dt == "enum" || dt == "set"]))
         }
     } else {
         var sql = "SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS ct, t.typname AS dt, t.typtype AS tk, a.attnotnull AS nn, pg_get_expr(d.adbin, d.adrelid) AS def, a.attidentity AS ident, a.attgenerated AS gen, information_schema._pg_char_max_length(a.atttypid, a.atttypmod) AS size, information_schema._pg_numeric_precision(a.atttypid, a.atttypmod) AS prec, information_schema._pg_numeric_scale(a.atttypid, a.atttypmod) AS scale, COALESCE((SELECT array_position(i.indkey::int2[], a.attnum) FROM pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary), -1) AS pk FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = $1 AND c.relkind IN ('r', 'p')) AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
@@ -449,7 +469,7 @@ func sqlColumns(db, table) {
             append(out, _sqlMap(["name", mapGet(r2, "name"), "type", gtype, "native", mapGet(r2, "ct"), "size", mapGet(r2, "size"),
                 "prec", mapGet(r2, "prec"), "scale", mapGet(r2, "scale"), "nullable", !mapGet(r2, "nn"), "pk", pkn, "auto", auto,
                 "default", _sqlDefault(def, false), "generated", gen, "onUpdate", false, "bit", false,
-                "userType", mapGet(r2, "tk") != "b"]))
+                "dt", mapGet(r2, "dt"), "userType", mapGet(r2, "tk") != "b"]))
         }
     }
     if len(out) == 0 {
@@ -490,27 +510,37 @@ func sqlIndexes(db, table) {
         var rows = mysqlQuery(mapGet(db, "conn"), "SELECT INDEX_NAME AS n, COLUMN_NAME AS c, NON_UNIQUE AS nu, SUB_PART AS sub, INDEX_TYPE AS it FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME <> 'PRIMARY' ORDER BY INDEX_NAME, SEQ_IN_INDEX", [table])
         var bad = newMap()
         for r in rows {
-            if isNull(mapGet(r, "c")) || (mapGet(r, "it") != "BTREE" && mapGet(r, "it") != "HASH") || (!isNull(mapGet(r, "sub")) && mapGet(r, "nu") == 0) {
+            if isNull(mapGet(r, "c")) || (mapGet(r, "it") != "BTREE" && mapGet(r, "it") != "HASH") {
                 mapSet(bad, mapGet(r, "n"), true)
             }
+        }
+        // довжини префіксів, KEY (body(20)): за назвою індексу - масив, як cols
+        var subs = newMap()
+        for r in rows {
+            var key = mapGet(r, "n")
+            if !mapHas(subs, key) {
+                mapSet(subs, key, [])
+            }
+            append(mapGet(subs, key), mapGet(r, "sub"))
         }
         var out = _sqlGroup(rows)
         for ix in out {
             mapSet(ix, "uniq", mapGet(ix, "nu") == 0)
             mapSet(ix, "simple", !mapHas(bad, mapGet(ix, "n")))
+            mapSet(ix, "subs", mapGet(subs, mapGet(ix, "n")))
         }
         return out
     }
-    var pg = pgQuery(mapGet(db, "conn"), "SELECT ic.relname AS n, a.attname AS c, i.indisunique AS uniq, (i.indpred IS NULL AND i.indexprs IS NULL AND am.amname = 'btree') AS simple FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam JOIN pg_class tc ON tc.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = tc.relnamespace CROSS JOIN LATERAL generate_series(0, i.indnkeyatts - 1) AS k LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k] AND i.indkey[k] <> 0 WHERE ns.nspname = current_schema() AND tc.relname = $1 AND NOT i.indisprimary ORDER BY ic.relname, k", [table])
+    var pg = pgQuery(mapGet(db, "conn"), "SELECT ic.relname AS n, a.attname AS c, i.indisunique AS uniq, (i.indpred IS NULL AND i.indexprs IS NULL AND am.amname = 'btree' AND COALESCE(to_jsonb(i) ->> 'indnullsnotdistinct', 'false') = 'false') AS simple FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam JOIN pg_class tc ON tc.oid = i.indrelid JOIN pg_namespace ns ON ns.oid = tc.relnamespace CROSS JOIN LATERAL generate_series(0, i.indnkeyatts - 1) AS k LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[k] AND i.indkey[k] <> 0 WHERE ns.nspname = current_schema() AND tc.relname = $1 AND NOT i.indisprimary ORDER BY ic.relname, k", [table])
     return _sqlGroup(pg)
 }
 
 // Зовнішні ключі: [{n, cols, ref, refCols, del, upd}]
 func sqlForeignKeys(db, table) {
     if mapGet(db, "kind") == "mysql" {
-        return _sqlGroup(mysqlQuery(mapGet(db, "conn"), "SELECT k.CONSTRAINT_NAME AS n, k.COLUMN_NAME AS c, k.REFERENCED_TABLE_NAME AS ref, k.REFERENCED_COLUMN_NAME AS rc, r.DELETE_RULE AS del, r.UPDATE_RULE AS upd FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION", [table]))
+        return _sqlGroup(mysqlQuery(mapGet(db, "conn"), "SELECT k.CONSTRAINT_NAME AS n, k.COLUMN_NAME AS c, k.REFERENCED_TABLE_NAME AS ref, k.REFERENCED_COLUMN_NAME AS rc, k.REFERENCED_TABLE_SCHEMA <> DATABASE() AS away, 0 AS lazy, r.DELETE_RULE AS del, r.UPDATE_RULE AS upd FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION", [table]))
     }
-    var fks = _sqlGroup(pgQuery(mapGet(db, "conn"), "SELECT c.conname AS n, a.attname AS c, rt.relname AS ref, ra.attname AS rc, c.confdeltype AS del, c.confupdtype AS upd FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_class rt ON rt.oid = c.confrelid CROSS JOIN LATERAL generate_series(1, array_length(c.conkey, 1)) AS k JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[k] JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = c.confkey[k] WHERE c.contype = 'f' AND ns.nspname = current_schema() AND t.relname = $1 ORDER BY c.conname, k", [table]))
+    var fks = _sqlGroup(pgQuery(mapGet(db, "conn"), "SELECT c.conname AS n, a.attname AS c, rt.relname AS ref, ra.attname AS rc, c.confdeltype AS del, c.confupdtype AS upd, rt.relnamespace <> t.relnamespace AS away, c.condeferrable AS lazy FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_class rt ON rt.oid = c.confrelid CROSS JOIN LATERAL generate_series(1, array_length(c.conkey, 1)) AS k JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[k] JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = c.confkey[k] WHERE c.contype = 'f' AND ns.nspname = current_schema() AND t.relname = $1 ORDER BY c.conname, k", [table]))
     var rules = _sqlMap(["a", "NO ACTION", "r", "RESTRICT", "c", "CASCADE", "n", "SET NULL", "d", "SET DEFAULT"])
     for f in fks {
         mapSet(f, "del", mapGet(rules, mapGet(f, "del")))
@@ -521,12 +551,21 @@ func sqlForeignKeys(db, table) {
 
 // ---------------------------------------------------------------- перенесення
 
+// Назва типу з чужого сервера йде в DDL як є: поза лапками - лише те, що буває в назві типу
+func _sqlNativeOk(t) {
+    var bare = regexReplace(regexReplace(t, "'([^']|'')*'", ""), "\"[^\"]*\"", "")
+    if !regexTest(bare, "^[A-Za-z0-9_ ,.()\\[\\]]*$") {
+        throw "sqlCopy: незрозуміла назва типу в джерелі: " + t
+    }
+    return t
+}
+
 // Тип колонки col мовою приймача. indexed - колонка входить у ключ чи індекс (MySQL не індексує TEXT/BLOB цілком)
 func _sqlTypeFor(to, fromKind, col, indexed) {
     var t = mapGet(col, "type")
     var kind = mapGet(to, "kind")
-    if kind == fromKind && !_sqlGetOr(col, "userType", false) {
-        return mapGet(col, "native")
+    if kind == fromKind && !_sqlGetOr(col, "userType", false) && !_sqlGetOr(col, "foreign", false) {
+        return _sqlNativeOk(mapGet(col, "native"))
     }
     var size = mapGet(col, "size")
     var dec = null
@@ -553,7 +592,7 @@ func _sqlTypeFor(to, fromKind, col, indexed) {
             return "LONGBLOB"
         }
         if t == "decimal" {
-            // numeric без точності в Postgres - довільний; MySQL вимагає межу
+            // numeric без точності в Postgres - довільний; MySQL вимагає межу (що вміщується - перевірив _sqlFixTypes)
             if isNull(dec) {
                 return "DECIMAL(65,30)"
             }
@@ -606,6 +645,30 @@ func _sqlDefaultFor(to, col, table, type, notes) {
         return " DEFAULT CURRENT_TIMESTAMP"
     }
     var v = mapGet(d, "value")
+    var bits = regexMatch(v, "^b'[01]+'$")
+    if mapGet(col, "bit") && !isNull(bits) {
+        if mysql {
+            return " DEFAULT " + bits
+        }
+        var num = 0
+        for at in 2..len(bits) - 1 {
+            num = num * 2 + toInt(substring(bits, at, 1))
+        }
+        if mapGet(col, "type") == "bool" {
+            if num > 0 {
+                return " DEFAULT true"
+            }
+            return " DEFAULT false"
+        }
+        return " DEFAULT " + toString(num)
+    }
+    if mapGet(col, "type") == "bytes" && !(mapGet(to, "kind") == "postgres" && _sqlGetOr(col, "samePg", false)) {
+        append(notes, where + ": DEFAULT двійкової колонки не перенесено")
+        return ""
+    }
+    if mysql && mapGet(col, "type") == "timestamptz" && endsWith(v, "+00") {
+        v = substring(v, 0, len(v) - 3)
+    }
     if mapGet(col, "type") == "bool" {
         var yes = v == "1" || v == "true" || v == "b'1'"
         if mysql {
@@ -653,19 +716,93 @@ func _sqlFixBools(from, table, cols) {
     }
 }
 
+// Довжина значення в символах (або байтах); у Postgres - будь-якого типу, бо невідомі йдуть текстом
+func _sqlLenExpr(from, col) {
+    var name = sqlIdent(from, mapGet(col, "name"))
+    if mapGet(col, "type") == "bytes" {
+        return "length(" + name + ")"
+    }
+    if mapGet(from, "kind") == "postgres" {
+        return "char_length(" + name + "::text)"
+    }
+    return "char_length(" + name + ")"
+}
+
 // Індексовані тексти без межі довжини в MySQL стають VARCHAR(255): довше значення - помилка ДО перенесення
 func _sqlCheckLong(from, table, col, indexed) {
     if !indexed || (mapGet(col, "type") != "text" && mapGet(col, "type") != "bytes") {
         return null
     }
-    var name = sqlIdent(from, mapGet(col, "name"))
-    var fn = "char_length"
-    if mapGet(col, "type") == "bytes" {
-        fn = "length"
-    }
-    var m = mapGet(sqlOne(from, "SELECT MAX(" + fn + "(" + name + ")) AS m FROM " + sqlIdent(from, table), []), "m")
+    var m = mapGet(sqlOne(from, "SELECT MAX(" + _sqlLenExpr(from, col) + ") AS m FROM " + _sqlFrom(from, table), []), "m")
     if !isNull(m) && m > 255 && (isNull(mapGet(col, "size")) || mapGet(col, "size") > 768) {
         throw "sqlCopy: " + table + "." + mapGet(col, "name") + " входить в індекс, а найдовше значення - " + toString(m) + " (MySQL індексує до 255 символів). Прибери індекс у джерелі або не переноси цю таблицю"
+    }
+}
+
+// Postgres: таблиця з нащадками (INHERITS) показує і їхні рядки - ті перенесуться з самими нащадками
+func _sqlFrom(db, table) {
+    if mapGet(db, "kind") == "postgres" {
+        var r = pgQuery(mapGet(db, "conn"), "SELECT c.relkind = 'r' AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid) AS par FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = $1", [table])
+        if len(r) > 0 && mapGet(r[0], "par") {
+            return "ONLY " + sqlIdent(db, table)
+        }
+    }
+    return sqlIdent(db, table)
+}
+
+// Типи, яких приймач не вміє так само: підібрати інший і сказати про це
+func _sqlFixTypes(from, to, table, cols, notes) {
+    var fk = mapGet(from, "kind")
+    var tk = mapGet(to, "kind")
+    var same = fk == tk
+    var plain = ["text", "varchar", "bpchar", "name", "citext"]
+    var otherMy = same && fk == "mysql" && contains(mapGet(mapGet(from, "conn"), "serverVersion"), "MariaDB") != contains(mapGet(mapGet(to, "conn"), "serverVersion"), "MariaDB")
+    for c in cols {
+        var name = mapGet(c, "name")
+        var where = table + "." + name
+        var dt = mapGet(c, "dt")
+        if same && fk == "postgres" {
+            mapSet(c, "samePg", true)
+        }
+        if same && fk == "mysql" && !isNull(mapGet(c, "coll")) {
+            if isNull(sqlOne(to, "SELECT 1 AS x FROM information_schema.COLLATIONS WHERE COLLATION_NAME = ?", [mapGet(c, "coll")])) {
+                mapSet(c, "native", substring(mapGet(c, "native"), 0, indexOf(mapGet(c, "native"), " CHARACTER SET ")) + " CHARACTER SET " + mapGet(c, "cs"))
+                append(notes, where + ": порядок сортування " + mapGet(c, "coll") + " приймач не знає - взято типовий")
+            }
+        }
+        if otherMy && contains(["uuid", "inet4", "inet6", "vector"], dt) {
+            mapSet(c, "foreign", true)
+            append(notes, where + ": " + dt + " став текстом")
+        }
+        if !same && fk == "postgres" && mapGet(c, "type") == "text" && !contains(plain, dt) && !_sqlGetOr(c, "userType", false) {
+            append(notes, where + ": " + mapGet(c, "native") + " став текстом")
+        }
+        if tk == "postgres" && mapGet(c, "auto") && (mapGet(c, "type") == "uint64" || mapGet(c, "type") == "decimal") {
+            // лічильник у Postgres - лише smallint, integer, bigint
+            mapSet(c, "type", "int64")
+            mapSet(c, "foreign", true)
+            append(notes, where + ": BIGINT UNSIGNED став bigint (до 9223372036854775807)")
+        }
+        if !same && fk == "mysql" && regexTest(toString(mapGet(c, "coll")), "_ci$") && _sqlGetOr(c, "inUnique", false) {
+            append(notes, where + ": UNIQUE розрізнятиме великі й малі літери (у джерелі " + mapGet(c, "coll") + " - ні)")
+        }
+        if tk == "mysql" && !same && mapGet(c, "type") == "decimal" {
+            var prec = mapGet(c, "prec")
+            var scale = mapGet(c, "scale")
+            if isNull(prec) {
+                var id = sqlIdent(from, name)
+                var m = sqlOne(from, "SELECT COALESCE(MAX(scale(" + id + ")), 0) AS s, COALESCE(MAX(length(trunc(abs(" + id + "))::text)), 1) AS i, COALESCE(bool_or(" + id + "::text IN ('NaN', 'Infinity', '-Infinity')), false) AS odd FROM " + _sqlFrom(from, table), [])
+                if mapGet(m, "s") <= 30 && mapGet(m, "i") <= 35 && !mapGet(m, "odd") {
+                    append(notes, where + ": numeric без меж став DECIMAL(65,30)")
+                } else {
+                    mapSet(c, "type", "text")
+                    append(notes, where + ": numeric без меж не вміщується в DECIMAL - став текстом")
+                }
+            } else if prec > 65 || scale > 30 || scale < 0 {
+                mapSet(c, "type", "text")
+                append(notes, where + ": " + mapGet(c, "native") + " не вміщується в DECIMAL - став текстом")
+            }
+        }
     }
 }
 
@@ -691,6 +828,12 @@ func _sqlValue(v, col, fromKind, toKind, where, notes) {
             return v + "+00"
         }
         return v
+    }
+    if t == "json" && toKind == "mysql" && regexTest(regexReplace(v, "\"([^\"\\\\]|\\\\.)*\"", ""), "[0-9][0-9.]{16,}") {
+        var jn = where + ": у JSON є числа понад 16 цифр - MySQL їх округлює"
+        if !contains(notes, jn) {
+            append(notes, jn)
+        }
     }
     if toKind == "mysql" && t == "timestamptz" && endsWith(v, "+00") {
         return substring(v, 0, len(v) - 3)
@@ -752,7 +895,7 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
             flush()
         }
     }
-    var sql = "SELECT " + _sqlIdents(from, names) + " FROM " + sqlIdent(from, table)
+    var sql = "SELECT " + _sqlIdents(from, names) + " FROM " + _sqlFrom(from, table)
     if fromKind == "mysql" {
         // бінарний протокол: FLOAT у текстовому має лише 6 цифр
         myRunPrepared(mapGet(from, "conn"), sql, [], onRow)
@@ -763,16 +906,54 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     return mapGet(st, "total")
 }
 
+func _sqlIsCount(v) {
+    return regexTest(toString(v), "^[0-9]{1,20}$")
+}
+
+// Наступне значення лічильника таблиці (рядок цифр або число) чи null
+func _sqlNextId(db, table, cols) {
+    if mapGet(db, "kind") == "mysql" {
+        return _sqlGetOr(sqlOne(db, "SELECT AUTO_INCREMENT AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", [table]), "n", null)
+    }
+    for c in cols {
+        if mapGet(c, "auto") {
+            var q = pgQuery(mapGet(db, "conn"), "SELECT pg_get_serial_sequence($1, $2) AS s", [sqlIdent(db, table), mapGet(c, "name")])
+            var seq = mapGet(q[0], "s")
+            if !isNull(seq) {
+                // seq - уже в лапках, де треба (pg_get_serial_sequence)
+                return mapGet(pgQuery(mapGet(db, "conn"), "SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END AS n FROM " + seq, [])[0], "n")
+            }
+        }
+    }
+    return null
+}
+
+// Чи вміє приймач такий індекс
+func _sqlCanIndex(from, to, ix) {
+    if !mapGet(ix, "simple") {
+        return false
+    }
+    if mapGet(from, "kind") == "mysql" && mapGet(to, "kind") != "mysql" {
+        // префікс KEY (body(20)) - лише в MySQL; цілий довгий текст Postgres не проіндексує
+        for sub in mapGet(ix, "subs") {
+            if !isNull(sub) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
 // Таблиця без індексів і зовнішніх ключів. Повертає SQL
-func _sqlCreateTable(from, to, table, cols, indexes, notes) {
+func _sqlCreateTable(from, to, table, cols, indexes, next, notes) {
     var toMy = mapGet(to, "kind") == "mysql"
     var same = mapGet(from, "kind") == mapGet(to, "kind")
     var defs = []
     var pk = []
     var keyed = newMap()
     for ix in indexes {
-        for k in mapGet(ix, "cols") {
-            if !isNull(k) {
+        if _sqlCanIndex(from, to, ix) {
+            for k in mapGet(ix, "cols") {
                 mapSet(keyed, k, true)
             }
         }
@@ -843,6 +1024,9 @@ func _sqlCreateTable(from, to, table, cols, indexes, notes) {
             // Postgres розрізняє регістр: без _bin UNIQUE('a','A') у MySQL був би дублем
             sql = sql + " COLLATE utf8mb4_bin"
         }
+        if !isNull(next) && _sqlIsCount(next) {
+            sql = sql + " AUTO_INCREMENT = " + toString(next)
+        }
     }
     return sql
 }
@@ -865,12 +1049,23 @@ func _sqlExtras(from, notes) {
         q = ["подання", "SELECT TABLE_NAME AS n FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()",
             "тригер", "SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()",
             "процедуру чи функцію", "SELECT ROUTINE_NAME AS n FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE()",
-            "CHECK", "SELECT CONSTRAINT_NAME AS n FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'CHECK'"]
+            "CHECK", "SELECT CONSTRAINT_NAME AS n FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'CHECK'",
+            "подію за розкладом", "SELECT EVENT_NAME AS n FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE()",
+            "поділ на розділи таблиці", "SELECT DISTINCT TABLE_NAME AS n FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() AND PARTITION_NAME IS NOT NULL",
+            "коментар таблиці", "SELECT TABLE_NAME AS n FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_COMMENT <> ''",
+            "коментар колонки", "SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND COLUMN_COMMENT <> ''"]
     } else {
         q = ["подання", "SELECT viewname AS n FROM pg_views WHERE schemaname = current_schema()",
             "тригер", "SELECT t.tgname AS n FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = current_schema() AND NOT t.tgisinternal",
             "процедуру чи функцію", "SELECT p.proname AS n FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname = current_schema() AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')",
-            "CHECK", "SELECT c.conname AS n FROM pg_constraint c JOIN pg_namespace s ON s.oid = c.connamespace WHERE s.nspname = current_schema() AND c.contype = 'c'"]
+            "CHECK", "SELECT c.conname AS n FROM pg_constraint c JOIN pg_namespace s ON s.oid = c.connamespace WHERE s.nspname = current_schema() AND c.contype = 'c'",
+            "EXCLUDE", "SELECT c.conname AS n FROM pg_constraint c JOIN pg_namespace s ON s.oid = c.connamespace WHERE s.nspname = current_schema() AND c.contype = 'x'",
+            "матеріалізоване подання", "SELECT matviewname AS n FROM pg_matviews WHERE schemaname = current_schema()",
+            "зовнішню таблицю (FDW)", "SELECT c.relname AS n FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = current_schema() AND c.relkind = 'f'",
+            "окрему послідовність", "SELECT c.relname AS n FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = current_schema() AND c.relkind = 'S' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype IN ('a', 'i'))",
+            "поділ на розділи таблиці", "SELECT c.relname AS n FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = current_schema() AND c.relkind = 'p' AND NOT c.relispartition",
+            "успадкування таблиці", "SELECT DISTINCT c.relname AS n FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_namespace s ON s.oid = c.relnamespace WHERE s.nspname = current_schema() AND c.relkind = 'r' AND NOT c.relispartition",
+            "коментар", "SELECT c.relname || COALESCE('.' || a.attname, '') AS n FROM pg_description d JOIN pg_class c ON c.oid = d.objoid JOIN pg_namespace s ON s.oid = c.relnamespace LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid AND d.objsubid > 0 WHERE d.classoid = 'pg_class'::regclass AND s.nspname = current_schema() AND c.relkind IN ('r', 'p')"]
     }
     var i = 0
     while i < len(q) {
@@ -886,16 +1081,21 @@ func _sqlCopySession(db, target) {
     var conn = mapGet(db, "conn")
     var exact = mapGet(conn, "exact")
     var undo = []
+    var pairs = []
     if mapGet(db, "kind") == "mysql" {
         var old = sqlOne(db, "SELECT @@session.time_zone AS tz, @@session.sql_mode AS m, @@session.foreign_key_checks AS fk", [])
         append(undo, "SET time_zone = " + _sqlQuote(db, mapGet(old, "tz")))
         sqlExec(db, "SET time_zone = '+00:00'", [])
+        if !contains(mapGet(mapGet(db, "conn"), "serverVersion"), "MariaDB") {
+            // MySQL 8 кешує AUTO_INCREMENT в information_schema на добу
+            append(undo, "SET information_schema_stats_expiry = DEFAULT")
+            sqlExec(db, "SET information_schema_stats_expiry = 0", [])
+        }
         if target {
             append(undo, "SET foreign_key_checks = " + toString(mapGet(old, "fk")))
             append(undo, "SET sql_mode = " + _sqlQuote(db, mapGet(old, "m")))
             // 0 у колонці з лічильником - це 0, а не «наступний номер»; завелике значення - помилка, а не обрізання
             sqlExec(db, "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES'", [])
-            sqlExec(db, "SET foreign_key_checks = 0", [])
         }
     } else {
         var pgOld = mapGet(sqlOne(db, "SELECT current_setting('TimeZone') AS tz", []), "tz")
@@ -903,6 +1103,15 @@ func _sqlCopySession(db, target) {
         append(undo, "SET DateStyle = " + _sqlQuote(db, mapGet(sqlOne(db, "SELECT current_setting('DateStyle') AS d", []), "d")))
         sqlExec(db, "SET TimeZone = 'UTC'", [])
         sqlExec(db, "SET DateStyle = 'ISO, YMD'", [])
+        for name in ["bytea_output", "hex", "IntervalStyle", "postgres", "standard_conforming_strings", "on", "extra_float_digits", "1"] {
+            append(pairs, name)
+        }
+        var i = 0
+        while i < len(pairs) {
+            append(undo, "SET " + pairs[i] + " = " + _sqlQuote(db, mapGet(sqlOne(db, "SELECT current_setting(?) AS d", [pairs[i]]), "d")))
+            sqlExec(db, "SET " + pairs[i] + " = '" + pairs[i + 1] + "'", [])
+            i = i + 2
+        }
     }
     mapSet(conn, "exact", true)
     return func() {
@@ -979,61 +1188,102 @@ func _sqlCopyAll(from, to, opts) {
         }
     }
     var info = newMap()
+    var next = newMap()
     for t in tables {
         var cols = sqlColumns(from, t)
-        _sqlFixBools(from, t, cols)
-        mapSet(info, t, _sqlMap(["cols", cols, "ix", sqlIndexes(from, t), "fk", sqlForeignKeys(from, t)]))
-    }
-    _sqlExtras(from, notes)
-
-    var counts = newMap()
-    var created = []
-    var indexed = newMap()
-    sqlExec(to, "BEGIN", [])
-    try {
-        for t in tables {
-            var ti = mapGet(info, t)
-            var isNew = !contains(have, t)
-            if isNew {
-                var ddl = _sqlCreateTable(from, to, t, mapGet(ti, "cols"), mapGet(ti, "ix"), notes)
-                sqlExec(to, ddl, [])
-                append(created, t)
-                // CREATE TABLE у MySQL закриває транзакцію
-                if mapGet(to, "kind") == "mysql" {
-                    sqlExec(to, "BEGIN", [])
+        var ixs = sqlIndexes(from, t)
+        for ix in ixs {
+            if mapGet(ix, "uniq") {
+                for c in cols {
+                    if contains(mapGet(ix, "cols"), mapGet(c, "name")) {
+                        mapSet(c, "inUnique", true)
+                    }
                 }
             }
-            var before = 0
-            if !isNew {
-                before = mapGet(sqlOne(to, "SELECT COUNT(*) AS n FROM " + sqlIdent(to, t), []), "n")
+        }
+        for c in cols {
+            if mapGet(c, "pk") > 0 {
+                mapSet(c, "inUnique", true)
             }
-            var n = _sqlCopyRows(from, to, t, mapGet(ti, "cols"), notes, progress)
-            var got = mapGet(sqlOne(to, "SELECT COUNT(*) AS n FROM " + sqlIdent(to, t), []), "n")
+        }
+        _sqlFixBools(from, t, cols)
+        _sqlFixTypes(from, to, t, cols, notes)
+        mapSet(info, t, _sqlMap(["cols", cols, "ix", ixs, "fk", sqlForeignKeys(from, t)]))
+        mapSet(next, t, _sqlNextId(from, t, cols))
+    }
+    _sqlExtras(from, notes)
+    tables = _sqlOrder(tables, info, have, to)
+
+    var myTo = mapGet(to, "kind") == "mysql"
+    // Дописування в наявні таблиці має відкочуватись, а DDL у MySQL закриває транзакцію: тоді вся будова - до даних.
+    // Інакше індекси й ключі - після даних (швидше), а при помилці нові таблиці видаляються
+    var early = false
+    for t in tables {
+        early = early || (myTo && contains(have, t))
+    }
+    var counts = newMap()
+    var created = []
+    var fkNames = newMap()
+    if myTo {
+        for r in sqlQuery(to, "SELECT CONSTRAINT_NAME AS n FROM information_schema.TABLE_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_TYPE = 'FOREIGN KEY'", []) {
+            mapSet(fkNames, toLower(mapGet(r, "n")), true)
+        }
+        // нові таблиці наповнюються до створення ключів, у наявних - перевірки мають діяти
+        if !early {
+            sqlExec(to, "SET foreign_key_checks = 0", [])
+        }
+    }
+    if !myTo {
+        sqlExec(to, "BEGIN", [])
+    }
+    var structure = func() {
+        for t in created {
+            _sqlCopyIndexes(from, to, t, mapGet(mapGet(info, t), "ix"), notes)
+        }
+        for t in created {
+            _sqlCopyForeign(to, t, mapGet(mapGet(info, t), "fk"), tables, have, fkNames, notes)
+        }
+    }
+    try {
+        for t in tables {
+            if !contains(have, t) {
+                var ddl = _sqlCreateTable(from, to, t, mapGet(mapGet(info, t), "cols"), mapGet(mapGet(info, t), "ix"), mapGet(next, t), notes)
+                sqlExec(to, ddl, [])
+                append(created, t)
+            }
+        }
+        if early {
+            structure()
+        }
+        if myTo {
+            sqlExec(to, "BEGIN", [])
+        }
+        for t in tables {
+            var before = 0
+            if contains(have, t) {
+                before = _sqlCount(to, t)
+            }
+            var n = _sqlCopyRows(from, to, t, mapGet(mapGet(info, t), "cols"), notes, progress)
+            var got = _sqlCount(to, t)
             if got != before + n {
                 throw "sqlCopy: " + t + ": надіслано " + toString(n) + " рядків, а в приймачі додалось " + toString(got - before)
             }
             mapSet(counts, t, n)
         }
-        // лічильники, індекси, зовнішні ключі - коли дані вже на місці (швидше, і порядок таблиць неважливий)
-        for t in tables {
-            for c in mapGet(mapGet(info, t), "cols") {
-                if mapGet(c, "auto") && mapGet(to, "kind") == "postgres" {
-                    var id = sqlIdent(to, mapGet(c, "name"))
-                    pgExec(mapGet(to, "conn"), "SELECT setval(s, (SELECT GREATEST(MAX(" + id + "), 1) FROM " + sqlIdent(to, t) + "), (SELECT COUNT(*) > 0 FROM " + sqlIdent(to, t) + ")) FROM pg_get_serial_sequence($1, $2) AS s WHERE s IS NOT NULL", [sqlIdent(to, t), mapGet(c, "name")])
-                }
+        if !early {
+            structure()
+        }
+        if !myTo {
+            for t in tables {
+                _sqlSetNext(to, t, mapGet(mapGet(info, t), "cols"), mapGet(next, t))
             }
-        }
-        for t in created {
-            _sqlCopyIndexes(from, to, t, mapGet(mapGet(info, t), "ix"), notes)
-        }
-        for t in created {
-            _sqlCopyForeign(to, t, mapGet(mapGet(info, t), "fk"), contains(have, t), tables, have, notes)
         }
         sqlExec(to, "COMMIT", [])
     } catch (e) {
         try {
             sqlExec(to, "ROLLBACK", [])
-            if mapGet(to, "kind") == "mysql" {
+            if myTo && len(created) > 0 {
+                sqlExec(to, "SET foreign_key_checks = 0", [])
                 for t in created {
                     sqlExec(to, "DROP TABLE IF EXISTS " + sqlIdent(to, t), [])
                 }
@@ -1046,36 +1296,128 @@ func _sqlCopyAll(from, to, opts) {
     return _sqlMap(["tables", counts, "notes", notes])
 }
 
+func _sqlCount(db, table) {
+    return toDouble(mapGet(sqlOne(db, "SELECT COUNT(*) AS n FROM " + _sqlFrom(db, table), []), "n"))
+}
+
+// Лічильник Postgres: лише вперед - не нижче свого, джерела і найбільшого id
+func _sqlSetNext(to, table, cols, next) {
+    var conn = mapGet(to, "conn")
+    for c in cols {
+        if mapGet(c, "auto") {
+            var seq = mapGet(pgQuery(conn, "SELECT pg_get_serial_sequence($1, $2) AS s", [sqlIdent(to, table), mapGet(c, "name")])[0], "s")
+            if !isNull(seq) {
+                var from = "1"
+                if !isNull(next) && _sqlIsCount(next) {
+                    from = toString(next)
+                }
+                pgQuery(conn, "SELECT setval($1::regclass, GREATEST((SELECT MAX(" + sqlIdent(to, mapGet(c, "name")) + ") + 1 FROM " + sqlIdent(to, table) + "), $2::numeric, (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM " + seq + "))::bigint, false)", [seq, from])
+            }
+        }
+    }
+}
+
+// Таблиці так, щоб та, на яку посилаються, була раніше (кола - як вийде). Для наявних дивимось і ключі приймача
+func _sqlOrder(tables, info, have, to) {
+    var deps = newMap()
+    for t in tables {
+        var refs = []
+        for f in mapGet(mapGet(info, t), "fk") {
+            append(refs, mapGet(f, "ref"))
+        }
+        if contains(have, t) {
+            for f in sqlForeignKeys(to, t) {
+                append(refs, mapGet(f, "ref"))
+            }
+        }
+        mapSet(deps, t, refs)
+    }
+    var out = []
+    var state = newMap()
+    // обхід у глибину власним стеком
+    for t in tables {
+        var stack = [t]
+        while len(stack) > 0 {
+            var top = stack[len(stack) - 1]
+            if mapHas(state, top) {
+                pop(stack)
+                if mapGet(state, top) == 1 {
+                    mapSet(state, top, 2)
+                    append(out, top)
+                }
+            } else {
+                mapSet(state, top, 1)
+                for r in mapGet(deps, top) {
+                    if mapHas(deps, r) && !mapHas(state, r) {
+                        append(stack, r)
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
 func _sqlCopyIndexes(from, to, table, indexes, notes) {
     for ix in indexes {
-        if !mapGet(ix, "simple") {
-            append(notes, "не перенесено індекс " + table + "." + mapGet(ix, "n") + " (частковий, обчислюваний або не B-дерево)")
+        if !_sqlCanIndex(from, to, ix) {
+            append(notes, "не перенесено індекс " + table + "." + mapGet(ix, "n") + " (частковий, обчислюваний, за початком тексту або не B-дерево)")
         } else {
             var uniq = ""
             if mapGet(ix, "uniq") {
                 uniq = "UNIQUE "
             }
-            sqlExec(to, "CREATE " + uniq + "INDEX " + sqlIdent(to, _sqlIndexName(to, from, table, mapGet(ix, "n"))) + " ON " + sqlIdent(to, table) + " (" + _sqlIdents(to, mapGet(ix, "cols")) + ")", [])
+            var parts = []
+            var i = 0
+            for c in mapGet(ix, "cols") {
+                var part = sqlIdent(to, c)
+                if mapHas(ix, "subs") && !isNull(mapGet(ix, "subs")[i]) {
+                    part = part + "(" + toString(toInt(mapGet(ix, "subs")[i])) + ")"
+                }
+                append(parts, part)
+                i = i + 1
+            }
+            sqlExec(to, "CREATE " + uniq + "INDEX " + sqlIdent(to, _sqlIndexName(to, from, table, mapGet(ix, "n"))) + " ON " + sqlIdent(to, table) + " (" + join(parts, ", ") + ")", [])
         }
     }
 }
 
-func _sqlCopyForeign(to, table, fks, existed, tables, have, notes) {
+func _sqlRule(r) {
+    if !contains(["CASCADE", "SET NULL", "SET DEFAULT", "RESTRICT", "NO ACTION"], r) {
+        throw "sqlCopy: незрозуміле правило зовнішнього ключа: " + toString(r)
+    }
+    return r
+}
+
+func _sqlCopyForeign(to, table, fks, tables, have, fkNames, notes) {
     for f in fks {
         var ref = mapGet(f, "ref")
-        var del = mapGet(f, "del")
-        var upd = mapGet(f, "upd")
-        if !contains(tables, ref) && !contains(have, ref) {
-            append(notes, "не перенесено зовнішній ключ " + table + "." + mapGet(f, "n") + " (таблиці " + ref + " у приймачі немає)")
+        var name = mapGet(f, "n")
+        var del = _sqlRule(mapGet(f, "del"))
+        var upd = _sqlRule(mapGet(f, "upd"))
+        var away = mapGet(f, "away") == true || mapGet(f, "away") == 1
+        if away || (!contains(tables, ref) && !contains(have, ref)) {
+            append(notes, "не перенесено зовнішній ключ " + table + "." + name + " (таблиці " + ref + " у приймачі немає або вона з іншої бази)")
         } else {
+            if mapGet(f, "lazy") == true {
+                append(notes, table + "." + name + ": DEFERRABLE не перенесено - ключ перевіряється одразу")
+            }
             if mapGet(to, "kind") == "mysql" {
                 if del == "SET DEFAULT" || upd == "SET DEFAULT" {
-                    append(notes, table + "." + mapGet(f, "n") + ": SET DEFAULT у MySQL немає - став NO ACTION")
+                    append(notes, table + "." + name + ": SET DEFAULT у MySQL немає - став NO ACTION")
                     del = replace(del, "SET DEFAULT", "NO ACTION")
                     upd = replace(upd, "SET DEFAULT", "NO ACTION")
                 }
+                // назви ключів у MySQL спільні на всю базу, у Postgres - на таблицю
+                if mapHas(fkNames, toLower(name)) {
+                    name = table + "_" + name
+                    if utf8ByteCount(name) > 60 || mapHas(fkNames, toLower(name)) {
+                        name = "fk_" + substring(bytesToHex(sha256(utf8Encode(name))), 0, 24)
+                    }
+                }
+                mapSet(fkNames, toLower(name), true)
             }
-            sqlExec(to, "ALTER TABLE " + sqlIdent(to, table) + " ADD CONSTRAINT " + sqlIdent(to, mapGet(f, "n")) + " FOREIGN KEY (" + _sqlIdents(to, mapGet(f, "cols")) + ") REFERENCES " + sqlIdent(to, ref) + " (" + _sqlIdents(to, mapGet(f, "refCols")) + ") ON DELETE " + del + " ON UPDATE " + upd, [])
+            sqlExec(to, "ALTER TABLE " + sqlIdent(to, table) + " ADD CONSTRAINT " + sqlIdent(to, name) + " FOREIGN KEY (" + _sqlIdents(to, mapGet(f, "cols")) + ") REFERENCES " + sqlIdent(to, ref) + " (" + _sqlIdents(to, mapGet(f, "refCols")) + ") ON DELETE " + del + " ON UPDATE " + upd, [])
         }
     }
 }

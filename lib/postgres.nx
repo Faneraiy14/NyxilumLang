@@ -240,7 +240,17 @@ func pgConnect(url) {
         throw e
     }
     mapSet(conn, "timeoutMs", queryTimeout)
+    if mapGet(conn, "byteaBytes") {
+        pgByteaBytes(conn)
+    }
     return conn
+}
+
+// bytea в результатах - масивом байтів (те саме, що ?bytea=bytes)
+func pgByteaBytes(conn) {
+    // на сервері чи в ролі може бути bytea_output = escape
+    pgExec(conn, "SET bytea_output = 'hex'", [])
+    mapSet(conn, "byteaBytes", true)
 }
 
 func pgHandshake(conn, cfg) {
@@ -308,6 +318,7 @@ func pgHandshake(conn, cfg) {
         } else if type == "E" {
             throw pgErrorText(mbody)
         } else if type == "Z" {
+            mapSet(conn, "tx", fromCharCode(mbody[0]))
             return null
         }
         // K (BackendKeyData), N (Notice) - пропускаємо
@@ -383,11 +394,32 @@ func pgEach(conn, sql, params, fn) {
     return null
 }
 
+// Між запитами сервер може надіслати лише сповіщення (N, S, A); будь-що інше - зсув відповідей
+func _pgIdle(conn) {
+    while tcpReadable(mapGet(conn, "sock"), 0) {
+        var msg = pgReceive(conn)
+        var type = mapGet(msg, "type")
+        if type != "N" && type != "S" && type != "A" {
+            dbBreak(conn)
+            if type == "E" {
+                throw pgErrorText(mapGet(msg, "body"))
+            }
+            throw "Postgres: відповідь сервера не за порядком - з'єднання закрито"
+        }
+    }
+}
+
 func _pgRun(conn, sql, params, binResults, onRow) {
-    dbBegin(conn)
     if isNull(params) {
         params = []
     }
+    for v in params {
+        if isArray(v) {
+            dbCheckBytes(conn, v)
+        }
+    }
+    dbBegin(conn)
+    _pgIdle(conn)
     var sock = mapGet(conn, "sock")
     var packet = []
 
@@ -554,6 +586,8 @@ func _pgRun(conn, sql, params, binResults, onRow) {
             // після помилки сервер пропускає все до Sync і шле Z - дочитуємо
             error = pgErrorText(body)
         } else if type == "Z" {
+            // стан транзакції: I - поза нею, T - у ній, E - у ній була помилка (COMMIT мовчки стане ROLLBACK)
+            mapSet(conn, "tx", fromCharCode(body[0]))
             mapSet(conn, "busy", false)
             if !isNull(error) {
                 throw error

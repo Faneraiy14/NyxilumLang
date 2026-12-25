@@ -93,5 +93,30 @@ want = "::1|6543|p%zz@|-c search_path=app|db"
 good = r.stdout.strip() == want
 fails += not good
 print("  %s dbParseUrl: %s" % ("OK    " if good else "ПРОВАЛ", (r.stdout + r.stderr).strip()[:160]))
-print("db_evil: %d OK, %d провалів" % (len(cases) + 3 - fails, fails))
+# lib/mysql.nx (аудит 25.12): зайва відповідь сервера не дістається наступному запитові - з'єднання закривається
+def fake_mysql(l2):
+    c, _ = l2.accept()
+    def pkt(seq, body):
+        return struct.pack("<I", len(body))[:3] + bytes([seq]) + body
+    ok = b"\x00\x00\x00\x02\x00\x00\x00"
+    c.sendall(pkt(0, b"\x0a8.0.0\0" + struct.pack("<I", 1) + b"abcdefgh\0" + b"\xff\xf7" + b"\x2d\x02\x00\xff\xff\x15" + b"\0" * 10 + b"ijklmnopqrst\0" + b"mysql_native_password\0"))
+    c.recv(4096); c.sendall(pkt(2, ok))
+    c.recv(4096); c.sendall(pkt(1, ok) + pkt(1, b"\x00\x63\x00\x02\x00\x00\x00") + pkt(9, b"\x00\x62\x00\x02\x00\x00\x00"))
+    try:
+        while c.recv(4096):
+            pass
+    except OSError:
+        pass
+    c.close()
+l2 = socket.socket(); l2.bind(("127.0.0.1", 0)); l2.listen(1)
+threading.Thread(target=fake_mysql, args=(l2,), daemon=True).start()
+me = os.path.join(T, "my.nx")
+open(me, "w").write('import "mysql"\nvar c = mysqlConnect("mysql://u:p@127.0.0.1:%d/db?timeout=3")\nmysqlExec(c, "A", [])\nvar i = 0\nwhile i < 3 {\n    try {\n'
+                    '        print("ЧУЖА " + toString(mysqlExec(c, "B", [])))\n    } catch (e) {\n        print("ВІДМОВА " + toString(e))\n    }\n    i = i + 1\n}\n' % l2.getsockname()[1])
+r = subprocess.run([NX, me], capture_output=True, text=True, timeout=60, env=dict(os.environ, NX_NO_CACHE="1", NX_PATH=os.path.join(ROOT, "lib")))
+got = r.stdout.strip()
+good = got.count("ВІДМОВА") == 3 and "ЧУЖА" not in got
+fails += not good
+print("  %s mysql, зайві відповіді: %s" % ("OK    " if good else "ПРОВАЛ", (got + r.stderr)[:200].replace("\n", " | ")))
+print("db_evil: %d OK, %d провалів" % (len(cases) + 4 - fails, fails))
 sys.exit(1 if fails else 0)
