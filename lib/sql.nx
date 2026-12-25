@@ -606,7 +606,7 @@ func _sqlMsColumns(db, table) {
         "money", "decimal", "smallmoney", "decimal", "date", "date", "datetime", "datetime", "datetime2", "datetime", "smalldatetime", "datetime", "datetimeoffset", "timestamptz", "time", "time",
         "binary", "bytes", "varbinary", "bytes", "image", "bytes", "timestamp", "bytes", "geometry", "bytes", "geography", "bytes", "uniqueidentifier", "uuid", "json", "json"])
     var out = []
-    var sql = "SELECT c.name, CASE WHEN c.system_type_id = 240 THEN TYPE_NAME(c.user_type_id) ELSE TYPE_NAME(c.system_type_id) END AS dt, c.max_length AS size, c.precision AS prec, c.scale, c.is_nullable AS nul, c.is_identity AS ident, c.is_computed AS gen, c.collation_name AS coll, d.definition AS def, COALESCE((SELECT x.key_ordinal FROM sys.index_columns x JOIN sys.indexes i ON i.object_id = x.object_id AND i.index_id = x.index_id WHERE i.is_primary_key = 1 AND x.object_id = c.object_id AND x.column_id = c.column_id), 0) AS pk FROM sys.columns c LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id WHERE c.object_id = " + SQL_MS_TABLE + " ORDER BY c.column_id"
+    var sql = "SELECT c.name, CASE WHEN c.system_type_id = 240 THEN TYPE_NAME(c.user_type_id) ELSE TYPE_NAME(c.system_type_id) END AS dt, c.max_length AS size, c.precision AS prec, c.scale, c.is_nullable AS nul, c.is_identity AS ident, CONVERT(varchar(40), (SELECT increment_value FROM sys.identity_columns z WHERE z.object_id = c.object_id)) AS step, c.is_computed AS gen, c.collation_name AS coll, d.definition AS def, COALESCE((SELECT x.key_ordinal FROM sys.index_columns x JOIN sys.indexes i ON i.object_id = x.object_id AND i.index_id = x.index_id WHERE i.is_primary_key = 1 AND x.object_id = c.object_id AND x.column_id = c.column_id), 0) AS pk FROM sys.columns c LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id WHERE c.object_id = " + SQL_MS_TABLE + " ORDER BY c.column_id"
     for r in sqlQuery(db, sql, [table]) {
         var dt = mapGet(r, "dt")
         var type = _sqlGetOr(types, dt, "text")
@@ -653,7 +653,7 @@ func _sqlMsColumns(db, table) {
                     text = substring(text, 1)
                 }
                 // -(5) - від'ємне число
-                known = _sqlDefault(replace(replace(text, "-(", "-"), "- (", "-"), false)
+                known = _sqlDefault(text, false)
                 if regexTest(text, "^-?\\(-?[0-9.]+\\)$") {
                     known = _sqlMap(["value", replace(replace(text, "(", ""), ")", "")])
                 }
@@ -664,7 +664,7 @@ func _sqlMsColumns(db, table) {
         }
         append(out, _sqlMap(["name", mapGet(r, "name"), "type", type, "native", native, "size", size, "prec", prec, "scale", scale,
             "nullable", mapGet(r, "nul") || dt == "timestamp", "pk", mapGet(r, "pk"), "auto", mapGet(r, "ident"), "default", known, "generated", mapGet(r, "gen"),
-            "onUpdate", false, "bit", false, "dt", dt, "coll", mapGet(r, "coll")]))
+            "onUpdate", false, "bit", false, "dt", dt, "coll", mapGet(r, "coll"), "step", mapGet(r, "step")]))
     }
     return out
 }
@@ -677,13 +677,14 @@ func _sqlPick(db, cols, names) {
         var id = sqlIdent(db, names[i])
         if mapGet(db, "kind") == "mssql" {
             var dt = _sqlGetOr(c, "dt", "")
-            if dt == "datetimeoffset" {
+            if dt == "datetimeoffset" && !_sqlGetOr(c, "keepZone", false) {
                 id = "SWITCHOFFSET(" + id + ", 0) AS " + id
             } else if dt == "varchar" || dt == "char" || dt == "text" {
                 // кодування колонки знає сервер
                 id = "CONVERT(nvarchar(max), " + id + ") AS " + id
             } else if dt == "sql_variant" {
-                id = "CONVERT(nvarchar(4000), " + id + ", 121) AS " + id
+                // кожен тип усередині - своїм стилем, інакше money й float губили б цифри
+                id = "CASE CONVERT(varchar(30), SQL_VARIANT_PROPERTY(" + id + ", 'BaseType')) WHEN 'money' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'smallmoney' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'float' THEN CONVERT(nvarchar(4000), CONVERT(float, " + id + "), 3) WHEN 'real' THEN CONVERT(nvarchar(4000), CONVERT(real, " + id + "), 3) WHEN 'binary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) WHEN 'varbinary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) ELSE CONVERT(nvarchar(4000), " + id + ", 121) END AS " + id
             } else if dt == "hierarchyid" {
                 id = id + ".ToString() AS " + id
             }
@@ -876,10 +877,10 @@ func _sqlMsIndexes(db, table) {
     var list = _sqlGroup(rows)
     _sqlDescs(list, rows)
     for ix in list {
-        var empty = 0
+        var empty = []
         for r in rows {
             if mapGet(r, "n") == mapGet(ix, "n") && mapGet(r, "nul") {
-                empty = empty + 1
+                append(empty, mssqlIdent(mapGet(r, "c")) + " IS NOT NULL")
             }
         }
         var filt = mapGet(ix, "filt")
@@ -891,11 +892,11 @@ func _sqlMsIndexes(db, table) {
             for x in parts {
                 rest = replace(rest, x, "")
             }
-            simple = regexTest(rest, "^(AND|[() ])*$") && len(parts) == empty
+            simple = regexTest(rest, "^(AND|[() ])*$") && toJson(sort(parts)) == toJson(sort(empty))
         }
         mapSet(ix, "simple", simple && mapGet(ix, "it") <= 2)
         // UNIQUE без умови в SQL Server дозволяє лише один NULL
-        mapSet(ix, "oneNull", mapGet(ix, "uniq") && isNull(filt) && empty > 0)
+        mapSet(ix, "oneNull", mapGet(ix, "uniq") && isNull(filt) && len(empty) > 0)
     }
     return list
 }
@@ -1031,11 +1032,12 @@ func _sqlTypeFor(to, fromKind, col, indexed) {
         if t == "text" {
             // як у Postgres: розрізняти регістр і наголоси
             var coll = " COLLATE Latin1_General_100_BIN2"
-            if indexed && (isNull(size) || size > 450) {
+            if indexed && (isNull(size) || size > 225) {
                 return "nvarchar(450)" + coll
             }
-            if !isNull(size) && size > 0 && size <= 4000 {
-                return "nvarchar(" + toString(size) + ")" + coll
+            // nvarchar(n) рахує половинки UTF-16 (емодзі - дві), решта баз - символи
+            if !isNull(size) && size > 0 && size <= 2000 {
+                return "nvarchar(" + toString(size * 2) + ")" + coll
             }
             return "nvarchar(max)" + coll
         }
@@ -1477,6 +1479,8 @@ func _sqlFixTypes(from, to, table, cols, notes) {
                 append(notes, where + ": rowversion став звичайними байтами")
             } else if !same && (dt == "geometry" || dt == "geography") {
                 append(notes, where + ": " + dt + " - байти у внутрішньому вигляді SQL Server")
+            } else if dt == "datetimeoffset" && same {
+                mapSet(c, "keepZone", true)
             } else if dt == "datetimeoffset" {
                 append(notes, where + ": час зведено до UTC (зсув пояса не зберігся)")
             }
@@ -1598,7 +1602,7 @@ func _sqlCheckNarrow(from, to, table, cols) {
     }
     for c in cols {
         var name = mapGet(c, "name")
-        if mapHas(there, name) {
+        if mapHas(there, name) && !(mapGet(from, "kind") == mapGet(to, "kind") && mapGet(mapGet(there, name), "native") == mapGet(c, "native")) {
             var d = mapGet(there, name)
             var st = mapGet(c, "type")
             var dt = mapGet(d, "type")
@@ -1684,6 +1688,15 @@ func _sqlFloatWord(v) {
 }
 
 func _sqlValue(v, col, fromKind, toKind, where, notes) {
+    if toKind == "mssql" && isNumber(v) && (mapGet(col, "type") == "decimal" || mapGet(col, "type") == "uint64") {
+        // завжди текстом: число поряд з текстом в одному INSERT сервер звів би до bigint або float
+        if v == floor(v) {
+            return toFixed(v, 0)
+        }
+        if !isNull(mapGet(col, "scale")) {
+            return toFixed(v, mapGet(col, "scale"))
+        }
+    }
     if isNull(v) || fromKind == toKind {
         return v
     }
@@ -1838,6 +1851,11 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     if toKind == "mssql" {
         maxRows = min([200, max([1, floor(2000 / len(cols))])])
     }
+    // межа довжини в приймачі: зайві пробіли в кінці SQL Server відрізає мовчки
+    var room = []
+    for c in cols {
+        append(room, null)
+    }
     // стан у мапі: замикання змінює його з рядка в рядок
     var st = _sqlMap(["rows", 0, "size", 0, "params", [], "total", 0])
     var flush = func() {
@@ -1866,6 +1884,9 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
             var v = _sqlValue(mapGet(r, names[i]), cols[i], fromKind, toKind, table + "." + names[i], notes)
             append(params, v)
             if isString(v) || isArray(v) {
+                if room[i] != null && len(v) > room[i] {
+                    throw "sqlCopy: " + table + "." + names[i] + ": значення довжиною " + toString(len(v)) + " не вміщується в приймачі (межа " + toString(room[i]) + ") - розшир колонку"
+                }
                 size = size + len(v)
             }
             i = i + 1
@@ -1881,9 +1902,14 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     if toKind == "mssql" {
         // свої значення лічильника - лише з дозволу, і лише для однієї таблиці за раз
         for c in sqlColumns(to, table) {
+            var at = indexOf(names, mapGet(c, "name"))
+            if at >= 0 && (mapGet(c, "type") == "text" || mapGet(c, "type") == "bytes") {
+                room[at] = mapGet(c, "size")
+            }
             own = own || (mapGet(c, "auto") && contains(names, mapGet(c, "name")))
         }
         if own {
+            mapSet(to, "identOn", table)
             sqlExec(to, "SET IDENTITY_INSERT " + sqlIdent(to, table) + " ON", [])
         }
     }
@@ -1908,6 +1934,7 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     flush()
     if own {
         sqlExec(to, "SET IDENTITY_INSERT " + sqlIdent(to, table) + " OFF", [])
+        mapRemove(to, "identOn")
     }
     return mapGet(st, "total")
 }
@@ -2031,6 +2058,9 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, foreign, notes) {
         }
         def = def + _sqlDefaultFor(to, c, table, type, notes)
         if mapGet(c, "auto") {
+            if !toMs && _sqlGetOr(c, "step", "1") != "1" {
+                append(notes, where + ": крок лічильника " + mapGet(c, "step") + " не перенесено - далі по одному")
+            }
             if toLite {
                 if len(pkNames) == 1 && pkNames[0] == name {
                     def = sqlIdent(to, name) + " INTEGER PRIMARY KEY"
@@ -2053,10 +2083,10 @@ func _sqlCreateTable(from, to, table, cols, indexes, next, foreign, notes) {
                 } else {
                     counter = name
                     var start = "1"
-                    if !isNull(next) && _sqlIsCount(next) {
+                    if !isNull(next) && regexTest(toString(next), "^-?[0-9]{1,38}$") {
                         start = toString(next)
                     }
-                    def = def + " IDENTITY(" + start + ",1)"
+                    def = def + " IDENTITY(" + start + "," + toString(_sqlGetOr(c, "step", "1")) + ")"
                 }
             } else {
                 def = def + " GENERATED BY DEFAULT AS IDENTITY"
@@ -2191,7 +2221,12 @@ func _sqlCopySession(db, target) {
             sqlExec(db, "SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES'", [])
         }
     } else if mapGet(db, "kind") == "mssql" {
-        append(undo, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        var ses = sqlOne(db, "SELECT transaction_isolation_level AS l, date_format AS d FROM sys.dm_exec_sessions WHERE session_id = @@SPID", [])
+        var levels = ["READ COMMITTED", "READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE", "SNAPSHOT"]
+        append(undo, "SET TRANSACTION ISOLATION LEVEL " + levels[mapGet(ses, "l")])
+        if regexTest(mapGet(ses, "d"), "^[a-z]{3}$") {
+            append(undo, "SET DATEFORMAT " + mapGet(ses, "d"))
+        }
         sqlExec(db, "SET DATEFORMAT ymd", [])
         if !target {
             // знімок, якщо база його дозволяє; інакше - замки: запис у ці таблиці на час перенесення чекатиме
@@ -2220,6 +2255,14 @@ func _sqlCopySession(db, target) {
     mapSet(conn, "exact", true)
     return func() {
         mapSet(conn, "exact", exact)
+        if mapHas(db, "identOn") {
+            // помилка посеред таблиці: без цього звичайні INSERT на цьому з'єднанні відмовляли б
+            var stuck = mapGet(db, "identOn")
+            mapRemove(db, "identOn")
+            if contains(sqlTables(db), stuck) {
+                sqlExec(db, "SET IDENTITY_INSERT " + sqlIdent(db, stuck) + " OFF", [])
+            }
+        }
         for s in undo {
             sqlExec(db, s, [])
         }

@@ -96,6 +96,10 @@ func work(db) {
     fails(func() { mssqlEach(db, "SELECT TOP 5000 a.name FROM sys.all_columns a", [], func(r) { throw "досить" }) }, "досить")
     fails(func() { mssqlQuery(db, "SELECT 1; SELECT 1/0; SELECT 2", []) }, "[8134]")
     eq(one(db, "1"), 1, "живе")
+    // кодування, якого не знаємо: помилка, але з'єднання живе
+    fails(func() { one(db, "CAST(N'α' COLLATE Greek_CI_AS AS varchar(5))") }, "nvarchar(max)")
+    eq(one(db, "2"), 2, "живе після кодування")
+    eq(mapGet(mssqlQuery(db, "SELECT CAST(? AS varbinary(8)) AS v", [toDouble("-0")])[0], "v"), [128, 0, 0, 0, 0, 0, 0, 0], "мінус нуль")
     // транзакції
     fails(func() { mssqlTx(db, func(d) {
         mssqlExec(d, "INSERT INTO nx_ms_a (v) VALUES ('x')", [])
@@ -209,6 +213,64 @@ func copies(db, url) {
     drop(db, ["nx_ms_tree", "nx_ms_guid", "nx_ms_all"])
 }
 
+// Аудит MS SQL 25.12.2026
+func audit(db) {
+    var names = ["nx_ms_v", "nx_ms_w", "nx_ms_s", "nx_ms_f", "nx_ms_n"]
+    drop(db, names)
+    var lite = sqlConnect("sqlite::memory:")
+    // sql_variant: жодна цифра не губиться
+    sqlExec(db, "CREATE TABLE nx_ms_v (id int PRIMARY KEY, v sql_variant)", [])
+    sqlExec(db, "INSERT INTO nx_ms_v VALUES (1, CAST(1234.5678 AS money)); INSERT INTO nx_ms_v VALUES (2, CAST(0.1234567890123 AS float)); INSERT INTO nx_ms_v VALUES (3, CAST(123456789.5 AS real)); INSERT INTO nx_ms_v VALUES (4, 0x00FF); INSERT INTO nx_ms_v VALUES (5, CAST('2026-12-25 10:20:30.1234567' AS datetime2)); INSERT INTO nx_ms_v VALUES (6, N'Ї'); INSERT INTO nx_ms_v VALUES (7, CAST(1.50 AS decimal(5,2))); INSERT INTO nx_ms_v VALUES (8, NULL)", [])
+    sqlCopy(db, lite, tables(["nx_ms_v"]))
+    var got = mapArr(sqlQuery(lite, "SELECT v FROM nx_ms_v ORDER BY id", []), func(r) { return mapGet(r, "v") })
+    eq([got[0], toDouble(got[1]), toDouble(got[2]), got[3], got[4], got[5], got[6], got[7]], ["1234.5678", 0.1234567890123, 123456792, "0x00FF", "2026-12-25 10:20:30.1234567", "Ї", "1.50", null], "sql_variant")
+    // довжина в символах, пробіли в кінці, великі decimal поряд з малими, -( у рядку DEFAULT
+    sqlExec(lite, "CREATE TABLE nx_ms_w (id INTEGER PRIMARY KEY, t VARCHAR(3), d DECIMAL(12,3), z TEXT DEFAULT 'a-(b)')", [])
+    sqlExec(lite, "INSERT INTO nx_ms_w VALUES (1, '😀a ', 5, 'x'), (2, '😀😀😀', 0.001, 'x')", [])
+    sqlCopy(lite, db, tables(["nx_ms_w"]))
+    eq(mapArr(sqlQuery(db, "SELECT t, d FROM nx_ms_w ORDER BY id", []), func(r) { return mapValues(r) }), [["😀a ", 5], ["😀😀😀", 0.001]], "символи й дроби")
+    sqlInsert(db, "nx_ms_w", _sqlMap(["t", "y"]))
+    assertEqual(mapGet(sqlOne(db, "SELECT z FROM nx_ms_w WHERE t = 'y'", []), "z"), "a-(b)", "DEFAULT з -(")
+    // крок лічильника; малі й великі цілі разом; той самий datetime; дописування
+    var other = sqlConnect(replace(osEnv("NX_TEST_MSSQL_URL"), "/nxtest", "/nxtest2"))
+    drop(other, names)
+    sqlExec(db, "CREATE TABLE nx_ms_s (id int IDENTITY(100,10) PRIMARY KEY, d decimal(38,0), t datetime, o datetimeoffset, z nvarchar(9) DEFAULT N'c-(d)')", [])
+    sqlExec(db, "INSERT INTO nx_ms_s (d, t, o) VALUES (5, '2026-01-01 00:00:00.997', '2026-01-01 05:00 +02:00'), (99999999999999999999, NULL, NULL)", [])
+    sqlExec(db, "CREATE TABLE nx_ms_n (id int IDENTITY(-1,-1) PRIMARY KEY, v int)", [])
+    sqlExec(db, "INSERT INTO nx_ms_n (v) VALUES (1), (2)", [])
+    sqlExec(db, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", [])
+    sqlCopy(db, other, tables(["nx_ms_s", "nx_ms_n"]))
+    assertEqual(mapGet(sqlOne(db, "SELECT transaction_isolation_level AS l FROM sys.dm_exec_sessions WHERE session_id = @@SPID", []), "l"), 3, "ізоляцію сеансу відновлено")
+    sqlExec(db, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", [])
+    eq([sqlInsert(other, "nx_ms_s", newMap()), sqlInsert(other, "nx_ms_s", newMap()), sqlInsert(other, "nx_ms_n", newMap()), sqlInsert(other, "nx_ms_n", newMap())], [120, 130, -3, -4], "крок лічильника")
+    mapSet(mapGet(other, "conn"), "exact", true)
+    eq(mapValues(sqlOne(other, "SELECT o, z FROM nx_ms_s WHERE id = 100", [])), ["2026-01-01 05:00:00+02:00", "c-(d)"], "пояс лишився")
+    assertEqual(mapGet(sqlOne(other, "SELECT d FROM nx_ms_s WHERE id = 110", []), "d"), "99999999999999999999", "великі й малі разом")
+    mapSet(mapGet(other, "conn"), "exact", false)
+    var more = _sqlMap(["append", true, "tables", ["nx_ms_s"]])
+    fails(func() { sqlCopy(db, other, more) }, "PRIMARY KEY")
+    assertEqual(sqlInsert(other, "nx_ms_s", newMap()) >= 140, true, "після помилки звичайні вставки працюють")
+    sqlExec(other, "DELETE FROM nx_ms_s", [])
+    sqlCopy(db, other, more)
+    assertEqual(mapGet(sqlOne(other, "SELECT t FROM nx_ms_s WHERE id = 100", []), "t"), "2026-01-01 00:00:00.997", "той самий datetime")
+    assertTrue(noted(sqlCopy(db, lite, tables(["nx_ms_s"])), "крок лічильника 10"), "крок - у notes")
+    // UNIQUE з умовою на ІНШУ колонку - не звичайна унікальність
+    sqlExec(db, "CREATE TABLE nx_ms_f (a int, b int)", [])
+    sqlExec(db, "CREATE UNIQUE INDEX nx_ms_fx ON nx_ms_f (b) WHERE a IS NOT NULL", [])
+    sqlExec(db, "INSERT INTO nx_ms_f VALUES (NULL, 5), (NULL, 5)", [])
+    assertTrue(noted(sqlCopy(db, lite, tables(["nx_ms_f"])), "не перенесено індекс nx_ms_f.nx_ms_fx"), "частковий UNIQUE")
+    // дописування: значення, довше за колонку, навіть якщо зайве - пробіли
+    sqlExec(db, "DROP TABLE nx_ms_w; CREATE TABLE nx_ms_w (id int PRIMARY KEY, t nvarchar(3))", [])
+    sqlExec(lite, "CREATE TABLE nx_ms_x (id INT)", [])
+    sqlExec(lite, "DROP TABLE nx_ms_w", [])
+    sqlExec(lite, "CREATE TABLE nx_ms_w (id INTEGER PRIMARY KEY, t TEXT)", [])
+    sqlExec(lite, "INSERT INTO nx_ms_w VALUES (1, 'abc ')", [])
+    fails(func() { sqlCopy(lite, db, _sqlMap(["append", true, "tables", ["nx_ms_w"]])) }, "nx_ms_w.t")
+    drop(db, names)
+    drop(other, names)
+    sqlClose(other)
+}
+
 func documents(db, target) {
     drop(db, ["nx_ms_doc", "nx_ms_back"])
     sqlExec(db, "CREATE TABLE nx_ms_doc (id int PRIMARY KEY, t nvarchar(50), n decimal(20,5), d datetime2, o datetimeoffset, b varbinary(9), f bit)", [])
@@ -261,6 +323,7 @@ func main() {
     types(mapGet(db, "conn"))
     work(mapGet(db, "conn"))
     copies(db, url)
+    audit(db)
     for name in ["NX_TEST_MONGO_URL", "NX_TEST_CLICKHOUSE_URL"] {
         if osEnv(name) != "" {
             documents(db, osEnv(name))

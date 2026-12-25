@@ -8,6 +8,8 @@
 //   mssqlClose(db)
 //
 // Параметр - "?" ("??" - сам знак питання); значення йдуть окремо від SQL. Масив чисел 0..255 - varbinary.
+// Ціле число йде як bigint, дробове - як float. В одному INSERT на кілька рядків SQL Server зводить УСІ значення
+// колонки до одного типу, тож для точних decimal давай усі значення рядками ("0.5", а не 0.5).
 // Результат: bit - true/false; числа - числа (?exact=true: bigint поза 2^53, decimal і money - рядками); час -
 // "2026-12-25 10:20:30.5", datetimeoffset - зі зсувом "+02:00"; uniqueidentifier - рядок; binary - масив байтів.
 //
@@ -20,6 +22,8 @@ import "url.nx"
 
 var MS_ERR_TEXT = null
 var MS_ERR_CODE = 0
+// Кодування, якого не знаємо: рядок дочитується до кінця, а помилка - потім (з'єднання лишається живим)
+var MS_BAD_TEXT = null
 
 // Верхні половини однобайтових кодувань varchar
 var MS_CP1250 = "€�‚�„…†‡�‰Š‹ŚŤŽŹ�‘’“”•–—�™š›śťžź ˇ˘Ł¤Ą¦§¨©Ş«¬­®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľżŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢßŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙"
@@ -531,7 +535,8 @@ func _msNarrow(b, coll) {
         table = MS_CP1252
     }
     if table == null {
-        throw "SQL Server: кодування varchar цієї колонки не підтримується - CAST(колонка AS nvarchar(max))"
+        MS_BAD_TEXT = "SQL Server: кодування varchar цієї колонки не підтримується - CAST(колонка AS nvarchar(max))"
+        return ""
     }
     var out = []
     for x in b {
@@ -713,6 +718,12 @@ func _msReply(conn, onRow) {
                     append(row, _msRead(conn, cols[i]))
                 }
             }
+            if MS_BAD_TEXT != null {
+                if failed == null {
+                    failed = [MS_BAD_TEXT]
+                }
+                MS_BAD_TEXT = null
+            }
             if onRow != null && failed == null && err == null {
                 try {
                     onRow(names, row)
@@ -792,7 +803,11 @@ func _msReply(conn, onRow) {
 func _msEnv(conn, b) {
     if b[0] == 4 {
         // новий розмір пакета
-        mapSet(conn, "size", toInt(_msStr(slice(b, 2, 2 + b[1] * 2))))
+        var size = _msStr(slice(b, 2, 2 + b[1] * 2))
+        if !regexTest(size, "^[0-9]{3,5}$") || toInt(size) < 512 || toInt(size) > 32767 {
+            _msBad(conn, "розмір пакета")
+        }
+        mapSet(conn, "size", toInt(size))
     } else if b[0] == 8 {
         mapSet(conn, "tran", slice(b, 2, 10))
     } else if b[0] == 9 || b[0] == 10 {
@@ -882,7 +897,7 @@ func _msParam(conn, v) {
         return ["bit", [104, 1, 1, bit]]
     }
     if isNumber(v) {
-        if v == floor(v) && abs(v) <= 9007199254740991 {
+        if v == floor(v) && abs(v) <= 9007199254740991 && toString(v) != "-0" {
             var hi = floor(v / 4294967296)
             var num = [38, 8, 8]
             bytesAppend(num, u32le(v - hi * 4294967296))
