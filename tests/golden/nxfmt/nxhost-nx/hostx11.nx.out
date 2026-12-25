@@ -54,6 +54,7 @@ struct XWin {
     onTop: bool
     skipTb: bool
     sticky: bool
+    unshown: bool       // вікно створено, але ще не показано (xwShow)
     panel: bool         // вікно-панель (_NET_WM_WINDOW_TYPE_DOCK)
     aStrut: int64       // _NET_WM_STRUT і _NET_WM_STRUT_PARTIAL (surfaceReserve)
     aStrutP: int64
@@ -142,7 +143,9 @@ func xwSetState(xw: ptr<XWin>, a1: int64, a2: int64, on: bool) {
     if on {
         act = 1
     }
-    x11SendClientMessage(xw.x, xw.wid, xw.aState, act, a1, a2, 1, 0)
+    if !xw.unshown {
+        x11SendClientMessage(xw.x, xw.wid, xw.aState, act, a1, a2, 1, 0)
+    }
     if xwManaged(xw) {
         return
     }
@@ -206,7 +209,9 @@ func xwSetAllDesktops(xw: ptr<XWin>, on: bool) {
     if !on {
         desk = x11PropertyU32(xw.x, xw.x.root, xw.aCurDesktop, 0)
     }
-    x11SendClientMessage(xw.x, xw.wid, xw.aDesktop, desk, 1, 0, 0, 0)
+    if !xw.unshown {
+        x11SendClientMessage(xw.x, xw.wid, xw.aDesktop, desk, 1, 0, 0, 0)
+    }
     if !xwManaged(xw) {
         var d: ptr<uint8> = asptr(stackbuf(8))
         d[0] = uint8(desk & 255)
@@ -466,6 +471,7 @@ func xwSetFrameless(xw: ptr<XWin>, on: bool) {
 
 // напрямок _NET_WM_MOVERESIZE: 0 ↖ 1 ↑ 2 ↗ 3 → 4 ↘ 5 ↓ 6 ↙ 7 ← 8 - перетягування
 func xwMoveResize(xw: ptr<XWin>, dir: int64) {
+    xwShow(xw)
     xwWmAtoms(xw)
     var a = xw.aMoveResize
     if a == 0 {
@@ -476,6 +482,7 @@ func xwMoveResize(xw: ptr<XWin>, dir: int64) {
 }
 
 func xwMinimize(xw: ptr<XWin>) {
+    xwShow(xw)
     xwWmAtoms(xw)
     var a = xw.aChangeState
     if a != 0 {
@@ -491,6 +498,11 @@ func xwMaximize(xw: ptr<XWin>, on: bool) {
     if st == 0 || v == 0 || h == 0 {
         return
     }
+    if xw.unshown {
+        xw.maxed = on
+        xwSetState(xw, v, h, on)   // показане з'явиться вже розгорнутим
+        return
+    }
     var act = 0
     if on {
         act = 1
@@ -502,6 +514,9 @@ func xwMaximize(xw: ptr<XWin>, on: bool) {
 // розгорнуте: з менеджером вікон за EWMH (на корені є _NET_SUPPORTING_WM_CHECK) - за _NET_WM_STATE вікна
 // (менеджер міг розгорнути сам, Super+↑, чи не виконати запит); без такого менеджера - за останнім surfaceMaximize
 func xwIsMaximized(xw: ptr<XWin>) -> bool {
+    if xw.unshown {
+        return xw.maxed
+    }
     xwWmAtoms(xw)
     var chk = xw.aWmCheck
     var st = xw.aState
@@ -701,13 +716,48 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
     xwDndAware(xw)
     x11EnableXkb(x)
     xwLoadKeymap(xw)
-    x11MapWindow(x, xw.wid)
+    xw.unshown = true
     if x.closed {
         err[0] = hDup("surfaceOpen: X-сервер розірвав з'єднання під час створення вікна")
         xwClose(xw)
         return asptr(0)
     }
     return xw
+}
+
+// показати вікно, якщо ще ні. Не одразу в xwOpen: surfaceFrameless, клас і іконка мають бути відомі менеджерові вікон
+// ДО показу. Інакше GNOME (mutter-x11-frames) береться робити рамку, вона тут же стає непотрібна - і вікну
+// лишається область введення тієї рамки, 24x24: видно, а кліки йдуть крізь нього (Nyx Isle, 26.12).
+// Кличуть показ кадру, читання подій і дії, яким потрібне показане вікно (фокус, згорнути, тягнути). Решта (стан,
+// місце, смуга краю) лишає властивості на ще не показаному: менеджер вікон прочитає їх, коли воно з'явиться.
+// Чекає першого Expose (до 0,5 с): намальоване в ще не показане вікно X11 відкидає, і «показав кадр і довго рахую»
+// лишало б чорне вікно
+func xwShow(xw: ptr<XWin>) {
+    if xw.unshown {
+        xw.unshown = false
+        x11MapWindow(xw.x, xw.wid)
+        var seen = vecNew()
+        var end = monoNanos() / 1000000 + 500
+        while !xw.x.closed {
+            var left = end - monoNanos() / 1000000
+            if left <= 0 {
+                break
+            }
+            var p = x11NextEvent(xw.x, left)
+            if p == null {
+                break
+            }
+            seen.push(int64(p))
+            if (int64(p[0]) & 127) == 12 && x11U32(p, 4) == xw.wid {
+                break
+            }
+        }
+        // усе прочитане - назад у чергу, в тому ж порядку: його розбере xwPump
+        for i in 0..seen.len {
+            xw.x.evq.push(seen.data[i])
+        }
+        seen.release()
+    }
 }
 
 func xwClose(xw: ptr<XWin>) {
@@ -774,6 +824,7 @@ func xwCornerAlpha(xw: ptr<XWin>, px: int64, py: int64) -> int64 {
 
 // показати полотно: лише змінені рядки (повний кадр 1280x800 - 4 МБ через сокет)
 func xwPresent(xw: ptr<XWin>, c: ptr<Canvas>) {
+    xwShow(xw)
     if xw.x.closed {
         return
     }
@@ -1849,7 +1900,9 @@ func xwActivate(xw: ptr<XWin>, wid: int64, cur: int64) {
 
 // фокус - вікну xw; повертає вікно, що мало фокус до того (0 - нема чи це саме xw)
 func xwFocus(xw: ptr<XWin>) -> int64 {
+    // до показу: нове вікно менеджер зазвичай сам робить активним
     var prev = xwActiveWindow(xw)
+    xwShow(xw)
     if prev == xw.wid {
         prev = 0
     }
