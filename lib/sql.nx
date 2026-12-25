@@ -669,6 +669,13 @@ func _sqlMsColumns(db, table) {
     return out
 }
 
+// varchar у sql_variant має власне порівняння (кодування). nvarchar(4000) бере його правильно, але довше обрізає;
+// через varchar(8000) текст іде в кодуванні бази - можна, лише коли воно те саме. Інакше - помилка сервера з поясненням
+func _sqlVariantText(id) {
+    var short = "CONVERT(nvarchar(4000), " + id + ")"
+    return "CASE WHEN DATALENGTH(" + short + ") < 7998 THEN CONVERT(nvarchar(max), " + short + ") WHEN CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation')) = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) ELSE CONVERT(nvarchar(max), CONVERT(int, CONCAT(N'sql_variant: varchar понад 4000 знаків у чужому кодуванні ', CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation'))))) END"
+}
+
 // Стовпці для SELECT: у SQL Server деякі типи треба звести до спільного вигляду ще на сервері
 func _sqlPick(db, cols, names) {
     var out = []
@@ -684,7 +691,7 @@ func _sqlPick(db, cols, names) {
                 id = "CONVERT(nvarchar(max), " + id + ") AS " + id
             } else if dt == "sql_variant" {
                 // кожен тип усередині - своїм стилем, інакше money й float губили б цифри
-                id = "CASE CONVERT(varchar(30), SQL_VARIANT_PROPERTY(" + id + ", 'BaseType')) WHEN 'money' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'smallmoney' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'float' THEN CONVERT(nvarchar(4000), CONVERT(float, " + id + "), 3) WHEN 'real' THEN CONVERT(nvarchar(4000), CONVERT(real, " + id + "), 3) WHEN 'varchar' THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) WHEN 'char' THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) WHEN 'binary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) WHEN 'varbinary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) ELSE CONVERT(nvarchar(4000), " + id + ", 121) END AS " + id
+                id = "CASE CONVERT(varchar(30), SQL_VARIANT_PROPERTY(" + id + ", 'BaseType')) WHEN 'money' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'smallmoney' THEN CONVERT(nvarchar(4000), CONVERT(money, " + id + "), 2) WHEN 'float' THEN CONVERT(nvarchar(4000), CONVERT(float, " + id + "), 3) WHEN 'real' THEN CONVERT(nvarchar(4000), CONVERT(real, " + id + "), 3) WHEN 'varchar' THEN " + _sqlVariantText(id) + " WHEN 'char' THEN " + _sqlVariantText(id) + " WHEN 'binary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) WHEN 'varbinary' THEN CONVERT(nvarchar(max), CONVERT(varbinary(8000), " + id + "), 1) ELSE CONVERT(nvarchar(4000), " + id + ", 121) END AS " + id
             } else if dt == "hierarchyid" {
                 id = id + ".ToString() AS " + id
             }
@@ -1574,6 +1581,23 @@ func _sqlColumn(info, table, name) {
     return newMap()
 }
 
+// Колонка за назвою; великі й малі літери в назвах розрізняє лише Postgres
+func _sqlFindColumn(kind, cols, name) {
+    for c in cols {
+        if mapGet(c, "name") == name {
+            return c
+        }
+    }
+    if kind != "postgres" {
+        for c in cols {
+            if toLower(mapGet(c, "name")) == toLower(name) {
+                return c
+            }
+        }
+    }
+    return null
+}
+
 // Скільки цифр після коми в секундах тримає колонка
 func _sqlTimeDigits(kind, col) {
     var m = regexMatch(mapGet(col, "native"), "\\([0-7]\\)")
@@ -1596,14 +1620,11 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
     var pg = mapGet(from, "kind") == "postgres"
     var lite = mapGet(from, "kind") == "sqlite"
     var toLite = mapGet(to, "kind") == "sqlite"
-    var there = newMap()
-    for c in sqlColumns(to, table) {
-        mapSet(there, mapGet(c, "name"), c)
-    }
+    var there = sqlColumns(to, table)
     for c in cols {
         var name = mapGet(c, "name")
-        if mapHas(there, name) && !(mapGet(from, "kind") == mapGet(to, "kind") && mapGet(mapGet(there, name), "native") == mapGet(c, "native")) {
-            var d = mapGet(there, name)
+        var d = _sqlFindColumn(mapGet(to, "kind"), there, name)
+        if d != null && !(mapGet(from, "kind") == mapGet(to, "kind") && mapGet(d, "native") == mapGet(c, "native")) {
             var st = mapGet(c, "type")
             var dt = mapGet(d, "type")
             var id = sqlIdent(from, name)
@@ -1611,15 +1632,27 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
             var frac = contains(["decimal", "float64", "float32"], st)
             if mapHas(c, "keepZone") && mapGet(d, "dt") != "datetimeoffset" {
                 mapRemove(c, "keepZone")
+                if dt != "datetime" && dt != "date" {
+                    append(notes, table + "." + name + ": час зведено до UTC (зсув пояса не зберігся)")
+                }
             }
-            if st == "timestamptz" && dt == "datetime" && mapGet(to, "kind") != "mysql" {
-                append(notes, table + "." + name + ": у приймачі час без пояса - записано за Грінвічем (UTC)")
+            if !toLite && ((dt == "time" && (st == "datetime" || st == "timestamptz")) || (st == "time" && contains(["datetime", "timestamptz", "date"], dt))) {
+                throw "sqlCopy: " + table + "." + name + ": у приймачі " + mapGet(d, "native") + ", у джерелі " + mapGet(c, "native") + " - дата або час були б утрачені"
+            }
+            if !toLite && st == "timestamptz" && (dt == "datetime" || dt == "date") {
+                mapSet(c, "bare", true)
+                if mapGet(to, "kind") != "mysql" || dt == "date" {
+                    append(notes, table + "." + name + ": у приймачі час без пояса - записано за Грінвічем (UTC)")
+                }
+            }
+            if mapGet(to, "kind") == "mssql" && mapGet(d, "dt") == "datetime" {
+                mapSet(c, "shortTime", true)
             }
             if mapGet(to, "kind") == "mssql" {
                 if mapGet(d, "dt") == "smalldatetime" {
                     throw "sqlCopy: " + table + "." + name + ": у приймачі smalldatetime - секунди були б утрачені (зроби datetime2)"
                 }
-                if contains(["varchar", "char", "text"], mapGet(d, "dt")) && !contains(toString(mapGet(d, "coll")), "_UTF8") {
+                if contains(["varchar", "char", "text"], mapGet(d, "dt")) && !contains(toString(mapGet(d, "coll")), "_UTF8") && !(contains(["varchar", "char", "text"], _sqlGetOr(c, "dt", "")) && toString(mapGet(d, "coll")) == toString(_sqlGetOr(c, "coll", ""))) {
                     // літер, яких немає в кодуванні колонки, сервер мовчки замінив би на "?"
                     mapSet(c, "asciiOnly", true)
                 }
@@ -1656,6 +1689,15 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                     bad = "instr(" + bare + ", '.') > 0 AND substr(" + bare + ", instr(" + bare + ", '.') + " + toString(1 + digits) + ") GLOB '*[1-9]*'"
                 } else if dt == "date" {
                     bad = id + " <> CAST(" + id + " AS DATE)"
+                } else if mapGet(from, "kind") == "mssql" && mapGet(to, "kind") == "mssql" {
+                    if digits < 7 {
+                        var at = id
+                        if mapGet(c, "dt") == "datetime" {
+                            // крок 1/300 с: клієнт бачить три цифри, DATEPART - 3333333 нс
+                            at = "CONVERT(datetime2(3), " + id + ")"
+                        }
+                        bad = "DATEPART(NANOSECOND, " + at + ") % " + toString(toInt(pow(10, 9 - digits))) + " <> 0"
+                    }
                 } else if digits < 6 {
                     var step = toString(toInt(pow(10, 6 - digits)))
                     if pg {
@@ -1694,6 +1736,26 @@ func _sqlFloatWord(v) {
 }
 
 func _sqlValue(v, col, fromKind, toKind, where, notes) {
+    if !isString(v) || !(mapHas(col, "bare") || mapHas(col, "shortTime")) {
+        return _sqlValueAny(v, col, fromKind, toKind, where, notes)
+    }
+    if mapHas(col, "bare") && fromKind == "sqlite" {
+        // пояс у тексті SQLite будь-який: сервер його мовчки відкинув би
+        v = _sqlLiteValue(v, "timestamptz", "mysql")
+    } else {
+        v = _sqlValueAny(v, col, fromKind, toKind, where, notes)
+    }
+    if mapHas(col, "bare") && isString(v) {
+        v = regexReplace(v, " ?\\+00(:00)?$", "")
+    }
+    if mapHas(col, "shortTime") && isString(v) && contains(v, ".") {
+        // старий datetime не читає понад три цифри; що вони нулі - уже перевірено
+        v = regexReplace(regexReplace(v, "0+$", ""), "\\.$", "")
+    }
+    return v
+}
+
+func _sqlValueAny(v, col, fromKind, toKind, where, notes) {
     if toKind == "mssql" && isNumber(v) && (mapGet(col, "type") == "decimal" || mapGet(col, "type") == "uint64") {
         // завжди текстом: число поряд з текстом в одному INSERT сервер звів би до bigint або float
         if v == floor(v) {
@@ -1843,9 +1905,10 @@ func _sqlRooms(to, table, names) {
         append(out, null)
     }
     if mapGet(to, "kind") == "mssql" {
-        for c in sqlColumns(to, table) {
-            var at = indexOf(names, mapGet(c, "name"))
-            if at >= 0 && (mapGet(c, "type") == "text" || mapGet(c, "type") == "bytes") && !isNull(mapGet(c, "size")) {
+        var there = sqlColumns(to, table)
+        for at in 0..len(names) {
+            var c = _sqlFindColumn("mssql", there, names[at])
+            if c != null && (mapGet(c, "type") == "text" || mapGet(c, "type") == "bytes") && !isNull(mapGet(c, "size")) {
                 out[at] = [mapGet(c, "size"), !startsWith(mapGet(c, "dt"), "n") && contains(toString(mapGet(c, "coll")), "_UTF8")]
             }
         }
@@ -1932,8 +1995,10 @@ func _sqlCopyRows(from, to, table, cols, notes, progress) {
     var own = false
     if toKind == "mssql" {
         // свої значення лічильника - лише з дозволу, і лише для однієї таблиці за раз
-        for c in sqlColumns(to, table) {
-            own = own || (mapGet(c, "auto") && contains(names, mapGet(c, "name")))
+        var there = sqlColumns(to, table)
+        for n in names {
+            var c = _sqlFindColumn("mssql", there, n)
+            own = own || (c != null && mapGet(c, "auto"))
         }
         if own {
             mapSet(to, "identOn", table)
