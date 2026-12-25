@@ -671,5 +671,8 @@ try:
 except subprocess.TimeoutExpired:
     srv2.kill()
 
+sw = subprocess.run([NX, os.path.join(HERE, "handler_swap.nx")], capture_output=True, timeout=30, env=dict(os.environ, SERVE_PORT=str(free_port()), NX_NO_CACHE="1"))
+ok("обробник, замінений під час роботи, живий", sw.returncode == 0 and "[1,[2,\"три3\"]]" in sw.stdout.decode("utf-8", "replace").replace(" ", ""), str(sw.returncode) + " " + sw.stdout.decode("utf-8", "replace")[-200:])
+
 print("httpServe: %d OK, %d провалів" % (passes, fails))
 sys.exit(1 if fails else 0)
