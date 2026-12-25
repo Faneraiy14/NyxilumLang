@@ -917,22 +917,33 @@ var hnProxyCell: int64 = 0
 
 // 0 - є (r.fd), 1 - помилка підключення (r.err - текст ОС), 2 - тайм-аут, 3 - помилка DNS
 func hnSockConnect(host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
-    r.fd = -1
-    r.err = "Connection refused"
+    var px = hnProxyNow()
+    var rc = hnSockConnectVia(px, host, port, timeoutMs, r)
+    free(px)
+    return rc
+}
+
+// проксі зараз - новий рядок ("" - напряму). Хто зберігає з'єднання, читає його ОДИН раз - і для ключа, і для
+// підключення: між двома читаннями netSetProxy міг змінити його, і пряме з'єднання лягло б під ключ проксі
+func hnProxyNow() -> ptr<uint8> {
     var cell = atomicLoad(addr(hnProxyCell))
     if cell != 0 {
-        var pv: ptr<uint8> = asptr(cell)
-        if pv[0] != 0 {
-            return hnSocks5(pv, host, port, timeoutMs, r)
-        }
-    } else {
-        var px = envGet("NX_SOCKS5")
-        if px != null && px[0] != 0 {
-            var sr = hnSocks5(px, host, port, timeoutMs, r)
-            hEnvFree(px)                                 // Windows: envGet - новий рядок (аудит 12.12)
-            return sr
-        }
-        hEnvFree(px)
+        return hDup(asptr(cell))
+    }
+    var px = envGet("NX_SOCKS5")
+    if px == null {
+        return hDup("")
+    }
+    var d = hDup(px)
+    hEnvFree(px)                                         // Windows: envGet - новий рядок (аудит 12.12)
+    return d
+}
+
+func hnSockConnectVia(px: ptr<uint8>, host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
+    r.fd = -1
+    r.err = "Connection refused"
+    if px[0] != 0 {
+        return hnSocks5(px, host, port, timeoutMs, r)
     }
     var fd: int64 = 0
     var colon = false
@@ -1007,7 +1018,9 @@ func hnTlsStart(c: ptr<HttpConn>, host: ptr<uint8>, verify: bool) -> ptr<uint8> 
     var t = tlsConnectCfg(c.fd, host, HN_TCP_TIMEOUT, cfg)
     free(cfg)
     if t.err != null || t.failed {
-        return hnTlsText(t)
+        var why = hnTlsText(t)
+        t.release()
+        return why
     }
     c.tls = t
     return null
@@ -1020,6 +1033,7 @@ struct HnAcc {
     b: ptr<StrBuf>
     pos: int64
     errno: int64
+    loose: bool         // межі тіла (chunked) записано недбало - це з'єднання далі не використовувати
 
     // дочитати порцію: >0 - байтів, 0 - кінець, -1 - помилка (errno), -2 - тайм-аут
     func HnAcc.fill(ms: int64) -> int64 {
@@ -1159,12 +1173,61 @@ func hnFindHeader(head: ptr<uint8>, hn: int64, name: ptr<uint8>) -> ptr<uint8> {
                 while ve > v && (head[ve - 1] == 13 || head[ve - 1] == 32 || head[ve - 1] == 9) {
                     ve = ve - 1
                 }
+                free(found)
                 found = hSub(head, v, ve)
             }
         }
         p = e
     }
     return found
+}
+
+// скільки разів заголовок name є у відповіді
+func hnHeaderCount(head: ptr<uint8>, hn: int64, name: ptr<uint8>) -> int64 {
+    var nl = strLen(name)
+    var cnt: int64 = 0
+    for p in 0..hn - nl {
+        if head[p] == 10 && p + 1 + nl < hn && head[p + 1 + nl] == 58 {
+            var same = true
+            for k in 0..nl {
+                if hnLower(head[p + 1 + k]) != hnLower(name[k]) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                cnt = cnt + 1
+            }
+        }
+    }
+    return cnt
+}
+
+// заголовок записано не за правилами: рядок починається з пробілу чи пробіл перед «:» - такий рядок ми пропускаємо, а
+// проміжний сервер міг прочитати інакше
+func hnHeadOdd(head: ptr<uint8>, hn: int64) -> bool {
+    var p: int64 = 0
+    while p < hn && head[p] != 10 {
+        p = p + 1
+    }
+    p = p + 1
+    while p < hn {
+        if head[p] == 32 || head[p] == 9 {
+            return true
+        }
+        var e = p
+        while e < hn && head[e] != 10 && head[e] != 58 {
+            e = e + 1
+        }
+        if e < hn && head[e] == 58 && e > p && (head[e - 1] == 32 || head[e - 1] == 9) {
+            return true
+        }
+        while e < hn && head[e] != 10 {
+            e = e + 1
+        }
+        p = e + 1
+    }
+    return false
 }
 
 // дочитати до "\r\n\r\n"; довжина заголовків (з роздільником) або <= 0 (0 - з'єднання закрито, -1 помилка, -2 тайм-аут)
@@ -1256,6 +1319,9 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                     if !any {
                         return -1
                     }
+                    if b[nlp - 1] != 13 || (b[i] != 59 && b[i] != 13 && b[i] != 32 && b[i] != 9) {
+                        a.loose = true
+                    }
                     a.pos = a.pos + nlp + 1
                     if sz == 0 {
                         // трейлери до порожнього рядка
@@ -1271,6 +1337,9 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                             }
                             if nl2 >= 0 {
                                 var empty = nl2 == 0 || (nl2 == 1 && b[0] == 13)
+                                if nl2 == 0 || b[nl2 - 1] != 13 {
+                                    a.loose = true
+                                }
                                 a.pos = a.pos + nl2 + 1
                                 if empty {
                                     return 0
@@ -1308,6 +1377,10 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                         }
                     }
                     _hnBodyPut(out, sink, a.at(), sz)
+                    var ce = a.at() + sz
+                    if ce[0] != 13 || ce[1] != 10 {
+                        a.loose = true
+                    }
                     a.pos = a.pos + sz + 2
                     gotChunk = true
                 } else {
@@ -1385,25 +1458,193 @@ func hnIEq(a: ptr<uint8>, b: ptr<uint8>) -> bool {
     return httpStrIEq(a, b)
 }
 
-// Один обмін (без переспрямувань). null - є відповідь (rs), інакше текст помилки.
-func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> ptr<uint8> {
-    var https = strEq(u.scheme, "https")
-    var cr: HnConnRes
-    var lm = hnLeft(deadline)
-    var rc = hnSockConnect(u.host, u.port, lm, cr)
-    if rc == 2 {
-        return hnTimeoutMsg(rq.timeoutS)
-    }
-    if rc != 0 {
-        return hnErrHostPort(cr.err, u)
-    }
-    var c = httpConnNew(cr.fd, hnLeft(deadline))
-    if https {
-        var terr = hnTlsStart(c, u.host, true)
-        if terr != null {
-            c.close()
-            return "The SSL connection could not be established, see inner exception."
+// ---------- відкриті з'єднання про запас (keep-alive) ----------
+// Рукостискання TLS коштує більше за дрібний файл: тисячі ресурсів Minecraft качались хвилинами. Після відповіді з
+// відомим кінцем з'єднання https чекає тут до HN_POOL_IDLE_MS і йде наступному GET/HEAD на той самий хост, порт і
+// проксі; одне з'єднання - завжди одному потоку. Лише https: локальні однопотокові http-сервери зависали б на
+// нашому мовчазному з'єднанні, а виграш там малий.
+
+var HN_POOL_MAX: int64 = 32
+var HN_POOL_IDLE_MS: int64 = 15000
+
+struct HnIdle {
+    c: ptr<HttpConn>    // null - місце вільне
+    key: ptr<uint8>
+    at: int64           // коли покладено, мс: монотонний годинник і настінний (монотонний стоїть, поки ноут спить)
+    wall: int64
+}
+
+func hnIdleOld(p: ptr<HnIdle>) -> bool {
+    var d = nowNanos() / 1000000 - p.wall
+    return monoNanos() / 1000000 - p.at > HN_POOL_IDLE_MS || d > HN_POOL_IDLE_MS || d < -1000
+}
+
+var _hnPool: ptr<HnIdle> = null
+var _hnPoolLock: int32 = 0
+
+// "хост порт проксі": через інший проксі (чи без нього) старе з'єднання не йде
+func hnPoolKey(u: ptr<HnUrl>, px: ptr<uint8>) -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add(u.host)
+    sb.byte(32)
+    sb.addInt(u.port)
+    sb.byte(32)
+    sb.add(px)
+    var r = sb.dup()
+    sb.release()
+    return r
+}
+
+// з'єднання для key або null; протухлі й закриті сервером - закрити (key == null - лише прибрати протухлі)
+func hnPoolTake(key: ptr<uint8>) -> ptr<HttpConn> {
+    while true {
+        var got: ptr<HttpConn> = null
+        var old = false
+        __nx_lock(addr(_hnPoolLock))
+        if _hnPool != null {
+            var best: int64 = -1
+            for i in 0..HN_POOL_MAX {
+                if _hnPool[i].c == null {
+                    continue
+                }
+                if hnIdleOld(addr(_hnPool[i])) {
+                    best = i
+                    old = true
+                    break
+                }
+                if key != null && strEq(_hnPool[i].key, key) && (best < 0 || _hnPool[i].at > _hnPool[best].at) {
+                    best = i
+                }
+            }
+            if best >= 0 {
+                got = _hnPool[best].c
+                _hnPool[best].c = null
+                free(_hnPool[best].key)
+                _hnPool[best].key = null
+            }
         }
+        __nx_unlock(addr(_hnPoolLock))
+        if got == null {
+            return null
+        }
+        // є що читати, хоч ми нічого не просили, - сервер закрив (або надіслав зайве): таке не годиться
+        if !old && !pollIn(got.fd, 0) {
+            return got
+        }
+        got.close()
+    }
+    return null
+}
+
+// покласти про запас (key переходить сюди); місця нема - закрити найдавніше
+func hnPoolPut(c: ptr<HttpConn>, key: ptr<uint8>) {
+    hnPoolTake(null)
+    var drop: ptr<HttpConn> = null
+    __nx_lock(addr(_hnPoolLock))
+    if _hnPool == null {
+        var bytes = HN_POOL_MAX * sizeof(HnIdle)
+        _hnPool = asptr(alloc(bytes))
+        memset(asptr(int64(_hnPool)), 0, bytes)
+    }
+    var at: int64 = 0
+    for i in 0..HN_POOL_MAX {
+        if _hnPool[i].c == null {
+            at = i
+            break
+        }
+        if _hnPool[i].at < _hnPool[at].at {
+            at = i
+        }
+    }
+    if _hnPool[at].c != null {
+        drop = _hnPool[at].c
+        free(_hnPool[at].key)
+    }
+    _hnPool[at].c = c
+    _hnPool[at].key = key
+    _hnPool[at].at = monoNanos() / 1000000
+    _hnPool[at].wall = nowNanos() / 1000000
+    __nx_unlock(addr(_hnPoolLock))
+    if drop != null {
+        drop.close()
+    }
+}
+
+// Content-Length - лише цифри (інакше межа тіла непевна, і з'єднання далі не використати)
+func hnAllDigits(s: ptr<uint8>) -> bool {
+    var i: int64 = 0
+    while s[i] >= 48 && s[i] <= 57 {
+        i = i + 1
+    }
+    return i > 0 && i < 19 && s[i] == 0
+}
+
+// чи нічого зайвого не лишилось після відповіді й обидва боки готові далі
+func hnConnClean(c: ptr<HttpConn>, a: ptr<HnAcc>) -> bool {
+    if a.loose || a.avail() != 0 || c.pos < c.len || c.eof || c.err != 0 || c.tls == null {
+        return false
+    }
+    var t = c.tls
+    return !t.failed && !t.peerClosed && t.err == null && !(t.ptType == 23 && t.ptPos < t.ptLen)
+}
+
+// Один обмін (без переспрямувань). null - є відповідь (rs), інакше текст помилки.
+// З'єднання про запас сервер міг закрити саме тепер: тоді - ще раз на новому (лише GET/HEAD, відповідь ще не почалась).
+// Мовчання - не ознака: сервер може довго думати (long polling), другий запит виконав би роботу двічі
+func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> ptr<uint8> {
+    var stale: int64 = 0
+    var e = hnOnceOn(u, rq, deadline, rs, true, addr(stale))
+    if stale != 0 {
+        e = hnOnceOn(u, rq, deadline, rs, false, addr(stale))
+    }
+    return e
+}
+
+func hnOnceOn(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>, reuse: bool, stale: ptr<int64>) -> ptr<uint8> {
+    var https = strEq(u.scheme, "https")
+    stale[0] = 0
+    // ключ запасу; null - це з'єднання не зберігати
+    var key: ptr<uint8> = null
+    var px = hnProxyNow()
+    if https {
+        key = hnPoolKey(u, px)
+        for i in 0..rq.hk.len {
+            var hk = rq.hk.getPtr(i)
+            if key != null && (hnIEq(hk, "Connection") || hnIEq(hk, "Transfer-Encoding") || hnIEq(hk, "Upgrade")) {
+                free(key)
+                key = null
+            }
+        }
+    }
+    var c: ptr<HttpConn> = null
+    if reuse && key != null && rq.body == null && (hnIEq(rq.method, "GET") || hnIEq(rq.method, "HEAD")) {
+        c = hnPoolTake(key)
+    }
+    var reused = c != null
+    if !reused {
+        var cr: HnConnRes
+        var lm = hnLeft(deadline)
+        var rc = hnSockConnectVia(px, u.host, u.port, lm, cr)
+        free(px)
+        if rc != 0 {
+            free(key)
+            if rc == 2 {
+                return hnTimeoutMsg(rq.timeoutS)
+            }
+            return hnErrHostPort(cr.err, u)
+        }
+        c = httpConnNew(cr.fd, hnLeft(deadline))
+        if https {
+            var terr = hnTlsStart(c, u.host, true)
+            if terr != null {
+                c.close()
+                free(key)
+                return "The SSL connection could not be established, see inner exception."
+            }
+        }
+    }
+    if reused {
+        free(px)
     }
     // запит
     var q = strBufNew()
@@ -1462,6 +1703,10 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
     q.release()
     if !ok {
         c.close()
+        free(key)
+        if reused {
+            stale[0] = 1
+        }
         return "An error occurred while sending the request."
     }
     var a = hnAccNew(c)
@@ -1471,7 +1716,15 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
     while true {
         hl = hnReadHead(a, deadline)
         if hl <= 0 {
+            var none = a.avail() == 0 && head == null
             c.close()
+            free(key)
+            a.b.release()
+            free(a)
+            free(head)
+            if reused && none && hl != -2 {
+                stale[0] = 1
+            }
             if hl == -2 {
                 return hnTimeoutMsg(rq.timeoutS)
             }
@@ -1480,6 +1733,7 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
             }
             return "An error occurred while sending the request."
         }
+        free(head)
         head = hSub(a.at(), 0, hl)
         a.pos = a.pos + hl
         var sp: int64 = -1
@@ -1493,6 +1747,10 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
         }
         if !strStarts(head, "HTTP/") || sp < 0 {
             c.close()
+            free(key)
+            a.b.release()
+            free(a)
+            free(head)
             return "The server returned an invalid or unrecognized response."
         }
         var st = hAtoll(head + sp + 1)
@@ -1524,7 +1782,9 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
     var cl = hnFindHeader(head, hl, "Content-Length")
     var body = strBufNew()
     var brc: int64 = 0
+    var framed = rs.status != 101   // кінець відповіді відомий з неї самої, а не з закриття з'єднання
     if !(hnIEq(rq.method, "HEAD") || rs.status == 204 || rs.status == 304) {
+        framed = framed && ((te != null && cl == null && hnIEq(te, "chunked")) || (te == null && cl != null && hnAllDigits(cl)))
         var chunked = te != null && httpHasToken(te, "chunked")
         var clen: int64 = -1
         if !chunked && cl != null {
@@ -1536,7 +1796,27 @@ func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> 
         }
         brc = hnReadBody(a, deadline, chunked, clen, body, rq.maxBody, sink)
     }
-    c.close()
+    var conn = hnFindHeader(head, hl, "Connection")
+    // повторені заголовки меж, відповідь на HEAD чи на запит з тілом - з'єднання далі не використовуємо: помилка сервера
+    // зіпсувала б чужу відповідь
+    if hnHeadOdd(head, hl) || hnHeaderCount(head, hl, "Content-Length") > 1 || hnHeaderCount(head, hl, "Transfer-Encoding") > 1 || hnHeaderCount(head, hl, "Connection") > 1 {
+        framed = false
+    }
+    if rq.body != null || !hnIEq(rq.method, "GET") {
+        framed = false
+    }
+    if brc == 0 && framed && key != null && strStarts(head, "HTTP/1.1 ") && !(conn != null && httpHasToken(conn, "close")) && hnConnClean(c, a) {
+        hnPoolPut(c, key)
+    } else {
+        c.close()
+        free(key)
+    }
+    a.b.release()
+    free(a)
+    free(head)
+    free(conn)
+    free(te)
+    free(cl)
     if brc != 0 {
         body.release()
         if brc == -2 {
