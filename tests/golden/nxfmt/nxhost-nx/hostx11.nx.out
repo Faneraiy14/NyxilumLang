@@ -136,7 +136,6 @@ func xwManaged(xw: ptr<XWin>) -> bool {
 
 // _NET_WM_STATE: додати (on) чи прибрати атоми a1, a2 (0 - нема)
 func xwSetState(xw: ptr<XWin>, a1: int64, a2: int64, on: bool) {
-    xwShow(xw)
     if xw.aState == 0 || a1 == 0 {
         return
     }
@@ -144,7 +143,9 @@ func xwSetState(xw: ptr<XWin>, a1: int64, a2: int64, on: bool) {
     if on {
         act = 1
     }
-    x11SendClientMessage(xw.x, xw.wid, xw.aState, act, a1, a2, 1, 0)
+    if !xw.unshown {
+        x11SendClientMessage(xw.x, xw.wid, xw.aState, act, a1, a2, 1, 0)
+    }
     if xwManaged(xw) {
         return
     }
@@ -198,7 +199,6 @@ func xwSetSkipTaskbar(xw: ptr<XWin>, on: bool) {
 
 // на всіх робочих столах: _NET_WM_STATE_STICKY і _NET_WM_DESKTOP = 0xFFFFFFFF (вимкнути - поточний стіл)
 func xwSetAllDesktops(xw: ptr<XWin>, on: bool) {
-    xwShow(xw)
     xwIslandAtoms(xw)
     xw.sticky = on
     xwSetState(xw, xw.aSticky, 0, on)
@@ -209,7 +209,9 @@ func xwSetAllDesktops(xw: ptr<XWin>, on: bool) {
     if !on {
         desk = x11PropertyU32(xw.x, xw.x.root, xw.aCurDesktop, 0)
     }
-    x11SendClientMessage(xw.x, xw.wid, xw.aDesktop, desk, 1, 0, 0, 0)
+    if !xw.unshown {
+        x11SendClientMessage(xw.x, xw.wid, xw.aDesktop, desk, 1, 0, 0, 0)
+    }
     if !xwManaged(xw) {
         var d: ptr<uint8> = asptr(stackbuf(8))
         d[0] = uint8(desk & 255)
@@ -248,7 +250,6 @@ func xwSetPanel(xw: ptr<XWin>, on: bool) {
 // де вікно на екрані насправді (менеджер вікон міг посунути його, наприклад з-під своєї панелі): ліве верхнє
 // місце клієнтської області в координатах кореня
 func xwScreenPos(xw: ptr<XWin>, ox: ptr<int64>, oy: ptr<int64>) -> bool {
-    xwShow(xw)
     return x11TranslateCoords(xw.x, xw.wid, xw.x.root, ox, oy)
 }
 
@@ -256,7 +257,6 @@ func xwScreenPos(xw: ptr<XWin>, ox: ptr<int64>, oy: ptr<int64>) -> bool {
 // edge: 0 - нічого, 1 - зверху, 2 - знизу, 3 - зліва, 4 - справа; size - пікселі від краю екрана.
 // _NET_WM_STRUT (старі менеджери вікон) і _NET_WM_STRUT_PARTIAL на всю довжину краю; 0 - прибрати
 func xwReserve(xw: ptr<XWin>, edge: int64, size: int64) {
-    xwShow(xw)
     xwIslandAtoms(xw)
     if xw.aStrut == 0 || xw.aStrutP == 0 {
         return
@@ -305,7 +305,6 @@ func xwReserve(xw: ptr<XWin>, edge: int64, size: int64) {
 // вікон не ставив вікно на свій розсуд, а ConfigureWindow - саме переміщення (менеджер вікон отримає його
 // як ConfigureRequest); новий розмір прийде звичайною подією resize
 func xwSetBounds(xw: ptr<XWin>, x: int64, y: int64, w: int64, h: int64) {
-    xwShow(xw)
     var hints: ptr<uint8> = asptr(stackbuf(72))
     memset(hints, 0, 72)
     var hv: ptr<int64> = asptr(stackbuf(40))
@@ -492,12 +491,16 @@ func xwMinimize(xw: ptr<XWin>) {
 }
 
 func xwMaximize(xw: ptr<XWin>, on: bool) {
-    xwShow(xw)
     xwWmAtoms(xw)
     var st = xw.aState
     var v = xw.aMaxV
     var h = xw.aMaxH
     if st == 0 || v == 0 || h == 0 {
+        return
+    }
+    if xw.unshown {
+        xw.maxed = on
+        xwSetState(xw, v, h, on)   // показане з'явиться вже розгорнутим
         return
     }
     var act = 0
@@ -511,7 +514,9 @@ func xwMaximize(xw: ptr<XWin>, on: bool) {
 // розгорнуте: з менеджером вікон за EWMH (на корені є _NET_SUPPORTING_WM_CHECK) - за _NET_WM_STATE вікна
 // (менеджер міг розгорнути сам, Super+↑, чи не виконати запит); без такого менеджера - за останнім surfaceMaximize
 func xwIsMaximized(xw: ptr<XWin>) -> bool {
-    xwShow(xw)
+    if xw.unshown {
+        return xw.maxed
+    }
     xwWmAtoms(xw)
     var chk = xw.aWmCheck
     var st = xw.aState
@@ -723,7 +728,8 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
 // показати вікно, якщо ще ні. Не одразу в xwOpen: surfaceFrameless, клас і іконка мають бути відомі менеджерові вікон
 // ДО показу. Інакше GNOME (mutter-x11-frames) береться робити рамку, вона тут же стає непотрібна - і вікну
 // лишається область введення тієї рамки, 24x24: видно, а кліки йдуть крізь нього (Nyx Isle, 26.12).
-// Кличуть усі дії, яким потрібне показане вікно, показ кадру і читання подій
+// Кличуть показ кадру, читання подій і дії, яким потрібне показане вікно (фокус, згорнути, тягнути). Решта (стан,
+// місце, смуга краю) лишає властивості на ще не показаному: менеджер вікон прочитає їх, коли воно з'явиться
 func xwShow(xw: ptr<XWin>) {
     if xw.unshown {
         xw.unshown = false
