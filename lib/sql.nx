@@ -673,7 +673,7 @@ func _sqlMsColumns(db, table) {
 // через varchar(8000) текст іде в кодуванні бази - можна, лише коли воно те саме. Інакше - помилка сервера з поясненням
 func _sqlVariantText(id) {
     var short = "CONVERT(nvarchar(4000), " + id + ")"
-    return "CASE WHEN DATALENGTH(" + short + ") < 7998 OR DATALENGTH(" + id + ") <= 4000 THEN CONVERT(nvarchar(max), " + short + ") WHEN CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation')) = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) ELSE CONVERT(nvarchar(max), CONVERT(int, CONCAT(N'sql_variant: varchar понад 4000 знаків у чужому кодуванні ', CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation'))))) END"
+    return "CASE WHEN DATALENGTH(" + short + ") < 7998 OR DATALENGTH(" + id + ") <= 4000 THEN CONVERT(nvarchar(max), " + short + ") WHEN CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation')) = CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN CONVERT(nvarchar(max), CONVERT(varchar(8000), " + id + ")) ELSE CONVERT(nvarchar(max), CONVERT(int, CONCAT(N'sql_variant: varchar довший за 3998 знаків у чужому кодуванні ', CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(" + id + ", 'Collation'))))) END"
 }
 
 // Стовпці для SELECT: у SQL Server деякі типи треба звести до спільного вигляду ще на сервері
@@ -1636,6 +1636,18 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                     append(notes, table + "." + name + ": час зведено до UTC (зсув пояса не зберігся)")
                 }
             }
+            var whole = contains(["int16", "int32", "int64", "uint64"], st)
+            // Postgres timetz тут - "text", але дату губить так само, як time
+            var zoned = regexTest(mapGet(d, "native"), "^(timetz|time(\\([0-6]\\))? with time zone)")
+            if zoned && contains(["date", "datetime", "timestamptz"], st) {
+                throw "sqlCopy: " + table + "." + name + ": у приймачі " + mapGet(d, "native") + ", у джерелі " + mapGet(c, "native") + " - дата була б утрачена"
+            }
+            if !toLite && (whole || frac || st == "bool") && (zoned || contains(["date", "datetime", "timestamptz", "time"], dt)) {
+                throw "sqlCopy: " + table + "." + name + ": у джерелі числа, а в приймачі " + mapGet(d, "native") + " - сервер прочитав би їх як випадкову дату"
+            }
+            if st == "decimal" && dt == "float64" && (isNull(mapGet(c, "prec")) || mapGet(c, "prec") > 15) {
+                append(notes, table + "." + name + ": у приймачі " + mapGet(d, "native") + " - у числах понад 15 цифр зайві округлено")
+            }
             if !toLite && ((dt == "time" && contains(["date", "datetime", "timestamptz"], st)) || (st == "time" && contains(["datetime", "timestamptz", "date"], dt))) {
                 throw "sqlCopy: " + table + "." + name + ": у приймачі " + mapGet(d, "native") + ", у джерелі " + mapGet(c, "native") + " - дата або час були б утрачені"
             }
@@ -1645,8 +1657,11 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                     append(notes, table + "." + name + ": у приймачі час без пояса - записано за Грінвічем (UTC)")
                 }
             }
-            if !toLite && st == "text" && contains(["date", "datetime", "timestamptz", "time"], dt) {
+            if !toLite && st == "text" && (zoned || contains(["date", "datetime", "timestamptz", "time"], dt)) {
                 mapSet(c, "textTime", dt)
+                if zoned {
+                    mapSet(c, "textTime", "timetz")
+                }
                 mapSet(c, "digits", _sqlTimeDigits(mapGet(to, "kind"), d))
             }
             if mapGet(to, "kind") == "mssql" && mapGet(d, "dt") == "datetime" {
@@ -1666,6 +1681,19 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                 if !lite && !contains(["text", "json", "uuid", "bytes"], dt) && (st == "uint64" || st == "decimal" || (st == "text" && contains(["uint64", "decimal"], _sqlGetOr(c, "was", "")))) && !_sqlLiteFits(from, table, c) {
                     throw "sqlCopy: " + table + "." + name + ": у приймачі " + mapGet(d, "native") + " - точність була б утрачена (зроби TEXT)"
                 }
+            } else if mapGet(to, "kind") == "mssql" && dt == "bool" && (whole || frac) {
+                // усе, крім нуля, у bit стає одиницею
+                bad = id + " NOT IN (0, 1)"
+            } else if whole && (dt == "float64" || dt == "float32") {
+                var edge = "9007199254740992"
+                if dt == "float32" {
+                    edge = "16777216"
+                }
+                bad = "(" + id + " > " + edge
+                if st != "uint64" {
+                    bad = bad + " OR " + id + " < -" + edge
+                }
+                bad = bad + ")"
             } else if frac && (dt == "decimal" || contains(["int16", "int32", "int64", "uint64", "bool"], dt)) {
                 var scale = 0
                 if dt == "decimal" {
@@ -1687,7 +1715,28 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                 var digits = _sqlTimeDigits(mapGet(to, "kind"), d)
                 // текст SQLite без пояса
                 var bare = "(CASE WHEN " + id + " LIKE '%Z' THEN substr(" + id + ", 1, length(" + id + ") - 1) WHEN substr(" + id + ", -6, 1) IN ('+', '-') AND substr(" + id + ", -3, 1) = ':' THEN substr(" + id + ", 1, length(" + id + ") - 6) ELSE " + id + " END)"
-                if dt == "date" && lite {
+                var at = id
+                if mapGet(c, "dt") == "datetime" && mapGet(from, "kind") == "mssql" {
+                    // крок 1/300 с: клієнт бачить три цифри, DATEPART - 3333333 нс
+                    at = "CONVERT(datetime2(3), " + id + ")"
+                }
+                if mapGet(to, "kind") == "mssql" && mapGet(d, "dt") == "datetime" {
+                    // datetime тримає тисячні, що закінчуються на 0, 3 або 7
+                    if lite {
+                        var tail = "rtrim(substr(" + bare + ", instr(" + bare + ", '.') + 1), '0')"
+                        bad = "instr(" + bare + ", '.') > 0 AND (length(" + tail + ") > 3 OR (length(" + tail + ") = 3 AND substr(" + tail + ", 3) NOT IN ('3', '7')))"
+                    } else {
+                        var micro = "MICROSECOND(" + id + ")"
+                        var unit = 1000
+                        if pg {
+                            micro = "(extract(microseconds from " + id + "))::bigint"
+                        } else if mapGet(from, "kind") == "mssql" {
+                            micro = "DATEPART(NANOSECOND, " + at + ")"
+                            unit = 1000000
+                        }
+                        bad = "(" + micro + " % " + toString(unit) + " <> 0 OR " + micro + " % " + toString(unit * 10) + " NOT IN (0, " + toString(unit * 3) + ", " + toString(unit * 7) + "))"
+                    }
+                } else if dt == "date" && lite {
                     bad = "length(" + id + ") > 10"
                 } else if lite && digits < 6 {
                     bad = "instr(" + bare + ", '.') > 0 AND substr(" + bare + ", instr(" + bare + ", '.') + " + toString(1 + digits) + ") GLOB '*[1-9]*'"
@@ -1699,11 +1748,6 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                     bad = utc + " <> CAST(" + utc + " AS DATE)"
                 } else if mapGet(from, "kind") == "mssql" && mapGet(to, "kind") == "mssql" {
                     if digits < 7 {
-                        var at = id
-                        if mapGet(c, "dt") == "datetime" {
-                            // крок 1/300 с: клієнт бачить три цифри, DATEPART - 3333333 нс
-                            at = "CONVERT(datetime2(3), " + id + ")"
-                        }
                         bad = "DATEPART(NANOSECOND, " + at + ") % " + toString(toInt(pow(10, 9 - digits))) + " <> 0"
                     }
                 } else if digits < 6 {
@@ -1712,7 +1756,7 @@ func _sqlCheckNarrow(from, to, table, cols, notes) {
                         bad = "(extract(microseconds from " + id + "))::bigint % " + step + " <> 0"
                     } else {
                         if mapGet(from, "kind") == "mssql" {
-                            bad = "DATEPART(MICROSECOND, " + id + ") % " + step + " <> 0"
+                            bad = "DATEPART(MICROSECOND, " + at + ") % " + step + " <> 0"
                         } else {
                             bad = "MICROSECOND(" + id + ") % " + step + " <> 0"
                         }
@@ -1791,15 +1835,21 @@ func _sqlTextTime(v, col, toKind, where, notes) {
         ok = "^-?[0-9]{1,3}:[0-9]{2}(:[0-9]{2}(\\.[0-9]+)?)?$"
     } else if to == "time" {
         ok = "^" + clock + "$"
+    } else if to == "timetz" {
+        ok = "^" + clock + "(" + zone + ")?$"
     }
     if !regexTest(v, ok) {
         throw "sqlCopy: " + where + ": текст \"" + v + "\" не можна точно записати в колонку " + to + " (потрібно РРРР-ММ-ДД ГГ:ХХ:СС)"
     }
     var frac = regexMatch(v, "\\.[0-9]+")
-    if !isNull(frac) && len(regexReplace(frac, "0+$", "")) - 1 > mapGet(col, "digits") {
+    var digits = mapGet(col, "digits")
+    if mapHas(col, "shortTime") && regexTest(_sqOr(frac, ""), "^\\.[0-9]{2}[37]0*$") {
+        digits = 3
+    }
+    if !isNull(frac) && len(regexReplace(frac, "0+$", "")) - 1 > digits {
         throw "sqlCopy: " + where + ": у тексті \"" + v + "\" секунди точніші, ніж тримає приймач"
     }
-    if to == "time" {
+    if to == "time" || to == "timetz" {
         return v
     }
     v = replace(v, "T", " ")
