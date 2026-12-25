@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # nxhost-nx: повторне використання з'єднань https (hnPool* у hostnet.nx): python3 tests/nxhost/keepalive_test.py NX
 # Сервер TLS рахує з'єднання й запити і поводиться по-різному: мовчки закриває, обриває на другому запиті, шле зайві
-# байти, мовчить. Перевіряємо: з'єднань мало, відповіді правильні, POST не повторюється.
+# байти, довго думає, плутає межі. Перевіряємо: з'єднань мало, відповіді правильні, POST не повторюється.
 import http.server, os, shutil, socket, ssl, subprocess, sys, tempfile, threading, time
 
 NX = os.path.abspath(sys.argv[1])
@@ -52,11 +52,17 @@ class H(http.server.BaseHTTPRequestHandler):
         elif p == "/once":      # другий запит на тому самому з'єднанні - обрив без відповіді
             if self.n > 1: self.close_connection = True; return
             self.say(200, b"once")
-        elif p == "/hang":      # другий запит на старому з'єднанні - тиша
-            if self.n > 1:
-                with L: S["hang"] += 1
-                time.sleep(20); self.close_connection = True; return
-            self.say(200, b"hang")
+        elif p == "/slow":      # довга, але жива відповідь (long polling): запит не повторювати
+            with L: S["hang"] += 1
+            if self.n > 1: time.sleep(11)
+            self.say(200, b"slow")
+        elif p == "/hints":     # 103 і пауза посеред заголовка
+            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\n"); time.sleep(0.3)
+            self.wfile.write(b"Content-Length: 5\r\n\r\nhints")
+        elif p == "/twocl":     # дві різні довжини - межі непевні
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Length: 3\r\n\r\ntwo")
+        elif p == "/badchunk":  # після шматка не CRLF
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nbadXX0\r\n\r\n")
         elif p == "/extra":     # зайві байти після відповіді: наступний запит не має їх побачити
             self.say(200, b"ok"); self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nEVIL")
         elif p == "/chunked":
@@ -114,7 +120,7 @@ print("готово")
 assert all(open(P(f"f{i}"), "rb").read() == bytes([i % 251]) * (i * 37 + 1) for i in range(40)), "вміст файлів"
 run("chunked, 404, 204, HEAD, переадресація", GET + '''
 print(g("/chunked") + "|" + g("/nema") + "|" + g("/204") + "|" + mapGet(httpFetch(B + "/f/3", "HEAD", null, null, 20), "body") + "|" + toString(len(httpGet(B + "/go"))) + "|" + g("/chunked"))
-''', "hello world|no|||260|hello world", (1, 1))
+''', "hello world|no|||260|hello world", (2, 2))   # після HEAD - нове
 run("сервер закриває мовчки", GET + 'for i in 0..5 { print(g("/bye")) }', "\n".join(["bye"] * 5), (5, 5))
 run("обрив на другому запиті - ще раз на новому", GET + 'for i in 0..4 { print(g("/once")) }', "\n".join(["once"] * 4), (4, 4))
 run("Connection: close і тіло до кінця з'єднання", GET + 'print(g("/close") + g("/close") + g("/eof") + g("/eof"))', "closingclosingtill eoftill eof", (4, 4))
@@ -122,10 +128,12 @@ run("зайві байти не стають чужою відповіддю", G
 run("POST - завжди рівно раз", '''
 for i in 0..5 { httpFetch(B + "/p", "POST", "x", null, 20) }
 print(mapGet(httpFetch(B + "/s", "GET", null, null, 20), "body"))
-''', "5 5 0", (5, 5))
-t0 = time.time()
-run("тиша на старому з'єднанні - нове за 10 с", GET + 'print(g("/hang") + g("/hang"))', "hanghang", (2, 2))
-if not 9 < time.time() - t0 < 16: fails += 1; print("  ПРОВАЛ час", time.time() - t0)
+''', "6 5 0", (6, 6))
+run("повільна відповідь - один запит, без повтору", GET + '''
+print(g("/slow") + mapGet(httpFetch(B + "/slow", "GET", null, null, 13), "body") + "|" + g("/s"))
+''', "slowslow|1 0 2", (1, 1))
+run("1xx і заголовок шматками", GET + 'print(g("/hints") + g("/hints"))', "hintshints", (1, 1))
+run("дві Content-Length, кривий chunk - без запасу", GET + 'print(g("/twocl") + g("/badchunk") + g("/nema"))', "twobadno", (3, 3))
 run("свій заголовок Connection - без запасу", '''
 var h = newMap()
 mapSet(h, "Connection", "close")

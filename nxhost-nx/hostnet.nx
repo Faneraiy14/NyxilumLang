@@ -917,22 +917,33 @@ var hnProxyCell: int64 = 0
 
 // 0 - є (r.fd), 1 - помилка підключення (r.err - текст ОС), 2 - тайм-аут, 3 - помилка DNS
 func hnSockConnect(host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
-    r.fd = -1
-    r.err = "Connection refused"
+    var px = hnProxyNow()
+    var rc = hnSockConnectVia(px, host, port, timeoutMs, r)
+    free(px)
+    return rc
+}
+
+// проксі зараз - новий рядок ("" - напряму). Хто зберігає з'єднання, читає його ОДИН раз - і для ключа, і для
+// підключення: між двома читаннями netSetProxy міг змінити його, і пряме з'єднання лягло б під ключ проксі
+func hnProxyNow() -> ptr<uint8> {
     var cell = atomicLoad(addr(hnProxyCell))
     if cell != 0 {
-        var pv: ptr<uint8> = asptr(cell)
-        if pv[0] != 0 {
-            return hnSocks5(pv, host, port, timeoutMs, r)
-        }
-    } else {
-        var px = envGet("NX_SOCKS5")
-        if px != null && px[0] != 0 {
-            var sr = hnSocks5(px, host, port, timeoutMs, r)
-            hEnvFree(px)                                 // Windows: envGet - новий рядок (аудит 12.12)
-            return sr
-        }
-        hEnvFree(px)
+        return hDup(asptr(cell))
+    }
+    var px = envGet("NX_SOCKS5")
+    if px == null {
+        return hDup("")
+    }
+    var d = hDup(px)
+    hEnvFree(px)                                         // Windows: envGet - новий рядок (аудит 12.12)
+    return d
+}
+
+func hnSockConnectVia(px: ptr<uint8>, host: ptr<uint8>, port: int64, timeoutMs: int64, r: ptr<HnConnRes>) -> int64 {
+    r.fd = -1
+    r.err = "Connection refused"
+    if px[0] != 0 {
+        return hnSocks5(px, host, port, timeoutMs, r)
     }
     var fd: int64 = 0
     var colon = false
@@ -1020,6 +1031,7 @@ struct HnAcc {
     b: ptr<StrBuf>
     pos: int64
     errno: int64
+    loose: bool         // межі тіла (chunked) записано недбало - це з'єднання далі не використовувати
 
     // дочитати порцію: >0 - байтів, 0 - кінець, -1 - помилка (errno), -2 - тайм-аут
     func HnAcc.fill(ms: int64) -> int64 {
@@ -1159,12 +1171,34 @@ func hnFindHeader(head: ptr<uint8>, hn: int64, name: ptr<uint8>) -> ptr<uint8> {
                 while ve > v && (head[ve - 1] == 13 || head[ve - 1] == 32 || head[ve - 1] == 9) {
                     ve = ve - 1
                 }
+                free(found)
                 found = hSub(head, v, ve)
             }
         }
         p = e
     }
     return found
+}
+
+// скільки разів заголовок name є у відповіді
+func hnHeaderCount(head: ptr<uint8>, hn: int64, name: ptr<uint8>) -> int64 {
+    var nl = strLen(name)
+    var cnt: int64 = 0
+    for p in 0..hn - nl {
+        if head[p] == 10 && p + 1 + nl < hn && head[p + 1 + nl] == 58 {
+            var same = true
+            for k in 0..nl {
+                if hnLower(head[p + 1 + k]) != hnLower(name[k]) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                cnt = cnt + 1
+            }
+        }
+    }
+    return cnt
 }
 
 // дочитати до "\r\n\r\n"; довжина заголовків (з роздільником) або <= 0 (0 - з'єднання закрито, -1 помилка, -2 тайм-аут)
@@ -1256,6 +1290,9 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                     if !any {
                         return -1
                     }
+                    if i < nlp && b[i] != 59 && b[i] != 13 && b[i] != 32 && b[i] != 9 {
+                        a.loose = true
+                    }
                     a.pos = a.pos + nlp + 1
                     if sz == 0 {
                         // трейлери до порожнього рядка
@@ -1308,6 +1345,10 @@ func hnReadBody(a: ptr<HnAcc>, deadline: int64, chunked: bool, clen: int64, out:
                         }
                     }
                     _hnBodyPut(out, sink, a.at(), sz)
+                    var ce = a.at() + sz
+                    if ce[0] != 13 || ce[1] != 10 {
+                        a.loose = true
+                    }
                     a.pos = a.pos + sz + 2
                     gotChunk = true
                 } else {
@@ -1393,45 +1434,40 @@ func hnIEq(a: ptr<uint8>, b: ptr<uint8>) -> bool {
 
 var HN_POOL_MAX: int64 = 32
 var HN_POOL_IDLE_MS: int64 = 15000
-var HN_REUSE_WAIT_MS: int64 = 10000   // стільки чекати відповіді на старому з'єднанні, далі - нове (сон ноута, інша мережа)
 
 struct HnIdle {
     c: ptr<HttpConn>    // null - місце вільне
     key: ptr<uint8>
-    at: int64
+    at: int64           // коли покладено, мс: монотонний годинник і настінний (монотонний стоїть, поки ноут спить)
+    wall: int64
+}
+
+func hnIdleOld(p: ptr<HnIdle>) -> bool {
+    var d = nowNanos() / 1000000 - p.wall
+    return monoNanos() / 1000000 - p.at > HN_POOL_IDLE_MS || d > HN_POOL_IDLE_MS || d < -1000
 }
 
 var _hnPool: ptr<HnIdle> = null
 var _hnPoolLock: int32 = 0
 
 // "хост порт проксі": через інший проксі (чи без нього) старе з'єднання не йде
-func hnPoolKey(u: ptr<HnUrl>) -> ptr<uint8> {
+func hnPoolKey(u: ptr<HnUrl>, px: ptr<uint8>) -> ptr<uint8> {
     var sb = strBufNew()
     sb.add(u.host)
     sb.byte(32)
     sb.addInt(u.port)
     sb.byte(32)
-    var cell = atomicLoad(addr(hnProxyCell))
-    if cell != 0 {
-        sb.add(asptr(cell))
-    } else {
-        var px = envGet("NX_SOCKS5")
-        if px != null {
-            sb.add(px)
-        }
-        hEnvFree(px)
-    }
+    sb.add(px)
     var r = sb.dup()
     sb.release()
     return r
 }
 
-// з'єднання для key або null; протухлі й закриті сервером - закрити
+// з'єднання для key або null; протухлі й закриті сервером - закрити (key == null - лише прибрати протухлі)
 func hnPoolTake(key: ptr<uint8>) -> ptr<HttpConn> {
     while true {
         var got: ptr<HttpConn> = null
         var old = false
-        var now = monoNanos() / 1000000
         __nx_lock(addr(_hnPoolLock))
         if _hnPool != null {
             var best: int64 = -1
@@ -1439,12 +1475,12 @@ func hnPoolTake(key: ptr<uint8>) -> ptr<HttpConn> {
                 if _hnPool[i].c == null {
                     continue
                 }
-                if now - _hnPool[i].at > HN_POOL_IDLE_MS {
+                if hnIdleOld(addr(_hnPool[i])) {
                     best = i
                     old = true
                     break
                 }
-                if strEq(_hnPool[i].key, key) && (best < 0 || _hnPool[i].at > _hnPool[best].at) {
+                if key != null && strEq(_hnPool[i].key, key) && (best < 0 || _hnPool[i].at > _hnPool[best].at) {
                     best = i
                 }
             }
@@ -1470,6 +1506,7 @@ func hnPoolTake(key: ptr<uint8>) -> ptr<HttpConn> {
 
 // покласти про запас (key переходить сюди); місця нема - закрити найдавніше
 func hnPoolPut(c: ptr<HttpConn>, key: ptr<uint8>) {
+    hnPoolTake(null)
     var drop: ptr<HttpConn> = null
     __nx_lock(addr(_hnPoolLock))
     if _hnPool == null {
@@ -1494,6 +1531,7 @@ func hnPoolPut(c: ptr<HttpConn>, key: ptr<uint8>) {
     _hnPool[at].c = c
     _hnPool[at].key = key
     _hnPool[at].at = monoNanos() / 1000000
+    _hnPool[at].wall = nowNanos() / 1000000
     __nx_unlock(addr(_hnPoolLock))
     if drop != null {
         drop.close()
@@ -1511,7 +1549,7 @@ func hnAllDigits(s: ptr<uint8>) -> bool {
 
 // чи нічого зайвого не лишилось після відповіді й обидва боки готові далі
 func hnConnClean(c: ptr<HttpConn>, a: ptr<HnAcc>) -> bool {
-    if a.avail() != 0 || c.pos < c.len || c.eof || c.err != 0 || c.tls == null {
+    if a.loose || a.avail() != 0 || c.pos < c.len || c.eof || c.err != 0 || c.tls == null {
         return false
     }
     var t = c.tls
@@ -1519,7 +1557,8 @@ func hnConnClean(c: ptr<HttpConn>, a: ptr<HnAcc>) -> bool {
 }
 
 // Один обмін (без переспрямувань). null - є відповідь (rs), інакше текст помилки.
-// З'єднання про запас сервер міг закрити саме тепер: тоді - ще раз на новому (лише GET/HEAD, відповідь ще не почалась)
+// З'єднання про запас сервер міг закрити саме тепер: тоді - ще раз на новому (лише GET/HEAD, відповідь ще не почалась).
+// Мовчання - не ознака: сервер може довго думати (long polling), другий запит виконав би роботу двічі
 func hnOnce(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>) -> ptr<uint8> {
     var stale: int64 = 0
     var e = hnOnceOn(u, rq, deadline, rs, true, addr(stale))
@@ -1534,10 +1573,12 @@ func hnOnceOn(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>, r
     stale[0] = 0
     // ключ запасу; null - це з'єднання не зберігати
     var key: ptr<uint8> = null
+    var px = hnProxyNow()
     if https {
-        key = hnPoolKey(u)
+        key = hnPoolKey(u, px)
         for i in 0..rq.hk.len {
-            if key != null && hnIEq(rq.hk.getPtr(i), "Connection") {
+            var hk = rq.hk.getPtr(i)
+            if key != null && (hnIEq(hk, "Connection") || hnIEq(hk, "Transfer-Encoding") || hnIEq(hk, "Upgrade")) {
                 free(key)
                 key = null
             }
@@ -1551,7 +1592,8 @@ func hnOnceOn(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>, r
     if !reused {
         var cr: HnConnRes
         var lm = hnLeft(deadline)
-        var rc = hnSockConnect(u.host, u.port, lm, cr)
+        var rc = hnSockConnectVia(px, u.host, u.port, lm, cr)
+        free(px)
         if rc != 0 {
             free(key)
             if rc == 2 {
@@ -1568,6 +1610,9 @@ func hnOnceOn(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>, r
                 return "The SSL connection could not be established, see inner exception."
             }
         }
+    }
+    if reused {
+        free(px)
     }
     // запит
     var q = strBufNew()
@@ -1633,25 +1678,19 @@ func hnOnceOn(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>, r
         return "An error occurred while sending the request."
     }
     var a = hnAccNew(c)
-    var headBy = deadline
-    if reused {
-        headBy = monoNanos() / 1000000 + HN_REUSE_WAIT_MS
-        if headBy > deadline {
-            headBy = deadline
-        }
-    }
     // відповідь (1xx пропускаємо)
     var hl: int64 = 0
     var head: ptr<uint8> = null
     while true {
-        hl = hnReadHead(a, headBy)
+        hl = hnReadHead(a, deadline)
         if hl <= 0 {
             var none = a.avail() == 0 && head == null
             c.close()
             free(key)
             a.b.release()
             free(a)
-            if reused && none && hnLeft(deadline) > 0 {
+            free(head)
+            if reused && none && hl != -2 {
                 stale[0] = 1
             }
             if hl == -2 {
@@ -1726,6 +1765,14 @@ func hnOnceOn(u: ptr<HnUrl>, rq: ptr<HnReq>, deadline: int64, rs: ptr<HnResp>, r
         brc = hnReadBody(a, deadline, chunked, clen, body, rq.maxBody, sink)
     }
     var conn = hnFindHeader(head, hl, "Connection")
+    // повторені заголовки меж, відповідь на HEAD чи на запит з тілом - з'єднання далі не використовуємо: помилка сервера
+    // зіпсувала б чужу відповідь
+    if hnHeaderCount(head, hl, "Content-Length") > 1 || hnHeaderCount(head, hl, "Transfer-Encoding") > 1 || hnHeaderCount(head, hl, "Connection") > 1 {
+        framed = false
+    }
+    if rq.body != null || !hnIEq(rq.method, "GET") {
+        framed = false
+    }
     if brc == 0 && framed && key != null && strStarts(head, "HTTP/1.1 ") && !(conn != null && httpHasToken(conn, "close")) && hnConnClean(c, a) {
         hnPoolPut(c, key)
     } else {
