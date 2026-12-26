@@ -118,6 +118,10 @@ test('nx відсутній: перевірка мовчки нічого не �
     assert.strictEqual(mock._collections.nyxilum.get(app.uri), undefined);
 });
 
+test('nx відсутній: форматування нічого не міняє', async () => {
+    assert.deepStrictEqual(await ext.provideFormatting(app), []);
+});
+
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 // Зі справжнім nx: NX=/шлях/до/nx node --test test/
@@ -137,5 +141,17 @@ test('nx check і nx lint ставлять помилку й попередже�
     await ext.lintDocument(d2);
     const l = mock._collections['nyxilum-lint'].get(d2.uri);
     assert.deepStrictEqual(l.map((x) => x.range.start.line).sort(), [1, 3]);
+    mock._settings.nxPath = path.join(root, 'нема-nx');
+});
+
+test('nx format: увесь документ, без змін і з помилкою', { skip: !process.env.NX && 'NX не задано' }, async () => {
+    mock._settings.nxPath = process.env.NX;
+    const run = (t) => ext.provideFormatting(mock._doc(w('proj/fmt.nx', t), t));
+    const e = await run('func f(){\n  var x=1 // лишається\n}\n');
+    assert.strictEqual(e.length, 1);
+    assert.strictEqual(e[0].newText, 'func f() {\n    var x = 1 // лишається\n}\n');
+    assert.strictEqual(e[0].range.end.line, 3);
+    assert.deepStrictEqual(await run('var x = 1\n'), []);
+    assert.deepStrictEqual(await run('var = = 1\n'), []);
     mock._settings.nxPath = path.join(root, 'нема-nx');
 });

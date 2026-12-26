@@ -955,6 +955,22 @@ above can only be written where a `uint64` is expected (`var u: uint64 = 1844674
 An enum is a type of its own: neither a number nor a variant of another enum can be assigned to its variable or field,
 stored through a pointer, or compared with it. Conversions are explicit: `Day(1)`, `int64(day)`.
 
+### Private names: `private` (system mode)
+
+`import` merges all files into one program, so two files with a `helper` each used to collide. A top-level declaration
+marked `private` is visible only in its own file, like `static` in C:
+
+```nx
+private var count = 0
+private const STEP = 2
+private struct Buf { n: int64 }
+private func helper(x: int64) -> int64 { return x + STEP }
+```
+
+Works for `func`, `unsafe func`, `struct`, `var`, `const` and `enum`. Another file may have its own `count`, `helper` or
+`Buf`, private or not. A single method cannot be private (make the struct private), neither can `main`. `private` is not
+a reserved word: a variable, field or function named `private` still works.
+
 ### Unsafe operations: `unsafe { }` and `nxc --safe` (system mode)
 System mode has raw pointers, and a mistake with them (out of bounds, use after free) breaks a program silently.
 This is the first step towards memory safety by default: such places can be marked, and the compiler finds the ones
@@ -992,7 +1008,7 @@ Other commands:
 - `nx --env K=V [--env K=V ...] file.nx ...` (since 13.12.2026) - set environment variables via arguments (before everything else; visible to `osEnv` and to `nx` itself, e.g. `NX_STAGE_DIR`); the last value wins and overrides the real environment. Needed on Android: the JNI bridge does not pass the process environment to `libnx.so`, so the host (Rama) passes the screen size and folders this way. On Linux child processes do not inherit these values; on Windows they become the real process environment
 - `nx update-self [--check] [--force]` - update nx itself (and Nx IDE, `lib/`, docs next to it) to the latest NyxilumNode release
 - `nx ide [folder]` - Nx IDE: a blocks (Scratch-like) + code environment with lessons and examples (shipped in the NyxilumNode release; from a clone - `NX_IDE_HOME=/path/to/NyxilumIDE nx ide`)
-- `nx format program.nx` - print formatted code. Safe but limited for now: if the file has comments, or reformatting would change what the code means (the formatter does not yet keep parentheses, hex numbers, method calls...), the file is printed unchanged with a warning on stderr
+- `nx format program.nx` - print the code with consistent indentation and spacing; `nx format -w a.nx b.nx` rewrites the files. Comments, strings and line breaks stay exactly as written, extra blank lines collapse into one. The result is compared token by token with the original, so formatting never changes what the program does; a file that does not parse is left alone (exit code 1).
 - `nx lint program.nx` - check the code for common mistakes (unused variables, overly long lines, empty blocks)
 - `nx check program.nx` - Lexer+Parser only (no Compiler/VM) - "is the syntax even valid", with no side effects; prints `OK` or `Parse Error: ...`
 - `nx ast program.nx` - the AST in the canonical JSON schema `{"type","line","attributes","children"}` (`AstJsonDumper.cs`) - the same format that `PhpProvider` in [anylint](https://github.com/Faneraiy14/anylint) emits from the `nikic/php-parser` tree, so the analyzer's structural rules (dead-code-after-return, empty-catch) work on `.nx` files with zero changes to their own code, via `NyxilumProvider`

@@ -475,6 +475,17 @@ function scheduleCheck(document) {
     debounceTimers.set(key, setTimeout(() => checkDocument(document), DEBOUNCE_MS));
 }
 
+// ---------- форматування ----------
+// `nx format` друкує весь файл; не розбирається - код виходу 1, і документ лишається як є. Старий nx (до 12.2026) файли з
+// коментарями повертав без змін і з попередженням у stderr - теж нічого не міняємо.
+async function provideFormatting(document) {
+    const version = document.version;
+    const text = document.getText();
+    const out = await withTempCopy(document, (tmp) => runNx(['format', tmp]));
+    if (!out || out.error || out.stderr || !out.stdout || document.version !== version || out.stdout === text) return [];
+    return [vscode.TextEdit.replace(new vscode.Range(document.positionAt(0), document.positionAt(text.length)), out.stdout)];
+}
+
 // ---------- запуск ----------
 function shellQuote(s) {
     if (process.platform === 'win32') return "'" + s.replace(/'/g, "''") + "'"; // PowerShell
@@ -503,6 +514,7 @@ function activate(context) {
         vscode.languages.registerDefinitionProvider(sel, { provideDefinition }),
         vscode.languages.registerSignatureHelpProvider(sel, { provideSignatureHelp }, '(', ','),
         vscode.languages.registerDocumentSymbolProvider(sel, { provideDocumentSymbols }),
+        vscode.languages.registerDocumentFormattingEditProvider(sel, { provideDocumentFormattingEdits: provideFormatting }),
         vscode.commands.registerCommand('nyxilum.runFile', runFile),
         diagnostics, lintDiagnostics,
         vscode.workspace.onDidOpenTextDocument((d) => { scheduleCheck(d); lintDocument(d); }),
@@ -533,5 +545,5 @@ function deactivate() {
 
 module.exports = {
     activate, deactivate,
-    _test: { provideCompletion, provideHover, provideDefinition, provideSignatureHelp, provideDocumentSymbols, checkDocument, lintDocument, libDirs, realNx },
+    _test: { provideCompletion, provideHover, provideDefinition, provideSignatureHelp, provideDocumentSymbols, checkDocument, lintDocument, provideFormatting, libDirs, realNx },
 };
