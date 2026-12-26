@@ -9,6 +9,7 @@ var XB_SLOTS: int64 = 3
 var XB_GLOB: int64 = 12
 var XB_CTX: int64 = 13
 var XB_SP: int64 = 4
+var XR_AT: int64 = 2       // rdx: куди вказали xAddr, fmEnd, fmField
 
 func eb(j: ptr<FJ>, b: int64) {
     if j.len >= j.cap {
@@ -163,7 +164,7 @@ func fmJmp(j: ptr<FJ>, l: int64) {
     xRel(j, l)
 }
 
-// 0 o, 1 no, 2 b, 3 ae, 4 e, 5 ne, 6 be, 7 a, 10 p, 11 np, 14 le
+// 0 o, 1 no, 2 b, 3 ae, 4 e, 5 ne, 6 be, 7 a, 8 s, 10 p, 11 np, 12 l, 14 le
 func fmJcc(j: ptr<FJ>, cc: int64, l: int64) {
     eb(j, 0x0F)
     eb(j, 0x80 + cc)
@@ -232,6 +233,12 @@ func xImm(j: ptr<FJ>, w: int64, n: int64, d: int64, v: int64) {
     }
 }
 
+// те саме з пам'яттю
+func xMemImm(j: ptr<FJ>, w: int64, n: int64, base: int64, disp: int64, v: int64) {
+    xMem(j, 0, w, 0x83, n, base, disp)
+    eb(j, v)
+}
+
 // n: 4 shl, 5 shr, 7 sar
 func xShift(j: ptr<FJ>, w: int64, n: int64, d: int64, c: int64) {
     xReg(j, 0, w, 0xC1, n, d)
@@ -255,14 +262,14 @@ func gmBoxBool(j: ptr<FJ>, s: int64) {
     xReg(j, 0, 1, 0x01, s, 0)
 }
 
-func gmUnboxArr(j: ptr<FJ>, d: int64, base: int64, disp: int64) {
+func gmUnboxPtr(j: ptr<FJ>, d: int64, base: int64, disp: int64) {
     gmLd(j, d, base, disp)
     xShift(j, 1, 4, d, 16)
     xShift(j, 1, 5, d, 16)
 }
 
-func gmBoxArr(j: ptr<FJ>, s: int64) {
-    gmImm(j, 0, 65531 << 48)
+func gmBoxPtr(j: ptr<FJ>, s: int64, tag: int64) {
+    gmImm(j, 0, tag << 48)
     xReg(j, 0, 1, 0x09, s, 0)
 }
 
@@ -636,6 +643,11 @@ func xAddr(j: ptr<FJ>, arr: int64, idx: int64, out: int64) {
 func fmGetNum(j: ptr<FJ>, d: int64, arr: int64, idx: int64, out: int64) {
     xAddr(j, arr, idx, out)
     xIdx(j, 0xF2, 0, 0x0F10, 15, 2, 1)
+    fmTakeNum(j, d, out)
+}
+
+// значення VM у xmm15 має бути числом
+func fmTakeNum(j: ptr<FJ>, d: int64, out: int64) {
     // будь-яке нечислове значення VM - це NaN для процесора; справжній NaN у неї один
     var ok = fmLab(j)
     xUcomi(j, 15, 15)
@@ -651,6 +663,11 @@ func fmGetNum(j: ptr<FJ>, d: int64, arr: int64, idx: int64, out: int64) {
 func fmGetBool(j: ptr<FJ>, g: int64, arr: int64, idx: int64, out: int64) {
     xAddr(j, arr, idx, out)
     xIdx(j, 0, 1, 0x8B, 0, 2, 1)
+    fmTakeBool(j, g, out)
+}
+
+// значення VM у rax має бути bool; псує rcx
+func fmTakeBool(j: ptr<FJ>, g: int64, out: int64) {
     gmImm(j, 1, V_FALSE)
     xReg(j, 0, 1, 0x29, 1, 0)
     xImm(j, 1, 7, 0, 1)
@@ -658,34 +675,307 @@ func fmGetBool(j: ptr<FJ>, g: int64, arr: int64, idx: int64, out: int64) {
     gmMov(j, g, 0)
 }
 
-func fmGetArr(j: ptr<FJ>, g: int64, arr: int64, idx: int64, out: int64) {
+func fmGetPtr(j: ptr<FJ>, g: int64, arr: int64, idx: int64, tag: int64, out: int64) {
     xAddr(j, arr, idx, out)
     xIdx(j, 0, 1, 0x8B, 0, 2, 1)
+    fmTakePtr(j, g, tag, out)
+}
+
+// значення VM у rax має бути вказівником з цим тегом; псує rcx
+func fmTakePtr(j: ptr<FJ>, g: int64, tag: int64, out: int64) {
     gmMov(j, 1, 0)
     xShift(j, 1, 5, 1, 48)
-    xImm(j, 0, 7, 1, 65531)
+    xImm(j, 0, 7, 1, tag)
     fmJcc(j, 5, out)
     xShift(j, 1, 4, 0, 16)
     xShift(j, 1, 5, 0, 16)
     gmMov(j, g, 0)
 }
 
-func fmPutNum(j: ptr<FJ>, arr: int64, idx: int64, s: int64, out: int64) {
-    xAddr(j, arr, idx, out)
-    // NaN у VM завжди один і той самий, а процесор дає його й зі знаком
+// g = код символу рядка (Str: len 0, hash 8, символи по 2 байти від 16)
+func fmGetChar(j: ptr<FJ>, g: int64, str: int64, idx: int64, out: int64) {
+    xToInt(j, 1, idx)
+    xMem(j, 0, 1, 0x3B, 1, str, 0)
+    fmJcc(j, 3, out)
+    // movzwl 16(str, rcx, 2), g
+    xHead(j, 0, 0, 0x0FB7, g, 1, str)
+    eb(j, 0x44 | ((g & 7) << 3))
+    eb(j, 0x48 | (str & 7))
+    eb(j, 16)
+}
+
+// rax = код першого символу; порожній - вихід
+func fmFirst(j: ptr<FJ>, str: int64, out: int64) {
+    xMemImm(j, 1, 7, str, 0, 0)
+    fmJcc(j, 4, out)
+    xMem(j, 0, 0, 0x0FB7, 0, str, 16)
+}
+
+// дробове з rax
+func fmFromG(j: ptr<FJ>, d: int64) {
+    xFromInt(j, 1, d, 0)
+}
+
+// g: код символу -> рядок з таблиці готових (boxed); нема - вихід, а g тоді ще ціле
+func fmChar(j: ptr<FJ>, g: int64, table: int64, top: int64, out: int64) {
+    xImm(j, 1, 7, g, top)
+    fmJcc(j, 3, out)
+    gmImm(j, 0, table)
+    // mov (rax, g, 8), rax
+    xIdx(j, 0, 1, 0x8B, 0, 0, g)
+    gmTest(j, 0)
+    fmJcc(j, 4, out)
+    xShift(j, 1, 4, 0, 16)
+    xShift(j, 1, 5, 0, 16)
+    gmMov(j, g, 0)
+}
+
+// rcx = довжина, rdx = елементи; місця нема - вихід
+func fmEnd(j: ptr<FJ>, arr: int64, out: int64) {
+    gmLd(j, 1, arr, 0)
+    xMem(j, 0, 1, 0x3B, 1, arr, 8)
+    fmJcc(j, 3, out)
+    gmLd(j, 2, arr, 16)
+}
+
+func fmGrow(j: ptr<FJ>, arr: int64) {
+    xMemImm(j, 1, 0, arr, 0, 1)
+}
+
+// число s -> xmm15; NaN у VM завжди один і той самий, а процесор дає його й зі знаком
+func fmCanon(j: ptr<FJ>, s: int64) {
     var ok = fmLab(j)
     fmMov(j, 15, s)
     xUcomi(j, s, s)
     fmJcc(j, 11, ok)
     fmConst(j, 15, CANON_NAN)
     fmBind(j, ok)
-    xIdx(j, 0xF2, 0, 0x0F11, 15, 2, 1)
 }
 
-func fmPutBool(j: ptr<FJ>, arr: int64, idx: int64, s: int64, out: int64) {
-    xAddr(j, arr, idx, out)
-    gmBoxBool(j, s)
-    xIdx(j, 0, 1, 0x89, 0, 2, 1)
+// готове значення (число - xmm15, решта - rax) -> елемент [rdx + rcx * 8]
+func fmStIdx(j: ptr<FJ>, isNum: bool) {
+    if isNum {
+        xIdx(j, 0xF2, 0, 0x0F11, 15, 2, 1)
+    } else {
+        xIdx(j, 0, 1, 0x89, 0, 2, 1)
+    }
+}
+
+// ... або [rdx + disp]
+func fmStAt(j: ptr<FJ>, isNum: bool, disp: int64) {
+    if isNum {
+        fmSt(j, 15, 2, disp)
+    } else {
+        gmSt(j, 0, 2, disp)
+    }
+}
+
+func fmBrNe(j: ptr<FJ>, a: int64, b: int64, l: int64) {
+    xReg(j, 0, 1, 0x39, b, a)
+    fmJcc(j, 5, l)
+}
+
+// Вказівник пишуть у об'єкт o: під час позначення чорний об'єкт має знову посіріти (gcBarrier) - це хай VM.
+// Псує rax
+func fmBarrier(j: ptr<FJ>, o: int64, out: int64) {
+    var ok = fmLab(j)
+    xMemImm(j, 1, 7, o, offsetof(GcHdr, mark) - sizeof(GcHdr), 1)
+    fmJcc(j, 5, ok)
+    gmLd(j, 0, XB_CTX, 112)
+    xMemImm(j, 1, 7, 0, offsetof(VM, GC_PHASE), 1)
+    fmJcc(j, 4, out)
+    fmBind(j, ok)
+}
+
+// rdx = запис поля key (сталий рядок, як його тримає VM) у словнику d (Dict: ents 8, count 16; DEnt: 32 байти,
+// key 0, val 8). Спершу - там, де він був у зразка; ні - шукаємо, як dictFind; нема такого поля - вихід
+func fmField(j: ptr<FJ>, d: int64, key: int64, hint: int64, findAt: int64, out: int64) {
+    var miss = fmLab(j)
+    var ok = fmLab(j)
+    gmImm(j, 1, key)
+    xMemImm(j, 1, 7, d, 16, hint)
+    fmJcc(j, 14, miss)
+    gmLd(j, 2, d, 8)
+    if hint > 0 {
+        xImm(j, 1, 0, 2, hint * 32)
+    }
+    xMem(j, 0, 1, 0x3B, 1, 2, 0)
+    fmJcc(j, 4, ok)
+    fmBind(j, miss)
+    gmMov(j, 0, d)
+    fmCallAt(j, findAt)
+    gmTest(j, 2)
+    fmJcc(j, 4, out)
+    fmBind(j, ok)
+}
+
+// ---------- рядки ----------
+// rax = 1, якщо рядок a (або символ, коли aCh) - це рівно один символ k; neg - навпаки
+func fmEqChar(j: ptr<FJ>, a: int64, aCh: bool, k: int64, neg: bool) {
+    if aCh {
+        xImm(j, 0, 7, a, k)
+        xSetEq(j, neg)
+        return
+    }
+    var no = fmLab(j)
+    xMemImm(j, 1, 7, a, 0, 1)
+    fmJcc(j, 5, no)
+    xMem(j, 0, 0, 0x0FB7, 0, a, 16)
+    xImm(j, 0, 7, 0, k)
+    fmBind(j, no)
+    xSetEq(j, neg)
+}
+
+func fmEqCharReg(j: ptr<FJ>, a: int64, aCh: bool, b: int64, neg: bool) {
+    if aCh {
+        xReg(j, 0, 0, 0x39, b, a)
+        xSetEq(j, neg)
+        return
+    }
+    var no = fmLab(j)
+    xMemImm(j, 1, 7, a, 0, 1)
+    fmJcc(j, 5, no)
+    xMem(j, 0, 0, 0x0FB7, 0, a, 16)
+    xReg(j, 0, 0, 0x39, b, 0)
+    fmBind(j, no)
+    xSetEq(j, neg)
+}
+
+// rax = (ZF чи, з neg, не ZF)
+func xSetEq(j: ptr<FJ>, neg: bool) {
+    eb(j, 0x0F)
+    if neg {
+        eb(j, 0x95)
+    } else {
+        eb(j, 0x94)
+    }
+    eb(j, 0xC0)
+    xReg(j, 0, 0, 0x0FB6, 0, 0)
+}
+
+func fmStrEq(j: ptr<FJ>, a: int64, b: int64, neg: bool, at: int64) {
+    gmMov(j, 0, a)
+    gmMov(j, 1, b)
+    fmCallAt(j, at)
+    if neg {
+        xImm(j, 0, 6, 0, 1)
+    }
+}
+
+// rax = чи рядки rax і rcx однакові (псує rcx, rdx)
+func xStrEq(j: ptr<FJ>) {
+    var yes = fmLab(j)
+    var no = fmLab(j)
+    var no2 = fmLab(j)
+    var four = fmLab(j)
+    var rest = fmLab(j)
+    var one = fmLab(j)
+    var yes2 = fmLab(j)
+    xReg(j, 0, 1, 0x39, 1, 0)
+    fmJcc(j, 4, yes)
+    gmLd(j, 2, 0, 0)
+    xMem(j, 0, 1, 0x3B, 2, 1, 0)
+    fmJcc(j, 5, no)
+    eb(j, 0x56)
+    // з кінця: по 4 символи, потім по одному
+    fmBind(j, four)
+    xImm(j, 1, 7, 2, 4)
+    fmJcc(j, 12, rest)
+    xImm(j, 1, 5, 2, 4)
+    xChars(j, 1, 0x8B, 0)
+    xChars(j, 1, 0x3B, 1)
+    fmJcc(j, 5, no2)
+    fmJmp(j, four)
+    fmBind(j, rest)
+    fmBind(j, one)
+    gmTest(j, 2)
+    fmJcc(j, 4, yes2)
+    xImm(j, 1, 5, 2, 1)
+    xChars(j, 0, 0x0FB7, 0)
+    eb(j, 0x66)
+    xChars(j, 0, 0x3B, 1)
+    fmJcc(j, 5, no2)
+    fmJmp(j, one)
+    fmBind(j, yes2)
+    eb(j, 0x5E)
+    fmBind(j, yes)
+    gmImm(j, 0, 1)
+    eb(j, 0xC3)
+    fmBind(j, no2)
+    eb(j, 0x5E)
+    fmBind(j, no)
+    gmImm(j, 0, 0)
+    eb(j, 0xC3)
+}
+
+// rsi <-> 16(base, rdx, 2)
+func xChars(j: ptr<FJ>, w: int64, opc: int64, base: int64) {
+    xHead(j, 0, w, opc, 6, 2, base)
+    eb(j, 0x44 | (6 << 3))
+    eb(j, 0x40 | (2 << 3) | base)
+    eb(j, 16)
+}
+
+// rdx = запис словника rax з ключем rcx (рядок VM, хеш уже пораховано) або 0; псує rax, rcx лишає.
+// Те саме, що dictFind: ланцюжок свого кошика, хеш, вміст
+func xFind(j: ptr<FJ>) {
+    var none = fmLab(j)
+    var loop = fmLab(j)
+    var next = fmLab(j)
+    var done = fmLab(j)
+    eb(j, 0x56)                     // push rsi
+    eb(j, 0x57)                     // push rdi
+    xReg(j, 0, 0, 0xFF, 6, 8)       // push r8
+    xReg(j, 0, 0, 0xFF, 6, 9)       // push r9
+    gmMov(j, 6, 0)
+    xMemImm(j, 1, 7, 6, offsetof(Dict, cap), 0)
+    fmJcc(j, 4, none)
+    gmMov(j, 7, 1)
+    xShift(j, 1, 4, 7, 16)
+    xShift(j, 1, 5, 7, 16)
+    gmLd(j, 8, 7, offsetof(Str, hash))
+    gmMov(j, 0, 8)
+    gmImm(j, 2, 0)
+    xMem(j, 0, 1, 0xF7, 6, 6, offsetof(Dict, cap))
+    gmLd(j, 0, 6, offsetof(Dict, buckets))
+    xIdx(j, 0, 1, 0x8B, 9, 0, 2)
+    xImm(j, 1, 5, 9, 1)
+    fmBind(j, loop)
+    gmTest(j, 9)
+    fmJcc(j, 8, none)
+    gmMov(j, 2, 9)
+    xShift(j, 1, 4, 2, 5)
+    xMem(j, 0, 1, 0x03, 2, 6, offsetof(Dict, ents))
+    xMem(j, 0, 1, 0x3B, 8, 2, offsetof(DEnt, hash))
+    fmJcc(j, 5, next)
+    gmLd(j, 0, 2, 0)
+    xReg(j, 0, 1, 0x39, 1, 0)
+    fmJcc(j, 4, done)
+    gmMov(j, 9, 0)
+    xShift(j, 1, 5, 9, 48)
+    xImm(j, 0, 7, 9, 65530)
+    fmJcc(j, 5, next)
+    xShift(j, 1, 4, 0, 16)
+    xShift(j, 1, 5, 0, 16)
+    eb(j, 0x51)                     // push rcx
+    eb(j, 0x52)                     // push rdx
+    gmMov(j, 1, 7)
+    fmCallAt(j, j.f.streq)
+    eb(j, 0x5A)
+    eb(j, 0x59)
+    gmTest(j, 0)
+    fmJcc(j, 5, done)
+    fmBind(j, next)
+    gmLd(j, 9, 2, offsetof(DEnt, next))
+    fmJmp(j, loop)
+    fmBind(j, none)
+    gmImm(j, 2, 0)
+    fmBind(j, done)
+    xReg(j, 0, 0, 0x8F, 0, 9)
+    xReg(j, 0, 0, 0x8F, 0, 8)
+    eb(j, 0x5F)
+    eb(j, 0x5E)
+    eb(j, 0xC3)
 }
 
 func fmLen(j: ptr<FJ>, d: int64, arr: int64) {
@@ -823,5 +1113,11 @@ func fmStubs(j: ptr<FJ>) {
     fmAlign(j)
     f.rmod = j.base + j.len
     xRMod(j)
+    fmAlign(j)
+    f.streq = j.base + j.len
+    xStrEq(j)
+    fmAlign(j)
+    f.find = j.base + j.len
+    xFind(j)
     fmAlign(j)
 }

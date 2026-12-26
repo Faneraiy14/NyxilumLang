@@ -27,13 +27,19 @@ var FT_NUM: int64 = 1
 var FT_BOOL: int64 = 2
 var FT_ARR: int64 = 3
 var FT_NULL: int64 = 4
-var FT_OTHER: int64 = 5      // рядок, словник...: такі змінні машинний код не читає
+var FT_OTHER: int64 = 5      // мапа, функція...: такі змінні машинний код не читає
+//  FT_RAW = 6 (fastgen.nx)
+var FT_STR: int64 = 7
+var FT_DICT: int64 = 8       // структура
+var FT_CHAR: int64 = 9       // рядок[i]: код символу; лише на стеку - у змінну й назовні йде рядком
 
 var FV_SLOT: int64 = 0
 var FV_GLOBAL: int64 = 1
 var FV_CONST: int64 = 2      // числова стала, якій вистачило регістра
 
-var FX_LEN: int64 = 5000        // замість номера вбудованої: len(масив)
+var FX_LEN: int64 = 5000        // замість номера вбудованої: len(масив), append, charCode
+var FX_APPEND: int64 = 5001
+var FX_CODE: int64 = 5002
 var FX_MAXVARS: int64 = 60
 var FX_MAXINS: int64 = 3000
 var FX_MAXSTK: int64 = 12
@@ -162,6 +168,8 @@ struct Fast {
     enterFn: int64
     leave: int64
     rmod: int64
+    streq: int64
+    find: int64
     maxFrame: int64
     enters: int64       // для NX_FAST_STATS
     turns: int64
@@ -271,10 +279,29 @@ func fxTypeOf(v: int64) -> int64 {
     if isArr(v) {
         return FT_ARR
     }
+    if isStr(v) {
+        return FT_STR
+    }
+    if isDict(v) {
+        return FT_DICT
+    }
     if v == V_NULL {
         return FT_NULL
     }
     return FT_OTHER
+}
+
+// у машинному коді це чистий вказівник
+func fxIsPtr(t: int64) -> bool {
+    return t == FT_ARR || t == FT_STR || t == FT_DICT
+}
+
+// з чого видно типи елементів чи полів
+func fxSampleOf(v: int64) -> int64 {
+    if isArr(v) || isDict(v) {
+        return v
+    }
+    return 0
 }
 
 func fxVarOf(j: ptr<FJ>, r: ptr<FReg>, kind: int64, idx: int64) -> int64 {
@@ -557,7 +584,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         }
         var c = vm.CONSTS[x.a]
         var ct = fxTypeOf(c)
-        if ct == FT_OTHER || ct == FT_ARR {
+        if ct == FT_OTHER || ct == FT_ARR || ct == FT_DICT {
             return 0
         }
         var mi: int64 = 0
@@ -583,15 +610,15 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         if v.mayInt {
             m2 = 1
         }
-        if r.fn && op == 63 && v.type != FT_NUM {
-            return 0
-        }
         fxPushT(j, v.type, v.sample, m2)
         return 1
     }
     if op == 2 || op == 64 {
         if sp < 1 || x.v < 0 || t1 == FT_NULL || (r.fn && op == 64) {
             return 0
+        }
+        if t1 == FT_CHAR {
+            t1 = FT_STR
         }
         var w = r.vars + x.v
         if w.type == FT_NONE {
@@ -630,7 +657,8 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         return 1
     }
     if op == 8 || op == 9 {
-        if sp < 2 || !((t1 == t2 && (t1 == FT_NUM || t1 == FT_BOOL)) || t1 == FT_NULL || t2 == FT_NULL) {
+        var strs = (t1 == FT_STR || t1 == FT_CHAR) && (t2 == FT_STR || t2 == FT_CHAR)
+        if sp < 2 || !(strs || (t1 == t2 && (t1 == FT_NUM || t1 == FT_BOOL)) || t1 == FT_NULL || t2 == FT_NULL) {
             return 0
         }
         j.sp = sp - 2
@@ -671,6 +699,9 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             return 0
         }
         var u: ptr<FUnit> = asptr(j.f.units[r.unit])
+        if t1 == FT_CHAR {
+            t1 = FT_STR
+        }
         if u.ret == FT_NONE {
             u.ret = t1
             j.changed = true
@@ -681,7 +712,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         return 2
     }
     if op == 49 {
-        if t1 != FT_ARR {
+        if t1 != FT_ARR && t1 != FT_STR {
             return 0
         }
         j.sp = sp - 1
@@ -689,6 +720,12 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         return 1
     }
     if op == 51 {
+        if t1 == FT_NUM && t2 == FT_STR {
+            x.et = FT_CHAR
+            j.sp = sp - 2
+            fxPushT(j, FT_CHAR, 0, 0)
+            return 1
+        }
         if t1 != FT_NUM || t2 != FT_ARR {
             return 0
         }
@@ -699,9 +736,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             var sa = varr(smp)
             if sa.len > 0 {
                 et = fxTypeOf(sa.items[0])
-                if et == FT_ARR {
-                    es = sa.items[0]
-                }
+                es = fxSampleOf(sa.items[0])
             }
         }
         if et == FT_NONE {
@@ -711,7 +746,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             }
             et = FT_NUM
         }
-        if et != FT_NUM && et != FT_BOOL && et != FT_ARR {
+        if et != FT_NUM && et != FT_BOOL && !fxIsPtr(et) {
             return 0
         }
         x.et = et
@@ -719,8 +754,32 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         fxPushT(j, et, es, 0)
         return 1
     }
+    if op == 54 {
+        if sp < 2 || t1 != FT_STR || t2 != FT_DICT {
+            return 0
+        }
+        var ent = fxField(j, r, k, sp - 1, j.sm[sp - 2])
+        if ent == null {
+            return 0
+        }
+        var ft = fxTypeOf(ent.val)
+        if ft != FT_NUM && ft != FT_BOOL && !fxIsPtr(ft) {
+            return 0
+        }
+        x.et = ft
+        j.sp = sp - 2
+        fxPushT(j, ft, fxSampleOf(ent.val), 0)
+        return 1
+    }
+    if op == 55 {
+        if sp < 3 || t2 != FT_STR || j.st[sp - 3] != FT_DICT || !fxCanStore(j, sp - 1) || fxField(j, r, k, sp - 2, j.sm[sp - 3]) == null {
+            return 0
+        }
+        j.sp = sp - 3
+        return 1
+    }
     if op == 52 {
-        if r.fn || sp < 3 || t2 != FT_NUM || j.st[sp - 3] != FT_ARR || (t1 != FT_NUM && t1 != FT_BOOL) {
+        if r.fn || sp < 3 || t2 != FT_NUM || j.st[sp - 3] != FT_ARR || !fxCanStore(j, sp - 1) {
             return 0
         }
         j.sp = sp - 3
@@ -731,10 +790,22 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             return 0
         }
         var id = nativeId(vm, vstr(vm.CONSTS[x.a]))
-        if x.b == 1 && t1 == FT_ARR && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "len") {
+        if x.b == 1 && (t1 == FT_ARR || t1 == FT_STR) && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "len") {
             x.et = FX_LEN
             j.sp = sp - 1
             fxPushT(j, FT_NUM, 0, 0)
+            return 1
+        }
+        if x.b == 1 && (t1 == FT_CHAR || t1 == FT_STR) && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "charCode") {
+            x.et = FX_CODE
+            j.sp = sp - 1
+            fxPushT(j, FT_NUM, 0, 0)
+            return 1
+        }
+        if x.b == 2 && !r.fn && t2 == FT_ARR && fxCanStore(j, sp - 1) && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "append") {
+            x.et = FX_APPEND
+            j.sp = sp - 2
+            fxPushT(j, FT_NULL, 0, 0)
             return 1
         }
         if fxPureArgs(id) != x.b {
@@ -760,6 +831,42 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
     return 0
 }
 
+// чи вміємо записати значення з цього місця стека в масив чи поле
+func fxCanStore(j: ptr<FJ>, at: int64) -> bool {
+    return j.si[at] == 0 && j.st[at] != FT_OTHER
+}
+
+// поле структури: ім'я - стала, покладена на місце pos стека. Повертає запис у структурі-зразку (null - не вміємо)
+// і лишає в інструкції: a - стала з ім'ям, b - де в словнику цей запис був у зразка
+func fxField(j: ptr<FJ>, r: ptr<FReg>, k: int64, pos: int64, sample: int64) -> ptr<DEnt> {
+    if sample == 0 {
+        if !j.defaults {
+            j.pend = true
+        }
+        return asptr(0)
+    }
+    var i = k - 1
+    while i >= 0 && (r.ins[i].depth < 0 || r.ins[i].depth > pos) {
+        i = i - 1
+    }
+    if i < 0 || r.ins[i].depth != pos || r.ins[i].op != 0 {
+        return asptr(0)
+    }
+    var key = j.vm.CONSTS[r.ins[i].a]
+    if !isStr(key) {
+        return asptr(0)
+    }
+    var d = vdict(sample)
+    // хеш сталої рахується тут: машинний код (fmField) бере його готовим
+    var e = dictFind(d, key, strHash(vstr(key)))
+    if e < 0 || e > 60 {
+        return asptr(0)
+    }
+    r.ins[k].a = r.ins[i].a
+    r.ins[k].b = e
+    return d.ents + e
+}
+
 // виклик своєї функції: чи є (чи буде) її машинний код для цих типів аргументів
 func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
     var vm = j.vm
@@ -774,7 +881,11 @@ func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         if j.si[p] != 0 || j.st[p] == FT_NULL {
             return 0
         }
-        sig = sig | (j.st[p] << (4 * i))
+        var at = j.st[p]
+        if at == FT_CHAR {
+            at = FT_STR
+        }
+        sig = sig | (at << (4 * i))
     }
     var ui = fxUnitFind(j.f, x.a, sig)
     if ui < 0 {
@@ -923,9 +1034,7 @@ func fxEntryTypes(j: ptr<FJ>, r: ptr<FReg>) {
         if isInt(val) {
             v.mayInt = true
         }
-        if v.type == FT_ARR {
-            v.sample = val
-        }
+        v.sample = fxSampleOf(val)
     }
 }
 
