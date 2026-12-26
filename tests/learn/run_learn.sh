@@ -52,6 +52,15 @@ for i in 0..n { }
 return 0 }
 func main() { }'
     try no 01 "main()" <<< 'func hello() { }'
+    try no 41 "for b in all" <<< "$(sed 's/for b in all {/for i in 0..all.len { var b = all.get(i)/' 41_for_in.nx)"
+    # типові помилки: переплутані x та y, обрізання лише за номером, колір одним числом
+    try no 38 "наступний рядок" <<< "$(sed 's/if x >= 0 .*{/if y * w + x >= 0 \&\& y * w + x < w * h {/' 38_picture.nx)"
+    try no 39 "піксель" <<< "$(sed 's/x - cx/x - cy/; s/y - cy/y - cx/' 39_disc.nx)"
+    try no 39 "" <<< "$(sed 's/px\[y \* w + x\]/px[x * w + y]/' 39_disc.nx)"
+    try no 40 "окремо" <<< 'func mix(a: uint32, b: uint32, t: int64) -> uint32 { return uint32((int64(a) * (255 - t) + int64(b) * t) / 255) }
+func main() { }'
+    try no 41 "піксель" <<< "$(sed 's/x - b.x/x - b.y/; s/y - b.y/y - b.x/' 41_for_in.nx)"
+    try no 38 "наступний рядок" <<< "$(sed 's/if x >= 0 .*{/if true {/' 38_picture.nx)"
     # чекає вводу, якого в завданні нема: одразу кінець вводу, а не 10 секунд мовчання
     try no 01 "" <<< 'import "sys/input"
 func main() { free(inputLine())
