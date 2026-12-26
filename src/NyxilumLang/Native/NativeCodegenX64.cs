@@ -106,6 +106,7 @@ public sealed class NativeCodegenX64
     int TargetFold(ExpressionNode e) => e switch
     {
         CallExpression { FunctionName: "isWindows" } c when c.Arguments.Count == 0 => _win ? 1 : 0,
+        CallExpression { FunctionName: "isArm64" } c when c.Arguments.Count == 0 => 0,
         UnaryExpression { Operator: "!" } u when TargetFold(u.Operand) >= 0 => 1 - TargetFold(u.Operand),
         _ => -1,
     };
@@ -1386,6 +1387,9 @@ public sealed class NativeCodegenX64
             case "isWindows" when a.Count == 0:
                 E(_win ? "mov $1, %eax" : "mov $0, %eax");
                 return T.Bool;
+            case "isArm64" when a.Count == 0:
+                E("mov $0, %eax");
+                return T.Bool;
             case "syscall" when _win:
                 throw Err("syscall на Windows немає - системні виклики через wincall(\"Функція kernel32\", ...)");
             case "syscall":
@@ -1526,6 +1530,12 @@ public sealed class NativeCodegenX64
                 LoadMem("(%rax)", el);
                 return el;
             }
+            case "codeSync":
+                // видимість щойно записаного машинного коду - справа ARM (selfhost/x86_a64.nx); на x86 нічого
+                if (a.Count != 2) throw Err("codeSync(адреса, довжина)");
+                Gen(a[0], null);
+                Gen(a[1], T.I64);
+                return T.Void;
             case "fence":
                 if (a.Count != 0) throw Err("fence() без аргументів");
                 E("mfence");

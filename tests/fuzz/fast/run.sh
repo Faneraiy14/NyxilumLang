@@ -1,7 +1,8 @@
 #!/bin/bash
 # tests/fuzz/fast/run.sh NX [КІЛЬКІСТЬ=200] [ПЕРШЕ_ЗЕРНО=1] - гарячі цикли машинним кодом (nyxvm-nx/fast.nx) дають те
-# саме, що звичайна VM: tests/test_fast_loops.nx і випадкові програми (gen.py) - без машинного коду (NX_FAST=0), як завжди
-# (1) і з ним одразу (2: перекладається все, що обернулось двічі). NX - nx або nyxvm.
+# саме, що звичайна VM: tests/test_fast_loops.nx, test_fast_objects.nx і випадкові програми (gen.py - числа, gen_obj.py -
+# рядки, структури, методи) - без машинного коду (NX_FAST=0), як завжди (1) і з ним одразу (2: перекладається все, що
+# обернулось двічі). NX - nx або nyxvm; з nyxvm можна й NX_GC_STRESS=3: збирач працює весь час.
 #   NX_FAST_ANY=1 - не вимагати, щоб машинний код справді працював (процесор, для якого його ще нема)
 # Повторити одну: run.sh NX 1 ЗЕРНО
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -15,7 +16,7 @@ cd "$W" || exit 1
 bad=0; same=0; slow=0; loops=0; turns=0
 
 run() {   # run РЕЖИМ ПРОГРАМА -> ВИВІД (у файл) і код
-    NX_FAST=$1 NX_FAST_STATS=1 timeout "${NX_TIMEOUT:-20}" "$NX" "$2" > "$3" 2> "$3.err" </dev/null
+    NX_GC_STRESS=$([ "$1" = 0 ] || echo "${NX_GC_STRESS:-}") NX_FAST=$1 NX_FAST_STATS=1 timeout "${NX_TIMEOUT:-20}" "$NX" "$2" > "$3" 2> "$3.err" </dev/null
     echo "[код $?]" >> "$3"
     # лічильники - окремо, решту stderr - до порівняння
     grep -a '^fast:' "$3.err" > "$3.st"; grep -av '^fast:' "$3.err" >> "$3"
@@ -37,10 +38,14 @@ check() {   # check НАЗВА ПРОГРАМА РЕЖИМИ...
     same=$((same + 1))
 }
 
-cp "$ROOT/tests/test_fast_loops.nx" table.nx
-check test_fast_loops.nx table.nx 1 2
-"$PY" "$HERE/gen.py" "$S" $((S + N)) . || exit 1
-for ((k = S; k < S + N; k++)); do check "зерно $k" "$k.nx" 2; done
+for t in test_fast_loops test_fast_objects; do
+    cp "$ROOT/tests/$t.nx" table.nx
+    check $t.nx table.nx 1 2
+done
+for g in gen gen_obj; do
+    "$PY" "$HERE/$g.py" "$S" $((S + N)) . || exit 1
+    for ((k = S; k < S + N; k++)); do check "$g.py, зерно $k" "$k.nx" 2; done
+done
 echo "гарячі цикли: однаково $same, різне $bad, задовгих $slow; машинним кодом - циклів $loops, обертів $turns"
 if [ -z "${NX_FAST_ANY:-}" ] && [ "$turns" -lt 10000 ]; then echo "машинний код майже не працював - перевіряти було нічого"; exit 1; fi
 [ $bad = 0 ]

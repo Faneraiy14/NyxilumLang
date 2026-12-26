@@ -8,17 +8,17 @@
 //  - типи не вгадуються: береться те, що лежить у змінних зараз, і на кожному вході перевіряється знову;
 //    не ті типи - цикл виконує звичайна VM;
 //  - кожен запис у змінну йде і в регістр, і в кадр VM, тож кадр завжди точний. На будь-якій інструкції, якої
-//    машинний код не вміє (рядок, print, виклик модуля, індекс поза масивом...), він виходить рівно перед нею,
-//    а далі працює VM - з тими самими повідомленнями про помилки;
-//  - числові функції (fib) нічого не змінюють поза собою. Якщо всередині трапилось невміле, їхню роботу просто
-//    викидають, і функцію від початку виконує VM.
+//    машинний код не вміє (print, виклик модуля, індекс поза масивом...), він виходить рівно перед нею, а далі
+//    працює VM - з тими самими повідомленнями про помилки;
+//  - у функції змінні живуть у регістрах і в кадрі машинного стека. На виході з неї (і з тих, хто її викликав)
+//    fxLeave складає з цього звичайні кадри VM - такі, якими вони були б, якби функції виконувала вона.
 //
 // Вимкнути: NX_FAST=0. Не працює (і не заважає): пісочниця (NX_SANDBOX=1, --sandbox, C-господар без
-// NYX_ALLOW_ALL), налагоджувач, профайлер, ліміти кроків і пам'яті (--max-insn, --max-mem), ARM64, система, що не
-// дає виконувати згенерований код.
+// NYX_ALLOW_ALL), налагоджувач, профайлер, ліміти кроків і пам'яті (--max-insn, --max-mem), система, що не дає
+// виконувати згенерований код.
 //
 // Файли: fast.nx - розбір байткоду, типи, вхід і вихід; fastgen.nx - переклад інструкцій; fastx86.nx - самі
-// байти x86-64.
+// байти x86-64, fasta64.nx - AArch64.
 import "state.nx"
 
 // ---------- типи значень у машинному коді ----------
@@ -27,16 +27,24 @@ var FT_NUM: int64 = 1
 var FT_BOOL: int64 = 2
 var FT_ARR: int64 = 3
 var FT_NULL: int64 = 4
-var FT_OTHER: int64 = 5      // рядок, словник...: такі змінні машинний код не читає
+var FT_OTHER: int64 = 5      // корутина, об'єкт господаря...: такі змінні машинний код не читає
+//  FT_RAW = 6 (fastgen.nx)
+var FT_STR: int64 = 7
+var FT_DICT: int64 = 8       // структура
+var FT_CHAR: int64 = 9       // рядок[i]: код символу; лише на стеку - у змінну й назовні йде рядком
+var FT_MAP: int64 = 10
+var FT_FUNC: int64 = 11
 
 var FV_SLOT: int64 = 0
 var FV_GLOBAL: int64 = 1
 var FV_CONST: int64 = 2      // числова стала, якій вистачило регістра
 
-var FX_LEN: int64 = 5000        // замість номера вбудованої: len(масив)
+var FX_LEN: int64 = 5000        // замість номера вбудованої: len(масив), append, charCode
+var FX_APPEND: int64 = 5001
+var FX_CODE: int64 = 5002
 var FX_MAXVARS: int64 = 60
 var FX_MAXINS: int64 = 3000
-var FX_MAXSTK: int64 = 12
+var FX_MAXSTK: int64 = 15       // типи стека - по 4 біти в одному int64
 var FX_HOT_LOOP: int64 = 400
 var FX_HOT_CALL: int64 = 100
 var FX_CODE_CAP: int64 = 4194304
@@ -50,8 +58,8 @@ struct FCtx {
     globals: int64      // 24
     depth: int64        // 32: скільки ще вкладених викликів можна
     iters: int64        // 40
-    bt: int64           // 48: куди йти, коли числова функція не впоралась
-    bsp: int64          // 56
+    vop: int64          // 48: fxVmOp
+    xsp: int64          // 56: стек машинного коду на виході
     res: float64        // 64
     resG: int64         // 72
     helper: int64       // 80
@@ -61,6 +69,8 @@ struct FCtx {
     vm: ptr<VM>         // 112
     scratch: int64      // 120
     hArgs: [int64; 8]   // 128
+    err: bool           // fxVmOp: інструкція закінчилась помилкою, vm.IP тоді був errIp
+    errIp: int64
 }
 
 struct FVar {
@@ -71,7 +81,8 @@ struct FVar {
     written: bool
     reg: int64          // -1 - лише в пам'яті
     weight: int64
-    sample: int64       // масив, за яким видно тип елементів
+    sample: int64       // масив чи структура, за якими видно типи елементів і полів
+    hint: int64         // те, що лежало в змінній до запису, - зразок, якщо кращого не буде
     home: int64         // зсув у кадрі (лише числові функції)
 }
 
@@ -84,11 +95,16 @@ struct FIns {
     depth: int64        // глибина стека перед інструкцією; -1 - сюди не дійти
     ts: int64           // типи на стеку, по 4 біти
     live: int64         // які змінні ще прочитають від цієї точки
+    liva: int64         // те саме, якби вміли всі інструкції: що може прочитати VM після виходу тут
     lab: int64
     tgt: bool           // сюди є перехід
     back: bool          // і хоч один - назад
     sup: bool
+    vop: bool           // її робить функція VM (fxVmOp)
     et: int64           // тип елемента, номер вбудованої чи функції
+    key: int64          // виклик методу: стала "__type", яким він має бути і де в структурі лежить
+    is: int64
+    hint: int64
     ld: int64           // вкладеність циклів
 }
 
@@ -125,6 +141,7 @@ struct FUnit {
     nparams: int64
     state: int64        // 0 робиться, 1 готовий, 2 не вийшло
     ret: int64
+    retSample: int64
     code: int64         // зсув у ділянці коду
     lab: int64
     frame: int64
@@ -134,16 +151,37 @@ struct FUnit {
     guards: ptr<FGuard>
     nnums: int64
     nums: ptr<FGuard>   // числові змінні, у які код пише
+    nslots: int64       // лише функція: де її локальні в кадрі
+    slots: ptr<FSlot>
+    ngw: int64          // і які глобальні вона (чи ті, кого вона кличе) пише, та якого типу
+    capGw: int64
+    gw: ptr<FGuard>
     enters: int64
     iters: int64
     misses: int64
     samples: [int64; 8]
 }
 
+struct FSlot {
+    bit: int64
+    idx: int64
+    home: int64
+}
+
+// місце, де машинний код спинився або когось викликав: що там у VM (стек; які локальні ще потрібні)
 struct FExit {
     ip: int64
     depth: int64
     ts: int64
+    unit: int64
+    live: int64
+    ret: int64          // лише виклик: адреса повернення (зсув у ділянці коду)
+}
+
+// кадр, який треба скласти на виході
+struct FLink {
+    e: FExit
+    sp: int64
 }
 
 // стан на одну VM
@@ -158,10 +196,17 @@ struct Fast {
     exits: ptr<FExit>
     nexits: int64
     capExits: int64
+    sites: ptr<FExit>
+    nsites: int64
+    capSites: int64
+    links: ptr<FLink>
+    capLinks: int64
     enterLoop: int64
     enterFn: int64
     leave: int64
     rmod: int64
+    streq: int64
+    find: int64
     maxFrame: int64
     enters: int64       // для NX_FAST_STATS
     turns: int64
@@ -223,7 +268,6 @@ struct FJ {
     x: ptr<FDesc>       // зняті операнди
     y: ptr<FDesc>
     z: ptr<FDesc>
-    bail: int64         // мітка «функція не впоралась»
     fbusy: int64
     gbusy: int64
     r: ptr<FReg>
@@ -271,10 +315,161 @@ func fxTypeOf(v: int64) -> int64 {
     if isArr(v) {
         return FT_ARR
     }
+    if isStr(v) {
+        return FT_STR
+    }
+    if isDict(v) {
+        return FT_DICT
+    }
+    if isMap(v) {
+        return FT_MAP
+    }
+    if isFunc(v) {
+        return FT_FUNC
+    }
     if v == V_NULL {
         return FT_NULL
     }
     return FT_OTHER
+}
+
+// у машинному коді це чистий вказівник
+func fxIsPtr(t: int64) -> bool {
+    return t == FT_ARR || t == FT_STR || t == FT_DICT || t == FT_MAP || t == FT_FUNC
+}
+
+// з чого видно типи елементів чи полів
+func fxSampleOf(v: int64) -> int64 {
+    if isArr(v) || isDict(v) || isMap(v) || isFunc(v) {
+        return v
+    }
+    return 0
+}
+
+// ---------- зразки, яких ще нема: структура чи масив, що їх цикл лише створить ----------
+// За ними видно типи полів, тож досить по одному значенню. Постійні (не для збирача): їх одиниці
+func fxFakeVal(vm: ptr<VM>, t: int64, sample: int64) -> int64 {
+    if sample != 0 {
+        return sample
+    }
+    if t == FT_NUM {
+        return num(0.0)
+    }
+    if t == FT_BOOL {
+        return V_TRUE
+    }
+    if t == FT_STR || t == FT_CHAR {
+        return charStr(vm, 32)
+    }
+    if t == FT_ARR {
+        return arrv(arrNew(vm, 1))
+    }
+    if t == FT_DICT {
+        return mkptr(65534, dictNew(vm))
+    }
+    if t == FT_MAP {
+        return mkptr(65532, dictNew(vm))
+    }
+    return V_NULL
+}
+
+// Переклад скінчився: вигадані ним масиви й структури - геть (рядки лишаються: то готові символи, charStr)
+func fxDropFakes(vm: ptr<VM>, old: ptr<GcHdr>) {
+    var keep: ptr<GcHdr> = asptr(0)
+    while vm.PERM_ALL != old && vm.PERM_ALL != null {
+        var h = vm.PERM_ALL
+        vm.PERM_ALL = h.next
+        if h.type == 1 {
+            h.next = keep
+            keep = h
+        } else {
+            gcFreeObj(vm, h)
+        }
+    }
+    while keep != null {
+        var k = keep
+        keep = k.next
+        k.next = vm.PERM_ALL
+        vm.PERM_ALL = k
+    }
+}
+
+// такий самий рядок серед сталих програми (0 - нема)
+func fxConstOf(vm: ptr<VM>, v: int64) -> int64 {
+    if !isStr(v) {
+        return 0
+    }
+    for i in 0..vm.NCONSTS {
+        if isStr(vm.CONSTS[i]) && strEq16(vstr(vm.CONSTS[i]), vstr(v)) {
+            return vm.CONSTS[i]
+        }
+    }
+    return 0
+}
+
+// Зразок, що переживе переклад: справжній об'єкт збирач колись прибере. Ті самі поля в тому самому порядку, а
+// замість значень - їхні типи (углиб - кілька рівнів: структура може містити й саму себе)
+func fxKeepSample(vm: ptr<VM>, v: int64, depth: int64) -> int64 {
+    if isArr(v) {
+        var a = varr(v)
+        if a.len == 0 || depth == 0 {
+            return fxFakeVal(vm, FT_ARR, 0)
+        }
+        return fxFakeArr(vm, fxKeepSample(vm, a.items[0], depth - 1))
+    }
+    if !isDict(v) {
+        // мапи теж: ключі в них - чужі рядки
+        return fxFakeVal(vm, fxTypeOf(v), 0)
+    }
+    var s = vdict(v)
+    var d = dictNew(vm)
+    if depth > 0 && s.count <= 60 {
+        for i in 0..s.count {
+            if dictLive(s, i) && isStr(s.ents[i].key) {
+                // імена полів і тип - сталі програми; поле, якого в ній нема, вона й не прочитає
+                var key = fxConstOf(vm, s.ents[i].key)
+                if key == 0 {
+                    continue
+                }
+                var kept = fxConstOf(vm, s.ents[i].val)
+                if kept == 0 || !strEqC(vstr(key), "__type") {
+                    kept = fxKeepSample(vm, s.ents[i].val, depth - 1)
+                }
+                dictSet(vm, d, key, kept)
+            }
+        }
+    }
+    return mkptr(65534, d)
+}
+
+// масив з одного елемента
+func fxFakeArr(vm: ptr<VM>, v: int64) -> int64 {
+    var a = arrNew(vm, 1)
+    a.items[0] = v
+    a.len = 1
+    return arrv(a)
+}
+
+// структура, поля якої лежать на стеку: ім'я, значення, ім'я, значення...
+func fxFakeStruct(j: ptr<FJ>, r: ptr<FReg>, k: int64, n: int64) -> int64 {
+    var vm = j.vm
+    var d = dictNew(vm)
+    // як opStructNew: з кінця
+    for i in 0..n {
+        var p = j.sp - 2 * (i + 1)
+        var key = fxKeyAt(j, r, k, p)
+        if j.st[p] != FT_STR || key < 0 {
+            return 0
+        }
+        var ci = fxKeyAt(j, r, k, p + 1)
+        if ci >= 0 {
+            // сам рядок: за "__type" шукаються методи
+            dictSet(vm, d, vm.CONSTS[key], vm.CONSTS[ci])
+        } else {
+            dictSet(vm, d, vm.CONSTS[key], fxFakeVal(vm, j.st[p + 1], j.sm[p + 1]))
+        }
+    }
+    return mkptr(65534, d)
 }
 
 func fxVarOf(j: ptr<FJ>, r: ptr<FReg>, kind: int64, idx: int64) -> int64 {
@@ -296,6 +491,7 @@ func fxVarOf(j: ptr<FJ>, r: ptr<FReg>, kind: int64, idx: int64) -> int64 {
     v.reg = -1
     v.weight = 0
     v.sample = 0
+    v.hint = 0
     v.home = 0
     r.nvars = r.nvars + 1
     return r.nvars - 1
@@ -344,6 +540,7 @@ func fxDecode(j: ptr<FJ>, r: ptr<FReg>) {
         x.tgt = false
         x.back = false
         x.sup = false
+        x.vop = false
         x.et = 0
         x.ld = 0
         if op > 67 || p + 1 + 4 * n > limit {
@@ -382,6 +579,11 @@ func fxDecode(j: ptr<FJ>, r: ptr<FReg>) {
             }
         }
         if j.fail {
+            return
+        }
+        if r.fn && (op == 58 || op == 61) {
+            // try і лямбда читають локальні не там, де це видно з LOAD_VAR
+            j.fail = true
             return
         }
         if r.fn && (op == 23 || op == 26 || op == 60 || op == 66) && p > maxT {
@@ -455,7 +657,11 @@ func fxPushT(j: ptr<FJ>, t: int64, sample: int64, mi: int64) {
         return
     }
     j.st[j.sp] = t
-    j.sm[j.sp] = sample
+    // зразок читають як об'єкт типу t: інакший гірший за жоден
+    j.sm[j.sp] = 0
+    if sample != 0 && fxTypeOf(sample) == t {
+        j.sm[j.sp] = sample
+    }
     j.si[j.sp] = mi
     j.sp = j.sp + 1
 }
@@ -543,6 +749,9 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
     var x = r.ins + k
     var op = x.op
     var sp = j.sp
+    if sp >= FX_MAXSTK {
+        return 0
+    }
     var t1: int64 = 0
     var t2: int64 = 0
     if sp >= 1 {
@@ -557,14 +766,14 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         }
         var c = vm.CONSTS[x.a]
         var ct = fxTypeOf(c)
-        if ct == FT_OTHER || ct == FT_ARR {
+        if ct == FT_OTHER || ct == FT_ARR || ct == FT_DICT || ct == FT_MAP {
             return 0
         }
         var mi: int64 = 0
         if isInt(c) {
             mi = 1
         }
-        fxPushT(j, ct, 0, mi)
+        fxPushT(j, ct, fxSampleOf(c), mi)
         return 1
     }
     if op == 1 || op == 63 {
@@ -583,15 +792,15 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         if v.mayInt {
             m2 = 1
         }
-        if r.fn && op == 63 && v.type != FT_NUM {
-            return 0
-        }
         fxPushT(j, v.type, v.sample, m2)
         return 1
     }
     if op == 2 || op == 64 {
-        if sp < 1 || x.v < 0 || t1 == FT_NULL || (r.fn && op == 64) {
+        if sp < 1 || x.v < 0 || t1 == FT_NULL {
             return 0
+        }
+        if t1 == FT_CHAR {
+            t1 = FT_STR
         }
         var w = r.vars + x.v
         if w.type == FT_NONE {
@@ -601,9 +810,19 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         if w.type != t1 {
             return 0
         }
-        if w.sample == 0 && j.sm[sp - 1] != 0 {
-            w.sample = j.sm[sp - 1]
-            j.changed = true
+        if r.fn && op == 64 {
+            if j.si[sp - 1] != 0 || !fxGwAdd(j, asptr(j.f.units[r.unit]), w.idx, t1) {
+                return 0
+            }
+        }
+        if w.sample == 0 {
+            if j.sm[sp - 1] != 0 {
+                w.sample = j.sm[sp - 1]
+                j.changed = true
+            } else if w.hint != 0 && fxTypeOf(w.hint) == t1 {
+                w.sample = w.hint
+                j.changed = true
+            }
         }
         if j.si[sp - 1] != 0 && !w.mayInt {
             w.mayInt = true
@@ -611,6 +830,41 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         }
         w.written = true
         j.sp = sp - 1
+        return 1
+    }
+    if op == 3 && (t1 == FT_STR || t1 == FT_CHAR || t2 == FT_STR || t2 == FT_CHAR) {
+        // склеювання: рядок із чим завгодно, крім того, що друкує себе саме (структура, масив)
+        if !fxPlain(j, 2) {
+            return 0
+        }
+        x.vop = true
+        j.sp = sp - 2
+        fxPushT(j, FT_STR, 0, 0)
+        return 1
+    }
+    if op == 50 || op == 53 {
+        var cnt = x.a
+        if op == 53 {
+            cnt = cnt * 2
+        }
+        if cnt < 0 || cnt > sp || !fxFlat(j) {
+            return 0
+        }
+        var made: int64 = 0
+        vm.PERM_MODE = true
+        if op == 53 {
+            made = fxFakeStruct(j, r, k, x.a)
+        } else if cnt > 0 && j.st[sp - cnt] != FT_NULL {
+            made = fxFakeArr(vm, fxFakeVal(vm, j.st[sp - cnt], j.sm[sp - cnt]))
+        }
+        vm.PERM_MODE = false
+        x.vop = true
+        j.sp = sp - cnt
+        if op == 53 {
+            fxPushT(j, FT_DICT, made, 0)
+        } else {
+            fxPushT(j, FT_ARR, made, 0)
+        }
         return 1
     }
     if (op >= 3 && op <= 7) || (op >= 17 && op <= 21) {
@@ -630,7 +884,8 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         return 1
     }
     if op == 8 || op == 9 {
-        if sp < 2 || !((t1 == t2 && (t1 == FT_NUM || t1 == FT_BOOL)) || t1 == FT_NULL || t2 == FT_NULL) {
+        var strs = (t1 == FT_STR || t1 == FT_CHAR) && (t2 == FT_STR || t2 == FT_CHAR)
+        if sp < 2 || !(strs || (t1 == t2 && (t1 == FT_NUM || t1 == FT_BOOL)) || t1 == FT_NULL || t2 == FT_NULL) {
             return 0
         }
         j.sp = sp - 2
@@ -664,24 +919,54 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         return 1
     }
     if op == 25 {
-        return fxCallT(j, r, k)
+        return fxCallT(j, r, k, x.a, fxParams(vm, x.a), 0)
+    }
+    if op == 57 {
+        // метод: структура під аргументами, тип - зі зразка (у машинному коді звіряється щоразу)
+        if x.b < 0 || x.b >= sp || j.st[sp - 1 - x.b] != FT_DICT || j.sm[sp - 1 - x.b] == 0 {
+            return 0
+        }
+        var ma = fxMethod(j, x, vdict(j.sm[sp - 1 - x.b]))
+        if ma < 0 || fxParams(vm, ma) != x.b + 1 {
+            return 0
+        }
+        return fxCallT(j, r, k, ma, x.b + 1, 0)
+    }
+    if op == 62 {
+        if x.a < 0 || x.a >= sp || j.st[sp - 1 - x.a] != FT_FUNC || j.sm[sp - 1 - x.a] == 0 {
+            return 0
+        }
+        var fv = vfunc(j.sm[sp - 1 - x.a])
+        if fv.native != null || int64(fv.gen) != vm.GEN || fxParams(vm, fv.addr) != x.a {
+            return 0
+        }
+        x.is = fv.addr
+        return fxCallT(j, r, k, fv.addr, x.a, 1)
     }
     if op == 26 {
         if !r.fn || sp != 1 || j.si[0] != 0 {
             return 0
         }
         var u: ptr<FUnit> = asptr(j.f.units[r.unit])
+        if t1 == FT_CHAR {
+            t1 = FT_STR
+        }
         if u.ret == FT_NONE {
             u.ret = t1
             j.changed = true
         }
+        // інший тип, ніж у попереднього return, - вийде у VM; і зразок його нам чужий
         if u.ret != t1 {
             return 0
+        }
+        if u.retSample == 0 && j.sm[0] != 0 {
+            u.retSample = j.sm[0]
+            j.changed = true
         }
         return 2
     }
     if op == 49 {
-        if t1 != FT_ARR {
+        if t1 != FT_ARR && t1 != FT_STR {
             return 0
         }
         j.sp = sp - 1
@@ -689,6 +974,12 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         return 1
     }
     if op == 51 {
+        if t1 == FT_NUM && t2 == FT_STR {
+            x.et = FT_CHAR
+            j.sp = sp - 2
+            fxPushT(j, FT_CHAR, 0, 0)
+            return 1
+        }
         if t1 != FT_NUM || t2 != FT_ARR {
             return 0
         }
@@ -699,9 +990,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             var sa = varr(smp)
             if sa.len > 0 {
                 et = fxTypeOf(sa.items[0])
-                if et == FT_ARR {
-                    es = sa.items[0]
-                }
+                es = fxSampleOf(sa.items[0])
             }
         }
         if et == FT_NONE {
@@ -711,7 +1000,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             }
             et = FT_NUM
         }
-        if et != FT_NUM && et != FT_BOOL && et != FT_ARR {
+        if et != FT_NUM && et != FT_BOOL && !fxIsPtr(et) {
             return 0
         }
         x.et = et
@@ -719,8 +1008,32 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         fxPushT(j, et, es, 0)
         return 1
     }
+    if op == 54 {
+        if sp < 2 || t1 != FT_STR || t2 != FT_DICT {
+            return 0
+        }
+        var ent = fxField(j, r, k, sp - 1, j.sm[sp - 2])
+        if ent == null {
+            return 0
+        }
+        var ft = fxTypeOf(ent.val)
+        if ft != FT_NUM && ft != FT_BOOL && !fxIsPtr(ft) {
+            return 0
+        }
+        x.et = ft
+        j.sp = sp - 2
+        fxPushT(j, ft, fxSampleOf(ent.val), 0)
+        return 1
+    }
+    if op == 55 {
+        if sp < 3 || t2 != FT_STR || j.st[sp - 3] != FT_DICT || !fxCanStore(j, sp - 1) || fxField(j, r, k, sp - 2, j.sm[sp - 3]) == null {
+            return 0
+        }
+        j.sp = sp - 3
+        return 1
+    }
     if op == 52 {
-        if r.fn || sp < 3 || t2 != FT_NUM || j.st[sp - 3] != FT_ARR || (t1 != FT_NUM && t1 != FT_BOOL) {
+        if sp < 3 || t2 != FT_NUM || j.st[sp - 3] != FT_ARR || !fxCanStore(j, sp - 1) {
             return 0
         }
         j.sp = sp - 3
@@ -731,19 +1044,32 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             return 0
         }
         var id = nativeId(vm, vstr(vm.CONSTS[x.a]))
-        if x.b == 1 && t1 == FT_ARR && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "len") {
+        if x.b == 1 && (t1 == FT_ARR || t1 == FT_STR) && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "len") {
             x.et = FX_LEN
             j.sp = sp - 1
             fxPushT(j, FT_NUM, 0, 0)
             return 1
         }
-        if fxPureArgs(id) != x.b {
-            return 0
+        if x.b == 1 && (t1 == FT_CHAR || t1 == FT_STR) && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "charCode") {
+            x.et = FX_CODE
+            j.sp = sp - 1
+            fxPushT(j, FT_NUM, 0, 0)
+            return 1
         }
+        if x.b == 2 && t2 == FT_ARR && fxCanStore(j, sp - 1) && id < 1000 && strEqC(vstr(vm.CONSTS[x.a]), "append") {
+            x.et = FX_APPEND
+            j.sp = sp - 2
+            fxPushT(j, FT_NULL, 0, 0)
+            return 1
+        }
+        var nums = fxPureArgs(id) == x.b && fxFlat(j)
         for q in 0..x.b {
             if j.st[sp - 1 - q] != FT_NUM {
-                return 0
+                nums = false
             }
+        }
+        if !nums {
+            return fxNatT(j, r, k, id, x.b)
         }
         x.et = id
         j.sp = sp - x.b
@@ -760,12 +1086,223 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
     return 0
 }
 
+// функція u пише в глобальну idx значення типу t; false - уже пише іншого
+func fxGwAdd(j: ptr<FJ>, u: ptr<FUnit>, idx: int64, t: int64) -> bool {
+    for i in 0..u.ngw {
+        if u.gw[i].idx == idx {
+            return u.gw[i].type == t
+        }
+    }
+    if u.ngw == u.capGw {
+        u.capGw = u.capGw * 2 + 4
+        u.gw = asptr(realloc(u.gw, u.capGw * sizeof(FGuard)))
+    }
+    var g = u.gw + u.ngw
+    g.kind = FV_GLOBAL
+    g.idx = idx
+    g.type = t
+    g.mayInt = false
+    u.ngw = u.ngw + 1
+    j.changed = true
+    return true
+}
+
+func fxUnitFree(u: ptr<FUnit>) {
+    free(u.guards)
+    free(u.nums)
+    free(u.slots)
+    free(u.gw)
+    free(u)
+}
+
+// на стеку нема ціле 0 (його тип у кадрі не записати)
+func fxFlat(j: ptr<FJ>) -> bool {
+    for i in 0..j.sp {
+        if j.si[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+// верхні n значень прості: число, bool, рядок, null
+func fxPlain(j: ptr<FJ>, n: int64) -> bool {
+    if !fxFlat(j) {
+        return false
+    }
+    for i in j.sp - n..j.sp {
+        var t = j.st[i]
+        if t != FT_NUM && t != FT_BOOL && t != FT_STR && t != FT_CHAR && t != FT_NULL {
+            return false
+        }
+    }
+    return true
+}
+
+// Вбудована, яку робить сама VM (fxVmOp): тип відповіді. Лише ті, що не викликають назад скрипт чи програму-господаря
+// (там міг би запуститись збирач, а він не бачить регістрів); тип відповіді після неї все одно перевіряється
+func fxNatT(j: ptr<FJ>, r: ptr<FReg>, k: int64, id: int64, n: int64) -> int64 {
+    var vm = j.vm
+    var sp = j.sp
+    var t: int64 = FT_NONE
+    var es: int64 = 0
+    if !fxFlat(j) {
+        return 0
+    }
+    var a0: int64 = 0
+    var s0: int64 = 0
+    if n > 0 {
+        a0 = j.st[sp - n]
+        s0 = j.sm[sp - n]
+    }
+    if id >= 33 && id <= 38 {
+        t = FT_BOOL
+        if id == 33 {
+            t = FT_STR
+        }
+    } else if id == 41 {
+        t = FT_MAP
+    } else if a0 == FT_MAP {
+        if id == 42 {
+            t = FT_NULL
+        } else if id == 44 || id == 45 {
+            t = FT_BOOL
+        } else if id == 58 {
+            t = FT_NUM
+        } else if (id == 43 || id == 46 || id == 47) && s0 != 0 {
+            var d = vdict(s0)
+            var e: int64 = 0
+            while e < d.count && !dictLive(d, e) {
+                e = e + 1
+            }
+            if e < d.count {
+                var v = d.ents[e].val
+                if id == 46 {
+                    v = d.ents[e].key
+                }
+                t = fxTypeOf(v)
+                es = fxSampleOf(v)
+                if id != 43 {
+                    t = FT_ARR
+                    vm.PERM_MODE = true
+                    es = fxFakeArr(vm, v)
+                    vm.PERM_MODE = false
+                }
+            }
+        }
+    } else if a0 == FT_ARR {
+        if id == 73 || (id >= 75 && id <= 77) {
+            t = FT_NULL
+        } else if id == 78 {
+            t = FT_ARR
+            es = s0
+        } else if id == 74 && s0 != 0 && varr(s0).len > 0 {
+            t = fxTypeOf(varr(s0).items[0])
+            es = fxSampleOf(varr(s0).items[0])
+        }
+    } else if fxPlain(j, n) {
+        if id == 27 || id == 30 || id == 40 || (id >= 59 && id <= 62) || id == 66 || id == 68 {
+            t = FT_STR
+        } else if id == 28 || id == 29 || id == 31 || id == 32 || id == 39 || id == 58 || id == 67 || id == 69 {
+            t = FT_NUM
+        } else if id >= 63 && id <= 65 {
+            t = FT_BOOL
+        } else if id == 71 {
+            t = FT_ARR
+            vm.PERM_MODE = true
+            es = fxFakeArr(vm, charStr(vm, 32))
+            vm.PERM_MODE = false
+        }
+    }
+    if t == FT_NONE || t == FT_OTHER {
+        return 0
+    }
+    var x = r.ins + k
+    x.vop = true
+    x.et = t
+    j.sp = sp - n
+    fxPushT(j, t, es, 0)
+    return 1
+}
+
+// чи вміємо записати значення з цього місця стека в масив чи поле
+func fxCanStore(j: ptr<FJ>, at: int64) -> bool {
+    return j.si[at] == 0 && j.st[at] != FT_OTHER
+}
+
+// адреса методу, який викличе інструкція x у структури, схожої на d (-1 - не вміємо)
+func fxMethod(j: ptr<FJ>, x: ptr<FIns>, d: ptr<Dict>) -> int64 {
+    var vm = j.vm
+    if x.a < 0 || x.a >= vm.NCONSTS || !isStr(vm.CONSTS[x.a]) {
+        return -1
+    }
+    for i in 0..d.count {
+        if !dictLive(d, i) || !isStr(d.ents[i].key) || !strEqC(vstr(d.ents[i].key), "__type") {
+            continue
+        }
+        x.key = fxConstOf(vm, d.ents[i].key)
+        x.is = fxConstOf(vm, d.ents[i].val)
+        x.hint = i
+        var at: int64 = 0
+        if x.key == 0 || x.is == 0 || i > 60 {
+            return -1
+        }
+        strHash(vstr(x.key))
+        var b = sbNew()
+        sbPutStr(vm, b, vstr(x.is))
+        sbPutc(vm, b, 46)
+        sbPutStr(vm, b, vstr(vm.CONSTS[x.a]))
+        if !dictGet(vm.FUNC_INDEX, strv(sbDone(vm, b)), addr(at)) {
+            return -1
+        }
+        return asInt(at)
+    }
+    return -1
+}
+
+// номер рядкової сталої, покладеної на місце pos стека перед інструкцією k (-1 - там не стала)
+func fxKeyAt(j: ptr<FJ>, r: ptr<FReg>, k: int64, pos: int64) -> int64 {
+    var i = k - 1
+    while i >= 0 && (r.ins[i].depth < 0 || r.ins[i].depth > pos) {
+        i = i - 1
+    }
+    if i < 0 || r.ins[i].depth != pos || r.ins[i].op != 0 || r.ins[i].a < 0 || r.ins[i].a >= j.vm.NCONSTS || !isStr(j.vm.CONSTS[r.ins[i].a]) {
+        return -1
+    }
+    return r.ins[i].a
+}
+
+// поле структури: ім'я - стала, покладена на місце pos стека. Повертає запис у структурі-зразку (null - не вміємо)
+// і лишає в інструкції: a - стала з ім'ям, b - де в словнику цей запис був у зразка
+func fxField(j: ptr<FJ>, r: ptr<FReg>, k: int64, pos: int64, sample: int64) -> ptr<DEnt> {
+    if sample == 0 {
+        if !j.defaults {
+            j.pend = true
+        }
+        return asptr(0)
+    }
+    var ci = fxKeyAt(j, r, k, pos)
+    if ci < 0 {
+        return asptr(0)
+    }
+    var key = j.vm.CONSTS[ci]
+    var d = vdict(sample)
+    // хеш сталої рахується тут: машинний код (fmField) бере його готовим
+    var e = dictFind(d, key, strHash(vstr(key)))
+    if e < 0 || e > 60 {
+        return asptr(0)
+    }
+    r.ins[k].a = ci
+    r.ins[k].b = e
+    return d.ents + e
+}
+
 // виклик своєї функції: чи є (чи буде) її машинний код для цих типів аргументів
-func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
+// a - її адреса, n - скільки в неї параметрів, extra - скільки ще зняти під аргументами (сама функція-значення)
+func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int64) -> int64 {
     var vm = j.vm
     var x = r.ins + k
-    var n = fxParams(vm, x.a)
-    if x.a < 0 || x.a >= vm.CODE_LEN || n > 8 || n > j.sp {
+    if a < 0 || a >= vm.CODE_LEN || n > 8 || n > j.sp || !fxFlat(j) {
         return 0
     }
     var sig: int64 = 0
@@ -774,19 +1311,23 @@ func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         if j.si[p] != 0 || j.st[p] == FT_NULL {
             return 0
         }
-        sig = sig | (j.st[p] << (4 * i))
+        var at = j.st[p]
+        if at == FT_CHAR {
+            at = FT_STR
+        }
+        sig = sig | (at << (4 * i))
     }
-    var ui = fxUnitFind(j.f, x.a, sig)
+    var ui = fxUnitFind(j.f, a, sig)
     if ui < 0 {
         if j.nregs >= 32 {
             return 0
         }
-        ui = fxUnitNew(j, true, x.a, sig, n)
+        ui = fxUnitNew(j, true, a, sig, n)
         var u0: ptr<FUnit> = asptr(j.f.units[ui])
         for i in 0..n {
             u0.samples[i] = j.sm[j.sp - n + i]
         }
-        fxRegNew(j, true, x.a, 0, ui)
+        fxRegNew(j, true, a, 0, ui)
         j.changed = true
         if j.fail {
             // завелика чи незвична: просто не перекладається, а той, хто кличе, - може
@@ -802,12 +1343,31 @@ func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         j.pend = true
         return 0
     }
+    // глобальні, які вона пише, після виклику мають бути того типу, на який тут розраховують
+    for q in 0..u.ngw {
+        var g = u.gw + q
+        for i in 0..r.nvars {
+            var v = r.vars + i
+            if v.kind == FV_GLOBAL && v.idx == g.idx {
+                if v.type == FT_NONE {
+                    v.type = g.type
+                    j.changed = true
+                }
+                if v.type != g.type {
+                    return 0
+                }
+            }
+        }
+        if r.fn && !fxGwAdd(j, asptr(j.f.units[r.unit]), g.idx, g.type) {
+            return 0
+        }
+    }
     x.et = ui
-    j.sp = j.sp - n
+    j.sp = j.sp - n - extra
     if n > r.maxOut {
         r.maxOut = n
     }
-    fxPushT(j, u.ret, 0, 0)
+    fxPushT(j, u.ret, u.retSample, 0)
     return 1
 }
 
@@ -815,6 +1375,7 @@ func fxPass(j: ptr<FJ>, r: ptr<FReg>) {
     for i in 0..r.nins {
         r.ins[i].depth = -1
         r.ins[i].sup = false
+        r.ins[i].vop = false
     }
     j.nwork = 0
     j.sp = 0
@@ -896,6 +1457,9 @@ func fxRegNew(j: ptr<FJ>, fnc: bool, start: int64, end: int64, unit: int64) -> p
     fxDecode(j, r)
     if !j.fail {
         fxLive(r, false)
+        for i in 0..r.nins {
+            r.ins[i].liva = r.ins[i].live
+        }
         fxEntryTypes(j, r)
     }
     return r
@@ -907,25 +1471,33 @@ func fxEntryTypes(j: ptr<FJ>, r: ptr<FReg>) {
     var live = r.ins[0].live
     for i in 0..r.nvars {
         var v = r.vars + i
-        if ((live >> i) & 1) == 0 {
+        if ((live >> i) & 1) == 0 && !(r.fn && v.kind == FV_GLOBAL) {
+            if v.kind == FV_SLOT && !r.fn && v.idx < vm.CUR_USED {
+                v.hint = fxSampleOf(vm.CUR_SLOTS[v.idx])
+            } else if v.kind == FV_GLOBAL && vm.GLOBALS[v.idx].set != 0 {
+                v.hint = fxSampleOf(vm.GLOBALS[v.idx].val)
+            }
             continue
+        }
+        if r.fn && v.kind == FV_SLOT {
+            // локальна, прочитана до запису (у VM це ціле 0): так не пишуть. А без цього «ще прочитають» означає
+            // і «вже записана» - на це спирається fxLeave
+            j.fail = true
+            return
         }
         var val = V_UNSET
         if v.kind == FV_GLOBAL {
             if vm.GLOBALS[v.idx].set != 0 {
                 val = vm.GLOBALS[v.idx].val
             }
-        } else if !r.fn && v.idx < vm.CUR_CAP {
-            // у функції локальна, прочитана до запису (у VM це ціле 0), лишиться «іншим»: так не пишуть
+        } else if v.idx < vm.CUR_CAP {
             val = vm.CUR_SLOTS[v.idx]
         }
         v.type = fxTypeOf(val)
         if isInt(val) {
             v.mayInt = true
         }
-        if v.type == FT_ARR {
-            v.sample = val
-        }
+        v.sample = fxSampleOf(val)
     }
 }
 

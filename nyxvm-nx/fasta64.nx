@@ -1,0 +1,1055 @@
+// Гарячі цикли машинним кодом (fast.nx): інструкції AArch64. Ті самі операції, що й у fastx86.nx: кожна fmX чи gmX
+// звідти в збірці для ARM64 одразу віддає роботу своїй парі звідси (amX, anX).
+//
+// Номери регістрів у fastgen.nx - x86, і тут вони ті самі: nxc для ARM сам кладе rax у x0, rsp у x28 і так далі
+// (selfhost/x86_a64.nx), і викликати функції VM з машинного коду можна, лише тримаючись цієї відповідності - ar і av.
+// Стек - x28, адреса повернення - у ньому ж, як у x86: виходу (fxLeave) однаково, який процесор.
+// Чернетка: x16 x17 і d16-d20; x15 - лише всередині кодувань (велике число, далекий зсув).
+import "fast.nx"
+
+// умови
+var AC_EQ: int64 = 0
+var AC_NE: int64 = 1
+var AC_HS: int64 = 2
+var AC_MI: int64 = 4       // після порівняння дробових: менше (з NaN - ні)
+var AC_PL: int64 = 5       // ... не менше чи NaN
+var AC_VS: int64 = 6       // ... хоч одне NaN
+var AC_VC: int64 = 7
+var AC_HI: int64 = 8
+var AC_LS: int64 = 9
+var AC_GE: int64 = 10
+var AC_LT: int64 = 11
+var AC_GT: int64 = 12
+var AC_LE: int64 = 13
+
+var AX_SP: int64 = 28
+var AX_CTX: int64 = 12
+var AX_DEPTH: int64 = 13
+var AX_TURNS: int64 = 14
+
+// xmm15 і xmm14
+var AV_15: int64 = 28
+var AV_14: int64 = 27
+
+// номер цілого регістра x86 -> ARM
+func ar(n: int64) -> int64 {
+    if n < 4 {
+        return n
+    }
+    if n == 4 {
+        return 28
+    }
+    if n == 5 {
+        return 29
+    }
+    if n < 10 {
+        return n - 2
+    }
+    return n - 1
+}
+
+// xmm -> d
+func av(n: int64) -> int64 {
+    if n < 8 {
+        return n
+    }
+    return n + 13
+}
+
+// ---------- кодування (номери регістрів - уже ARM) ----------
+func aw(j: ptr<FJ>, w: int64) {
+    if j.len + 4 > j.cap {
+        j.fail = true
+        return
+    }
+    var q: ptr<uint32> = asptr(j.buf + j.len)
+    q[0] = uint32(w & 4294967295)
+    j.len = j.len + 4
+}
+
+func aRRR(j: ptr<FJ>, op: int64, d: int64, n: int64, m: int64) {
+    aw(j, op | (m << 16) | (n << 5) | d)
+}
+
+func aMov(j: ptr<FJ>, d: int64, s: int64) {
+    if d != s {
+        aw(j, 0xAA0003E0 | (s << 16) | d)
+    }
+}
+
+// будь-яке 64-бітне число: movz або movn, решта частин - movk
+func aImm(j: ptr<FJ>, d: int64, v: int64) {
+    var zeros: int64 = 0
+    var ones: int64 = 0
+    for i in 0..4 {
+        var h = (v >> (i * 16)) & 65535
+        if h == 0 {
+            zeros = zeros + 1
+        } else if h == 65535 {
+            ones = ones + 1
+        }
+    }
+    var neg = ones > zeros
+    var skip: int64 = 0
+    if neg {
+        skip = 65535
+    }
+    var first = true
+    for i in 0..4 {
+        var h2 = (v >> (i * 16)) & 65535
+        if h2 == skip {
+            continue
+        }
+        if !first {
+            aw(j, 0xF2800000 | (i << 21) | (h2 << 5) | d)
+        } else if neg {
+            aw(j, 0x92800000 | (i << 21) | ((h2 ^ 65535) << 5) | d)
+        } else {
+            aw(j, 0xD2800000 | (i << 21) | (h2 << 5) | d)
+        }
+        first = false
+    }
+    if first {
+        // 0 або -1
+        if neg {
+            aw(j, 0x92800000 | d)
+        } else {
+            aw(j, 0xD2800000 | d)
+        }
+    }
+}
+
+// читання й запис: op - форма зі зсувом, кратним розміру (1 << sh)
+var AL_X: int64 = 0xF9400000
+var AS_X: int64 = 0xF9000000
+var AL_W: int64 = 0xB9400000
+var AL_H: int64 = 0x79400000
+var AL_D: int64 = 0xFD400000
+var AS_D: int64 = 0xFD000000
+
+func aMem(j: ptr<FJ>, op: int64, sh: int64, t: int64, base: int64, disp: int64) {
+    if disp >= 0 && (disp & ((1 << sh) - 1)) == 0 && (disp >> sh) < 4096 {
+        aw(j, op | ((disp >> sh) << 10) | (base << 5) | t)
+        return
+    }
+    var un = op & ~0x01000000
+    if disp >= -256 && disp < 256 {
+        aw(j, un | ((disp & 511) << 12) | (base << 5) | t)
+        return
+    }
+    aImm(j, 15, disp)
+    aw(j, un | 0x00206800 | (15 << 16) | (base << 5) | t)
+}
+
+// [base + idx * 8]
+func aIdx(j: ptr<FJ>, op: int64, t: int64, base: int64, idx: int64) {
+    aw(j, (op & ~0x01000000) | 0x00207800 | (idx << 16) | (base << 5) | t)
+}
+
+func aAddI(j: ptr<FJ>, d: int64, n: int64, v: int64) {
+    if v >= 0 && v < 4096 {
+        aw(j, 0x91000000 | (v << 10) | (n << 5) | d)
+    } else if v < 0 && v > -4096 {
+        aw(j, 0xD1000000 | ((0 - v) << 10) | (n << 5) | d)
+    } else {
+        aImm(j, 15, v)
+        aRRR(j, 0x8B000000, d, n, 15)
+    }
+}
+
+func aCmpI(j: ptr<FJ>, n: int64, v: int64) {
+    if v >= 0 && v < 4096 {
+        aw(j, 0xF100001F | (v << 10) | (n << 5))
+    } else {
+        aImm(j, 15, v)
+        aCmp(j, n, 15)
+    }
+}
+
+func aCmp(j: ptr<FJ>, n: int64, m: int64) {
+    aRRR(j, 0xEB000000, 31, n, m)
+}
+
+func aFcmp(j: ptr<FJ>, n: int64, m: int64) {
+    aRRR(j, 0x1E602000, 0, n, m)
+}
+
+func aFmov(j: ptr<FJ>, d: int64, s: int64) {
+    if d != s {
+        aw(j, 0x1E604000 | (s << 5) | d)
+    }
+}
+
+// d (дробовий) <- x
+func aFromX(j: ptr<FJ>, d: int64, x: int64) {
+    aw(j, 0x9E670000 | (x << 5) | d)
+}
+
+func aToX(j: ptr<FJ>, x: int64, d: int64) {
+    aw(j, 0x9E660000 | (d << 5) | x)
+}
+
+// ціле <-> дробове; завелике - найближча межа int64, NaN - 0 (x86 в обох випадках дає -2^63)
+func aToInt(j: ptr<FJ>, x: int64, d: int64) {
+    aw(j, 0x9E780000 | (d << 5) | x)
+}
+
+func aFromInt(j: ptr<FJ>, d: int64, x: int64) {
+    aw(j, 0x9E620000 | (x << 5) | d)
+}
+
+func aLsr(j: ptr<FJ>, d: int64, s: int64, n: int64) {
+    aw(j, 0xD340FC00 | (n << 16) | (s << 5) | d)
+}
+
+// чистий вказівник: молодші 48 бітів
+func aClean(j: ptr<FJ>, d: int64, s: int64) {
+    aw(j, 0xD340BC00 | (s << 5) | d)
+}
+
+func aCset(j: ptr<FJ>, d: int64, cc: int64) {
+    aw(j, 0x9A9F07E0 | ((cc ^ 1) << 12) | d)
+}
+
+// ---------- переходи ----------
+// інструкція, чию адресу (мітка l) допише anFinish
+func aFix(j: ptr<FJ>, w: int64, l: int64) {
+    if j.nfix == j.capFix {
+        j.capFix = j.capFix * 2 + 256
+        j.fixPos = asptr(realloc(j.fixPos, j.capFix * 8))
+        j.fixLab = asptr(realloc(j.fixLab, j.capFix * 8))
+    }
+    j.fixPos[j.nfix] = j.len
+    j.fixLab[j.nfix] = l
+    j.nfix = j.nfix + 1
+    aw(j, w)
+}
+
+func aB(j: ptr<FJ>, l: int64) {
+    aFix(j, 0x14000000, l)
+}
+
+func aBc(j: ptr<FJ>, cc: int64, l: int64) {
+    aFix(j, 0x54000000 | cc, l)
+}
+
+func aCbz(j: ptr<FJ>, x: int64, l: int64) {
+    aFix(j, 0xB4000000 | x, l)
+}
+
+func aCbnz(j: ptr<FJ>, x: int64, l: int64) {
+    aFix(j, 0xB5000000 | x, l)
+}
+
+func aHere(j: ptr<FJ>, l: int64) {
+    j.labs[l] = j.len
+}
+
+func aNewLab(j: ptr<FJ>) -> int64 {
+    if j.nlabs == j.capLabs {
+        j.capLabs = j.capLabs * 2 + 256
+        j.labs = asptr(realloc(j.labs, j.capLabs * 8))
+    }
+    j.labs[j.nlabs] = -1
+    j.nlabs = j.nlabs + 1
+    return j.nlabs - 1
+}
+
+// перехід на відому адресу ділянки коду (до 4 МБ - b і bl дістають)
+func aBAt(j: ptr<FJ>, op: int64, off: int64) {
+    aw(j, op | (((off - (j.base + j.len)) >> 2) & 0x03FFFFFF))
+}
+
+// адреса повернення - одразу за наступною bl чи blr
+func aRetAddr(j: ptr<FJ>) {
+    aw(j, 0x10000070)                   // adr x16, .+12
+    aw(j, 0xF81F8F90)                   // str x16, [x28, #-8]!
+}
+
+func aRet(j: ptr<FJ>) {
+    aw(j, 0xF840879E)                   // ldr x30, [x28], #8
+    aw(j, 0xD65F03C0)
+}
+
+func aPush2(j: ptr<FJ>, a: int64, b: int64) {
+    aw(j, 0xA9BF0380 | (b << 10) | a)   // stp a, b, [x28, #-16]!
+}
+
+func aPop2(j: ptr<FJ>, a: int64, b: int64) {
+    aw(j, 0xA8C10380 | (b << 10) | a)
+}
+
+func anJmp(j: ptr<FJ>, l: int64) {
+    aB(j, l)
+}
+
+func anCall(j: ptr<FJ>, l: int64) {
+    aRetAddr(j)
+    aFix(j, 0x94000000, l)
+}
+
+func anCallAt(j: ptr<FJ>, off: int64) {
+    aRetAddr(j)
+    aBAt(j, 0x94000000, off)
+}
+
+func anJmpAt(j: ptr<FJ>, off: int64) {
+    aBAt(j, 0x14000000, off)
+}
+
+func anAlign(j: ptr<FJ>) {
+    while (j.len & 15) != 0 && !j.fail {
+        aw(j, 0xD503201F)
+    }
+}
+
+func anFinish(j: ptr<FJ>) {
+    while (j.len & 15) != 0 && !j.fail {
+        aw(j, 0xD4200000)
+    }
+    if j.fail {
+        return
+    }
+    for i in 0..j.nfix {
+        var to = j.labs[j.fixLab[i]]
+        if to == -1 {
+            j.fail = true
+            return
+        }
+        var q: ptr<uint32> = asptr(j.buf + j.fixPos[i])
+        var w = int64(q[0])
+        var d = (to - j.fixPos[i]) >> 2
+        if (w & 0x7C000000) == 0x14000000 {
+            w = w | (d & 0x03FFFFFF)
+        } else {
+            // b.умова, cbz, cbnz: +-1 МБ
+            if d < -262144 || d > 262143 {
+                j.fail = true
+                return
+            }
+            w = w | ((d & 0x7FFFF) << 5)
+        }
+        q[0] = uint32(w)
+    }
+}
+
+// ---------- цілі регістри ----------
+func anUnboxBool(j: ptr<FJ>, d: int64, base: int64, disp: int64) {
+    aMem(j, AL_X, 3, 0, ar(base), disp)
+    aImm(j, 16, V_FALSE)
+    aRRR(j, 0xCB000000, ar(d), 0, 16)
+}
+
+func anBoxBool(j: ptr<FJ>, s: int64) {
+    aImm(j, 16, V_FALSE)
+    aRRR(j, 0x8B000000, 0, 16, ar(s))
+}
+
+func anUnboxPtr(j: ptr<FJ>, d: int64, base: int64, disp: int64) {
+    aMem(j, AL_X, 3, ar(d), ar(base), disp)
+    aClean(j, ar(d), ar(d))
+}
+
+func anBoxPtr(j: ptr<FJ>, s: int64, tag: int64) {
+    aImm(j, 16, tag << 48)
+    aRRR(j, 0xAA000000, 0, 16, ar(s))
+}
+
+// 0 <-> 1 у rax
+func anFlip(j: ptr<FJ>) {
+    aw(j, 0x52000000)                   // eor w0, w0, #1
+}
+
+// ---------- дробові ----------
+func anLdInt(j: ptr<FJ>, d: int64, base: int64, disp: int64) {
+    aMem(j, AL_X, 3, 17, ar(base), disp)
+    aLsr(j, 16, 17, 48)
+    aCmpI(j, 16, 65529)
+    aw(j, 0x9A8003E0 | (17 << 16) | (AC_EQ << 12) | 17)      // csel x17, xzr, x17, eq
+    aFromX(j, av(d), 17)
+}
+
+func aConst(j: ptr<FJ>, d: int64, bits: int64) {
+    if bits == 0 {
+        aFromX(j, d, 31)
+    } else {
+        aImm(j, 17, bits)
+        aFromX(j, d, 17)
+    }
+}
+
+func aArithOp(op: int64) -> int64 {
+    if op == 3 {
+        return 0x1E602800
+    }
+    if op == 4 {
+        return 0x1E603800
+    }
+    if op == 5 {
+        return 0x1E600800
+    }
+    return 0x1E601800
+}
+
+func anOp(j: ptr<FJ>, op: int64, d: int64, s: int64) {
+    aRRR(j, aArithOp(op), av(d), av(d), av(s))
+}
+
+func anOpK(j: ptr<FJ>, op: int64, d: int64, bits: int64) {
+    aConst(j, 16, bits)
+    aRRR(j, aArithOp(op), av(d), av(d), 16)
+}
+
+func anOpMem(j: ptr<FJ>, op: int64, d: int64, base: int64, disp: int64) {
+    aMem(j, AL_D, 3, 16, ar(base), disp)
+    aRRR(j, aArithOp(op), av(d), av(d), 16)
+}
+
+func anSqrt(j: ptr<FJ>, d: int64, s: int64) {
+    aw(j, 0x1E61C000 | (av(s) << 5) | av(d))
+}
+
+func anAbs(j: ptr<FJ>, d: int64, s: int64) {
+    aw(j, 0x1E60C000 | (av(s) << 5) | av(d))
+}
+
+func anFloor(j: ptr<FJ>, up: bool, d: int64, s: int64) {
+    if up {
+        aw(j, 0x1E64C000 | (av(s) << 5) | av(d))             // frintp
+    } else {
+        aw(j, 0x1E654000 | (av(s) << 5) | av(d))             // frintm
+    }
+}
+
+// умова ARM для порівняння дробових опкодом VM; з NaN усі хибні
+func aFcc(c: int64) -> int64 {
+    if c == 10 {
+        return AC_MI
+    }
+    if c == 11 {
+        return AC_LS
+    }
+    if c == 12 {
+        return AC_GT
+    }
+    if c == 13 {
+        return AC_GE
+    }
+    return AC_EQ
+}
+
+func anBrCmp(j: ptr<FJ>, c: int64, a: int64, b: int64, want: bool, l: int64) {
+    var cc = aFcc(c)
+    if !want {
+        cc = cc ^ 1
+    }
+    aFcmp(j, av(a), av(b))
+    aBc(j, cc, l)
+}
+
+func anSetCmp(j: ptr<FJ>, c: int64, a: int64, b: int64, neg: bool, g: int64) {
+    var cc = aFcc(c)
+    if neg {
+        cc = cc ^ 1
+    }
+    aFcmp(j, av(a), av(b))
+    aCset(j, ar(g), cc)
+}
+
+func anBrBool(j: ptr<FJ>, g: int64, want: bool, l: int64) {
+    if want {
+        aCbnz(j, ar(g), l)
+    } else {
+        aCbz(j, ar(g), l)
+    }
+}
+
+func anBrNaN(j: ptr<FJ>, a: int64, l: int64) {
+    aFcmp(j, av(a), av(a))
+    aBc(j, AC_VS, l)
+}
+
+func anSetEqBool(j: ptr<FJ>, a: int64, b: int64, neg: bool, g: int64) {
+    var cc = AC_EQ
+    if neg {
+        cc = AC_NE
+    }
+    aCmp(j, ar(a), ar(b))
+    aCset(j, ar(g), cc)
+}
+
+// ---------- % ----------
+// x = f, якщо f - додатне ціле, що влазить в int64; інакше - на slow (псує x16, d16)
+func aPosInt(j: ptr<FJ>, x: int64, f: int64, slow: int64) {
+    aToInt(j, x, f)
+    // 0, від'ємне і 2^63-1 (завелике) - геть одним порівнянням
+    aAddI(j, 16, x, 1)
+    aCmpI(j, 16, 1)
+    aBc(j, AC_LE, slow)
+    aFromInt(j, 16, x)
+    aFcmp(j, 16, f)
+    aBc(j, AC_NE, slow)
+}
+
+func anModK(j: ptr<FJ>, d: int64, a: int64, k: int64, slowAt: int64) {
+    var slow = aNewLab(j)
+    var done = aNewLab(j)
+    aPosInt(j, 0, av(a), slow)
+    if k == 1 {
+        aImm(j, 0, 0)
+    } else if (k & (k - 1)) == 0 {
+        var bits: int64 = 0
+        while (1 << bits) < k {
+            bits = bits + 1
+        }
+        aw(j, 0x92400000 | ((bits - 1) << 10))               // and x0, x0, #(k - 1)
+    } else {
+        aImm(j, 16, k)
+        aRRR(j, 0x9AC00800, 17, 0, 16)                       // udiv x17, x0, x16
+        aw(j, 0x9B008000 | (16 << 16) | (17 << 5))           // msub x0, x17, x16, x0
+    }
+    aFromInt(j, av(d), 0)
+    aB(j, done)
+    aHere(j, slow)
+    aFmov(j, AV_14, av(a))
+    aConst(j, AV_15, float64Bits(float64(k)))
+    anCallAt(j, slowAt)
+    aFmov(j, av(d), AV_15)
+    aHere(j, done)
+}
+
+func anMod(j: ptr<FJ>, d: int64, a: int64, b: int64, slowAt: int64) {
+    aFmov(j, AV_14, av(a))
+    aFmov(j, AV_15, av(b))
+    anCallAt(j, slowAt)
+    aFmov(j, av(d), AV_15)
+}
+
+// d28 = d27 % d28 (псує x0-x2, d16-d20)
+func aRMod(j: ptr<FJ>) {
+    var slow = aNewLab(j)
+    aPosInt(j, 0, AV_14, slow)
+    aPosInt(j, 1, AV_15, slow)
+    aRRR(j, 0x9AC00800, 2, 0, 1)
+    aw(j, 0x9B008000 | (1 << 16) | (2 << 5))
+    aFromInt(j, AV_15, 0)
+    aRet(j)
+    // дробове, від'ємне, нуль, завелике: віднімаємо b * 2^k, від найбільшого до самого b - усі дії точні
+    aHere(j, slow)
+    var isNan = aNewLab(j)
+    var aNan = aNewLab(j)
+    var out = aNewLab(j)
+    var up = aNewLab(j)
+    var down = aNewLab(j)
+    var skip = aNewLab(j)
+    var done = aNewLab(j)
+    var pos = aNewLab(j)
+    aFcmp(j, AV_14, AV_14)
+    aBc(j, AC_VS, aNan)
+    aFcmp(j, AV_15, AV_15)
+    aBc(j, AC_VS, out)
+    aw(j, 0x1E60C000 | (AV_14 << 5) | 19)                    // d19 = |a|
+    aw(j, 0x1E60C000 | (AV_15 << 5) | 20)                    // d20 = |b|
+    aToX(j, 16, 19)
+    aLsr(j, 16, 16, 52)
+    aCmpI(j, 16, 2047)
+    aBc(j, AC_EQ, isNan)
+    aw(j, 0x1E602008 | (20 << 5))                            // fcmp d20, #0.0
+    aBc(j, AC_EQ, isNan)
+    aFmov(j, 17, 20)
+    aHere(j, up)
+    aRRR(j, 0x1E602800, 18, 17, 17)
+    aFcmp(j, 18, 19)
+    aBc(j, AC_GT, down)
+    aFmov(j, 17, 18)
+    aB(j, up)
+    aHere(j, down)
+    aFcmp(j, 19, 17)
+    aBc(j, AC_MI, skip)
+    aRRR(j, 0x1E603800, 19, 19, 17)
+    aHere(j, skip)
+    aFcmp(j, 17, 20)
+    aBc(j, AC_LS, done)
+    aw(j, 0x1E6C1000 | 18)                                   // fmov d18, #0.5
+    aRRR(j, 0x1E600800, 17, 17, 18)
+    aB(j, down)
+    aHere(j, done)
+    aToX(j, 16, AV_14)
+    aCmpI(j, 16, 0)
+    aBc(j, AC_GE, pos)
+    aw(j, 0x1E614000 | (19 << 5) | 19)                       // fneg
+    aHere(j, pos)
+    aFmov(j, AV_15, 19)
+    aHere(j, out)
+    aRet(j)
+    aHere(j, aNan)
+    aFmov(j, AV_15, AV_14)
+    aRet(j)
+    aHere(j, isNan)
+    aConst(j, AV_15, CANON_NAN)
+    aRet(j)
+}
+
+// ---------- бітові операції (int32, як wrapI32) ----------
+// завелике для int64 чи NaN - вихід у VM
+func aBitArg(j: ptr<FJ>, x: int64, f: int64, out: int64) {
+    aw(j, 0x1E60C000 | (f << 5) | 16)
+    aConst(j, 17, 0x43E0 << 48)                              // 2^63
+    aFcmp(j, 16, 17)
+    aBc(j, AC_PL, out)
+    aToInt(j, x, f)
+}
+
+// d <- w0
+func aBitEnd(j: ptr<FJ>, d: int64) {
+    aw(j, 0x1E620000 | av(d))
+}
+
+func aBitOp(op: int64) -> int64 {
+    if op == 17 {
+        return 0x0A000000
+    }
+    if op == 18 {
+        return 0x2A000000
+    }
+    if op == 19 {
+        return 0x4A000000
+    }
+    if op == 20 {
+        return 0x1AC02000
+    }
+    return 0x1AC02800
+}
+
+func anBit(j: ptr<FJ>, op: int64, d: int64, a: int64, b: int64, out: int64) {
+    aBitArg(j, 0, av(a), out)
+    aBitArg(j, 1, av(b), out)
+    aRRR(j, aBitOp(op), 0, 0, 1)
+    aBitEnd(j, d)
+}
+
+func anBitK(j: ptr<FJ>, op: int64, d: int64, a: int64, k: int64, out: int64) {
+    aBitArg(j, 0, av(a), out)
+    aImm(j, 16, k)
+    aRRR(j, aBitOp(op), 0, 0, 16)
+    aBitEnd(j, d)
+}
+
+func anBitNot(j: ptr<FJ>, d: int64, a: int64, out: int64) {
+    aBitArg(j, 0, av(a), out)
+    aw(j, 0x2A2003E0)
+    aBitEnd(j, d)
+}
+
+// ---------- масиви (Arr: len 0, cap 8, items 16) ----------
+// x1 = індекс (менший за довжину об'єкта o), інакше - вихід. NaN стає 0 - те саме, що й у VM
+func aIndex(j: ptr<FJ>, o: int64, idx: int64, out: int64) {
+    aToInt(j, 1, av(idx))
+    aMem(j, AL_X, 3, 16, ar(o), 0)
+    aCmp(j, 1, 16)
+    aBc(j, AC_HS, out)
+}
+
+func anAddr(j: ptr<FJ>, arr: int64, idx: int64, out: int64) {
+    aIndex(j, arr, idx, out)
+    aMem(j, AL_X, 3, 2, ar(arr), 16)
+}
+
+func anGetNum(j: ptr<FJ>, d: int64, arr: int64, idx: int64, out: int64) {
+    anAddr(j, arr, idx, out)
+    aIdx(j, AL_D, AV_15, 2, 1)
+    anTakeNum(j, d, out)
+}
+
+func anTakeNum(j: ptr<FJ>, d: int64, out: int64) {
+    var ok = aNewLab(j)
+    aFcmp(j, AV_15, AV_15)
+    aBc(j, AC_VC, ok)
+    aToX(j, 0, AV_15)
+    aImm(j, 16, CANON_NAN)
+    aCmp(j, 0, 16)
+    aBc(j, AC_NE, out)
+    aHere(j, ok)
+    aFmov(j, av(d), AV_15)
+}
+
+func anGetBool(j: ptr<FJ>, g: int64, arr: int64, idx: int64, out: int64) {
+    anAddr(j, arr, idx, out)
+    aIdx(j, AL_X, 0, 2, 1)
+    anTakeBool(j, g, out)
+}
+
+func anTakeBool(j: ptr<FJ>, g: int64, out: int64) {
+    aImm(j, 16, V_FALSE)
+    aRRR(j, 0xCB000000, 0, 0, 16)
+    aCmpI(j, 0, 1)
+    aBc(j, AC_HI, out)
+    aMov(j, ar(g), 0)
+}
+
+func anGetPtr(j: ptr<FJ>, g: int64, arr: int64, idx: int64, tag: int64, out: int64) {
+    anAddr(j, arr, idx, out)
+    aIdx(j, AL_X, 0, 2, 1)
+    anTakePtr(j, g, tag, out)
+}
+
+func anTakePtr(j: ptr<FJ>, g: int64, tag: int64, out: int64) {
+    aLsr(j, 16, 0, 48)
+    aCmpI(j, 16, tag)
+    aBc(j, AC_NE, out)
+    aClean(j, 0, 0)
+    aMov(j, ar(g), 0)
+}
+
+func anGetChar(j: ptr<FJ>, g: int64, str: int64, idx: int64, out: int64) {
+    aIndex(j, str, idx, out)
+    aRRR(j, 0x8B000400, 16, ar(str), 1)                      // add x16, рядок, x1, lsl #1
+    aMem(j, AL_H, 1, ar(g), 16, 16)
+}
+
+func anFirst(j: ptr<FJ>, str: int64, out: int64) {
+    aMem(j, AL_X, 3, 16, ar(str), 0)
+    aCbz(j, 16, out)
+    aMem(j, AL_H, 1, 0, ar(str), 16)
+}
+
+func anChar(j: ptr<FJ>, g: int64, table: int64, top: int64, out: int64) {
+    aCmpI(j, ar(g), top)
+    aBc(j, AC_HS, out)
+    aImm(j, 16, table)
+    aIdx(j, AL_X, 0, 16, ar(g))
+    aCbz(j, 0, out)
+    aClean(j, 0, 0)
+    aMov(j, ar(g), 0)
+}
+
+func anEnd(j: ptr<FJ>, arr: int64, out: int64) {
+    aMem(j, AL_X, 3, 1, ar(arr), 0)
+    aMem(j, AL_X, 3, 16, ar(arr), 8)
+    aCmp(j, 1, 16)
+    aBc(j, AC_HS, out)
+    aMem(j, AL_X, 3, 2, ar(arr), 16)
+}
+
+func anGrow(j: ptr<FJ>, arr: int64) {
+    aMem(j, AL_X, 3, 16, ar(arr), 0)
+    aAddI(j, 16, 16, 1)
+    aMem(j, AS_X, 3, 16, ar(arr), 0)
+}
+
+func anCanon(j: ptr<FJ>, s: int64) {
+    var ok = aNewLab(j)
+    aFmov(j, AV_15, av(s))
+    aFcmp(j, AV_15, AV_15)
+    aBc(j, AC_VC, ok)
+    aConst(j, AV_15, CANON_NAN)
+    aHere(j, ok)
+}
+
+func anStIdx(j: ptr<FJ>, isNum: bool) {
+    if isNum {
+        aIdx(j, AS_D, AV_15, 2, 1)
+    } else {
+        aIdx(j, AS_X, 0, 2, 1)
+    }
+}
+
+func anStAt(j: ptr<FJ>, isNum: bool, disp: int64) {
+    if isNum {
+        aMem(j, AS_D, 3, AV_15, 2, disp)
+    } else {
+        aMem(j, AS_X, 3, 0, 2, disp)
+    }
+}
+
+func anBrNe(j: ptr<FJ>, a: int64, b: int64, l: int64) {
+    aCmp(j, ar(a), ar(b))
+    aBc(j, AC_NE, l)
+}
+
+func anBarrier(j: ptr<FJ>, o: int64, out: int64) {
+    var ok = aNewLab(j)
+    aMem(j, AL_X, 3, 16, ar(o), offsetof(GcHdr, mark) - sizeof(GcHdr))
+    aCmpI(j, 16, 1)
+    aBc(j, AC_NE, ok)
+    aMem(j, AL_X, 3, 16, AX_CTX, 112)
+    aMem(j, AL_X, 3, 16, 16, offsetof(VM, GC_PHASE))
+    aCmpI(j, 16, 1)
+    aBc(j, AC_EQ, out)
+    aHere(j, ok)
+}
+
+func anField(j: ptr<FJ>, d: int64, key: int64, hint: int64, findAt: int64, out: int64) {
+    var miss = aNewLab(j)
+    var ok = aNewLab(j)
+    aImm(j, 1, key)
+    aMem(j, AL_X, 3, 16, ar(d), 16)
+    aCmpI(j, 16, hint)
+    aBc(j, AC_LE, miss)
+    aMem(j, AL_X, 3, 2, ar(d), 8)
+    if hint > 0 {
+        aAddI(j, 2, 2, hint * 32)
+    }
+    aMem(j, AL_X, 3, 16, 2, 0)
+    aCmp(j, 1, 16)
+    aBc(j, AC_EQ, ok)
+    aHere(j, miss)
+    aMov(j, 0, ar(d))
+    anCallAt(j, findAt)
+    aCbz(j, 2, out)
+    aHere(j, ok)
+}
+
+func anIs(j: ptr<FJ>, v: int64, out: int64) {
+    aImm(j, 16, v)
+    aMem(j, AL_X, 3, 17, 2, 8)
+    aCmp(j, 16, 17)
+    aBc(j, AC_NE, out)
+}
+
+func anFuncIs(j: ptr<FJ>, g: int64, a: int64, gen: int64, out: int64) {
+    aMem(j, AL_X, 3, 16, ar(g), offsetof(Func, addr))
+    aCmpI(j, 16, a)
+    aBc(j, AC_NE, out)
+    aMem(j, AL_X, 3, 16, ar(g), offsetof(Func, native))
+    aCbnz(j, 16, out)
+    aMem(j, AL_W, 2, 16, ar(g), offsetof(Func, gen))
+    aCmpI(j, 16, gen & 4294967295)
+    aBc(j, AC_NE, out)
+}
+
+// ---------- рядки ----------
+func aSetEq(j: ptr<FJ>, neg: bool) {
+    if neg {
+        aCset(j, 0, AC_NE)
+    } else {
+        aCset(j, 0, AC_EQ)
+    }
+}
+
+// k < 0 - порівняти з регістром b
+func anEqChar(j: ptr<FJ>, a: int64, aCh: bool, k: int64, b: int64, neg: bool) {
+    var no = aNewLab(j)
+    var x = ar(a)
+    if !aCh {
+        aMem(j, AL_X, 3, 16, x, 0)
+        aCmpI(j, 16, 1)
+        aBc(j, AC_NE, no)
+        aMem(j, AL_H, 1, 16, x, 16)
+        x = 16
+    }
+    if k >= 0 {
+        aCmpI(j, x, k)
+    } else {
+        aCmp(j, x, ar(b))
+    }
+    aHere(j, no)
+    aSetEq(j, neg)
+}
+
+func anStrEq(j: ptr<FJ>, a: int64, b: int64, neg: bool, at: int64) {
+    aMov(j, 0, ar(a))
+    aMov(j, 1, ar(b))
+    anCallAt(j, at)
+    if neg {
+        anFlip(j)
+    }
+}
+
+// x0 = чи рядки x0 і x1 однакові (псує x1, x2)
+func aStrEq(j: ptr<FJ>) {
+    var yes = aNewLab(j)
+    var no = aNewLab(j)
+    var four = aNewLab(j)
+    var rest = aNewLab(j)
+    aCmp(j, 0, 1)
+    aBc(j, AC_EQ, yes)
+    aMem(j, AL_X, 3, 2, 0, 0)
+    aMem(j, AL_X, 3, 16, 1, 0)
+    aCmp(j, 2, 16)
+    aBc(j, AC_NE, no)
+    aAddI(j, 0, 0, 16)
+    aAddI(j, 1, 1, 16)
+    aHere(j, four)
+    aCmpI(j, 2, 4)
+    aBc(j, AC_LT, rest)
+    aw(j, 0xF8408410)                   // ldr x16, [x0], #8
+    aw(j, 0xF8408431)                   // ldr x17, [x1], #8
+    aCmp(j, 16, 17)
+    aBc(j, AC_NE, no)
+    aAddI(j, 2, 2, -4)
+    aB(j, four)
+    aHere(j, rest)
+    aCbz(j, 2, yes)
+    aw(j, 0x78402410)                   // ldrh w16, [x0], #2
+    aw(j, 0x78402431)
+    aCmp(j, 16, 17)
+    aBc(j, AC_NE, no)
+    aAddI(j, 2, 2, -1)
+    aB(j, rest)
+    aHere(j, yes)
+    aImm(j, 0, 1)
+    aRet(j)
+    aHere(j, no)
+    aImm(j, 0, 0)
+    aRet(j)
+}
+
+// x2 = запис словника x0 з ключем x1 (рядок VM, хеш уже пораховано) або 0; псує x0, x1 лишає
+func aFind(j: ptr<FJ>) {
+    var none = aNewLab(j)
+    var loop = aNewLab(j)
+    var next = aNewLab(j)
+    var done = aNewLab(j)
+    aPush2(j, 4, 5)
+    aPush2(j, 6, 7)
+    aMov(j, 4, 0)
+    aMem(j, AL_X, 3, 16, 4, offsetof(Dict, cap))
+    aCbz(j, 16, none)
+    aClean(j, 5, 1)
+    aMem(j, AL_X, 3, 6, 5, offsetof(Str, hash))
+    aRRR(j, 0x9AC00800, 17, 6, 16)                           // udiv x17, x6, x16
+    aw(j, 0x9B008000 | (16 << 16) | (6 << 10) | (17 << 5) | 2)
+    aMem(j, AL_X, 3, 0, 4, offsetof(Dict, buckets))
+    aIdx(j, AL_X, 7, 0, 2)
+    aAddI(j, 7, 7, -1)
+    aHere(j, loop)
+    aCmpI(j, 7, 0)
+    aBc(j, AC_LT, none)
+    aMem(j, AL_X, 3, 16, 4, offsetof(Dict, ents))
+    aRRR(j, 0x8B001400, 2, 16, 7)                            // add x2, x16, x7, lsl #5
+    aMem(j, AL_X, 3, 16, 2, offsetof(DEnt, hash))
+    aCmp(j, 6, 16)
+    aBc(j, AC_NE, next)
+    aMem(j, AL_X, 3, 0, 2, 0)
+    aCmp(j, 0, 1)
+    aBc(j, AC_EQ, done)
+    aLsr(j, 16, 0, 48)
+    aCmpI(j, 16, 65530)
+    aBc(j, AC_NE, next)
+    aClean(j, 0, 0)
+    aPush2(j, 1, 2)
+    aMov(j, 1, 5)
+    anCallAt(j, j.f.streq)
+    aPop2(j, 1, 2)
+    aCbnz(j, 0, done)
+    aHere(j, next)
+    aMem(j, AL_X, 3, 7, 2, offsetof(DEnt, next))
+    aB(j, loop)
+    aHere(j, none)
+    aImm(j, 2, 0)
+    aHere(j, done)
+    aPop2(j, 6, 7)
+    aPop2(j, 4, 5)
+    aRet(j)
+}
+
+func anLen(j: ptr<FJ>, d: int64, arr: int64) {
+    aMem(j, AL_X, 3, 0, ar(arr), 0)
+    aFromInt(j, av(d), 0)
+}
+
+// ---------- виклики й кадри ----------
+func anRoom(j: ptr<FJ>, out: int64) {
+    aCmpI(j, AX_DEPTH, 0)
+    aBc(j, AC_LE, out)
+}
+
+func anFrame(j: ptr<FJ>, n: int64) {
+    if n > 0 {
+        aAddI(j, AX_SP, AX_SP, 0 - n)
+    }
+}
+
+func anFnHead(j: ptr<FJ>, n: int64) {
+    aAddI(j, AX_DEPTH, AX_DEPTH, -1)
+    anFrame(j, n)
+}
+
+func anFnRet(j: ptr<FJ>, n: int64) {
+    if n > 0 {
+        aAddI(j, AX_SP, AX_SP, n)
+    }
+    aAddI(j, AX_DEPTH, AX_DEPTH, 1)
+    aRet(j)
+}
+
+func anTurn(j: ptr<FJ>) {
+    aAddI(j, AX_TURNS, AX_TURNS, 1)
+}
+
+// функція VM, адреса якої лежить у FCtx за зсувом at: x5 (rdi) = FCtx, відповідь - x0
+func aCallVm(j: ptr<FJ>, at: int64) {
+    aMov(j, 5, AX_CTX)
+    aMem(j, AL_X, 3, 17, AX_CTX, at)
+    aRetAddr(j)
+    aw(j, 0xD63F0000 | (17 << 5))
+}
+
+func anHelper(j: ptr<FJ>, id: int64, n: int64, l: int64) {
+    aImm(j, 0, id)
+    aMem(j, AS_X, 3, 0, AX_CTX, 88)
+    aImm(j, 0, n)
+    aMem(j, AS_X, 3, 0, AX_CTX, 96)
+    aCallVm(j, 80)
+    aCbz(j, 0, l)
+}
+
+func anVm(j: ptr<FJ>, spill: int64, x: int64, t: int64, leaveAt: int64) {
+    aAddI(j, 0, AX_SP, spill)
+    aMem(j, AS_X, 3, 0, AX_CTX, 120)
+    aImm(j, 0, x)
+    aMem(j, AS_X, 3, 0, AX_CTX, 88)
+    aImm(j, 0, t)
+    aMem(j, AS_X, 3, 0, AX_CTX, 96)
+    aCallVm(j, 48)
+    aw(j, 0xB4000040)                   // cbz x0, .+8
+    aBAt(j, 0x14000000, leaveAt)
+}
+
+// вхід із VM: f(ctx - x5, код - x4); вихід - x0
+func aEnter(j: ptr<FJ>) {
+    aPush2(j, 29, 3)
+    aPush2(j, 11, 12)
+    aPush2(j, 13, 14)
+    aMov(j, AX_CTX, 5)
+    aMem(j, AS_X, 3, AX_SP, AX_CTX, 0)
+    aMem(j, AL_X, 3, AX_SP, AX_CTX, 8)
+    aMem(j, AL_X, 3, 3, AX_CTX, 16)
+    aMem(j, AL_X, 3, 11, AX_CTX, 24)
+    aMem(j, AL_X, 3, AX_DEPTH, AX_CTX, 32)
+    aImm(j, AX_TURNS, 0)
+}
+
+func anStubs(j: ptr<FJ>) {
+    var f = j.f
+    f.enterLoop = j.base + j.len
+    aEnter(j)
+    aw(j, 0xD61F0080)                   // br x4
+    anAlign(j)
+    f.enterFn = j.base + j.len
+    aEnter(j)
+    aRetAddr(j)
+    aw(j, 0xD63F0080)                   // blr x4
+    aMem(j, AS_D, 3, 0, AX_CTX, 64)
+    aMem(j, AS_X, 3, 0, AX_CTX, 72)
+    aImm(j, 0, 0)
+    f.leave = j.base + j.len
+    aMem(j, AS_X, 3, AX_SP, AX_CTX, 56)
+    aMem(j, AS_X, 3, AX_TURNS, AX_CTX, 40)
+    aMem(j, AL_X, 3, AX_SP, AX_CTX, 0)
+    aPop2(j, 13, 14)
+    aPop2(j, 11, 12)
+    aPop2(j, 29, 3)
+    aRet(j)
+    anAlign(j)
+    f.rmod = j.base + j.len
+    aRMod(j)
+    anAlign(j)
+    f.streq = j.base + j.len
+    aStrEq(j)
+    anAlign(j)
+    f.find = j.base + j.len
+    aFind(j)
+    anAlign(j)
+}

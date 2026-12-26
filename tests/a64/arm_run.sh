@@ -57,6 +57,11 @@ export NXC="$T/nxc"
 # з кроку 3.24 (bl/ret, b.cond, push/pop у регістрах) на ARM64 Linux ~3 с, тест не пропускається
 printf 'import "crypto"\nimport "bytes"\nvar t0 = timestamp()\npbkdf2Native(utf8Encode("p"), utf8Encode("salt"), 600000, 32)\nprint(timestamp() - t0)\n' > "$T/pb.nx"
 echo "pbkdf2 600000 на ARM64: $(cd tests && "$A/nx/nx" "$T/pb.nx") с"
+# гарячі цикли машинним кодом (nyxvm-nx/fasta64.nx) = звичайна VM; на справжньому ARM - ще й кеш інструкцій
+chmod +x "$A/nyxvm"
+bash tests/fuzz/fast/run.sh "$A/nx/nx" 200 "${GITHUB_RUN_NUMBER:-1}" || fail=1
+NX_GC_STRESS=3 bash tests/fuzz/fast/run.sh "$A/nyxvm" 100 "${GITHUB_RUN_NUMBER:-1}" || fail=1
+for v in 0 1; do echo "vm_bench, NX_FAST=$v:"; NX_FAST=$v "$A/nx/nx" tests/bench/vm_bench.nx | tail -12; done
 NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 tail -3 "$T/ra.log"
 KNOWN_DIFF="test_runtime.nx test_os_process_disk.nx complex_demo.nx" NX_USE_GOLDEN=1 NX_NEXT="$A/nx/nx" bash nxhost/run_compare.sh > "$T/cmp.log" 2>&1 || fail=1
