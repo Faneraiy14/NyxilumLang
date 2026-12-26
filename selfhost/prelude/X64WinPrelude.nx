@@ -430,9 +430,12 @@ func __nx_print_f32(x: float32) {
 var __nx_freelists: ptr<ptr<int64>> = null
 var __nx_mapped: int64 = 0
 func __nx_mmap(n: int64) -> ptr<uint8> {
-    atomicAdd(addr(__nx_mapped), n)
     // VirtualAlloc(null, n, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE) - пам'ять уже в нулях
-    return asptr(wincall("VirtualAlloc", 0, n, 12288, 4))
+    var r = wincall("VirtualAlloc", 0, n, 12288, 4)
+    if r != 0 {
+        atomicAdd(addr(__nx_mapped), n)
+    }
+    return asptr(r)
 }
 
 // дрібний alloc, потік чи його стек без пам'яті: далі працювати нема з чим - сказати й вийти (великий alloc дає null)
@@ -444,12 +447,19 @@ func __nx_oom_exit() {
     wincall("ExitProcess", 1)
 }
 
+// те саме посеред alloc: спершу віддати замок купи - у .so (Android) вихід лише повертає код господареві, і
+// наступний виклик чекав би на замку вічно
+func __nx_oom_heap() {
+    atomicStore(addr(__nx_heaplock), 0)
+    __nx_oom()
+}
+
 func __nx_bump(n: int64) -> ptr<uint8> {
     if __nx_heap == null || __nx_heap + n > __nx_heap_end {
         var size: int64 = 4194304
         __nx_heap = __nx_mmap(size)
         if __nx_heap == null {
-            __nx_oom()
+            __nx_oom_heap()
         }
         __nx_heap_end = __nx_heap + size
     }
@@ -481,7 +491,7 @@ func __nx_alloc_u(n: int64) -> ptr<void> {
     if __nx_freelists == null {
         __nx_freelists = asptr(__nx_mmap(4096))
         if __nx_freelists == null {
-            __nx_oom()
+            __nx_oom_heap()
         }
     }
     var b = __nx_freelists[c]
@@ -652,6 +662,11 @@ func spawn(f: ptr<void>, arg: ptr<void>) -> ptr<Thread> {
     // CreateThread(null, 1 МБ стеку, точка входу Win64 -> __nx_thread_entry, t, 0, &tid)
     t.handle = wincall("CreateThread", 0, 1048576, __nx_threadproc(), t, 0, addr(t.tid))
     if t.handle == 0 {
+        // NOT_ENOUGH_MEMORY, OUTOFMEMORY, COMMITMENT_LIMIT: на стек забракло пам'яті
+        var e = wincall("GetLastError") & 4294967295
+        if e == 8 || e == 14 || e == 1455 {
+            __nx_oom()
+        }
         wincall("VirtualFree", t.tlsBlock, 0, 32768)
         free(t)
         return asptr(0)
@@ -1210,6 +1225,9 @@ func fileReadAll(path: ptr<uint8>, len: ptr<int64>) -> ptr<uint8> {
         if n == cap {
             cap = cap * 2
             buf = asptr(realloc(buf, cap + 1))
+            if buf == null {
+                __nx_oom()
+            }
         }
         var r = fdRead(fd, buf + n, cap - n)
         if r == -4 {
@@ -1410,6 +1428,9 @@ func exit(code: int64) {
 // прибирає перший '/' перед літерою диска, коли передає шлях у Windows API)
 func cwd() -> ptr<uint8> {
     var buf: ptr<uint16> = asptr(alloc(65536))
+    if buf == null {
+        __nx_oom()
+    }
     var n = wincall("GetCurrentDirectoryW", 32767, buf) & 4294967295
     if n == 0 {
         free(buf)
@@ -1422,6 +1443,9 @@ func cwd() -> ptr<uint8> {
 // повний шлях до виконуваного файла цієї програми (alloc, /X:/...) або null
 func exePath() -> ptr<uint8> {
     var buf: ptr<uint16> = asptr(alloc(65536))
+    if buf == null {
+        __nx_oom()
+    }
     var n = wincall("GetModuleFileNameW", 0, buf, 32767) & 4294967295
     if n == 0 {
         free(buf)

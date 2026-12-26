@@ -975,6 +975,13 @@ In dynamic mode `s[i]` is a one-character string, so write `s[i] == " "` or `cha
 Escapes: `\n \t \r \0 \\ \' \"`. In system mode the literal takes the type it is used with; a code above 255 in a `uint8`
 is a compile error.
 
+### When memory runs out (system mode)
+
+A small `alloc`/`new`, `spawn` and everything that grows by itself (`Vec`, `StrBuf`, `Json`, reading a whole file) always
+get their memory: if the system has no more, the program writes "Забракло пам'яті: система більше не дає її програмі"
+(out of memory) to stderr and exits with code 1. A large block (over ~64 KB) you ask for yourself is different: `alloc`
+and `realloc` return `null` and the program may do without it, so check that result.
+
 ### Numbers and enums: no silent substitutions (system mode)
 A constant that doesn't fit its type is a compile error for every size, `int64` included: `9223372036854775808` and
 above can only be written where a `uint64` is expected (`var u: uint64 = 18446744073709551615`,

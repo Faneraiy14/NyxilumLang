@@ -37,9 +37,12 @@ func __nx_write(p: ptr<uint8>, n: int64) {
 }''')
 r('func __nx_mmap', '''
 func __nx_mmap(n: int64) -> ptr<uint8> {
-    atomicAdd(addr(__nx_mapped), n)
     // VirtualAlloc(null, n, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE) - пам'ять уже в нулях
-    return asptr(wincall("VirtualAlloc", 0, n, 12288, 4))
+    var r = wincall("VirtualAlloc", 0, n, 12288, 4)
+    if r != 0 {
+        atomicAdd(addr(__nx_mapped), n)
+    }
+    return asptr(r)
 }''')
 r('func __nx_oom_exit', '''
 func __nx_oom_exit() {
@@ -130,6 +133,11 @@ func spawn(f: ptr<void>, arg: ptr<void>) -> ptr<Thread> {
     // CreateThread(null, 1 МБ стеку, точка входу Win64 -> __nx_thread_entry, t, 0, &tid)
     t.handle = wincall("CreateThread", 0, 1048576, __nx_threadproc(), t, 0, addr(t.tid))
     if t.handle == 0 {
+        // NOT_ENOUGH_MEMORY, OUTOFMEMORY, COMMITMENT_LIMIT: на стек забракло пам'яті
+        var e = wincall("GetLastError") & 4294967295
+        if e == 8 || e == 14 || e == 1455 {
+            __nx_oom()
+        }
         wincall("VirtualFree", t.tlsBlock, 0, 32768)
         free(t)
         return asptr(0)
@@ -626,6 +634,9 @@ r('func cwd', '''
 // прибирає перший '/' перед літерою диска, коли передає шлях у Windows API)
 func cwd() -> ptr<uint8> {
     var buf: ptr<uint16> = asptr(alloc(65536))
+    if buf == null {
+        __nx_oom()
+    }
     var n = wincall("GetCurrentDirectoryW", 32767, buf) & 4294967295
     if n == 0 {
         free(buf)
@@ -639,6 +650,9 @@ r('func exePath', '''
 // повний шлях до виконуваного файла цієї програми (alloc, /X:/...) або null
 func exePath() -> ptr<uint8> {
     var buf: ptr<uint16> = asptr(alloc(65536))
+    if buf == null {
+        __nx_oom()
+    }
     var n = wincall("GetModuleFileNameW", 0, buf, 32767) & 4294967295
     if n == 0 {
         free(buf)
