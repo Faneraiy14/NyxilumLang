@@ -130,6 +130,37 @@ if [ -z "${NX_FAST_ANY:-}" ]; then
     elif [ "${t:-0}" -lt 6000000 ] || [ "${e:-999999}" -gt 100000 ]; then bad=$((bad + 1)); echo "ПОВІЛЬНО: запис посеред позначення виганяє з машинного коду: $got"
     fi
 fi
+# А цикл і функція, що виходять на кожному оберті (тут - не той тип), мають вимкнутись і посеред позначення: збирач крокує
+# лише після нових об'єктів, тож без них воно «застигає» до кінця програми. Входів ~850, з тією хибою - по 2 000 000
+cat > stuck.nx <<'NX'
+var live = []
+for i in 0..120000 { append(live, [i]) }
+var xs = [1]
+for i in 1..1000 { append(xs, "a") }
+func get(i) { return xs[i] }
+var c = 0
+var w = get(0) + get(0) + get(0)
+for r in 0..1000 {
+    for i in 1..1000 {
+        var x = xs[i]
+        c = c + 1
+    }
+}
+for r in 0..1000 {
+    for i in 1..1000 {
+        var y = get(i)
+        c = c + 1
+    }
+}
+print(c)
+NX
+if [ -z "${NX_FAST_ANY:-}" ]; then
+    got=$(NX_GC_STRESS= NX_FAST=1 NX_FAST_STATS=1 timeout "${NX_TIMEOUT:-20}" "$NX" stuck.nx 2>&1 </dev/null | tr -d '\r')
+    e=$(sed -n 's/^fast:.*входів \([0-9]*\).*/\1/p' <<< "$got")
+    if [ "$(head -1 <<< "$got")" != "1998000" ]; then bad=$((bad + 1)); echo "РІЗНЕ: виходи посеред позначення: $got"
+    elif [ "${e:-999999}" -gt 20000 ]; then bad=$((bad + 1)); echo "ПОВІЛЬНО: невигідний переклад не вимикається посеред позначення: $got"
+    fi
+fi
 echo "гарячі цикли: однаково $same, різне $bad, задовгих $slow; машинним кодом - циклів $loops, обертів $turns"
 if [ -z "${NX_FAST_ANY:-}" ] && [ "$turns" -lt 10000 ]; then echo "машинний код майже не працював - перевіряти було нічого"; exit 1; fi
 [ $bad = 0 ]
