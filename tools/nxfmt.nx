@@ -1,846 +1,691 @@
-// nxfmt файл.nx - те саме, що `nx format файл.nx` (Tools/Formatter.cs), побайтово (H7).
-// Дерево - лексер і парсер nxc (selfhost/parser.nx, звірені з C# через `nx dump-ast`).
-// Formatter.cs друкує текстом лише частину вузлів; решта йде через AstNode.ToString(0) -
-// дамп дерева ("Expression: Call: f ..."), а всередині дампу деякі поля підставлені
-// інтерполяцією ({Start}, {End}, {Value} у throw, {Callee}) - тобто object.ToString(),
-// повне ім'я класу C#. Усе це відтворено тут, бо мета - той самий вивід.
-// Помилка лексера/парсера - C# повертає текст як є: тут розбір іде в дочірньому процесі
-// (fork), батьківський на коді виходу 1 друкує вихідний текст.
+// nxfmt [-w] файл.nx ... - те саме, що `nx format`: відступи й пробіли, а код, коментарі й розбивка на рядки - як були.
+// До 26.12.2026 тут була копія Tools/Formatter.cs: друк із дерева, який губив коментарі й половину вузлів, тож майже
+// кожен справжній файл лишався без змін. Тепер текст ріжеться на шматки (слова, рядки, знаки, коментарі), кожен іде
+// у вивід дослівно, а міняються лише пропуски між ними. Запобіжник: токени лексера до й після мають збігтися.
 import "common.nx"
 
-func padN(sb: ptr<StrBuf>, n: int64) {
-    var i: int64 = 0
-    while i < n {
-        sb.byte(32)
-        i = i + 1
-    }
+var P_WORD: int64 = 1
+var P_NUM: int64 = 2
+var P_STR: int64 = 3      // "..." разом із ${...}, 'a'
+var P_OP: int64 = 4
+var P_LINE: int64 = 5     // коментар до кінця рядка
+var P_BLOCK: int64 = 6    // /* ... */
+
+struct Piece {
+    kind: int64
+    p: ptr<uint8>
+    n: int64
+    nl: int64          // переносів рядка перед шматком
+    gap: int64         // пропусків перед ним
+    col: int64         // стовпець у файлі (символів від початку рядка)
+    tight: bool        // < і > типів: ptr<int64>
+    close: bool        // закриває список типів
+    unary: bool
 }
 
-// {Value} у LiteralExpression: рядок як є, bool - True/False, null - порожньо, число - double.ToString()
-func litValue(sb: ptr<StrBuf>, e: ptr<Node>) {
-    var k = e.kind
-    if k == N_STR {
-        sb.addN(e.s1, e.len)
-    } else if k == N_BOOL {
-        if e.flag != 0 {
-            sb.add("True")
-        } else {
-            sb.add("False")
-        }
-    } else if k == N_NUM {
-        dnDouble(sb, parseDoubleBits(e.s1))
-    }
+func wordByte(c: int64) -> bool {
+    return isLetterB(c) || isDigitB(c) || c == 95
 }
 
-// рядковий літерал назад у текст з екрануванням (Formatter.EscapeString): \\ \" \n \t \r \0 і "${"
-func fmtEscStr(sb: ptr<StrBuf>, p: ptr<uint8>, n: int64) {
-    var i: int64 = 0
-    while i < n {
-        var c = int64(p[i])
-        if c == 92 || c == 34 {
-            sb.byte(92)
-            sb.byte(c)
-        } else if c == 10 {
-            sb.byte(92)
-            sb.byte(110)
-        } else if c == 9 {
-            sb.byte(92)
-            sb.byte(116)
-        } else if c == 13 {
-            sb.byte(92)
-            sb.byte(114)
-        } else if c == 0 {
-            sb.byte(92)
-            sb.byte(48)
-        } else if c == 36 && i + 1 < n && int64(p[i + 1]) == 123 {
-            sb.byte(92)
-            sb.byte(36)
-        } else {
-            sb.byte(c)
+// ---------- різання ----------
+// кінець рядка в лапках, що починається в i (за останньою лапкою)
+func skipString(p: ptr<uint8>, n: int64, start: int64) -> int64 {
+    var i = start + 1
+    while i < n && p[i] != 34 {
+        if p[i] == 92 {
+            i = i + 2
+            continue
+        }
+        if p[i] == 36 && i + 1 < n && p[i + 1] == 123 {
+            // вираз ${...} - як у лексері: рахуємо лише дужки, символьні літерали минаємо
+            i = i + 2
+            var from = i
+            var depth: int64 = 1
+            while i < n && depth > 0 {
+                var lit = chrSpan(p, n, i, from)
+                if lit > 0 {
+                    i = i + lit
+                    continue
+                }
+                if p[i] == 123 {
+                    depth = depth + 1
+                } else if p[i] == 125 {
+                    depth = depth - 1
+                }
+                i = i + 1
+            }
+            continue
         }
         i = i + 1
     }
+    if i >= n {
+        return n
+    }
+    return i + 1
 }
 
 // довжина символьного літерала ('a', '\n', 'ї') у позиції i; 0 - це не він (апостроф в імені)
-func fmtChrSpan(p: ptr<uint8>, n: int64, i: int64) -> int64 {
-    if int64(p[i]) != 39 || i + 2 >= n || int64(p[i + 1]) < 32 || int64(p[i + 1]) == 39 {
+func chrSpan(p: ptr<uint8>, n: int64, i: int64, from: int64) -> int64 {
+    if p[i] != 39 || i + 2 >= n || p[i + 1] < 32 || p[i + 1] == 39 {
         return 0
     }
-    if i > 0 {
-        var w = int64(p[i - 1])
-        if w >= 128 || w == 95 || (w >= 48 && w <= 57) || ((w | 32) >= 97 && (w | 32) <= 122) {
-            return 0
-        }
+    if i > from && wordByte(int64(p[i - 1])) {
+        return 0
     }
     var e = i + 2
-    if int64(p[i + 1]) == 92 {
+    if p[i + 1] == 92 {
         e = i + 3
     } else {
-        while e < n && int64(p[e]) >= 128 && int64(p[e]) < 192 {
+        while e < n && p[e] >= 128 && p[e] < 192 {
             e = e + 1
         }
     }
-    if e >= n || int64(p[e]) != 39 {
+    if e >= n || p[e] != 39 {
         return 0
     }
     return e - i + 1
 }
 
-// чи є // або /* поза рядками в лапках (Formatter.HasComment)
-func fmtHasComment(p: ptr<uint8>, n: int64) -> bool {
-    // стан: 0 - код, 1 - рядок, 2 - вираз ${...} усередині рядка (там лексер теж викидає коментарі)
-    var st: int64 = 0
-    var depth: int64 = 0
-    var inner = false
+func isTwoOp(c: int64, d: int64) -> bool {
+    var ops = "-> == != >= <= && || ++ -- += -= *= /= << >> .. "
     var i: int64 = 0
-    while i < n {
-        var c = int64(p[i])
-        var slashPair = c == 47 && i + 1 < n && (int64(p[i + 1]) == 47 || int64(p[i + 1]) == 42)
-        var lit: int64 = 0
-        if st != 1 && !inner {
-            lit = fmtChrSpan(p, n, i)
-        }
-        if lit > 0 {
-            i = i + lit - 1
-        } else if st == 1 {
-            if c == 92 {
-                i = i + 1
-            } else if c == 34 {
-                st = 0
-            } else if c == 36 && i + 1 < n && int64(p[i + 1]) == 123 {
-                st = 2
-                depth = 0
-                i = i + 1
-            }
-        } else if st == 2 {
-            if inner {
-                if c == 92 {
-                    i = i + 1
-                } else if c == 34 {
-                    inner = false
-                }
-            } else if c == 34 {
-                inner = true
-            } else if slashPair {
-                return true
-            } else if c == 123 {
-                depth = depth + 1
-            } else if c == 125 {
-                if depth == 0 {
-                    st = 1
-                } else {
-                    depth = depth - 1
-                }
-            }
-        } else if c == 34 {
-            st = 1
-        } else if slashPair {
+    while ops[i] != 0 {
+        if int64(ops[i]) == c && int64(ops[i + 1]) == d {
             return true
         }
-        i = i + 1
+        i = i + 3
     }
     return false
 }
 
-// дамп дерева без номерів рядків: "@цифри" поза рядками в лапках (Formatter.StripLines)
-func fmtStripLines(p: ptr<uint8>, n: int64) -> ptr<StrBuf> {
-    var sb = strBufNew()
-    var inStr = false
+func cut(p: ptr<uint8>, n: int64) -> ptr<Vec> {
+    var out = vecNew()
     var i: int64 = 0
+    var nl: int64 = 0
+    var gap: int64 = 0
+    var col: int64 = 0       // стовпець місця colAt (рахуємо далі від нього, а не від початку рядка)
+    var colAt: int64 = 0
     while i < n {
         var c = int64(p[i])
-        if inStr {
-            sb.byte(c)
-            if c == 92 && i + 1 < n {
-                sb.byte(int64(p[i + 1]))
-                i = i + 1
-            } else if c == 34 {
-                inStr = false
+        if c == 10 {
+            nl = nl + 1
+            col = 0
+            colAt = i + 1
+            gap = 0
+            i = i + 1
+            continue
+        }
+        if c == 32 || (c >= 9 && c <= 13) {
+            gap = gap + 1
+            i = i + 1
+            continue
+        }
+        var d: int64 = 0
+        if i + 1 < n {
+            d = int64(p[i + 1])
+        }
+        var e = i + 1
+        var kind = P_OP
+        if c == 47 && d == 47 {
+            kind = P_LINE
+            while e < n && p[e] != 10 {
+                e = e + 1
+            }
+            while p[e - 1] == 32 || p[e - 1] == 9 || p[e - 1] == 13 {
+                e = e - 1
+            }
+        } else if c == 47 && d == 42 {
+            kind = P_BLOCK
+            e = i + 2
+            while e < n && !(p[e] == 42 && e + 1 < n && p[e + 1] == 47) {
+                e = e + 1
+            }
+            e = e + 2
+            if e > n {
+                // не закрито: до кінця файлу, без порожнього хвоста
+                e = n
+                while p[e - 1] == 32 || (p[e - 1] >= 9 && p[e - 1] <= 13) {
+                    e = e - 1
+                }
             }
         } else if c == 34 {
-            inStr = true
-            sb.byte(c)
-        } else if c == 64 && i + 1 < n && int64(p[i + 1]) >= 48 && int64(p[i + 1]) <= 57 {
-            i = i + 1
-            while i + 1 < n && int64(p[i + 1]) >= 48 && int64(p[i + 1]) <= 57 {
-                i = i + 1
+            kind = P_STR
+            e = skipString(p, n, i)
+        } else if c == 39 {
+            kind = P_STR
+            var lit = chrSpan(p, n, i, i)
+            if lit > 0 {
+                e = i + lit
             }
-        } else {
-            sb.byte(c)
+        } else if isDigitB(c) {
+            // 0x1F, 1.5, 2e-5; «0..5» - це 0, .., 5
+            kind = P_NUM
+            while e < n {
+                var x = int64(p[e])
+                var pw = int64(p[e - 1]) | 32
+                var frac = x == 46 && !(e + 1 < n && p[e + 1] == 46)
+                var sign = (x == 43 || x == 45) && pw == 101 && (d | 32) != 120 && e + 1 < n && isDigitB(int64(p[e + 1]))
+                if isDigitB(x) || isAsciiLetter(x) || frac || sign {
+                    e = e + 1
+                } else {
+                    break
+                }
+            }
+        } else if wordByte(c) {
+            kind = P_WORD
+            while e < n && (wordByte(int64(p[e])) || (p[e] == 39 && e + 1 < n && isLetterB(int64(p[e + 1])))) {
+                e = e + 1
+            }
+        } else if isTwoOp(c, d) {
+            e = i + 2
         }
-        i = i + 1
+        var q = new(Piece)
+        q.kind = kind
+        q.p = p + i
+        q.n = e - i
+        q.nl = nl
+        q.gap = gap
+        col = col + utf8Chars(p + colAt, i - colAt)
+        colAt = i
+        q.col = col
+        if kind == P_STR || kind == P_BLOCK {
+            for k in i..e {
+                if p[k] == 10 {
+                    col = 0
+                    colAt = k + 1
+                }
+            }
+        }
+        q.tight = false
+        q.close = false
+        q.unary = false
+        out.pushPtr(q)
+        nl = 0
+        gap = 0
+        i = e
     }
-    return sb
+    return out
 }
 
-func fmtSameDump(a: ptr<uint8>, an: int64, b: ptr<uint8>, bn: int64) -> bool {
-    var x = fmtStripLines(a, an)
-    var y = fmtStripLines(b, bn)
-    if x.len != y.len {
+// ---------- що це за шматок ----------
+func pc(v: ptr<Vec>, i: int64) -> ptr<Piece> {
+    if i < 0 || i >= v.len {
+        return asptr(0)
+    }
+    return asptr(v.get(i))
+}
+
+func isPc(q: ptr<Piece>, s: ptr<uint8>) -> bool {
+    return q != null && q.kind != P_STR && q.n == strLen(s) && memEq(q.p, s, q.n)
+}
+
+// q - слово (чи знак) зі списку, де після кожного - пробіл
+func inWords(q: ptr<Piece>, kind: int64, words: ptr<uint8>) -> bool {
+    if q == null || q.kind != kind {
         return false
     }
-    var i: int64 = 0
-    while i < x.len {
-        if x.data[i] != y.data[i] {
-            return false
+    var a: int64 = 0
+    var b: int64 = 0
+    while words[b] != 0 {
+        if words[b] == 32 {
+            if b - a == q.n && memEq(q.p, words + a, q.n) {
+                return true
+            }
+            a = b + 1
         }
-        i = i + 1
+        b = b + 1
+    }
+    return false
+}
+
+func isCtl(q: ptr<Piece>) -> bool {
+    return inWords(q, P_WORD, "if while for in return else throw catch import extends var func struct extern ")
+}
+
+// слова, що стають операторами лише на своєму місці: match (x) { і виклик match(x) - обидва можливі
+func isSoft(q: ptr<Piece>) -> bool {
+    return inWords(q, P_WORD, "match requires ensures defer unsafe private const enum ")
+}
+
+func isOpen(q: ptr<Piece>) -> bool {
+    return inWords(q, P_OP, "{ ( [ ")
+}
+
+func isClose(q: ptr<Piece>) -> bool {
+    return inWords(q, P_OP, "} ) ] ")
+}
+
+func isBinOp(q: ptr<Piece>) -> bool {
+    return !q.unary && !q.tight && inWords(q, P_OP, "-> == != >= <= && || += -= *= /= << >> + - * / % = < > | & ^ ")
+}
+
+// тут скінчився операнд: далі «-» - віднімання, а «(» - виклик
+func endsOperand(q: ptr<Piece>) -> bool {
+    if q == null {
+        return false
+    }
+    if q.kind == P_NUM || q.kind == P_STR || q.close {
+        return true
+    }
+    if q.kind == P_WORD {
+        return !isCtl(q)
+    }
+    return inWords(q, P_OP, ") ] ++ -- ")
+}
+
+// тип стоїть після «:» чи «->», а ptr<...> - завжди тип: тоді після «>» може йти й слово
+// («a: ptr<T> b: int64», «-> ptr<T> requires ...»). З комою («{k: i<n, j>m}») - лише коли далі знову «назва:» чи контракт
+func typeThenWord(v: ptr<Vec>, i: int64, k: int64) -> bool {
+    var next = pc(v, k + 1)
+    if next.kind != P_WORD {
+        return false
+    }
+    var ctx = pc(v, i - 2)
+    if !isPc(pc(v, i - 1), "ptr") && !(ctx != null && (isPc(ctx, ":") || isPc(ctx, "->"))) {
+        return false
+    }
+    for j in i..k {
+        if isPc(pc(v, j), ",") {
+            var colon = pc(v, k + 2)
+            return colon != null && isPc(colon, ":") || isPc(next, "requires") || isPc(next, "ensures") || isPc(next, "func")
+        }
     }
     return true
 }
 
-// object.ToString() вузла-виразу - повне ім'я класу
-func objStr(sb: ptr<StrBuf>, e: ptr<Node>) {
-    sb.add("NyxilumLang.AST.")
-    var k = e.kind
-    if k == N_NUM || k == N_STR || k == N_BOOL || k == N_NULL {
-        sb.add("LiteralExpression")
-    } else if k == N_NAME {
-        sb.add("VariableExpression")
-    } else if k == N_BIN {
-        sb.add("BinaryExpression")
-    } else if k == N_UNARY {
-        sb.add("UnaryExpression")
-    } else if k == N_CALL {
-        sb.add("CallExpression")
-    } else if k == N_ARRAY {
-        sb.add("ArrayLiteralExpression")
-    } else if k == N_INDEX {
-        sb.add("IndexExpression")
-    } else if k == N_MEMBER {
-        sb.add("MemberAccessExpression")
-    } else if k == N_NEW {
-        sb.add("StructInitExpression")
-    } else if k == N_LAMBDA {
-        sb.add("FunctionExpression")
-    } else if k == N_CALLV {
-        sb.add("CallValueExpression")
-    } else if k == N_MCALL {
-        sb.add("MethodCallExpression")
+// «<» одразу після назви і далі лише назви типів, коми й «<» до парної «>» - це типи, а не порівняння
+func markTypes(v: ptr<Vec>, i: int64) {
+    var before = pc(v, i - 1)
+    var q = pc(v, i)
+    if before == null || before.kind != P_WORD || q.gap > 0 || q.nl > 0 || q.tight {
+        return
+    }
+    var depth: int64 = 0
+    var k = i
+    while k < v.len {
+        var t = pc(v, k)
+        if isPc(t, "<") {
+            depth = depth + 1
+        } else if isPc(t, ">") {
+            depth = depth - 1
+        } else if isPc(t, ">>") {
+            depth = depth - 2
+        } else if t.kind != P_WORD && !isPc(t, ",") {
+            return
+        }
+        if depth <= 0 {
+            break
+        }
+        k = k + 1
+    }
+    if depth != 0 {
+        return
+    }
+    // після типу - дужка, кома, =, кінець рядка...; «g(i<n, j>0)» - це два порівняння
+    var next = pc(v, k + 1)
+    if next != null && next.nl == 0 && next.kind < P_LINE && !inWords(next, P_OP, "( ) [ ] { } , = ; ") && !isPc(next, "extends") && !typeThenWord(v, i, k) {
+        return
+    }
+    for j in i..k + 1 {
+        var t = pc(v, j)
+        if inWords(t, P_OP, "< > >> ") {
+            t.tight = true
+        }
+        if inWords(t, P_OP, "> >> ") {
+            t.close = true
+        }
     }
 }
 
-func argsDump(sb: ptr<StrBuf>, args: ptr<Vec>, ind: int64) {
-    var i: int64 = 0
-    while i < args.len {
-        dump(sb, nodeAt(args, i), ind + 2)
-        sb.byte(10)
-        i = i + 1
+func mark(v: ptr<Vec>) {
+    for i in 0..v.len {
+        var q = pc(v, i)
+        if isPc(q, "<") {
+            markTypes(v, i)
+        } else if isPc(q, "!") || isPc(q, "~") {
+            q.unary = true
+        } else if isPc(q, "-") {
+            var b = i - 1
+            while b >= 0 && pc(v, b).kind >= P_LINE {
+                b = b - 1
+            }
+            var before = pc(v, b)
+            // «-1 -> ...» з нового рядка - від'ємне число; «- b» - продовження віднімання
+            var next = pc(v, i + 1)
+            var stuck = next != null && next.gap == 0 && next.nl == 0
+            if isPc(before, "}") && q.nl == 0 && !stuck {
+                continue    // P { x: 1 } - a
+            }
+            // «match -x {», «ensures -1 < result»: слово, а не змінна match мінус x
+            q.unary = !endsOperand(before) || (stuck && (q.nl > 0 || (isSoft(before) && q.gap > 0)))
+        }
     }
 }
 
-// AstNode.ToString(indent)
-func dump(sb: ptr<StrBuf>, n: ptr<Node>, ind: int64) {
-    var k = n.kind
-    padN(sb, ind)
-    if k == N_EXPR {
-        sb.add("Expression: ")
-        dump(sb, n.a, 0)
-    } else if k == N_VAR {
-        sb.add("Var:")
-        if n.flag == 1 {
-            sb.add(" volatile")
-        } else if n.flag == 2 {
-            sb.add(" state")
-        } else if n.flag == 3 {
-            sb.add(" const")
-        }
-        sb.byte(32)
-        sb.add(n.s1)
-        if n.s2 != null {
-            sb.add(": ")
-            sb.add(n.s2)
-        }
-        if n.a != null {
-            sb.byte(10)
-            dump(sb, n.a, ind + 2)
-        }
-    } else if k == N_IF {
-        sb.add("If:\n")
-        dump(sb, n.a, ind + 2)
-        sb.byte(10)
-        dump(sb, n.b, ind + 2)
-        if n.c != null {
-            sb.byte(10)
-            padN(sb, ind)
-            sb.add("Else:\n")
-            dump(sb, n.c, ind + 2)
-        }
-    } else if k == N_WHILE {
-        sb.add("While:\n")
-        dump(sb, n.a, ind + 2)
-        sb.byte(10)
-        dump(sb, n.b, ind + 2)
-    } else if k == N_FOR {
-        sb.add("For: ")
-        sb.add(n.s1)
-        sb.add(" in ")
-        objStr(sb, n.a)
-        if n.b != null {
-            sb.add("..")
-            objStr(sb, n.b)
-        }
-        sb.byte(10)
-        dump(sb, n.c, ind + 2)
-    } else if k == N_BLOCK {
-        if n.flag == 1 {
-            sb.add("Unsafe ")
-        }
-        sb.add("Block:\n")
-        var i: int64 = 0
-        while i < n.list.len {
-            dump(sb, nodeAt(n.list, i), ind + 2)
-            sb.byte(10)
-            i = i + 1
-        }
-    } else if k == N_RETURN {
-        sb.add("Return: ")
-        if n.a != null {
-            dump(sb, n.a, 0)
-        } else {
-            sb.add("void")
-        }
-    } else if k == N_PRINT {
-        sb.add("Print: ")
-        dump(sb, n.a, 0)
-    } else if k == N_FUNC {
-        sb.add("Func: ")
-        sb.add(n.s1)
-        if n.s2 != null {
-            sb.add(" -> ")
-            sb.add(n.s2)
-        }
-        sb.byte(10)
-        padN(sb, ind)
-        sb.add("  Params: ")
-        var i: int64 = 0
-        while i < n.list.len {
-            if i > 0 {
-                sb.add(", ")
-            }
-            var p = nodeAt(n.list, i)
-            sb.add(p.s1)
-            sb.add(": ")
-            sb.add(p.s2)
-            i = i + 1
-        }
-        sb.byte(10)
-        if n.list2 != null {
-            for ci in 0..n.list2.len {
-                var c = nodeAt(n.list2, ci)
-                padN(sb, ind)
-                if c.flag == 0 {
-                    sb.add("  Requires: ")
-                } else {
-                    sb.add("  Ensures: ")
-                }
-                dump(sb, c.a, 0)
-                sb.byte(10)
-            }
-        }
-        dump(sb, n.b, ind + 2)
-    } else if k == N_STRUCT {
-        sb.add("Struct: ")
-        sb.add(n.s1)
-        if n.s2 != null {
-            sb.add(" extends ")
-            sb.add(n.s2)
-        }
-        sb.byte(10)
-        var i: int64 = 0
-        while i < n.list.len {
-            var f = nodeAt(n.list, i)
-            padN(sb, ind)
-            sb.add("  ")
-            sb.add(f.s1)
-            sb.add(": ")
-            sb.add(f.s2)
-            sb.byte(10)
-            i = i + 1
-        }
-        i = 0
-        while i < n.list2.len {
-            dump(sb, nodeAt(n.list2, i), ind + 2)
-            sb.byte(10)
-            i = i + 1
-        }
-    } else if k == N_ENUM {
-        sb.add("Enum ")
-        sb.add(n.s1)
-        for i in 0..n.list.len {
-            sb.byte(32)
-            sb.add(nodeAt(n.list, i).s1)
-        }
-    } else if k == N_DEFER {
-        sb.add("Defer")
-        sb.byte(10)
-        dump(sb, n.b, ind + 2)
-    } else if k == N_MATCH {
-        sb.add("Match: ")
-        dump(sb, n.a, 0)
-        sb.byte(10)
-        for i in 0..n.list.len {
-            var arm = nodeAt(n.list, i)
-            padN(sb, ind + 2)
-            if arm.list == null {
-                sb.add("Else")
-            } else {
-                sb.add("Case")
-                for j in 0..arm.list.len {
-                    sb.byte(32)
-                    dump(sb, nodeAt(arm.list, j), 0)
-                }
-            }
-            sb.byte(10)
-            dump(sb, arm.b, ind + 4)
-            sb.byte(10)
-        }
-    } else if k == N_TRY {
-        sb.add("Try:\n")
-        dump(sb, n.a, ind + 2)
-        sb.byte(10)
-        padN(sb, ind)
-        sb.add("Catch(")
-        sb.add(n.s2)
-        sb.add("):\n")
-        dump(sb, n.b, ind + 2)
-    } else if k == N_IMPORT {
-        sb.add("Import: ")
-        sb.addN(n.s1, n.len)
-        if n.list2 != null {
-            sb.add(" { ")
-            var i: int64 = 0
-            while i < n.list2.len {
-                if i > 0 {
-                    sb.add(", ")
-                }
-                sb.add(nodeAt(n.list2, i).s1)
-                i = i + 1
-            }
-            sb.add(" }")
-        }
-    } else if k == N_BREAK {
-        sb.add("Break")
-    } else if k == N_CONTINUE {
-        sb.add("Continue")
-    } else if k == N_THROW {
-        sb.add("Throw: ")
-        objStr(sb, n.a)
-    } else if k == N_EXTERN {
-        sb.add("ExternFunc ")
-        sb.add(n.s1)
-        sb.byte(40)
-        var i: int64 = 0
-        while i < n.list.len {
-            if i > 0 {
-                sb.add(", ")
-            }
-            sb.add(nodeAt(n.list, i).s1)
-            i = i + 1
-        }
-        sb.byte(41)
-    } else if k == N_NUM || k == N_STR || k == N_BOOL || k == N_NULL {
-        sb.add("Literal: ")
-        litValue(sb, n)
-    } else if k == N_NAME {
-        sb.add("Variable: ")
-        sb.add(n.s1)
-    } else if k == N_BIN {
-        sb.add("Binary: ")
-        sb.add(n.s1)
-        sb.byte(10)
-        dump(sb, n.a, ind + 2)
-        sb.byte(10)
-        dump(sb, n.b, ind + 2)
-    } else if k == N_UNARY {
-        sb.add("Unary: ")
-        sb.add(n.s1)
-        sb.byte(10)
-        dump(sb, n.a, ind + 2)
-    } else if k == N_CALL {
-        sb.add("Call: ")
-        sb.add(n.s1)
-        sb.byte(10)
-        argsDump(sb, n.list, ind)
-    } else if k == N_ARRAY {
-        sb.add("Array: [\n")
-        var i: int64 = 0
-        while i < n.list.len {
-            dump(sb, nodeAt(n.list, i), ind + 2)
-            sb.add(",\n")
-            i = i + 1
-        }
-        padN(sb, ind)
-        sb.byte(93)
-    } else if k == N_INDEX {
-        sb.add("Index: ")
-        dump(sb, n.a, 0)
-        sb.add(" [")
-        dump(sb, n.b, 0)
-        sb.byte(93)
-    } else if k == N_MEMBER {
-        sb.add("Member: ")
-        dump(sb, n.a, 0)
-        sb.add(" -> ")
-        sb.add(n.s2)
-    } else if k == N_NEW {
-        sb.add("StructInit: ")
-        sb.add(n.s1)
-        sb.byte(10)
-        var i: int64 = 0
-        while i < n.list.len {
-            var f = nodeAt(n.list, i)
-            padN(sb, ind)
-            sb.add("  ")
-            sb.add(f.s1)
-            sb.add(": ")
-            dump(sb, f.a, ind + 4)
-            sb.byte(10)
-            i = i + 1
-        }
-    } else if k == N_LAMBDA {
-        sb.add("FunctionExpr")
-    } else if k == N_CALLV {
-        sb.add("CallValue: ")
-        objStr(sb, n.a)
-        sb.byte(10)
-        argsDump(sb, n.list, ind)
-    } else if k == N_MCALL {
-        sb.add("MethodCall: ")
-        dump(sb, n.a, 0)
-        sb.add(" -> ")
-        sb.add(n.s2)
-        sb.byte(10)
-        argsDump(sb, n.list, ind)
+// ---------- пропуски між сусідами в одному рядку ----------
+func spaces(v: ptr<Vec>, i: int64) -> int64 {
+    var a = pc(v, i - 1)
+    var q = pc(v, i)
+    var some: int64 = 0
+    if q.gap > 0 {
+        some = 1
     }
+    if q.kind == P_LINE {
+        // вирівняні стовпчиком коментарі лишаються, як стояли
+        if q.gap > 1 {
+            return q.gap
+        }
+        return 1
+    }
+    if q.kind == P_BLOCK || a.kind == P_BLOCK {
+        return some
+    }
+    if isPc(a, "operator") && q.kind == P_OP {
+        return 0
+    }
+    if inWords(pc(v, i - 2), P_WORD, "operator ") && a.kind == P_OP && isPc(q, "(") {
+        return 0
+    }
+    if inWords(q, P_OP, ", ; : ) ] . .. ") || inWords(a, P_OP, "( [ . .. ") || a.unary || (q.tight && !isPc(q, "<<")) {
+        return 0
+    }
+    if a.tight && !a.close {
+        return 0
+    }
+    if inWords(q, P_OP, "++ -- ") {
+        if endsOperand(a) {
+            return 0
+        }
+        return 1
+    }
+    if inWords(a, P_OP, "++ -- ") && !isBinOp(q) && !isPc(q, "}") && !endsOperand(pc(v, i - 2)) {
+        return 0
+    }
+    if isPc(a, "{") || isPc(q, "}") {
+        return some
+    }
+    if isPc(q, "(") {
+        if isPc(a, "func") {
+            return 0
+        }
+        if isSoft(a) {
+            return some
+        }
+        if endsOperand(a) || isPc(a, "}") {
+            return 0
+        }
+        return 1
+    }
+    if isPc(q, "[") {
+        if endsOperand(a) || isPc(a, "}") {
+            return 0
+        }
+        return 1
+    }
+    return 1
 }
 
-func joinFmt(sb: ptr<StrBuf>, v: ptr<Vec>) {
+// ---------- рядки й відступи ----------
+struct Open {
+    base: int64        // відступ рядка (для «{» - оператора), де дужку відкрито
+    stmt: int64        // відступ оператора: «if f(a,» / «b) {» - тіло відступає від if
+    round: bool
+}
+
+func fmtText(src: ptr<uint8>, n: int64) -> ptr<StrBuf> {
+    var sb = strBufNew()
+    if n >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+        sb.addN(src, 3)
+        src = src + 3
+        n = n - 3
+    }
+    // кінці рядків - як у першого
+    var crlf = false
+    for i in 0..n {
+        if src[i] == 10 {
+            crlf = i > 0 && src[i - 1] == 13
+            break
+        }
+    }
+    var v = cut(src, n)
+    mark(v)
+    var st = vecNew()
+    var header = false     // після «func f()» без «{»: далі requires / ensures
+    var last: ptr<Piece> = asptr(0)    // останній шматок коду (не коментар)
+    var noteCol: int64 = 0 - 1    // коментар у кінці попереднього рядка: стовпець у файлі...
+    var noteOut: int64 = 0        // ...і у виводі
     var i: int64 = 0
     while i < v.len {
+        // рядок виводу - шматки i..e
+        var e = i + 1
+        while e < v.len && pc(v, e).nl == 0 {
+            e = e + 1
+        }
+        var first = pc(v, i)
         if i > 0 {
-            sb.add(", ")
-        }
-        fmt(sb, nodeAt(v, i), 0)
-        i = i + 1
-    }
-}
-
-func endsWith(s: ptr<uint8>, suf: ptr<uint8>) -> bool {
-    var a = strLen(s)
-    var b = strLen(suf)
-    return a >= b && memEq(s + a - b, suf, b)
-}
-
-// Formatter.FormatNode(node, indent)
-var fmt_bodyOfUnsafeFunc = false
-
-func fmt(sb: ptr<StrBuf>, n: ptr<Node>, ind: int64) {
-    var k = n.kind
-    if k == N_VAR {
-        padN(sb, ind * 4)
-        if n.flag == 3 {
-            sb.add("const ")
-        } else {
-            sb.add("var ")
-        }
-        if n.flag == 1 {
-            sb.add("volatile ")
-        } else if n.flag == 2 {
-            sb.add("state ")
-        }
-        sb.add(n.s1)
-        if n.s2 != null {
-            sb.add(": ")
-            sb.add(n.s2)
-        }
-        if n.a != null {
-            sb.add(" = ")
-            fmt(sb, n.a, 0)
-        }
-    } else if k == N_IF {
-        padN(sb, ind * 4)
-        sb.add("if (")
-        fmt(sb, n.a, 0)
-        sb.add(") ")
-        fmt(sb, n.b, ind)
-        if n.c != null {
-            sb.add(" else ")
-            fmt(sb, n.c, ind)
-        }
-    } else if k == N_WHILE {
-        padN(sb, ind * 4)
-        sb.add("while (")
-        fmt(sb, n.a, 0)
-        sb.add(") ")
-        fmt(sb, n.b, ind)
-    } else if k == N_FOR {
-        padN(sb, ind * 4)
-        sb.add("for ")
-        sb.add(n.s1)
-        sb.add(" in ")
-        fmt(sb, n.a, 0)
-        if n.b != null {
-            sb.add("..")
-            fmt(sb, n.b, 0)
-        }
-        sb.byte(32)
-        fmt(sb, n.c, ind)
-    } else if k == N_BLOCK {
-        if n.flag == 1 && !fmt_bodyOfUnsafeFunc {
-            padN(sb, ind * 4)
-            sb.add("unsafe ")
-        }
-        fmt_bodyOfUnsafeFunc = false
-        sb.add("{\n")
-        var i: int64 = 0
-        while i < n.list.len {
-            fmt(sb, nodeAt(n.list, i), ind + 1)
-            sb.byte(10)
-            i = i + 1
-        }
-        padN(sb, ind * 4)
-        sb.byte(125)
-    } else if k == N_FUNC {
-        padN(sb, ind * 4)
-        if n.b != null && n.b.flag == 1 {
-            sb.add("unsafe ")
-        }
-        sb.add("func ")
-        if endsWith(n.s1, ".operator neg") {
-            sb.addN(n.s1, strLen(n.s1) - 4)
-            sb.byte(45)
-        } else {
-            sb.add(n.s1)
-        }
-        sb.byte(40)
-        var i: int64 = 0
-        while i < n.list.len {
-            if i > 0 {
-                sb.add(", ")
+            var lines = first.nl
+            if lines > 2 {
+                lines = 2
             }
-            var p = nodeAt(n.list, i)
-            sb.add(p.s1)
-            sb.add(": ")
-            sb.add(p.s2)
-            i = i + 1
-        }
-        sb.byte(41)
-        if n.s2 != null {
-            sb.add(" -> ")
-            sb.add(n.s2)
-        }
-        if n.list2 != null {
-            // контракти - кожен у своєму рядку з відступом, «{» - окремим рядком
-            for ci in 0..n.list2.len {
-                var c = nodeAt(n.list2, ci)
-                sb.byte(10)
-                padN(sb, ind * 4 + 4)
-                if c.flag == 0 {
-                    sb.add("requires ")
-                } else {
-                    sb.add("ensures ")
-                }
-                fmt(sb, c.a, 0)
+            for k in 0..lines {
+                newLine(sb, crlf)
             }
-            sb.byte(10)
-            padN(sb, ind * 4)
-        } else {
+        }
+        var base: int64 = 0
+        var top: ptr<Open> = asptr(0)
+        if st.len > 0 {
+            top = asptr(st.last())
+            base = top.base + 4
+        }
+        var pops: int64 = 0
+        while i + pops < e && isClose(pc(v, i + pops)) && pops < st.len {
+            var o: ptr<Open> = asptr(st.get(st.len - 1 - pops))
+            base = o.base
+            pops = pops + 1
+        }
+        var ind = base
+        // коментар у ланцюжку «.a() // k .b()» стоїть нарівні з тим, що після нього
+        var lead = first
+        var after = i
+        while lead != null && lead.kind >= P_LINE {
+            after = after + 1
+            lead = pc(v, after)
+        }
+        if pops == 0 && lead != null && (top == null || !top.round) {
+            var goesOn = isBinOp(lead) || isPc(lead, ".")
+            if last != null && isBinOp(last) {
+                goesOn = true
+            }
+            if goesOn || (header && inWords(lead, P_WORD, "requires ensures ")) {
+                ind = base + 4
+            }
+        }
+        if first.kind == P_LINE {
+            // продовження коментаря, що стоїть стовпчиком праворуч від коду
+            if first.nl == 1 && noteCol >= 0 && first.col == noteCol {
+                ind = noteOut
+            } else {
+                noteCol = 0 - 1
+            }
+        }
+        for k in 0..ind {
             sb.byte(32)
         }
-        fmt_bodyOfUnsafeFunc = n.b != null && n.b.flag == 1   // «unsafe» - уже перед func, не перед «{»
-        fmt(sb, n.b, ind)
-    } else if k == N_EXTERN {
-        padN(sb, ind * 4)
-        sb.add("extern func ")
-        sb.add(n.s1)
-        sb.byte(40)
-        var i: int64 = 0
-        while i < n.list.len {
-            if i > 0 {
-                sb.add(", ")
-            }
-            var p = nodeAt(n.list, i)
-            sb.add(p.s1)
-            if !strEq(p.s2, "any") {
-                sb.add(": ")
-                sb.add(p.s2)
-            }
-            i = i + 1
-        }
-        sb.byte(41)
-        if n.s2 != null {
-            sb.add(" -> ")
-            sb.add(n.s2)
-        }
-    } else if k == N_PRINT {
-        padN(sb, ind * 4)
-        sb.add("print(")
-        fmt(sb, n.a, 0)
-        sb.byte(41)
-    } else if k == N_RETURN {
-        var start = sb.len
-        padN(sb, ind * 4)
-        sb.add("return ")
-        if n.a != null {
-            fmt(sb, n.a, 0)
-        }
-        trimEndFrom(sb, start)
-    } else if k == N_BIN {
-        fmt(sb, n.a, 0)
-        sb.byte(32)
-        sb.add(n.s1)
-        sb.byte(32)
-        fmt(sb, n.b, 0)
-    } else if k == N_STR {
-        sb.byte(34)
-        fmtEscStr(sb, n.s1, n.len)
-        sb.byte(34)
-    } else if k == N_NULL {
-        sb.add("null")
-    } else if k == N_NUM && n.raw != null {
-        sb.add(n.raw)
-    } else if k == N_NUM || k == N_BOOL {
-        litValue(sb, n)
-    } else if k == N_NAME {
-        sb.add(n.s1)
-    } else if k == N_CALL {
-        sb.add(n.s1)
-        sb.byte(40)
-        joinFmt(sb, n.list)
-        sb.byte(41)
-    } else if k == N_ARRAY {
-        sb.byte(91)
-        joinFmt(sb, n.list)
-        sb.byte(93)
-    } else if k == N_INDEX {
-        fmt(sb, n.a, 0)
-        sb.byte(91)
-        fmt(sb, n.b, 0)
-        sb.byte(93)
-    } else if k == N_LAMBDA {
-        sb.add("func(")
-        var i: int64 = 0
-        while i < n.list.len {
-            if i > 0 {
-                sb.add(", ")
-            }
-            sb.add(nodeAt(n.list, i).s1)
-            i = i + 1
-        }
-        sb.add(") ")
-        fmt(sb, n.b, ind)
-    } else if k == N_ENUM {
-        padN(sb, ind * 4)
-        sb.add("enum ")
-        sb.add(n.s1)
-        sb.add(" {\n")
-        for i in 0..n.list.len {
-            padN(sb, ind * 4 + 4)
-            sb.add(nodeAt(n.list, i).s1)
-            sb.byte(10)
-        }
-        padN(sb, ind * 4)
-        sb.byte(125)
-    } else if k == N_DEFER {
-        padN(sb, ind * 4)
-        sb.add("defer ")
-        // одна інструкція-вираз - в один рядок («defer free(p)»), інакше - блок
-        if n.b.list.len == 1 && (nodeAt(n.b.list, 0).kind == N_EXPR || nodeAt(n.b.list, 0).kind == N_PRINT) {
-            fmt(sb, nodeAt(n.b.list, 0), 0)
-        } else {
-            fmt(sb, n.b, ind)
-        }
-    } else if k == N_MATCH {
-        padN(sb, ind * 4)
-        sb.add("match ")
-        fmt(sb, n.a, 0)
-        sb.add(" {\n")
-        for i in 0..n.list.len {
-            var arm = nodeAt(n.list, i)
-            padN(sb, ind * 4 + 4)
-            if arm.list == null {
-                sb.add("else")
-            } else {
-                for j in 0..arm.list.len {
-                    if j > 0 {
-                        sb.add(", ")
-                    }
-                    fmt(sb, nodeAt(arm.list, j), 0)
+        var lineAt = sb.len - ind
+        var depth = st.len
+        var hasFunc = false
+        for k in i..e {
+            var q = pc(v, k)
+            if k > i {
+                for s in 0..spaces(v, k) {
+                    sb.byte(32)
                 }
             }
-            sb.add(" -> ")
-            // одна інструкція-вираз - в один рядок («Red -> print(1)»), інакше - блок
-            var one: ptr<Node> = asptr(0)
-            if arm.b.list.len == 1 {
-                one = nodeAt(arm.b.list, 0)
+            if q.kind == P_LINE && k > i {
+                noteCol = q.col
+                noteOut = utf8Chars(sb.data + lineAt, sb.len - lineAt)
+            } else if k > i {
+                noteCol = 0 - 1
             }
-            if one != null && (one.kind == N_EXPR || one.kind == N_RETURN || one.kind == N_BREAK || one.kind == N_CONTINUE) {
-                fmt(sb, nodeAt(arm.b.list, 0), 0)
+            if q.kind == P_BLOCK && k == i {
+                addShifted(sb, q, ind - q.col)
             } else {
-                fmt(sb, arm.b, ind + 1)
+                sb.addN(q.p, q.n)
             }
-            sb.byte(10)
+            if q.kind >= P_LINE {
+                continue
+            }
+            last = q
+            if isPc(q, "func") {
+                hasFunc = true
+            }
+            if isOpen(q) {
+                var o = new(Open)
+                o.round = !isPc(q, "{")
+                o.base = base
+                o.stmt = base
+                var inRound = false
+                if st.len > 0 {
+                    var up: ptr<Open> = asptr(st.last())
+                    inRound = up.round
+                }
+                // лямбда в дужках «.map(func(a) {» - від свого рядка, а не від початку оператора
+                if o.round || inRound {
+                    o.base = ind
+                }
+                st.pushPtr(o)
+            } else if isClose(q) && st.len > 0 {
+                var o: ptr<Open> = asptr(st.pop())
+                if o.round && st.len < depth {
+                    // дужка з попереднього рядка: далі знову сам оператор
+                    depth = st.len
+                    base = o.stmt
+                }
+            }
         }
-        padN(sb, ind * 4)
-        sb.byte(125)
-    } else if k == N_TRY {
-        padN(sb, ind * 4)
-        sb.add("try ")
-        fmt(sb, n.a, ind)
-        sb.add(" catch (")
-        sb.add(n.s2)
-        sb.add(") ")
-        fmt(sb, n.b, ind)
-    } else if k == N_THROW {
-        padN(sb, ind * 4)
-        sb.add("throw ")
-        fmt(sb, n.a, 0)
-    } else if k == N_IMPORT {
-        padN(sb, ind * 4)
-        sb.add("import \"")
-        sb.addN(n.s1, n.len)
-        sb.byte(34)
-    } else {
-        dump(sb, n, 0)
+        if hasFunc {
+            header = true
+        }
+        if last != null && inWords(last, P_OP, "{ } ") {
+            header = false
+        }
+        i = e
     }
-}
-
-// відформатований текст програми prog (з кінцевим переводом рядка)
-func fmtAll(prog: ptr<Vec>) -> ptr<StrBuf> {
-    var sb = strBufNew()
-    var i: int64 = 0
-    while i < prog.len {
-        fmt(sb, nodeAt(prog, i), 0)
-        sb.byte(10)
-        i = i + 1
+    if v.len > 0 {
+        newLine(sb, crlf)
     }
-    trimEndFrom(sb, 0)
-    sb.byte(10)
     return sb
 }
 
+// багаторядковий коментар: решта рядків зсувається разом із першим (зірочки лишаються рівними)
+func addShifted(sb: ptr<StrBuf>, q: ptr<Piece>, by: int64) {
+    var i: int64 = 0
+    while i < q.n {
+        sb.byte(int64(q.p[i]))
+        i = i + 1
+        if q.p[i - 1] != 10 {
+            continue
+        }
+        var sp = i
+        while sp < q.n && q.p[sp] == 32 {
+            sp = sp + 1
+        }
+        if sp < q.n && (q.p[sp] == 9 || q.p[sp] == 10 || q.p[sp] == 13) {
+            continue    // порожній рядок або табуляція - як є
+        }
+        if by >= 0 {
+            for k in 0..by {
+                sb.byte(32)
+            }
+        } else {
+            for k in 0..0 - by {
+                if i < sp {
+                    i = i + 1
+                }
+            }
+        }
+    }
+}
+
+func newLine(sb: ptr<StrBuf>, crlf: bool) {
+    if crlf {
+        sb.byte(13)
+    }
+    sb.byte(10)
+}
+
+// ---------- запобіжник ----------
+// ті самі токени й на тих самих місцях рядків (початок рядка у мові дещо значить)
+func sameTokens(a: ptr<Vec>, b: ptr<Vec>) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    var la: int64 = 1
+    var lb: int64 = 1
+    for i in 0..a.len {
+        var x: ptr<Token> = asptr(a.get(i))
+        var y: ptr<Token> = asptr(b.get(i))
+        if x.kind != y.kind || x.len != y.len || !memEq(x.val, y.val, x.len) {
+            return false
+        }
+        if i > 0 && x.kind != TK_EOF && (x.line > la) != (y.line > lb) {
+            return false
+        }
+        la = x.line
+        lb = y.line
+    }
+    return true
+}
+
+// усе, крім пропусків, - байт у байт (коментарів серед токенів нема)
+func sameInk(a: ptr<uint8>, an: int64, b: ptr<uint8>, bn: int64) -> bool {
+    var i: int64 = 0
+    var j: int64 = 0
+    while true {
+        while i < an && (a[i] == 32 || (a[i] >= 9 && a[i] <= 13)) {
+            i = i + 1
+        }
+        while j < bn && (b[j] == 32 || (b[j] >= 9 && b[j] <= 13)) {
+            j = j + 1
+        }
+        if i >= an || j >= bn {
+            return i >= an && j >= bn
+        }
+        if a[i] != b[j] {
+            return false
+        }
+        i = i + 1
+        j = j + 1
+    }
+    return false
+}
+
+func noBom(p: ptr<uint8>, n: ptr<int64>) -> ptr<uint8> {
+    if n[0] >= 3 && p[0] == 239 && p[1] == 187 && p[2] == 191 {
+        n[0] = n[0] - 3
+        return p + 3
+    }
+    return p
+}
+
 // дитина toolTry (util.nx): помилки розбору - мовчки (exit 1)
-//   "fmt"   - відформатувати src; у stdout - результат, лише якщо все вдалось (4 - є коментарі, 3 - зміст змінився б)
-//   "check" - запобіжник: результат має розбиратися в те саме дерево (без номерів рядків); 0 - так, 3 - ні
-//             (окремий процес: помилка повторного розбору виходить з процесу - теж «змінило б»)
+//   "fmt"   - відформатувати src; у stdout - результат, лише якщо все вдалось (3 - токени змінились би)
+//   "check" - src і результат мають ті самі токени; 0 - так, 3 - ні (окремий процес: лексер на помилці виходить)
 func toolChild(mode: ptr<uint8>, src: ptr<uint8>, n: int64) -> int64 {
     __diag_fd = 0 - 1
-    var prog = parseBytes(src, n)
-    var sb = fmtAll(prog)
+    __diag_friendly = true    // суворо: незакритий рядок - теж помилка
     if strEq(mode, "check") {
-        var d1 = astDump(prog)
-        var prog2 = parseBytes(sb.data, sb.len)
-        var d2 = astDump(prog2)
-        if !fmtSameDump(d1.data, d1.len, d2.data, d2.len) {
-            return 3
+        var sb = fmtText(src, n)
+        var an = n
+        var bn = sb.len
+        var ap = noBom(src, addr(an))
+        var bp = noBom(sb.data, addr(bn))
+        if sameInk(ap, an, bp, bn) && sameTokens(lexBytes(ap, an), lexBytes(bp, bn)) {
+            return 0
         }
-        return 0
+        return 3
     }
-    if fmtHasComment(src, n) {
-        return 4
-    }
+    parseBytes(src, n)
     var chk = strBufNew()
     var crc = toolTry("check", src, n, chk)
     if crc < 0 {
@@ -849,38 +694,131 @@ func toolChild(mode: ptr<uint8>, src: ptr<uint8>, n: int64) -> int64 {
     if crc != 0 {
         return 3
     }
-    fdWrite(1, sb.data, sb.len)
+    var out = fmtText(src, n)
+    fdWrite(1, out.data, out.len)
+    return 0
+}
+
+func say(a: ptr<uint8>, b: ptr<uint8>, c: ptr<uint8>) {
+    fdWriteStr(2, "nx format: ")
+    fdWriteStr(2, a)
+    fdWriteStr(2, b)
+    fdWriteStr(2, c)
+    fdWriteStr(2, "\n")
+}
+
+// запис на місці (посилання й права файлу лишаються), але спершу поруч лягає копія оригіналу: повний диск чи Ctrl+C
+// посеред запису не забирають код
+func writeSafe(path: ptr<uint8>, src: ptr<uint8>, n: int64, out: ptr<StrBuf>) -> bool {
+    var kb = strBufNew()
+    kb.add(path)
+    kb.add(".nxfmt-orig")
+    var keep = kb.cstr()
+    if pathExists(keep) {
+        say(keep, " - копія від обірваного форматування. Перевір файл, видали копію", " і спробуй знову")
+        return false
+    }
+    if fileWriteAll(keep, src, n) < 0 {
+        removeFile(keep)
+        say("поруч із ", path, " не записати копію (місце? права?) - файл лишився без змін")
+        return false
+    }
+    if fileWriteAll(path, out.data, out.len) >= 0 {
+        removeFile(keep)
+        return true
+    }
+    // що тепер у файлі: якщо він цілий (лише для читання) або повернувся - копія не потрібна
+    fileWriteAll(path, src, n)
+    var m: int64 = 0
+    var now = fileReadAll(path, addr(m))
+    if now != null && m == n && memEq(now, src, n) {
+        removeFile(keep)
+        say("не вдалося записати ", path, " - файл лишився без змін")
+    } else {
+        say("не вдалося записати ", path, "; оригінал лежить поруч, у файлі з .nxfmt-orig")
+    }
+    return false
+}
+
+// файл path: write - на місці, інакше - у stdout. Код виходу
+func formatFile(path: ptr<uint8>, write: bool) -> int64 {
+    var n: int64 = 0
+    var src: ptr<uint8> = asptr(0)
+    if pathExists(path) && !isDir(path) {
+        src = fileReadAll(path, addr(n))
+    }
+    if src == null {
+        fdWriteStr(2, "nx format: файл не знайдено: ")
+        fdWriteStr(2, path)
+        fdWriteStr(2, "\n")
+        return 1
+    }
+    var out = strBufNew()
+    var rc = toolTry("fmt", src, n, out)
+    var code: int64 = 0
+    var msg = ""
+    if rc < 0 || rc == 5 {
+        msg = "не вдалося запустити дочірній процес форматера"
+        code = 1
+    } else if rc == 3 {
+        msg = "форматування змінило б зміст коду - файл лишився без змін (це вада форматера)"
+        code = 1
+    } else if rc > 1 {
+        msg = "форматер обірвався (забракло пам'яті?) - файл лишився без змін"
+        code = 1
+    } else if rc != 0 {
+        msg = "код не розбирається - файл лишився без змін; що не так, скаже nx check"
+        code = 1
+    }
+    if code != 0 {
+        if !write {
+            fdWrite(1, src, n)
+        }
+        fdWriteStr(2, "nx format: ")
+        fdWriteStr(2, path)
+        fdWriteStr(2, ": ")
+        fdWriteStr(2, msg)
+        fdWriteStr(2, "\n")
+        return code
+    }
+    if !write {
+        fdWrite(1, out.data, out.len)
+        return 0
+    }
+    if out.len == n && memEq(out.data, src, n) {
+        return 0
+    }
+    if !writeSafe(path, src, n, out) {
+        return 1
+    }
+    fdWriteStr(1, "відформатовано: ")
+    fdWriteStr(1, path)
+    fdWriteStr(1, "\n")
     return 0
 }
 
 func main() -> int32 {
     toolTryMain()
-    if argCount() < 2 {
-        fdWriteStr(2, "використання: nxfmt файл.nx\n")
+    var write = false
+    var files: int64 = 0
+    var code: int64 = 0
+    for i in 1..argCount() {
+        if strEq(arg(i), "-w") {
+            write = true
+        }
+    }
+    for i in 1..argCount() {
+        if strEq(arg(i), "-w") {
+            continue
+        }
+        files = files + 1
+        if formatFile(arg(i), write) != 0 {
+            code = 1
+        }
+    }
+    if files == 0 {
+        fdWriteStr(2, "використання: nx format [-w] файл.nx ...   (-w - записати у файл, без нього - вивести)\n")
         return 2
     }
-    var n: int64 = 0
-    var src = toolReadFile(arg(1), addr(n))
-    if src == null {
-        toolNoFile(arg(1))
-    }
-    var out = strBufNew()
-    var rc = toolTry("fmt", src, n, out)
-    if rc == 0 {
-        fdWrite(1, out.data, out.len)
-        return 0
-    }
-    if rc < 0 || rc == 5 {
-        fdWriteStr(2, "nx format: не вдалося запустити дочірній процес форматера\n")
-        return 1
-    }
-    fdWrite(1, src, n)
-    fdWriteStr(1, "\n")
-    if rc == 4 {
-        fdWriteStr(2, "nx format: форматер поки не зберігає коментарі - файл виведено без змін\n")
-    }
-    if rc == 3 {
-        fdWriteStr(2, "nx format: форматування змінило б зміст коду - файл виведено без змін\n")
-    }
-    return 0
+    return int32(code)
 }

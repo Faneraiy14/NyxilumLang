@@ -6,6 +6,7 @@
 #   gen_float.py - друк float64/float32 проти Python (найкоротший запис);
 #   gen_java.py - ділення, d2i/f2l, %, float32, зсуви - побітово проти справжньої Java;
 #   errors/*.nx - компіляція має впасти з "// expect-error: текст".
+#   tips/*.nx - «Порада: ...» під помилкою ("// expect-tip: текст" або "// no-tip").
 #   learn/*.nx - нові фішки (LEARN_ROADMAP B), лише nxc: вивід = learn/*.expected.
 #   check/*.nx - nxc --check (B6): текст помилки пам'яті в stderr і код виходу.
 #   opt_* - [0-9]*.nx і learn/*.nx ще раз з nxc -O (Q2): вивід той самий.
@@ -245,6 +246,15 @@ for f in errors/*.nx; do
     want=$(grep -oP '^// expect-error: \K.+' "$f")
     out=$(nxc_elf "$f" "$W/e" 2>&1)
     if [ $? -ne 0 ] && printf '%s' "$out" | grep -qF "$want"; then ok "помилка: $(basename "$f" .nx)"; else bad "помилка: $(basename "$f" .nx)" "чекав «$want», отримав: $out"; fi
+done
+# «Порада: ...» під помилкою (selfhost/hints.nx): «// expect-tip: текст» або «// no-tip» - поради бути не має
+for f in tips/*.nx; do
+    want=$(grep -oP '^// expect-tip: \K.+' "$f")
+    out=$(nxc_elf "$f" "$W/e" 2>&1); code=$?
+    tip=$(printf '%s' "$out" | grep -F "  Порада: ")
+    if [ $code -eq 0 ]; then bad "порада: $(basename "$f" .nx)" "мало не скомпілюватись"
+    elif { [ -n "$want" ] && printf '%s' "$tip" | grep -qF -- "$want"; } || { [ -z "$want" ] && [ -z "$tip" ]; }; then ok "порада: $(basename "$f" .nx)"
+    else bad "порада: $(basename "$f" .nx)" "чекав «${want:-нічого}», отримав: $out"; fi
 done
 # LEARN (LEARN_ROADMAP, B): нові фішки мови, яких C# не знає (const...) - лише nxc, вивід як .expected
 for f in learn/*.nx; do

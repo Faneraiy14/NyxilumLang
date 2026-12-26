@@ -20,6 +20,7 @@ Features:
 - **Outline** (Ctrl+Shift+O): structs with fields and methods, functions, variables.
 - **Syntax check while typing** (`nx check`, lexer and parser only, no code is run) and
   **linter on save** (`nx lint`: long lines, unused variables, `;`, empty blocks).
+- **Formatting** (Shift+Alt+F or "Format On Save") — `nx format`: indentation and spacing, comments are kept.
 - **"Nyxilum: run file" command** (▷ button above the editor) — `nx <file>` in a terminal.
 - Snippets: `func`, `funct`, `struct`, `if`, `ife`, `while`, `for`, `fori`, `try`, `import`.
 
