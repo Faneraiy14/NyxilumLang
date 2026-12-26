@@ -34,7 +34,7 @@ pids=()
 trap 'for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$W"' EXIT
 cp "$HERE"/net_server.nx "$HERE"/net_client.nx "$HERE"/net_tls.nx "$W/"
 cd "$W" || exit 1
-fail=0; pass=0
+fail=0; pass=0; why=""   # why - що саме не так, в останній рядок: CI показує лише його
 bin() { [ "$1" = cs ] && echo "$NX" || echo "$NEXT"; }
 
 # вільний порт (і ще один - гарантовано закритий)
@@ -49,7 +49,8 @@ free_port() {
 
 check() {   # check <назва> <файл1> <файл2>
     if cmp -s "$2" "$3"; then pass=$((pass + 1)); echo "  OK    $1"
-    else fail=$((fail + 1)); echo "  ПРОВАЛ $1"; diff "$2" "$3" | head -20; fi
+    else fail=$((fail + 1)); echo "  ПРОВАЛ $1"; diff "$2" "$3" | head -20
+        why="$why; $1: $(diff "$2" "$3" | grep '^[<>]' | head -4 | cut -c1-160 | tr '\n' ' ')"; fi
 }
 
 wait_port() {   # чекати, поки сервер почне слухати (до 15 с); C# HttpListener
@@ -127,5 +128,5 @@ else
 fi
 
 echo
-echo "однаково $pass, різне $fail"
+echo "однаково $pass, різне $fail$why"
 [ $fail -eq 0 ]
