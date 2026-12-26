@@ -1206,11 +1206,19 @@ func fxVmOp(c: ptr<FCtx>) -> int64 {
     var e = f.exits + x
     var at: ptr<int64> = asptr(c.scratch)
     var base = vm.SP
+    var op = int64(vm.CODE[e.ip])
+    if op == 56 {
+        // мапи (newMap, mapSet, mapGet, mapHas, mapRemove) - найчастіші: одразу, без стека VM
+        var w: ptr<int32> = asptr(vm.CODE + e.ip + 1)
+        var id = vm.NATIVE_CACHE[int64(w[0])] - 1
+        if id >= 41 && id <= 45 && w[1] <= 3 {
+            return fxMapOp(c, vm, e, x, id, int64(w[1]))
+        }
+    }
     for i in 0..e.depth {
         push(vm, fxBox(vm, (e.ts >> (4 * i)) & 15, at[i]))
     }
     vm.IP = e.ip + 1
-    var op = int64(vm.CODE[e.ip])
     var r: int64 = 0
     if op == 3 {
         r = opConcat(vm)
@@ -1231,14 +1239,67 @@ func fxVmOp(c: ptr<FCtx>) -> int64 {
     var v = vm.STACK[vm.SP]
     var i2 = vm.SP - base
     vm.SP = base
-    if vm.HEAP_BYTES >= vm.GC_TRIGGER || vm.GC_REQUESTED || vm.GC_FORCE || !fxFits(v, c.hArgc) || isInt(v) {
+    return fxVmDone(c, vm, x, i2, v)
+}
+
+// вбудовані мап id (41..45) з n аргументами - те саме, що natMaps
+func fxMapOp(c: ptr<FCtx>, vm: ptr<VM>, e: ptr<FExit>, x: int64, id: int64, n: int64) -> int64 {
+    var at: ptr<int64> = asptr(c.scratch)
+    var q = e.depth - n
+    var ts = e.ts >> (4 * q)
+    if n >= 2 && (ts & 15) == FT_MAP && at[q] != 0 {
+        var d: ptr<Dict> = asptr(at[q])
+        var key = fxBox(vm, (ts >> 4) & 15, at[q + 1])
+        if key != V_NULL {
+            if id == 42 && n == 3 {
+                dictSet(vm, d, key, fxBox(vm, (ts >> 8) & 15, at[q + 2]))
+                return fxVmDone(c, vm, x, q, V_NULL)
+            }
+            if id == 43 && n == 2 {
+                var i = dictFind(d, key, keyHash(key))
+                if i < 0 {
+                    return fxVmDone(c, vm, x, q, V_NULL)
+                }
+                return fxVmDone(c, vm, x, q, d.ents[i].val)
+            }
+            if id == 44 && n == 2 {
+                return fxVmDone(c, vm, x, q, boolv(dictFind(d, key, keyHash(key)) >= 0))
+            }
+        }
+    }
+    for i in 0..n {
+        c.hArgs[i] = fxBox(vm, (ts >> (4 * i)) & 15, at[q + i])
+    }
+    vm.IP = e.ip + 9
+    var o = V_NULL
+    if !natMaps(vm, id, addr(c.hArgs[0]), n, addr(o)) || vm.BOMB != 0 {
+        c.err = true
+        c.errIp = vm.IP
+        return x + 1
+    }
+    return fxVmDone(c, vm, x, q, o)
+}
+
+// відповідь v (місце i2 на стеку): у hRes, а якщо тип не той чи час збирачеві - вихід після інструкції
+func fxVmDone(c: ptr<FCtx>, vm: ptr<VM>, x: int64, i2: int64, v: int64) -> int64 {
+    var at: ptr<int64> = asptr(c.scratch)
+    var t = c.hArgc
+    if vm.HEAP_BYTES >= vm.GC_TRIGGER || vm.GC_REQUESTED || vm.GC_FORCE {
         at[i2] = v
         return x + 2
     }
     var res: ptr<int64> = asptr(addr(c.hRes))
+    if t == FT_NUM && isDouble(v) {
+        res[0] = v
+        return 0
+    }
+    if !fxFits(v, t) || isInt(v) {
+        at[i2] = v
+        return x + 2
+    }
     if isBool(v) {
         v = v - V_FALSE
-    } else if fxIsPtr(c.hArgc) {
+    } else if fxIsPtr(t) {
         v = int64(vptr(v))
     }
     res[0] = v
