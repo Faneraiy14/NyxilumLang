@@ -6,7 +6,8 @@ surfaceReserve, surfacePosition, surfaceShape, події focus/blur; nxhost-nx/
 2) X11 на своєму Xvfb з підставним менеджером вікон: поки менеджер вікна не веде (нема WM_STATE) - стан у
    властивостях _NET_WM_STATE і _NET_WM_DESKTOP, місце й розмір - WM_NORMAL_HINTS і ConfigureRequest, круглі
    кути - форма SHAPE; коли веде - запити ClientMessage _NET_WM_STATE / _NET_WM_DESKTOP, кути знято; далі видимий
-   прямокутник surfaceShape - SHAPE зі зсувом (прямі й круглі кути, обрізаний вікном, після resize, знято).
+   прямокутник surfaceShape - SHAPE зі зсувом (прямі й круглі кути, обрізаний вікном, після resize, знято);
+3) вікно з альфою (surfaceSmooth, на Xvfb є «композитор»): поза surfaceShape клік іде вікну під ним (ShapeInput).
 Запуск: python3 tests/window/island_test.py /шлях/nx   (без Xvfb чи python-xlib - частина 2 пропускається)
 """
 import os, subprocess, sys, tempfile, time, shutil, threading
@@ -211,6 +212,80 @@ def x11_part():
         xv.wait()
         shutil.rmtree(tmp, ignore_errors=True)
 
+def argb_part():
+    """вікно з альфою: форма для миші (ShapeInput) - видимий прямокутник, клік поза ним дістає вікно під ним"""
+    if not shutil.which("Xvfb"):
+        return
+    try:
+        from Xlib import display, X
+        from Xlib.ext import xtest
+    except ImportError:
+        return
+    rfd, wfd = os.pipe()
+    xv = subprocess.Popen(["Xvfb", "-displayfd", str(wfd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
+                          pass_fds=(wfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(wfd)
+    num = os.read(rfd, 32).decode().strip()
+    os.close(rfd)
+    app = None
+    tmp = tempfile.mkdtemp()
+    try:
+        d = display.Display(":" + num)
+        root = d.screen().root
+        under = root.create_window(0, 0, 800, 600, 0, X.CopyFromParent, event_mask=X.ButtonPressMask)
+        under.map()
+        # «композитор»: власник _NET_WM_CM_S0 - тоді nx бере вікно 32 біти з альфою
+        under.set_selection_owner(d.intern_atom("_NET_WM_CM_S0"), X.CurrentTime)
+        d.sync()
+        e = dict(os.environ, DISPLAY=":" + num, NX_NO_CACHE="1", HOME=tmp)
+        e.pop("NX_HEADLESS", None)
+        e.pop("WAYLAND_DISPLAY", None)
+        app = subprocess.Popen([NX, os.path.join(HERE, "island_argb.nx")], stdout=subprocess.PIPE, text=True, env=e)
+        lines, got = [], {}
+        th = threading.Thread(target=lambda: [lines.append(l.strip()) for l in app.stdout], daemon=True)
+        th.start()
+        end = time.time() + 40
+        while time.time() < end and len(got) < 4:
+            for k in ("a1", "a2", "a3", "a4"):
+                if k in lines and k not in got:
+                    time.sleep(0.2)
+                    win = [w for w in root.query_tree().children if w.id != under.id and w.get_attributes().map_state == X.IsViewable
+                           and w.get_geometry().depth == 32]
+                    if not win:
+                        got[k] = "нема вікна з альфою"
+                        continue
+                    g = win[0].get_geometry()
+                    rects = sorted((r.x, r.y, r.width, r.height) for r in win[0].shape_get_rectangles(2).rectangles)
+                    while d.pending_events():
+                        d.next_event()
+                    # клік у лівий верхній кут вікна (5, 5) і в середину видимого (60, 30)
+                    hits = []
+                    for px, py in ((5, 5), (60, 30)):
+                        xtest.fake_input(d, X.MotionNotify, x=g.x + px, y=g.y + py)
+                        xtest.fake_input(d, X.ButtonPress, 1)
+                        xtest.fake_input(d, X.ButtonRelease, 1)
+                        d.sync()
+                        time.sleep(0.1)
+                        n = 0
+                        while d.pending_events():
+                            n += d.next_event().type == X.ButtonPress
+                        hits.append(n)
+                    got[k] = (g.depth, rects, hits)
+            time.sleep(0.02)
+        check("альфа: без форми мишу ловить усе вікно", got.get("a1"), (32, [(0, 0, 200, 100)], [0, 0]))
+        check("альфа: клік поза видимим прямокутником дістає вікно під ним", got.get("a2"), (32, [(20, 10, 80, 40)], [1, 0]))
+        check("альфа: після зміни розміру - обрізано вікном", got.get("a3"), (32, [(20, 10, 70, 40)], [1, 0]))
+        check("альфа: форму знято - знову все вікно", got.get("a4"), (32, [(0, 0, 90, 100)], [0, 0]))
+        app.wait(timeout=20)
+        app = None
+    finally:
+        if app is not None:
+            app.kill()
+        xv.kill()
+        xv.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+
 x11_part()
+argb_part()
 print("island_test:", "OK" if fails == 0 else "ПРОВАЛІВ %d" % fails)
 sys.exit(1 if fails else 0)
