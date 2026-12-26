@@ -2,7 +2,7 @@
 # tests/serve/serve_test.py - httpServe (крок 5.2): HTTP, двійкові тіла, межі, тайм-аути, WebSocket зі спільним
 # станом між з'єднаннями. Сирі сокети - без сторонніх бібліотек.
 #   python3 tests/serve/serve_test.py NX   (запускає tests/serve/server.nx сам)
-import base64, os, re, socket, struct, subprocess, sys, threading, time
+import base64, os, re, select, socket, struct, subprocess, sys, threading, time
 
 NX = sys.argv[1]
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -437,9 +437,20 @@ ok("повільне завантаження 20 МБ (> idleTimeoutMs) - нас
 dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost:", b" x\r\nConnection: close\r\n\r\n", 0.012)
 ok("конвеєр: недописаний 2-й запит переживає довгу відповідь на 1-й", dt > 1.6 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
 
-# межа з'єднань з однієї IP (8)
-socks = [conn() for _ in range(8)]
-time.sleep(0.3)
+# межа з'єднань з однієї IP (8). Щойно закрите з'єднання попередньої перевірки завантажений сервер ще якусь мить
+# рахує, тоді відмову дістає вже 8-ме (CI macOS 26.12) - чекаємо, поки приймуть усі вісім
+def closed(s):
+    return bool(select.select([s], [], [], 0)[0])
+
+
+for _ in range(20):
+    socks = [conn() for _ in range(8)]
+    time.sleep(0.3)
+    if not any(closed(x) for x in socks):
+        break
+    for x in socks:
+        x.close()
+    time.sleep(0.3)
 extra = conn()
 extra.settimeout(2)
 try:
@@ -448,7 +459,7 @@ except socket.timeout:
     d = b"timeout"
 except ConnectionResetError:
     d = b""
-ok("9-те з'єднання з тієї ж IP - закрито одразу", d == b"", repr(d))
+ok("9-те з'єднання з тієї ж IP - закрито одразу, перші вісім живі", d == b"" and not any(closed(x) for x in socks), repr(d))
 extra.close()
 for x in socks:
     x.close()
