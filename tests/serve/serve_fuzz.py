@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""serve_fuzz.py NX [СЕКУНД] [СІМ'Я] - зіпсовані HTTP-запити й кадри WebSocket проти httpServe (tests/serve/server.nx без межі
-з'єднань на адресу): сервер має жити, відповідати на звичайний запит і не роздуватись (іншої поведінки тест не звіряє - це serve_test.py). Останні дані - у файлі, шлях друкується
-при провалі. Кілька секунд у CI; довго - вручну."""
-import atexit, os, random, shutil, socket, struct, subprocess, sys, tempfile, time
+"""serve_fuzz.py NX [СЕКУНД] [СІМ'Я] - зіпсовані HTTP-запити й кадри WebSocket проти httpServe.
+
+Сервер - tests/serve/server.nx без межі з'єднань на адресу. Він має жити, відповідати на звичайний запит і не роздуватись;
+дрібних витоків (межа - 60 МБ) і правильності відповідей тест не бачить (це serve_test.py). Останні дані - у файлі, шлях друкується при провалі."""
+import atexit, os, random, re, shutil, socket, struct, subprocess, sys, tempfile, time
 
 NX = os.path.abspath(sys.argv[1])
 secs = float(sys.argv[2]) if len(sys.argv) > 2 else 8
@@ -60,11 +61,19 @@ TOK = [b"\r\n", b"\n", b"\r", b" ", b"\t", b":", b"%", b"%00", b"\0", b"\xff", b
        b"?", b"&&==", b"/../..", b"HTTP/9.9", b";"]
 
 
+NUM = [b"0", b"-1", b"1", b"fffff", b"7fffffff", b"80000000", b"ffffffff", b"7fffffffffffffff", b"fffffffffffffff0", b"ffffffffffffffff",
+       b"99999999999999999999", b"0" * 5000 + b"5", b"0x5", b"+5", b" 5", b""]
+
+
 def mutate(b):
     for _ in range(random.choice([0, 1, 1, 2, 4])):
         i = random.randrange(len(b) + 1)
         k = random.random()
-        if k < 0.5:
+        nums = [m.span() for m in re.finditer(rb"(?<=\n)[0-9a-f]+(?=[\r;])|(?<=: )\d+", b)]
+        if k < 0.35 and nums:        # розмір шматка чи Content-Length
+            i, j = random.choice(nums)
+            b = b[:i] + random.choice(NUM) + b[j:]
+        elif k < 0.6:
             b = b[:i] + random.choice(TOK) + b[i:]
         elif k < 0.7:
             b = b[:i] + b[i + random.randrange(1, 12):]
@@ -78,7 +87,7 @@ def mutate(b):
 def frame():
     op = random.choice([0, 1, 1, 1, 2, 2, 8, 9, 10, 3, 15])
     fin = random.choice([128, 128, 128, 0, 0xC0, 0x90])
-    n = random.choice([0, 1, 5, 125, 126, 127, 300, 65535, 65536])
+    n = random.choice([0, 1, 5, 125, 126, 127, 300]) if random.random() < 0.97 else random.choice([65535, 65536, 65537])
     p = random.randbytes(n) if random.random() < 0.3 else b"a" * n
     if op == 8 and random.random() < 0.7:
         p = struct.pack(">H", random.choice([1000, 1005, 999, 4000, 65535])) + random.choice([b"", b"x", b"\xff\xfe"])
@@ -111,17 +120,17 @@ while time.time() - t0 < secs:
     n += 1
     kind = random.random()
     big = False
-    if kind < 0.45:
+    if kind < 0.6:
         data = mutate(random.choice(REQ))
-    elif kind < 0.85:
+    elif kind < 0.9:
         data = WS + b"".join(frame() for _ in range(random.randrange(1, 6)))
     else:       # конвеєр: кілька запитів одним шматком, серед них велика відповідь і перехід на WebSocket
-        big = random.random() < 0.3
+        big = random.random() < 0.1
         data = b"".join([BIG] * big + [random.choice(REQ) for _ in range(random.randrange(3))]) + mutate(WS + frame())
     with open(W + "/last", "wb") as f:
         f.write(data)
     try:
-        s = conn(0.05)
+        s = conn(0.02)
         if random.random() < 0.3 and len(data) > 3:
             i = random.randrange(len(data))
             s.sendall(data[:i])
