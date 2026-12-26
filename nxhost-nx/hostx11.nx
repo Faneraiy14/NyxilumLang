@@ -65,6 +65,7 @@ struct XWin {
     shY: int64
     shW: int64
     shH: int64
+    shInput: bool       // ділянку для миші звужено до видимого прямокутника (вікно з альфою)
     shDirty: bool       // форму змінено, а кадру ще не показано (вікно з альфою: xwPump покаже останній кадр)
     shapeOp: int64      // код розширення SHAPE: -1 - ще не питали, 0 - сервер його не має
     argb: bool          // вікно 32 біти з альфою (surfaceSmooth і композитор): круглі кути згладжені альфою, без SHAPE
@@ -346,12 +347,34 @@ func xwShapeRect(xw: ptr<XWin>, q: ptr<int64>) {
     q[3] = imax(imin(xw.shY + xw.shH, xw.h) - y0, 0)
 }
 
+// вікно з альфою: прозоре довкола видимого прямокутника мишу не ловить - клік іде вікну під ним
+func xwInputShape(xw: ptr<XWin>) {
+    if !xw.shOn && !xw.shInput {
+        return
+    }
+    if xw.shapeOp < 0 {
+        xw.shapeOp = x11QueryExtension(xw.x, "SHAPE")
+    }
+    if xw.shapeOp == 0 {
+        return
+    }
+    if xw.shOn {
+        var q: ptr<int64> = asptr(stackbuf(32))
+        xwShapeRect(xw, q)
+        x11ShapeKind(xw.x, xw.shapeOp, xw.wid, 2, q, 1)
+    } else {
+        x11ShapeKind(xw.x, xw.shapeOp, xw.wid, 2, asptr(0), 0)
+    }
+    xw.shInput = xw.shOn
+}
+
 // круглі кути і видимий прямокутник: форма вікна (SHAPE) - прямокутники рядків; без розширення SHAPE вікно
 // лишається прямокутним
 func xwApplyRound(xw: ptr<XWin>) {
     if xw.argb {
         // кути й форму робить альфа в xwPresent: SHAPE зрізав би згладжені краї
         xw.forceFull = true
+        xwInputShape(xw)
         return
     }
     if xw.shapeOp < 0 {
@@ -687,8 +710,9 @@ func xwOpen(title: ptr<uint8>, w: int64, h: int64, err: ptr<ptr<uint8>>) -> ptr<
     xw.forceFull = true
     xw.shapeOp = -1
     xw.focused = -1
-    // Exposure | StructureNotify | ButtonPress | ButtonRelease | KeyPress | PointerMotion | KeyRelease | FocusChange
-    var mask = 32768 | 131072 | 4 | 8 | 1 | 64 | 2 | 2097152
+    // Exposure | StructureNotify | ButtonPress | ButtonRelease | KeyPress | PointerMotion | KeyRelease | FocusChange |
+    // LeaveWindow
+    var mask = 32768 | 131072 | 4 | 8 | 1 | 64 | 2 | 2097152 | 32
     // згладжування (surfaceSmooth) і працює композитор: вікно з альфою, щоб краї круглих кутів були м'якими
     if CV_SMOOTH && x.argbVisual != 0 && x11SelectionOwner(x, x11InternAtom(x, "_NET_WM_CM_S0")) != 0 {
         xw.argb = x11UseArgb(x)
@@ -1990,6 +2014,13 @@ func xwPump(vm: ptr<VM>, s: ptr<Surf>, xw: ptr<XWin>, ms: int64) {
                 var m = xwEvent(vm, "mousemove")
                 xwMouse(vm, m, p)
                 sfPost(vm, s, m)
+            }
+        } else if code == 8 {
+            // LeaveNotify: миша пішла з вікна. З натиснутою кнопкою (тягнення) - лише коли відпустять (NotifyUngrab, 2);
+            // захоплення миші менеджером вікон (1) і перехід у дочірнє вікно (NotifyInferior) - не вихід
+            var lm = int64(p[30])
+            if evWin == xw.wid && int64(p[1]) != 2 && (lm == 2 || (lm == 0 && (x11U16(p, 28) & 7936) == 0)) {
+                sfPost(vm, s, xwEvent(vm, "mouseleave"))
             }
         } else if code == 9 || code == 10 {
             xwFocusEvent(vm, s, xw, p, code == 9)

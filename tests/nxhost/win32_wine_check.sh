@@ -56,6 +56,12 @@ waitline "mouseup 1 50,60"
 clicked=$(P hash 160 100)
 P xt btn 4 50 60; P xt btn 3 10 10
 waitline "mouseup 3 10,10"
+P xt move 400 300          # за межі вікна 160x100
+waitline "mouseleave"
+# тягнення за межі: вихід - лише після відпускання; далі виходи помічаються, як і раніше
+P xt move 20 20; P xt down 1; sleep 0.3; P xt move 300 250; sleep 0.3; P xt move 310 260; sleep 0.3; P xt up 1
+waitline "mouseup 1 310,260"
+P xt move 30 30; sleep 0.3; P xt move 400 300; sleep 0.5
 P close
 for _ in $(seq 1 100); do kill -0 "$APID" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$APID" 2>/dev/null && { echo "win32: програма не завершилась після close"; fail=1; }
@@ -68,7 +74,7 @@ sed -e 's/ [0-9]*:[0-9]*$/ H/' -e '/^ready/d' "$W/out" | sed -n '/^key /,$p' > "
 cat > "$W/want" <<'WANT'
 key Shift ctrl=False shift=True
 key a ctrl=False shift=True
-text A
+text A ctrl=False shift=True alt=False
 keyup a ctrl=False shift=True
 keyup Shift ctrl=False shift=False
 key Control ctrl=True shift=False
@@ -78,7 +84,7 @@ keyup Control ctrl=False shift=False
 key Escape ctrl=False shift=False
 keyup Escape ctrl=False shift=False
 key a ctrl=False shift=False
-text a
+text a ctrl=False shift=False alt=False
 keyup a ctrl=False shift=False
 mousemove 33,44
 mousemove 50,60
@@ -88,6 +94,15 @@ wheel dy=-1
 mousemove 10,10
 mousedown 3 10,10 H
 mouseup 3 10,10
+mouseleave
+mousemove 20,20
+mousedown 1 20,20 H
+mousemove 300,250
+mousemove 310,260
+mouseup 1 310,260
+mouseleave
+mousemove 30,30
+mouseleave
 close
 кінець keyA=False open=False
 WANT

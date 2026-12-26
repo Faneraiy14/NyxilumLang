@@ -148,6 +148,15 @@ for name, raw in [("CL + TE", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length
                   ("понад 200 заголовків", b"GET / HTTP/1.1\r\nHost: x\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(250)) + b"\r\n")]:
     st = split(http(raw))[0]
     ok("400: " + name, st.startswith("HTTP/1.1 400"), st)
+for n, want in ((200, "200"), (201, "400")):      # рівно на межі, останнє ім'я - в останньому рядку
+    st = split(http(b"GET / HTTP/1.1\r\nConnection: close\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(n - 1)) + b"\r\n"))[0][9:12]
+    ok("%d різних заголовків - %s" % (n, want), st == want, st)
+# 10 тис. різних імен у 61 КБ: кожне звірялось з усіма попередніми - 0,6 с процесора на запит, сервер стояв для всіх
+abc = "abcdefghijklmnopqrstuvwxyz"
+many = "".join(a + b + c + ":\r\n" for a in abc for b in abc for c in abc[:15]).encode()
+one = b"GET / HTTP/1.1\r\nHost: x\r\n" + many + b"\r\n"
+t0 = time.time(); res = [split(http(one))[0][9:12] for _ in range(5)]; dt = time.time() - t0
+ok("5 запитів по 10 тис. заголовків - 400 одразу", res == ["400"] * 5 and dt < 1.5, "%r %.2f с" % (res, dt))
 # потік \r\n без запиту і chunked-рядок без кінця - не ростуть у пам'яті
 s8 = conn()
 closed = False
@@ -673,6 +682,46 @@ except subprocess.TimeoutExpired:
 
 sw = subprocess.run([NX, os.path.join(HERE, "handler_swap.nx")], capture_output=True, timeout=30, env=dict(os.environ, SERVE_PORT=str(free_port()), NX_NO_CACHE="1"))
 ok("обробник, замінений під час роботи, живий", sw.returncode == 0 and "[1,[2,\"три3\"]]" in sw.stdout.decode("utf-8", "replace").replace(" ", ""), str(sw.returncode) + " " + sw.stdout.decode("utf-8", "replace")[-200:])
+
+# клієнт читає постійно, але повільніше, ніж йому шлють: черга відправки ніколи не порожня - відправлене має
+# прибиратися (аудит 26.12: 100 МБ pong - +100 МБ пам'яті сервера, а межі черги цього не бачили)
+if os.path.exists("/proc/self/status"):
+    PORT = free_port()
+    srv3 = subprocess.Popen([NX, os.path.join(HERE, "server.nx")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(env, SERVE_PORT=str(PORT)))
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", PORT), 0.2).close(); break
+        except OSError:
+            time.sleep(0.1)
+
+    def rss():
+        return int(re.search(r"VmRSS:\s+(\d+)", open("/proc/%d/status" % srv3.pid).read()).group(1)) // 1024
+    slow, _ = ws_open("slow")
+    ws_recv(slow)
+    slow.settimeout(20)
+    block = (struct.pack("!BB", 0x89, 0x80 | 125) + bytes(4) + b"p" * 125) * 500
+
+    def pinger():
+        try:
+            while True:
+                slow.sendall(block)
+        except OSError:
+            pass
+    threading.Thread(target=pinger, daemon=True).start()
+    time.sleep(1)
+    r0, got, alive = rss(), 0, True
+    try:
+        while got < 60000000:
+            d = slow.recv(65536)
+            if not d:
+                alive = False; break
+            got += len(d)
+            time.sleep(0.004)
+    except OSError:
+        alive = False
+    r1 = rss()
+    ok("повільний читач: 60 МБ відповідей не лишаються в пам'яті (%d -> %d МБ)" % (r0, r1), alive and r1 - r0 < 20, "%d -> %d МБ, живе: %s, отримано %d" % (r0, r1, alive, got))
+    slow.close(); srv3.kill(); srv3.wait()
 
 print("httpServe: %d OK, %d провалів" % (passes, fails))
 sys.exit(1 if fails else 0)

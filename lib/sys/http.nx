@@ -664,6 +664,13 @@ struct HttpConn {
                 self.err = 105
                 return false
             }
+            if self.outPos > 1048576 && self.outPos * 2 >= self.outq.len {
+                // клієнт читає, але повільніше, ніж йому шлють (WebSocket): черга ніколи не порожня, тож відправлене
+                // прибирати тут, інакше воно росло б без межі, а outMax цього не бачить
+                memmove(self.outq.data, self.outq.data + self.outPos, waiting)
+                self.outq.len = waiting
+                self.outPos = 0
+            }
             self.outq.addN(p + done, n - done)
         }
         return true
@@ -1168,6 +1175,27 @@ func httpReason(code: int64) -> ptr<uint8> {
 
 // заголовки до порожнього рядка в h; 0 - добре, -1 - обрив/тайм-аут/хибний рядок, -2 - задовгі
 func _httpReadHeaders(c: ptr<HttpConn>, h: ptr<HttpHeaders>, line: ptr<StrBuf>, limit: int64) -> int64 {
+    var fold = strBufNew()
+    var r = _httpHeaderLines(c, h, line, limit, fold)
+    _httpFoldEnd(h, fold)
+    fold.release()
+    return r
+}
+
+// згорнуте значення останнього заголовка зібрано - записати
+func _httpFoldEnd(h: ptr<HttpHeaders>, fold: ptr<StrBuf>) {
+    if fold.len == 0 {
+        return
+    }
+    var n = h.count()
+    free(h.valAt(n - 1))
+    h.vals.set(n - 1, int64(fold.dup()))
+    fold.clear()
+}
+
+// fold - значення останнього заголовка, поки тривають його продовження (копіювати все на кожен рядок не можна:
+// 64 тис. рядків з одного пробілу займали сервер на 2 с)
+func _httpHeaderLines(c: ptr<HttpConn>, h: ptr<HttpHeaders>, line: ptr<StrBuf>, limit: int64, fold: ptr<StrBuf>) -> int64 {
     var total: int64 = 0
     while true {
         var r = c.getLine(line, limit)
@@ -1191,19 +1219,18 @@ func _httpReadHeaders(c: ptr<HttpConn>, h: ptr<HttpHeaders>, line: ptr<StrBuf>, 
             if n == 0 {
                 return -1
             }
-            var sb = strBufNew()
-            sb.add(h.valAt(n - 1))
+            if fold.len == 0 {
+                fold.add(h.valAt(n - 1))
+            }
             var k: int64 = 0
             while _httpSpace(p[k]) {
                 k = k + 1
             }
-            sb.byte(32)
-            sb.add(p + k)
-            free(h.valAt(n - 1))
-            h.vals.set(n - 1, int64(sb.dup()))
-            sb.release()
+            fold.byte(32)
+            fold.add(p + k)
             continue
         }
+        _httpFoldEnd(h, fold)
         var colon: int64 = 0
         while colon < line.len && p[colon] != 58 {
             if _httpSpace(p[colon]) {

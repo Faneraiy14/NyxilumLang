@@ -446,10 +446,41 @@ func __nx_mmap(n: int64) -> ptr<uint8> {
     return asptr(r)
 }
 
+// дрібний alloc, потік чи його стек без пам'яті: далі працювати нема з чим - сказати й вийти (великий alloc дає null)
+func __nx_oom() {
+    fdWriteStr(2, "Забракло пам'яті: система більше не дає її програмі\n")
+    __nx_oom_exit()
+}
+
+// без exit(): його хук міг би сам просити пам'яті, а замок купи ще тримаємо ми
+func __nx_oom_exit() {
+    syscall(231, 1)
+}
+
+// те саме посеред alloc: спершу віддати замок купи - у .so (Android) вихід лише повертає код господареві, і
+// наступний виклик чекав би на замку вічно
+func __nx_oom_heap() {
+    if __nx_threaded {
+        __nx_unlock(addr(__nx_heaplock))
+    }
+    __nx_oom()
+}
+
+// результат alloc/realloc, без якого далі не можна: null - сказати, що пам'ять скінчилась, і вийти
+func __nx_must(p: ptr<void>) -> ptr<void> {
+    if p == null {
+        __nx_oom()
+    }
+    return p
+}
+
 func __nx_bump(n: int64) -> ptr<uint8> {
     if __nx_heap == null || __nx_heap + n > __nx_heap_end {
         var size: int64 = 4194304
         __nx_heap = __nx_mmap(size)
+        if __nx_heap == null {
+            __nx_oom_heap()
+        }
         __nx_heap_end = __nx_heap + size
     }
     var p = __nx_heap
@@ -479,6 +510,9 @@ func __nx_alloc_u(n: int64) -> ptr<void> {
     }
     if __nx_freelists == null {
         __nx_freelists = asptr(__nx_mmap(4096))
+        if __nx_freelists == null {
+            __nx_oom_heap()
+        }
     }
     var b = __nx_freelists[c]
     if b != null {
@@ -637,6 +671,9 @@ struct Thread {
 
 func __nx_tls_new(t: ptr<Thread>) -> ptr<int64> {
     var b: ptr<int64> = asptr(__nx_mmap(4096))
+    if b == null {
+        __nx_oom()
+    }
     b[0] = int64(b)
     b[1] = int64(t)
     return b
@@ -658,6 +695,9 @@ func spawn(f: ptr<void>, arg: ptr<void>) -> ptr<Thread> {
     t.arg = arg
     var size: int64 = 1048576
     t.stack = __nx_mmap(size)
+    if t.stack == null {
+        __nx_oom()
+    }
     t.tlsBlock = __nx_tls_new(t)
     var top: ptr<int64> = asptr(t.stack + size - 16)
     top[0] = int64(t)
@@ -728,7 +768,7 @@ func strStarts(s: ptr<uint8>, prefix: ptr<uint8>) -> bool {
 func strCat(a: ptr<uint8>, b: ptr<uint8>) -> ptr<uint8> {
     var na = strLen(a)
     var nb = strLen(b)
-    var r: ptr<uint8> = asptr(alloc(na + nb + 1))
+    var r: ptr<uint8> = asptr(__nx_must(alloc(na + nb + 1)))
     memcpy(r, a, na)
     memcpy(r + na, b, nb + 1)
     return r
@@ -738,7 +778,7 @@ func strCat(a: ptr<uint8>, b: ptr<uint8>) -> ptr<uint8> {
 func pathJoin(a: ptr<uint8>, b: ptr<uint8>) -> ptr<uint8> {
     var na = strLen(a)
     var nb = strLen(b)
-    var r: ptr<uint8> = asptr(alloc(na + nb + 2))
+    var r: ptr<uint8> = asptr(__nx_must(alloc(na + nb + 2)))
     memcpy(r, a, na)
     r[na] = 47
     memcpy(r + na + 1, b, nb + 1)
@@ -987,6 +1027,9 @@ func fileReadAll(path: ptr<uint8>, len: ptr<int64>) -> ptr<uint8> {
         if n == cap {
             cap = cap * 2
             buf = asptr(realloc(buf, cap + 1))
+            if buf == null {
+                __nx_oom()
+            }
         }
         var r = fdRead(fd, buf + n, cap - n)
         if r == -4 {
@@ -1031,7 +1074,7 @@ func copyFile(from: ptr<uint8>, to: ptr<uint8>) -> int64 {
         fdClose(src)
         return dst
     }
-    var buf = alloc(65536)
+    var buf = __nx_must(alloc(65536))
     var res: int64 = 0
     while true {
         var r = fdRead(src, buf, 65536)
