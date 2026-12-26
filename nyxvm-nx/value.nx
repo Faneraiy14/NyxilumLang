@@ -117,7 +117,7 @@ struct GcHdr {
 }
 
 // типи об'єктів
-// 1 рядок, 2 масив, 3 словник, 4 функція, 5 корутина
+// 1 рядок, 2 масив, 3 словник, 4 функція, 5 корутина, 6 об'єкт хоста, 7 спільний буфер рядків (StrBig)
 
 func gcNew(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
     return gcNewAt(vm, t, size, asptr(alloc(32 + size)))
@@ -327,27 +327,48 @@ func gcAccount(vm: ptr<VM>, n: int64) {
 }
 
 // ---------- Рядки (UTF-16, як string у C#) ----------
+// Символи - одразу за заголовком, а в довгого рядка, який нарощують (s = s + ...), - у спільному буфері StrBig.
+// hash: 0 - не пораховано; -1 - не пораховано, і це вже наслідок склеювання; -2 - і буфер із нього вже зроблено
+// (strConcat)
 struct Str {
     len: int64
     hash: int64
+    data: ptr<uint16>
+}
+
+// Буфер із запасом: кілька рядків - початки одного тексту. Зайняте не змінюється ніколи, дописують лише за used,
+// тож рядки лишаються незмінними. Живе, доки живий хоч один такий рядок (gc.nx: gcMarkVal)
+struct StrBig {
+    used: int64
+    cap: int64
 }
 
 func sdat(s: ptr<Str>) -> ptr<uint16> {
-    return asptr(int64(s) + 16)
+    return s.data
+}
+
+// буфер рядка або null, коли символи при ньому самому
+func strBig(s: ptr<Str>) -> ptr<StrBig> {
+    if int64(s.data) == int64(s) + 24 {
+        return asptr(0)
+    }
+    return asptr(int64(s.data) - 16)
 }
 
 func strNew(vm: ptr<VM>, len: int64) -> ptr<Str> {
-    var s: ptr<Str> = asptr(gcNew(vm, 1, 16 + len * 2))
+    var s: ptr<Str> = asptr(gcNew(vm, 1, 24 + len * 2))
     s.len = len
     s.hash = 0
+    s.data = asptr(int64(s) + 24)
     return s
 }
 
 // рядок, вміст якого викликач одразу заповнить ЦІЛКОМ (без обнулення пам'яті)
 func strNewRaw(vm: ptr<VM>, len: int64) -> ptr<Str> {
-    var s: ptr<Str> = asptr(gcNewRaw(vm, 1, 16 + len * 2))
+    var s: ptr<Str> = asptr(gcNewRaw(vm, 1, 24 + len * 2))
     s.len = len
     s.hash = 0
+    s.data = asptr(int64(s) + 24)
     return s
 }
 
@@ -468,13 +489,73 @@ func strC(vm: ptr<VM>, s: ptr<uint8>) -> ptr<Str> {
     return strFrom8(vm, s, strLen(s))
 }
 
+// Довгий текст складають по шматочку: s = s + x. Копіювати щоразу все - квадратичний час (80 тис. рядків - понад
+// хвилину), тому третє склеювання поспіль переходить у буфер із запасом: далі дописується лише b, а новий рядок - це
+// заголовок на той самий буфер. Дописати може лише той, хто закінчується там, де й зайняте; решта копіює, як завжди.
+// Запас дістає лише перше продовження рядка: «шапка + x», «шапка + y»... - це різні тексти, а не один, що росте.
 func strConcat(vm: ptr<VM>, a: ptr<Str>, b: ptr<Str>) -> ptr<Str> {
-    var r = strNewRaw(vm, a.len + b.len)
+    var n = a.len + b.len
+    if n >= 256 && b.len <= a.len && !vm.PERM_MODE {
+        var g = strBig(a)
+        if g != null && g.used == a.len && g.cap >= n {
+            return strGrow(vm, g, b)
+        }
+        if a.hash == -1 && (g == null || g.used == a.len) {
+            g = strBigNew(vm, a, n)
+            if g != null {
+                a.hash = -2
+                return strGrow(vm, g, b)
+            }
+        }
+    }
+    var r = strNewRaw(vm, n)
+    if n >= 256 {
+        r.hash = -1
+    }
     if a.len > 0 {
         memcpy(sdat(r), sdat(a), a.len * 2)
     }
     if b.len > 0 {
         memcpy(asptr(int64(sdat(r)) + a.len * 2), sdat(b), b.len * 2)
+    }
+    return r
+}
+
+// буфер на n символів із запасом на половину, зайнятий вмістом a; null - нема пам'яті чи ліміт програми близько
+func strBigNew(vm: ptr<VM>, a: ptr<Str>, n: int64) -> ptr<StrBig> {
+    var size = 16 + (n + n / 2) * 2
+    if size < 65488 {
+        // блок однаково округлиться до степеня двійки (vmAllocNz) - узяти його весь
+        var full: int64 = 512
+        while full < size + 48 {
+            full = full * 2
+        }
+        size = full - 48
+    }
+    if vm.MEM_LIMIT > 0 && vm.HEAP_BYTES + size > vm.MEM_LIMIT / 2 {
+        return asptr(0)
+    }
+    var g: ptr<StrBig> = asptr(gcNewRaw(vm, 7, size))
+    if g == null {
+        return g
+    }
+    g.used = a.len
+    g.cap = (size - 16) / 2
+    memcpy(asptr(int64(g) + 16), sdat(a), a.len * 2)
+    return g
+}
+
+// дописати b у буфер; відповідь - рядок на весь зайнятий вміст
+func strGrow(vm: ptr<VM>, g: ptr<StrBig>, b: ptr<Str>) -> ptr<Str> {
+    memcpy(asptr(int64(g) + 16 + g.used * 2), sdat(b), b.len * 2)
+    g.used = g.used + b.len
+    var r: ptr<Str> = asptr(gcNewRaw(vm, 1, 24))
+    r.len = g.used
+    r.hash = -1
+    r.data = asptr(int64(g) + 16)
+    // під час позначення новий рядок одразу чорний, тож його буфер - теж
+    if vm.GC_PHASE == 1 {
+        gcHdr(g).mark = 1
     }
     return r
 }
@@ -515,7 +596,7 @@ func strEqC(s: ptr<Str>, c: ptr<uint8>) -> bool {
 // ключі з мережі, JSON чи запиту, підібрані в один кошик, робили кожну вставку O(n) - hash flooding).
 // Порядок обходу словника - порядок вставки, від хешу не залежить. 31 біт, не 0 (0 - «ще не пораховано»).
 func strHash(s: ptr<Str>) -> int64 {
-    if s.hash != 0 {
+    if s.hash > 0 {
         return s.hash
     }
     var h = sipHash13Units(sdat(s), s.len) & 2147483647
@@ -652,6 +733,17 @@ func sbNew() -> ptr<SB> {
     b.cap = 16
     b.len = 0
     b.s = asptr(alloc(32))
+    return b
+}
+
+// Будівник для одного числа в пам'яті викликача (mem - 96 байтів: SB і 32 символи; найдовше число - 24) - без купи
+func sbNum(vm: ptr<VM>, mem: ptr<void>, v: int64) -> ptr<SB> {
+    var b: ptr<SB> = asptr(mem)
+    b.s = asptr(int64(mem) + 32)
+    b.len = 0
+    b.cap = 32
+    b.over = false
+    sbFormatValue(vm, b, v)
     return b
 }
 
@@ -1077,6 +1169,40 @@ func sbU64(vm: ptr<VM>, b: ptr<SB>, v: int64) {
     }
 }
 
+// Звичайні дробові (1.5, 0.25, 19.99 - до 15 знаків) без довгої арифметики: найменше k, для якого x = m / 10^k.
+// m < 10^15 і 10^k до 10^22 - точні, а ділення заокруглює правильно, тож m / 10^k == x значить «цей запис читається
+// назад у x»; менше k не підійшло - отже, він найкоротший; двох таких m бути не може (сусідній double ближче, ніж
+// чверть останнього знака). Не знайшлось - загальний шлях
+func sbShort(vm: ptr<VM>, b: ptr<SB>, x: float64) -> bool {
+    var p: float64 = 1.0
+    for k in 1..23 {
+        p = p * 10.0
+        var t = x * p
+        if t >= 1000000000000000.0 {
+            return false
+        }
+        var m = int64(t + 0.5)
+        if float64(m) / p == x {
+            var dg = stackbuf(32)
+            var n: int64 = 0
+            var z = m
+            while z > 0 {
+                n = n + 1
+                z = z / 10
+            }
+            var i = n - 1
+            while i >= 0 {
+                dg[i] = uint8(m % 10)
+                m = m / 10
+                i = i - 1
+            }
+            sbDigits(vm, b, dg, n, n - k)
+            return true
+        }
+    }
+    return false
+}
+
 func sbDouble(vm: ptr<VM>, b: ptr<SB>, x: float64) {
     var bits = float64Bits(x)
     var ex = (bits >> 52) & 2047
@@ -1119,6 +1245,9 @@ func sbDouble(vm: ptr<VM>, b: ptr<SB>, x: float64) {
             sbU64(vm, b, f >> (0 - e))
             return
         }
+    }
+    if ex > 0 && sbShort(vm, b, dbl(bits & 9223372036854775807)) {
+        return
     }
     var st: ptr<int64> = asptr(stackbuf(3200))
     var r = st
@@ -1533,6 +1662,10 @@ func sbFormatValue(vm: ptr<VM>, b: ptr<SB>, v: int64) {
 func formatValue(vm: ptr<VM>, v: int64) -> ptr<Str> {
     if isStr(v) {
         return vstr(v)
+    }
+    if isNumber(v) {
+        var t = sbNum(vm, stackbuf(96), v)
+        return strFrom16(vm, t.s, t.len)
     }
     var b = sbNew()
     sbFormatValue(vm, b, v)
