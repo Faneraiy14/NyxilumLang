@@ -253,6 +253,7 @@ def argb_part():
                            and w.get_geometry().depth == 32]
                     if not win:
                         got[k] = "нема вікна з альфою"
+                        open(os.path.join(tmp, k), "w").close()
                         continue
                     g = win[0].get_geometry()
                     rects = sorted((r.x, r.y, r.width, r.height) for r in win[0].shape_get_rectangles(2).rectangles)
@@ -271,6 +272,7 @@ def argb_part():
                             n += d.next_event().type == X.ButtonPress
                         hits.append(n)
                     got[k] = (g.depth, rects, hits)
+                    open(os.path.join(tmp, k), "w").close()
             time.sleep(0.02)
         check("альфа: без форми мишу ловить усе вікно", got.get("a1"), (32, [(0, 0, 200, 100)], [0, 0]))
         check("альфа: клік поза видимим прямокутником дістає вікно під ним", got.get("a2"), (32, [(20, 10, 80, 40)], [1, 0]))
