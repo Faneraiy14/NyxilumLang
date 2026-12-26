@@ -25,7 +25,8 @@ run() {   # run РЕЖИМ ПРОГРАМА -> ВИВІД (у файл) і ко�
 check() {   # check НАЗВА ПРОГРАМА РЕЖИМИ...
     local name="$1" prog="$2" m; shift 2
     run 0 "$prog" base
-    if grep -qx '\[код 124\]' base; then slow=$((slow + 1)); return; fi
+    # 142 - той самий тайм-аут на macOS (perl alarm замість timeout)
+    if grep -qxE '\[код (124|142)\]' base; then slow=$((slow + 1)); return; fi
     for m in "$@"; do
         run "$m" "$prog" got
         if ! cmp -s base got; then

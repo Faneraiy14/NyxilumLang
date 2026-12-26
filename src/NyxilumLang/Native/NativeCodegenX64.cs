@@ -1533,8 +1533,8 @@ public sealed class NativeCodegenX64
             case "codeSync":
                 // видимість щойно записаного машинного коду - справа ARM (selfhost/x86_a64.nx); на x86 нічого
                 if (a.Count != 2) throw Err("codeSync(адреса, довжина)");
-                Gen(a[0], null);
-                Gen(a[1], T.I64);
+                Convert(Gen(a[0], T.VoidPtr), T.VoidPtr, "codeSync: адреса");
+                Convert(Gen(a[1], T.I64), T.I64, "codeSync: довжина");
                 return T.Void;
             case "fence":
                 if (a.Count != 0) throw Err("fence() без аргументів");
