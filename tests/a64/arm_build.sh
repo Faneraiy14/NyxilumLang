@@ -23,7 +23,7 @@ for f in tests/systems/[0-9][0-9]_*.nx; do
     cp tests/systems/$b.expected "$OUT/${b}_O.expected"
 done
 # швидкість (крок 3.24): bench.nx - на машині ARM64 поруч із bench.c від місцевого компілятора
-"$NXC" tests/bench/static/bench.nx -o "$OUT/nx_bench" --elf --arch arm64 --prelude $P
+"$NXC" tests/bench/static/bench.nx -O -o "$OUT/nx_bench" --elf --arch arm64 --prelude $P
 for t in div0 forms; do
     "$NXC" tests/a64/$t.nx -o "$OUT/$t" --elf --arch arm64 --prelude $P
 done

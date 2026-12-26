@@ -6,7 +6,8 @@
 // Модель (SELFHOST_ROADMAP.md, ARM64 крок 2):
 //   регістри   rax x0, rcx x1, rdx x2, rbx x3, rsi x4, rdi x5, r8 x6, r9 x7, r10 x9, r11 x10,
 //              r12..r15 x11..x14, rbp x29, rsp x28 (емульований стек: слоти по 8 байт, як у x86,
-//              бо справжній sp на Linux мусить бути вирівняний на 16); xmmN - dN/sN;
+//              бо справжній sp на Linux мусить бути вирівняний на 16); xmm0-7 - d0-d7, xmm8-15 - d21-d28
+//              (не d8-d15: їх у C зберігає викликаний, а функції Nx кличе й C - AppKit, JNI);
 //              x15..x17 - тимчасові транслятора, x30 - лише для виклику helper-ів.
 //   call/ret   буквально: адреса повернення на емульованому стеку (код покладається на розмітку
 //              кадру x86: [rbp+8] - адреса повернення, [rbp+16] - аргументи в стеку); перехід - bl/blr,
@@ -390,6 +391,15 @@ func xParseReg(s: ptr<uint8>, n: int64) -> int64 {
     return o.reg
 }
 
+// номер xmm -> номер d-регістра. xmm8-15 - дробові змінні nxc -O (cg_fregOn): d21-d28 вільні (d16-d20 - пари
+// push/pop, xpPlan; d29-d31 - __nx_fprem і віртуальний x87)
+func xXmmReg(k: int64) -> int64 {
+    if k >= 8 && k <= 15 {
+        return k + 13
+    }
+    return k
+}
+
 func xOperand(s0: ptr<uint8>, n0: int64) -> ptr<XO> {
     var n: int64 = 0
     var s = a64Trim(s0, n0, addr(n))
@@ -417,7 +427,7 @@ func xOperand(s0: ptr<uint8>, n0: int64) -> ptr<XO> {
     if s[0] == 37 {
         if n > 4 && s[1] == 120 && s[2] == 109 && s[3] == 109 {
             o.kind = XK_XMM
-            o.reg = xNum(s + 4, n - 4)
+            o.reg = xXmmReg(xNum(s + 4, n - 4))
             return o
         }
         if n >= 4 && s[1] == 102 && s[2] == 115 && s[3] == 58 {
@@ -1917,10 +1927,12 @@ func xOpenFlags(r: int64, tag: ptr<uint8>) {
 
 // __nx_fprem - спільний для Linux і macOS
 func xFprem(o: ptr<StrBuf>) {
-    // __nx_fprem: d31 = fmod(d31, d30) точно (залишок зі знаком діленого); d28, d29, x15..x17
+    // __nx_fprem: d31 = fmod(d31, d30) точно (залишок зі знаком діленого); d29, x16; d26-d28 (xmm13-15 -
+    // можуть бути дробовими змінними викликача) зберігаються на емульованому стеку
     o.add("__nx_fprem:\n")
     o.add("    fcmp d31, d31\n    b.vs .Lfp_ret\n")
     o.add("    fcmp d30, d30\n    b.vs .Lfp_b\n")
+    o.add("    sub x28, x28, #24\n    str d26, [x28]\n    str d27, [x28, #8]\n    str d28, [x28, #16]\n")
     o.add("    fabs d29, d31\n    fabs d28, d30\n")
     o.add("    fmov x16, d29\n    lsr x16, x16, #52\n    cmp x16, #2047\n    b.eq .Lfp_nan\n")
     o.add("    fcmp d28, #0\n    b.eq .Lfp_nan\n")
@@ -1929,9 +1941,10 @@ func xFprem(o: ptr<StrBuf>) {
     o.add(".Lfp_dbl:\n    fadd d26, d27, d27\n    fcmp d26, d29\n    b.gt .Lfp_sub\n    fmov d27, d26\n    b .Lfp_dbl\n")
     o.add(".Lfp_sub:\n    fsub d29, d29, d27\n    b .Lfp_loop\n")
     o.add(".Lfp_done:\n    fmov x16, d31\n    tbz x16, #63, .Lfp_pos\n    fneg d29, d29\n")
-    o.add(".Lfp_pos:\n    fmov d31, d29\n    ret\n")
+    o.add(".Lfp_pos:\n    fmov d31, d29\n    b .Lfp_out\n")
     o.add(".Lfp_b:\n    fmov d31, d30\n    ret\n")
     o.add(".Lfp_nan:\n    movz x16, #65528, lsl #48\n    fmov d31, x16\n")
+    o.add(".Lfp_out:\n    ldr d26, [x28]\n    ldr d27, [x28, #8]\n    ldr d28, [x28, #16]\n    add x28, x28, #24\n")
     o.add(".Lfp_ret:\n    ret\n")
 }
 
@@ -2801,7 +2814,7 @@ func xRuntimeMac() {
 // (ціле) або d(16+d) (дробове), d < XP_MAX. Бар'єр (будь-що, крім звичайних інструкцій: мітка,
 // директива, коментар, j*, call, ret, leave, syscall, rep, lock, інше згадування %rsp) скасовує всі
 // відкриті push - вони лишаються в пам'яті, як були. Рантайм: x22-x26 займає лише __nx_sys macOS
-// (syscall - бар'єр), d16-d20 не чіпає ніхто (__nx_fprem - d27-d31).
+// (syscall - бар'єр), d16-d20 не чіпає ніхто (__nx_fprem - d29-d31, а d26-d28 зберігає).
 var XP_MAX: int64 = 5
 var xa_pp: ptr<int64> = null   // на рядок: 0 - як є; 1 - пропустити; t*100+d (+ рег*1000) - пара
 
@@ -2896,7 +2909,7 @@ func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
         var e1: int64 = 0
         var x = xpXmm(s, 10, n, addr(e1))
         if x >= 0 && n - e1 == 8 && xpPre(s + e1, 8, ", (%rsp)") {
-            reg[0] = x
+            reg[0] = xXmmReg(x)
             return 5
         }
         // інший movsd без %rsp (у -8(%rbp), (%rax), між xmm) значень у d16-d20 не чіпає
@@ -2909,7 +2922,7 @@ func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
         var e2: int64 = 0
         var x2 = xpXmm(s, 18, n, addr(e2))
         if x2 >= 0 && e2 == n {
-            reg[0] = x2
+            reg[0] = xXmmReg(x2)
             return 6
         }
         return 1
