@@ -161,6 +161,18 @@ if [ -f "modules/main.nx" ]; then
     fi
 fi
 
+# змінні верхнього рівня в кількох файлах (27.12.2026; C# заморожено раніше)
+if [ $MODE != cs ]; then
+    out=$(cd modules && timeout "$TIMEOUT_SEC" "$EXE" names_main.nx 2>&1)
+    if [ "$out" = ok ]; then
+        echo "✅ modules/names_main.nx"
+        pass=$((pass+1))
+    else
+        echo "❌ modules/names_main.nx: $out"
+        fail=$((fail+1)); failed+=("modules/names_main.nx")
+    fi
+fi
+
 # REPL: глобальна var і func, оголошені на одному рядку, мають лишатись
 # видимими й зі своїм значенням на наступних рядках (VirtualMachine.Globals
 # + Compiler.Compile(knownGlobals) в Nx.cs). print() при цьому не

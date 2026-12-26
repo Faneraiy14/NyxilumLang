@@ -99,6 +99,8 @@ var cgFrames = []              // стек [вид, stored, exposed, base, ок�
 var cgRangeVars = []           // змінні for i in a..b, у тілі яких ми зараз
 var cgTryDepth = 0
 var cgGlobalNames = newMap()
+var cgTopNames = newMap()       // ті з них, що їх оголошує верхній рівень файлу cgTopFile
+var cgTopFile = -1
 var cgAtTopLevel = false
 var cgExterns = newMap()
 var cgCompiledFunctionNames = newMap()
@@ -203,6 +205,8 @@ func cgReset() {
     cgPushFrame(cgFR_FUNC)
     cgTryDepth = 0
     cgGlobalNames = newMap()
+    cgTopNames = newMap()
+    cgTopFile = -1
     cgAtTopLevel = false
     cgExterns = newMap()
     cgCompiledFunctionNames = newMap()
@@ -212,13 +216,13 @@ func cgReset() {
 // глобальні імена: var на верхньому рівні, зокрема всередині for/if/while/try верхнього рівня (12.12) -
 // функції компілюються раніше за код верхнього рівня, тож імена треба знати наперед. У тіла функцій,
 // лямбд і структур не заходити - там var локальні.
-func cgCollectGlobals(node) {
+func cgCollectGlobals(node, into) {
     if (node == null) {
         return
     }
     if (typeOf(node) == "array") {
         for x in node {
-            cgCollectGlobals(x)
+            cgCollectGlobals(x, into)
         }
         return
     }
@@ -230,12 +234,12 @@ func cgCollectGlobals(node) {
         return
     }
     if (kind == "VariableDeclaration") {
-        mapSet(cgGlobalNames, mapGet(node, "Name"), true)
+        mapSet(into, mapGet(node, "Name"), true)
     }
     for k in mapKeys(node) {
         var v = mapGet(node, k)
         if (typeOf(v) == "map" || typeOf(v) == "array") {
-            cgCollectGlobals(v)
+            cgCollectGlobals(v, into)
         }
     }
 }
@@ -471,7 +475,7 @@ func cgCompile(program) {
     cgRegisterExterns(statements)
 
     for stmt in statements {
-        cgCollectGlobals(stmt)
+        cgCollectGlobals(stmt, cgGlobalNames)
     }
 
     // Фаза E9: номер файлу кожного статементу верхнього рівня (0 - вхідний)
@@ -529,6 +533,7 @@ func cgCompile(program) {
         var stmt = statements[si]
         if (mapGet(stmt, "kind") != "FunctionDeclaration") {
             cgMarkFile(fileIdx[si])
+            cgEnterFile(statements, fileIdx, fileIdx[si])
             if (fileIdx[si] > 0) {
                 try {
                     cgCompileStatement(stmt)
@@ -721,18 +726,60 @@ func cgPushFrame(kind) {
     append(cgFrames, [kind, newMap(), newMap(), cgVarCounter, []])
 }
 
-func cgNoteStore(name) {
+func cgNoteStored(name) {
     mapSet(cgFrames[len(cgFrames) - 1][1], name, true)
     cgSyncPre(mapGet(cgVars, name))
+}
+
+func cgNoteStore(name) {
+    cgNoteStored(name)
     if (cgTopGlobal(name)) {
         cgToGlobal(name)
     }
 }
 
-// Глобальна змінна і for/catch з тим самим ім'ям на верхньому рівні: у їхньому тілі ім'я - слот, кожен запис - ще й у
-// глобальну, а після - знову глобальна (докладно - bcTopGlobal у selfhost/bytecode.nx)
+// Глобальна змінна і for/catch з тим самим ім'ям на верхньому рівні того самого файлу: у їхньому тілі ім'я має ще й
+// слот, запис - в обидва місця, а після слота нема (докладно - bcTopGlobal у selfhost/bytecode.nx)
 func cgTopGlobal(name) {
-    return cgAtTopLevel && mapHas(cgGlobalNames, name)
+    return cgAtTopLevel && mapHas(cgTopNames, name)
+}
+
+// далі - оператори файлу fi: зібрати його імена; слоти, які вони мали від циклів інших файлів, забути
+func cgEnterFile(statements, fileIdx, fi) {
+    if (fi == cgTopFile) {
+        return
+    }
+    cgTopFile = fi
+    cgTopNames = newMap()
+    for i in 0..len(statements) {
+        if (fileIdx[i] == fi) {
+            cgCollectGlobals(statements[i], cgTopNames)
+        }
+    }
+    for nm in mapKeys(cgVars) {
+        if (mapHas(cgTopNames, nm)) {
+            cgDropVar(nm)
+        }
+    }
+}
+
+// окремий слот name у рамці циклу f або null
+func cgPreOf(f, name) {
+    for pre in f[4] {
+        if (pre[0] == name && pre[1] == mapGet(cgVars, name)) {
+            return pre
+        }
+    }
+    return null
+}
+
+// значення імені, що має слот
+func cgLoadName(name) {
+    if (cgTopGlobal(name)) {
+        cgEmit1(cgOP_GET_GLOBAL, cgAddConstant(cgConstStr(name)))
+    } else {
+        cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, name))
+    }
 }
 
 // значення слота name - у глобальну
@@ -798,7 +845,9 @@ func cgReadInLoop(name) {
             break
         }
         if (f[0] == cgFR_LOOP && mapHas(f[2], name) && mapGet(f[2], name) == mapGet(cgVars, name)) {
-            res = f
+            if (!cgTopGlobal(name) || cgPreOf(f, name) != null) {
+                res = f
+            }
         }
         i = i - 1
     }
@@ -822,14 +871,13 @@ func cgSlotFor(name) {
     if (f == null) {
         return cur
     }
-    for pre in f[4] {
-        if (pre[0] == name && pre[1] == cur) {
-            mapSet(cgVars, name, pre[2])
-            cgDeclareVar(pre[2], name)
-            return pre[2]
-        }
+    var pre = cgPreOf(f, name)
+    if (pre == null) {
+        return cur
     }
-    return cur
+    mapSet(cgVars, name, pre[2])
+    cgDeclareVar(pre[2], name)
+    return pre[2]
 }
 
 // імена, які оголошує n (вкладені функції й лямбди мають власні змінні)
@@ -911,7 +959,7 @@ func cgLoopFrame(cond, body, rangeVar) {
         var decl = newMap()
         cgDeclared(body, decl)
         for nm in mapKeys(cgVars) {
-            if (mapHas(decl, nm) && (nm == rangeVar || cgMentions(cond, nm) || cgMayReadFirst(body, nm))) {
+            if (mapHas(decl, nm) && (nm == rangeVar || (!cgTopGlobal(nm) && (cgMentions(cond, nm) || cgMayReadFirst(body, nm))))) {
                 var from = mapGet(cgVars, nm)
                 append(pre, [nm, from, cgVarCounter])
                 if (nm != rangeVar) {
@@ -1014,7 +1062,7 @@ func cgCompileStatementCore(stmt) {
                 // ми в тілі for чи catch з цим самим ім'ям: воно тут - слот, правило - як у функції
                 cgEmit1(cgOP_GET_GLOBAL, cgAddConstant(cgConstStr(vName)))
                 cgEmit1(cgOP_STORE_VAR, cgSlotFor(vName))
-                cgNoteStore(vName)
+                cgNoteStored(vName)
             }
         } else {
             var slot = cgSlotFor(vName)
@@ -1131,8 +1179,8 @@ func cgCompileStatementCore(stmt) {
             }
             if (drop) {
                 cgDropVar(varName)
-            } else if (cgTopGlobal(varName)) {
-                cgToGlobal(varName)
+            } else if (cgTopGlobal(varName) && outerSlot >= 0 && outerSlot != elSlot) {
+                cgToGlobal(varName)         // знову лічильник зовнішнього for
             }
             return
         }
@@ -1454,7 +1502,7 @@ func cgCompileExpression(expr) {
         var name = mapGet(expr, "Name")
         if (mapHas(cgVars, name)) {
             cgNoteRead(name)
-            cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, name))
+            cgLoadName(name)
             return
         }
         if (mapHas(cgGlobalNames, name)) {
@@ -1562,7 +1610,7 @@ func cgCompileExpression(expr) {
         // змінна ближча за функцію з тим самим ім'ям: func run(filter, x) { return filter(x) } кличе параметр
         if (mapHas(cgVars, fn)) {
             cgNoteRead(fn)
-            cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, fn))
+            cgLoadName(fn)
             cgCompileArgs(args)
             cgEmit1(cgOP_CALL_VALUE, len(args))
             return
