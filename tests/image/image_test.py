@@ -206,6 +206,35 @@ r, _ = dump(jprog(2000), True)
 ok("прогресивний JPEG: 16384x2441 і 2000 сканів з EOB-серіями -> зіпсовано швидко (%.1f с)" % (time.time() - t0),
    isinstance(r, str) and r.startswith("ERR") and time.time() - t0 < 10, r)
 
+# --- недокачаний JPEG: файл обірвано на кожному байті ---
+def cuts(data, mcu):
+    p = os.path.join(T, "cut.jpg"); open(p, "wb").write(data)
+    r = subprocess.run([NX, os.path.join(HERE, "cuts.nx")], capture_output=True, text=True, timeout=120,
+                       env=dict(os.environ, NX_NO_CACHE="1", NX_HEADLESS="1", IMG_FILE=p, IMG_MCU=str(mcu)))
+    return (r.stdout + r.stderr).strip()
+small = photo.resize((48, 40))
+for name, kw, mcu in [("4:2:0", dict(quality=60, subsampling=2), 16), ("4:4:4", dict(quality=60, subsampling=0), 8)]:
+    n = -(-48 // mcu) * -(-40 // mcu)
+    got = cuts(jpg(small, **kw), mcu)
+    # без двох байтів EOI кожен квадрат цілий; коротше - на останніх байтах бракує хоч одного
+    ok("недокачаний JPEG %s: ціле - як було, решта сіра" % name, got.startswith("показано True хиб 0 без ознаки 0 цілий True квадратів ") and
+       int(got.split()[-1]) >= n - 1, (got, n))
+got = cuts(jpg(small.convert("L"), quality=60), 8)
+ok("недокачаний JPEG сірий", got.startswith("показано True хиб 0 без ознаки 0 цілий True"), got)
+got = cuts(jpg(small, quality=60, progressive=True), 0)
+ok("недокачаний прогресивний JPEG: без падіння, з ознакою", got.startswith("показано True хиб 0 без ознаки 0 цілий True"), got)
+data = jpg(photo, quality=85, progressive=True)
+full = dump(data)[1]
+def far(cut):
+    sz, px = dump(data[:int(len(data) * cut)])
+    return 999 if px is None else sum(abs((a >> s & 255) - (b >> s & 255)) for a, b in zip(px, full) for s in (0, 8, 16)) / (3 * len(full))
+e = [far(c) for c in (0.3, 0.6, 0.9, 1)]
+ok("прогресивний: що більше прийшло, то ближче до цілої (похибки %s)" % ", ".join("%.2f" % v for v in e), e[0] < 40 and e[0] > e[1] > e[2] > e[3] == 0, e)
+# крихітний файл з величезним SOF, обірваний у даних, - і далі зіпсовано
+t0 = time.time()
+r, _ = dump(jbig(1)[:-2] + b"\x00" * 40, True)
+ok("JPEG: SOF 16384x2441 і 40 байтів даних -> зіпсовано (%.1f с)" % (time.time() - t0), isinstance(r, str) and r.startswith("ERR"), r)
+
 # --- surfaceImage / imageResize ---
 src = Image.new("RGBA", (40, 20), (255, 0, 0, 255))
 for x in range(20, 40):
