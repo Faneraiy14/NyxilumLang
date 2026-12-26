@@ -137,12 +137,14 @@ done
 
 # зловмисні .nxb, які знайшли аудитори (tests/fuzz/regress/vm-*.nxb; не насіння мутатора - щоб не зсувати
 # золото mut:N): обидві VM - однаковий вивід, без падіння. vm-coro-try-underflow (13.12): try у корутині
-# нижче її бази стеку + yield + повторний resume -> раніше від'ємний SP і запис перед буфером стеку
+# нижче її бази стеку + yield + повторний resume -> раніше від'ємний SP і запис перед буфером стеку.
+# vm-jump-negative-hot (26.12): гарячий перехід назад на адресу -1000000000, чию помилку ловить try, -> перекладач
+# брав 8 ГБ і читав перед кодом; видно лише з обмеженням пам'яті, тому ulimit
 if [ "${MUTATE:-0}" -gt 0 ]; then
     for f in "$ROOT"/tests/fuzz/regress/vm-*.nxb; do
         [ -f "$f" ] || continue
         cvm "reg:$(basename "$f")" timeout 5 "$NYXVM_C" "$f"
-        out2=$(timeout 5 "$NYXVM_NX" "$f" 2>&1 </dev/null; echo "[код $?]"); c2=${out2##*\[код }; c2=${c2%\]}
+        out2=$(ulimit -v 2000000 2>/dev/null; timeout 5 "$NYXVM_NX" "$f" 2>&1 </dev/null; echo "[код $?]"); c2=${out2##*\[код }; c2=${c2%\]}
         total=$((total+1))
         if [ "$c2" -gt 128 ] && [ "$c2" != 124 ]; then echo "❌ $(basename "$f"): nyxvm-nx упала (код $c2)"; fail=$((fail+1)); failed+=("$(basename "$f")")
         elif same "$out2"; then pass=$((pass+1))
