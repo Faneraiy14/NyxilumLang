@@ -296,16 +296,30 @@ func nhCmdBuild() -> int32 {
 // nx update-self [--check] [--force] [--version vX] -> скрипт tools/update-self.nx (на самій мові,
 // виконується цим самим nx): аргументи скрипта - шлях до nx, версія, платформа, далі - як є
 func nhCmdUpdateSelf() -> int32 {
+    return nhRunToolScript("update-self")
+}
+
+// nx learn ... -> скрипт tools/learn.nx, завдання - tools/learn/*.txt
+func nhCmdLearn() -> int32 {
+    return nhRunToolScript("learn")
+}
+
+func nhRunToolScript(cmd: ptr<uint8>) -> int32 {
     var exe = hExe()
+    var file = strCat(cmd, ".nx")
     var script: ptr<uint8> = null
     var env = envGet("NX_TOOLS")   // (Windows: alloc-рядок - живе до кінця команди)
-    if env != null && env[0] != 0 && hIsFile(hPathJoin(env, "update-self.nx")) {
-        script = hPathJoin(env, "update-self.nx")
-    } else if hIsFile(hPathJoin(hPathJoin(hDirName(exe), "tools"), "update-self.nx")) {
-        script = hPathJoin(hPathJoin(hDirName(exe), "tools"), "update-self.nx")
+    if env != null && env[0] != 0 && hIsFile(hPathJoin(env, file)) {
+        script = hPathJoin(env, file)
+    } else if hIsFile(hPathJoin(hPathJoin(hDirName(exe), "tools"), file)) {
+        script = hPathJoin(hPathJoin(hDirName(exe), "tools"), file)
     }
     if script == null {
-        fdWriteStr(2, "nx: «update-self» - tools/update-self.nx не знайдено поруч із nx\n")
+        fdWriteStr(2, "nx: «")
+        fdWriteStr(2, cmd)
+        fdWriteStr(2, "» - tools/")
+        fdWriteStr(2, file)
+        fdWriteStr(2, " не знайдено поруч із nx\n")
         return 1
     }
     var av: ptr<ptr<uint8>> = asptr(alloc((argCount() + 2) * 8))
@@ -449,8 +463,138 @@ func nhCmdCompileNative() -> int32 {
     return runTool("nxc", "compile-native", av, k)
 }
 
+// nx native [--fast] файл.nx [аргументи] - зібрати системний режим для цієї машини й одразу запустити.
+// Типово - з перевірками пам'яті (--check: межі, null, після free, витоки), --fast - без них і з -O.
+// Програма - у кеші (nhNativeOut), одна на файл: нова збірка замінює стару, тож тека не росте
+func nhCmdNative() -> int32 {
+    var first: int64 = 2
+    var fast = false
+    if argCount() > 2 && strEq(arg(2), "--fast") {
+        fast = true
+        first = 3
+    }
+    if argCount() <= first {
+        fdWriteStr(2, "використання: nx native [--fast] файл.nx [аргументи програми]\n    зібрати файл у системному режимі й одразу запустити; типово - з перевірками пам'яті (межі масивів, null, після free, витоки)\n    --fast - без перевірок, зате швидше\n")
+        return 1
+    }
+    if sbOn() {
+        // зібрана програма - звичайний процес, пісочниця її не втримає
+        fdWriteStr(2, "nx: native - у пісочниці (NX_SANDBOX=1) заборонено\n")
+        return 1
+    }
+    var src = arg(first)
+    if !hIsFile(src) {
+        fdWriteStr(2, "nx: native - нема файлу '")
+        fdWriteStr(2, src)
+        fdWriteStr(2, "'\n")
+        return 1
+    }
+    var nxc = findTool("nxc")
+    if nxc == null {
+        fdWriteStr(2, "nx: native - компілятора nxc не знайдено (шукаю в $NX_TOOLS, tools/ поруч із nx і поруч із nx)\n")
+        return 1
+    }
+    var out = nhNativeOut(src)
+    if out != null && fast {
+        out = strCat(out, "-fast")
+    }
+    if out == null {
+        fdWriteStr(2, "nx: native - немає теки кешу (HOME, XDG_CACHE_HOME чи LOCALAPPDATA)\n")
+        return 1
+    }
+    // збираємо в окремий файл і ставимо на місце перейменуванням: стара програма може ще працювати
+    var num = hInt(pid())
+    var tmp = hCat3(out, ".", num)
+    if isWindows() {
+        tmp = strCat(tmp, ".exe")
+        out = strCat(out, ".exe")
+    }
+    var c = procNew(nxc)
+    c.arg(src)
+    c.arg("-o")
+    c.arg(tmp)
+    if fast {
+        c.arg("-O")
+    } else {
+        c.arg("--check")
+    }
+    if macIsMac() {
+        c.arg("--macho")
+        if !hostIsArm64() {
+            c.arg("--arch")
+            c.arg("x64")
+        }
+    } else if isWindows() {
+        c.arg("--pe")
+        c.arg("--target")
+        c.arg("windows-x64")
+    } else {
+        c.arg("--elf")
+        if hostIsArm64() {
+            c.arg("--arch")
+            c.arg("arm64")
+        }
+    }
+    var lib = nhStdlibDir()
+    if lib != null {
+        c.arg("--lib")
+        c.arg(lib)
+    }
+    var p = c.start()
+    if p == null {
+        fdWriteStr(2, "nx: native - не вдалося запустити nxc: ")
+        fdWriteStr(2, hOsError(c.err))
+        fdWriteStr(2, "\n")
+        return 1
+    }
+    p.wait()
+    if p.code != 0 {
+        removeFile(tmp)
+        return int32(p.code)
+    }
+    var n = argCount() - first - 1
+    var av = nhArgsFrom(first + 1)
+    if renamePath(tmp, out) == 0 {
+        return runExe(out, av, n)
+    }
+    // Windows не замінює програму, яка саме працює: ця - зі свого тимчасового файлу
+    var code = runExe(tmp, av, n)
+    removeFile(tmp)
+    return code
+}
+
+// де лежить програма, зібрана з файлу src: <кеш>/nyxilum-native/<ім'я>-<хеш повного шляху>; null - нема теки кешу
+func nhNativeOut(src: ptr<uint8>) -> ptr<uint8> {
+    var root = nhCacheRoot("nyxilum-native")
+    if root == null {
+        return root
+    }
+    var full = hFullPath(src)
+    var h: int64 = 1469598103934665603
+    var start: int64 = 0
+    var i: int64 = 0
+    while full[i] != 0 {
+        h = (h ^ int64(full[i])) * 1099511628211
+        if hIsSep(full[i]) {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var end = i
+    if end - start > 3 && strEq(full + end - 3, ".nx") {
+        end = end - 3
+    }
+    // довге ім'я не вмістилося б у межу файлової системи (255 байтів)
+    if end - start > 120 {
+        end = start + 120
+    }
+    var name = hSub(full, start, end)
+    var num = hInt(h & 9223372036854775807)
+    return hPathJoin(root, hCat3(name, "-", num))
+}
+
 func nhHelp() -> int32 {
-    fdWriteStr(1, "Використання: nx                               - REPL\n              nx файл.nx|файл.nxb [аргументи]  - виконати (або: nx run файл ...)\n              nx build --bytecode файл.nx [-o файл.nxb]\n              nx compile-native файл.nx -o програма [--target linux-x64|windows-x64|linux-arm64|macos-arm64|macos-x64] [--obj] [--check] [--no-contracts] [--prove] [--safe]\n              nx format|lint|check|ast файл.nx\n              nx install [owner/repo[@ref]] | uninstall ім'я | update [ім'я]\n              nx update-self [--check] [--force]  - оновити nx до нового релізу\n              nx --version\n              nx --env K=V [--env K=V ...] ...  - змінні оточення аргументами (перед усім іншим)\nNX_SANDBOX=1 - пісочниця: файли лише в робочій теці, без мережі й процесів\n")
+    fdWriteStr(1, "Використання: nx                               - REPL\n              nx файл.nx|файл.nxb [аргументи]  - виконати (або: nx run файл ...)\n              nx build --bytecode файл.nx [-o файл.nxb]\n              nx compile-native файл.nx -o програма [--target linux-x64|windows-x64|linux-arm64|macos-arm64|macos-x64] [--obj] [--check] [--no-contracts] [--prove] [--safe]\n              nx native [--fast] файл.nx [аргументи]  - зібрати в системному режимі з перевірками пам'яті й одразу запустити\n              nx learn [check|hint|list|...]   - курс мови: завдання з перевіркою (nx learn help)\n              nx format|lint|check|ast файл.nx\n              nx install [owner/repo[@ref]] | uninstall ім'я | update [ім'я]\n              nx update-self [--check] [--force]  - оновити nx до нового релізу\n              nx --version\n              nx --env K=V [--env K=V ...] ...  - змінні оточення аргументами (перед усім іншим)\nNX_SANDBOX=1 - пісочниця: файли лише в робочій теці, без мережі й процесів\n")
     return 0
 }
 
@@ -617,6 +761,12 @@ func main() -> int32 {
     }
     if strEq(cmd, "compile-native") {
         return nhCmdCompileNative()
+    }
+    if strEq(cmd, "native") {
+        return nhCmdNative()
+    }
+    if strEq(cmd, "learn") {
+        return nhCmdLearn()
     }
     if strEq(cmd, "update-self") {
         return nhCmdUpdateSelf()

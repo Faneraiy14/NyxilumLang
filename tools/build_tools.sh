@@ -31,4 +31,8 @@ else cp "$NXC" "$OUT/nxc"; chmod +x "$OUT/nxc"; fi
 cp selfhost/prelude/X64Prelude.nx selfhost/prelude/X64WinPrelude.nx selfhost/prelude/X64Check.nx selfhost/prelude/X64Contract.nx "$OUT/prelude/"
 # nx update-self - скрипт мови (виконує сам nx), однаковий для всіх ОС
 cp tools/update-self.nx "$OUT/"
+# nx learn - скрипт і завдання курсу (без розв'язків: вони лише в tests/learn)
+cp tools/learn.nx "$OUT/"
+rm -rf "$OUT/learn"
+cp -r tools/learn "$OUT/learn"
 echo "інструменти: $OUT"
