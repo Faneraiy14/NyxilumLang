@@ -52,6 +52,8 @@ for i in 0..n { }
 return 0 }
 func main() { }'
     try no 01 "main()" <<< 'func hello() { }'
+    try no 41 "for b in all" <<< "$(sed 's/for b in all {/for i in 0..all.len { var b = all.get(i)/' 41_for_in.nx)"
+    try no 38 "впала" <<< "$(sed 's/if x >= 0 .*{/if true {/' 38_picture.nx)"
     # чекає вводу, якого в завданні нема: одразу кінець вводу, а не 10 секунд мовчання
     try no 01 "" <<< 'import "sys/input"
 func main() { free(inputLine())

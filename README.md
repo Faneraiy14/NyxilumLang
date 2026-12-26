@@ -37,7 +37,7 @@ func main() {
 
 ## Quick Start
 
-Learn the language in the terminal: `nx learn` (37 tasks in Ukrainian with automatic checks, hints and progress).
+Learn the language in the terminal: `nx learn` (42 tasks in Ukrainian with automatic checks, hints and progress).
 
 Prebuilt binary (no .NET required) — see [INSTALL.md](INSTALL.md), available
 for Windows, Linux, and Mac.
