@@ -148,6 +148,9 @@ for name, raw in [("CL + TE", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length
                   ("понад 200 заголовків", b"GET / HTTP/1.1\r\nHost: x\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(250)) + b"\r\n")]:
     st = split(http(raw))[0]
     ok("400: " + name, st.startswith("HTTP/1.1 400"), st)
+for n, want in ((200, "200"), (201, "400")):      # рівно на межі, останнє ім'я - в останньому рядку
+    st = split(http(b"GET / HTTP/1.1\r\nConnection: close\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(n - 1)) + b"\r\n"))[0][9:12]
+    ok("%d різних заголовків - %s" % (n, want), st == want, st)
 # 10 тис. різних імен у 61 КБ: кожне звірялось з усіма попередніми - 0,6 с процесора на запит, сервер стояв для всіх
 abc = "abcdefghijklmnopqrstuvwxyz"
 many = "".join(a + b + c + ":\r\n" for a in abc for b in abc for c in abc[:15]).encode()

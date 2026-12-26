@@ -27,6 +27,7 @@ for f in "$HERE"/seeds/* "$ROOT/src/NyxilumLang/Runtime/Canvas/Fonts/NotoSans-Re
     step=$N; case $k in tar | zip) [ "$N" -gt 1000 ] && step=1000 ;; esac
     i=0
     while [ $i -lt "$N" ]; do
+        [ $((N - i)) -lt "$step" ] && step=$((N - i))
         out=$(timeout $((60 + step / 100)) ./fuzz "$k" "$f" "$step" $((S + i)) mark 2>&1); code=$?
         rm -rf ./o; mkdir o
         [ $code = 0 ] || break
