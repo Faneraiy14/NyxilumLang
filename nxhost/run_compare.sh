@@ -97,9 +97,9 @@ compare() {
         same=$((same+1))
         return
     fi
-    if grep -q "Функція '[^']*' недоступна" "$WORK/nn"; then
+    if grep -q "Функція '[^']*' недоступна\|extern-функція '[^']*' .*не зареєстрована" "$WORK/nn"; then
         local fn
-        fn=$(grep -o "Функція '[^']*' недоступна" "$WORK/nn" | head -1 | sed "s/Функція '\([^']*\)'.*/\1/")
+        fn=$(grep -o "ункція '[^']*'" "$WORK/nn" | head -1 | sed "s/ункція '\([^']*\)'/\1/")
         echo "⏭️  $name — не підтримано ($fn)"
         unsup=$((unsup+1)); unsups+=("$name ($fn)")
         return

@@ -33,7 +33,7 @@ fi
 # (потребують NX_SANDBOX=1 і готують/прибирають теки/symlink навколо
 # запуску, тут пройшли б без сенсу чи забруднили б диск поза sandbox).
 # nx-next свідомо не має полотна surface* і pty ("Функція ... недоступна") - лише C#
-NEXT_SKIP="test_pty.nx test_surface.nx test_surface_scale.nx test_surface_ttf.nx test_surface_pixels.nx"
+NEXT_SKIP="test_pty.nx test_surface.nx test_surface_scale.nx test_surface_ttf.nx test_surface_pixels.nx test_surface_huge.nx"
 # CS_SKIP - помилки мови, виправлені після заморозки C# (бітові операції й toInt поза int32, sin/cos/tan великих аргументів - 13.12),
 # і нове в мові, якого C# не знає (контракти requires/ensures - 19.12): у C#-прогоні не запускати
 # test_redeclare.nx - 21.12: повторні var, присвоєння як вираз (C# має ті самі вади, що були й тут)
