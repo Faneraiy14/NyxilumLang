@@ -977,7 +977,7 @@ is a compile error.
 
 ### When memory runs out (system mode)
 
-A small `alloc`/`new`, `spawn` and everything that grows by itself (`Vec`, `StrBuf`, `Json`, reading a whole file) always
+A small `alloc`/`new`, `spawn` and everything that grows by itself (`Vec`, `StrBuf`, `Map`, `Json`, strings, reading a whole file) always
 get their memory: if the system has no more, the program writes "Забракло пам'яті: система більше не дає її програмі"
 (out of memory) to stderr and exits with code 1. A large block (over ~64 KB) you ask for yourself is different: `alloc`
 and `realloc` return `null` and the program may do without it, so check that result.

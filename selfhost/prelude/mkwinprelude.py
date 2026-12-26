@@ -176,7 +176,7 @@ func envSetOver(kv: ptr<uint8>) -> bool {
     if eq <= 0 {
         return false
     }
-    var k: ptr<uint8> = asptr(alloc(eq + 1))
+    var k: ptr<uint8> = asptr(__nx_must(alloc(eq + 1)))
     memcpy(k, kv, eq)
     k[eq] = 0
     var wk = __nx_wide(k)
@@ -193,7 +193,7 @@ func envGet(name: ptr<uint8>) -> ptr<uint8> {
     var w = __nx_wide(name)
     var cap: int64 = 512
     while true {
-        var buf: ptr<uint16> = asptr(alloc(cap * 2))
+        var buf: ptr<uint16> = asptr(__nx_must(alloc(cap * 2)))
         var n = wincall("GetEnvironmentVariableW", w, buf, cap) & 4294967295
         if n == 0 {
             free(buf)
@@ -242,7 +242,7 @@ func __nx_winerr() -> int64 {
 // шлях Windows (C:\\a\\b) -> вигляд усередині програми (/C:/a/b); s звільняється
 func __nx_unixpath(s: ptr<uint8>) -> ptr<uint8> {
     var n = strLen(s)
-    var o: ptr<uint8> = asptr(alloc(n + 2))
+    var o: ptr<uint8> = asptr(__nx_must(alloc(n + 2)))
     var k: int64 = 0
     if n >= 2 && s[1] == 58 {
         o[0] = 47
@@ -271,7 +271,7 @@ func __nx_wpath(p: ptr<uint8>) -> ptr<uint16> {
 // UTF-8 -> UTF-16 з нулем (alloc)
 func __nx_wide(s: ptr<uint8>) -> ptr<uint16> {
     var n = wincall("MultiByteToWideChar", 65001, 0, s, -1, 0, 0) & 4294967295
-    var w: ptr<uint16> = asptr(alloc(n * 2 + 2))
+    var w: ptr<uint16> = asptr(__nx_must(alloc(n * 2 + 2)))
     wincall("MultiByteToWideChar", 65001, 0, s, -1, w, n)
     return w
 }
@@ -279,7 +279,7 @@ func __nx_wide(s: ptr<uint8>) -> ptr<uint16> {
 // UTF-16 з нулем -> UTF-8 з нулем (alloc)
 func __nx_utf8(w: ptr<uint16>) -> ptr<uint8> {
     var n = wincall("WideCharToMultiByte", 65001, 0, w, -1, 0, 0, 0, 0) & 4294967295
-    var s: ptr<uint8> = asptr(alloc(n + 1))
+    var s: ptr<uint8> = asptr(__nx_must(alloc(n + 1)))
     wincall("WideCharToMultiByte", 65001, 0, w, -1, s, n, 0, 0)
     return s
 }
@@ -288,8 +288,8 @@ func __nx_utf8(w: ptr<uint16>) -> ptr<uint8> {
 func __nx_win_args() {
     var line = __nx_utf8(asptr(wincall("GetCommandLineW")))
     var n = strLen(line)
-    var out: ptr<uint8> = asptr(alloc(n + 2))
-    var list: ptr<int64> = asptr(alloc((n + 3) * 8))
+    var out: ptr<uint8> = asptr(__nx_must(alloc(n + 2)))
+    var list: ptr<int64> = asptr(__nx_must(alloc((n + 3) * 8)))
     var argc: int64 = 0
     var i: int64 = 0
     var o: int64 = 0
