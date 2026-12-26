@@ -13,6 +13,7 @@ NUMS = ['0', '1', '2', '3', '7', '10', '0.5', '1.5', '255', '65535', '1000003', 
         '2147483648', '0.1', '1000000000000000000', '16', '100']
 FN1 = ['abs', 'sqrt', 'floor', 'ceil', 'round', 'sin', 'cos', 'sign', 'exp', 'log']
 FN2 = ['min', 'max', 'pow', 'atan2']
+PLAIN = ['abs', 'sqrt', 'floor', 'ceil']      # рахуються на місці, без виклику
 JUNK = ['"5"', 'null', 'true', '"q"', '[1, 2]']
 KINDS = ('num', 'mut', 'bool', 'mutbool', 'arr', 'barr', 'mat', 'str', 'nul', 'idx')
 
@@ -31,6 +32,7 @@ class Gen:
         self.dense = seed % 2 == 0
         self.out, self.ind, self.uid = [], 0, 0
         self.fns, self.loops, self.budget = [], 0, 0
+        self.plain = False       # функція без жодного виклику: її змінні живуть лише в регістрах
 
     def p(self, line):
         self.out.append('    ' * self.ind + line)
@@ -84,6 +86,8 @@ class Gen:
             return '(~%s)' % x
         if k < 0.83:
             return '(-%s)' % x
+        if self.plain:
+            return '%s(%s)' % (r.choice(PLAIN), x)
         if k < 0.94 or not self.fns:
             f = r.choice(FN1 + FN2 + ['clamp'])
             n = 1 if f in FN1 else 2 if f in FN2 else 3
@@ -247,6 +251,29 @@ class Gen:
         self.p('}')
         self.loops -= 1
 
+    def crowd(self, s):
+        """змінних більше, ніж регістрів; частина оголошена без значення (ціле 0), є копії y = x"""
+        r = self.r
+        for _ in range(r.randint(8, 13)):
+            n = self.new('w')
+            k = r.random()
+            if k < 0.25:
+                self.p('var %s' % n)
+                if r.random() < 0.7:
+                    self.p('%s = %s' % (n, r.choice(s.num)))
+            elif k < 0.5:
+                self.p('var %s = %s' % (n, r.choice(s.num)))
+            else:
+                self.p('var %s = %s + %s' % (n, r.choice(s.num), r.choice(NUMS)))
+            s.num.append(n)
+            s.mut.append(n)
+        for _ in range(r.randint(2, 9)):
+            if r.random() < 0.6:
+                self.p('%s = %s' % (r.choice(s.mut), r.choice(s.num)))
+            else:
+                n = r.choice(s.mut)
+                self.p('%s = %s' % (n, ' + '.join([n] * r.randint(2, 5))))
+
     def func(self, globs):
         r = self.r
         name = self.new('f')
@@ -260,20 +287,30 @@ class Gen:
             getattr(s, t).append(n)
             if t == 'num':
                 s.mut.append(n)
+        self.plain = r.random() < 0.5
         s.num += globs
+        if not s.num:
+            s.num.append('1')
         self.budget = 14
         self.p('func %s(%s) {' % (name, ', '.join(names)))
         self.ind = 1
-        deep = types[0] == 'num' and r.random() < 0.4
+        deep = types[0] == 'num' and not self.plain and r.random() < 0.4
         if deep:
             self.p('if %s < 1 { return %s }' % (names[0], self.num(s, 2)))
+        wide = r.random() < (0.8 if self.plain else 0.35)
+        if wide:
+            self.crowd(s)
         self.block(s, 1)
         self.block(s, 1)
         e = self.num(s, 1)
+        if wide:
+            # усі до одної - у відповідь: хибне значення не сховається
+            e = ' + '.join([e] + ['%s * %d' % (v, k + 2) for k, v in enumerate(s.mut)])
         if deep:
             e += ' + %s(%s)' % (name, ', '.join(['(%s %% 6) - 1' % names[0]] + names[1:]))
         self.p('return ' + (e if self.dense or r.random() < 0.95 else self.cond(s)))
         self.ind = 0
+        self.plain = False
         self.p('}')
         self.fns.append((name, types))
 
@@ -308,6 +345,17 @@ class Gen:
         if r.random() < 0.3 and not self.dense:
             s.str.append(self.new('s'))
             self.p('var %s = %s' % (s.str[0], r.choice(['"12"', '"abc"'])))
+        for f, params in self.fns:
+            i, n = self.new('i'), self.new('q')
+            self.p('var %s = 0' % n)
+            self.p('for %s in 0..%d {' % (i, r.choice([6, 20])))
+            t = Scope(s)
+            t.num = [i, i, i] + t.num
+            self.p('    %s = %s(%s)' % (n, f, ', '.join(self.arg(x, t, 2) for x in params)))
+            if r.random() < 0.5:
+                self.p('    print(%s)' % n)
+            self.p('}')
+            self.p('print(%s)' % n)
         for _ in range(r.randint(1, 3)):
             self.loop(s, 0)
             for x in list(s.num):
