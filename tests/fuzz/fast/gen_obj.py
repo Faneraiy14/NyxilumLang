@@ -31,6 +31,7 @@ class Gen:
         self.plain = False      # функція, в якій нема жодного виклику: її локальні живуть лише в регістрах
         self.out, self.ind, self.uid, self.loops, self.budget = [], 0, 0, 0, 0
         self.fns = []
+        self.methods = []
 
     def p(self, line):
         self.out.append('    ' * self.ind + line)
@@ -63,7 +64,10 @@ class Gen:
 
     def call(self, t, s, d):
         f = self.r.choice([x for x in self.fns if x[2] == t])
-        return '%s(%s)' % (f[0], ', '.join(self.ex(x, s, d + 1) for x in f[1]))
+        if f[1][0] == 'obj' and s.v['obj'] and self.r.random() < 0.7 and f[3]:
+            return '%s.%s(%s)' % (self.var('obj', s), f[3], ', '.join(self.ex(x, s, d + 1) for x in f[1][1:]))
+        name = f[0] if self.r.random() < 0.7 else 'v' + f[0]       # напряму чи через змінну з функцією
+        return '%s(%s)' % (name, ', '.join(self.ex(x, s, d + 1) for x in f[1]))
 
     def has(self, t, d):
         return 1.5 if d < 2 and any(x[2] == t for x in self.fns) else 0
@@ -148,7 +152,7 @@ class Gen:
         inner = {'num': lambda: self.ex('num', s, max(d, 2) + 1), 'str': lambda: self.val('str', s, max(d, 2) + 1),
                  'bool': lambda: self.r.choice(['true', 'false']), 'arr': lambda: '[1, 2, 3]',
                  'obj': lambda: self.var('obj', s) if s.v['obj'] else 'root'}
-        return 'P { ' + ', '.join('%s: %s' % (n, inner[t]()) for n, t in f) + ' }'
+        return self.r.choice(['P { ', 'P { ', 'P { ', 'Q { ']) + ', '.join('%s: %s' % (n, inner[t]()) for n, t in f) + ' }'
 
     def e_arr(self, s, d):
         return self.pick(
@@ -319,6 +323,10 @@ class Gen:
         for n, t in zip(names, types):
             s.v[t].append(n)
             s.w[t].append(n)
+        method = 'do' + name if types[0] == 'obj' else ''
+        if method:
+            # той самий код - методом P (через нього) і, з іншого типу, - методом Q
+            self.methods.append('    func %s(%s) { return %s(self%s) }' % (method, ', '.join(names[1:]), name, ''.join(', ' + n for n in names[1:])))
         self.p('func %s(%s) {' % (name, ', '.join(names)))
         self.ind = 1
         self.budget = 9
@@ -345,11 +353,15 @@ class Gen:
             self.p('return %s' % self.val(ret, s, 1))
         self.ind = 0
         self.p('}')
-        self.fns.append((name, types, ret))
+        if self.r.random() < 0.3:
+            self.p('var v%s = func(%s) { return %s(%s) }' % (name, ', '.join(names), name, ', '.join(names)))
+        else:
+            self.p('var v%s = %s' % (name, name))
+        self.fns.append((name, types, ret, method))
 
     def program(self):
         self.globs = ['gs', 'gt', 'go', 'ga', 'gn', 'gb']
-        self.out += ['struct P { n: i32  m: i32  s: string  b: bool  a: i32  q: i32 }', 'var steps = 0', 'var letters = "abвг ,яюxyz1"',
+        self.out += ['STRUCTS', 'var steps = 0', 'var letters = "abвг ,яюxyz1"',
                      'var root = P { n: 1, m: 2, s: "корінь", b: true, a: [5, 6], q: null }', 'root.q = root', 'var box = newMap()', 'var gx = 1', 'var seen = ""', 'var words = ["раз", "два"]',
                      'mapSet(box, "k", 1)', 'var gn = 3', 'var gs = "г"', 'var gb = false', 'var ga = [1, 2, 3, 4]',
                      'var go = P { n: 0, m: 1, s: "go", b: false, a: ga, q: root }', 'var pool = []',
@@ -377,14 +389,17 @@ class Gen:
         self.budget = 50
         for _ in range(self.r.randint(1, 2)):
             self.declare(s)
-        for f, types, ret in self.fns:
+        for f, types, ret, m in self.fns:
             i, t = self.new('i'), Scope(s)
             t.v['num'] = [i, i] + t.v['num']
             t.idx = i
             self.p('for %s in 0..%d {' % (i, self.r.choice([8, 25])))
             self.p('    steps = 0')
             self.p('    seen = ""')
-            self.p('    var got = %s(%s)' % (f, ', '.join(self.ex(x, t, 2) for x in types)))
+            if m and self.r.random() < 0.7:
+                self.p('    var got = %s.%s(%s)' % (self.var('obj', t), m, ', '.join(self.ex(x, t, 2) for x in types[1:])))
+            else:
+                self.p('    var got = %s(%s)' % (f, ', '.join(self.ex(x, t, 2) for x in types)))
             self.p('    print(%s)' % ('got.n' if ret == 'obj' else 'got'))
             self.p('    print(seen)')
             self.p('}')
@@ -406,6 +421,8 @@ class Gen:
         self.out.insert(1, 'func show(o) { return o.n + "|" + o.m + "|" + o.s + "|" + o.b + "|" + toJson(o.a) + "|" + o.q.n + "|" + toJson(mapKeysOf(o)) }')
         self.out.insert(1, 'func cut(s) { if len(s) > 40 { return substring(s, 0, 40) }  return s }')
         self.out.insert(1, 'func mapKeysOf(o) { return [isNull(o), typeOf(o.n), typeOf(o.s)] }')
+        body = ['    n: i32', '    m: i32', '    s: string', '    b: bool', '    a: i32', '    q: i32'] + self.methods
+        self.out[self.out.index('STRUCTS')] = '\n'.join(['struct P {'] + body + ['}', 'struct Q {'] + body + ['}'])
         return '\n'.join(self.out) + '\n'
 
 
