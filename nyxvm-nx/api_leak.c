@@ -144,6 +144,14 @@ static void round_trip(const char *nxb)
     nyx_run(vm);
     nyx_call(vm, "f", 0, NULL, &r);
     nyx_free(vm);
+    /* довга константа (окремий mmap) і довгі рядки програми: блоки, відкладені для повторного вжитку, теж звільняються */
+    vm = nyx_new();
+    static char big[90000];
+    memcpy(big, "var s = \"", 9);
+    memset(big + 9, 'a', 70000);
+    strcpy(big + 70009, "\"\nvar t = \"\"\nfor i in 0..200 { t = s + \"x\" }\n");
+    if (nyx_load_source(vm, "c.nx", big, strlen(big)) != NYX_OK || nyx_run(vm) != NYX_OK) { printf("api_leak: %s\n", nyx_error(vm)); exit(2); }
+    nyx_free(vm);
     vm = nyx_new();
     src = "func f( {\n";
     nyx_load_source(vm, "b.nx", src, strlen(src));

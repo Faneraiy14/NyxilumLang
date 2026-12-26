@@ -938,6 +938,8 @@ struct Regex {
     nameidx: ptr<int64>      // щільний індекс групи з цим ім'ям
     nregs: int64             // 2*G меж груп, далі початки груп і позиції циклів
     anchor: int64            // 1 - лише з початку тексту, 2 - лише з \G
+    lead: int64              // 1 - шаблон починається з X* / X+ (X - символ leadX), 2 - те саме, X - набір номер leadX
+    leadX: int64
     pat8: ptr<uint8>         // шаблон у UTF-8 (для тексту помилки ліміту)
     stepLimit: int64         // > 0 - свій ліміт кроків на пошук (0 - як у regex.c)
 
@@ -2701,6 +2703,45 @@ func _reFindAnchor(root: ptr<ReNode>) -> int64 {
     return 0
 }
 
+// Шаблон починається з X*, X+ чи X{n,} (X - символ або набір): якщо пошук з позиції p не вдався, то не вдасться й з
+// кожної наступної в тій самій смузі X - повтор, початий у p, міг дійти й туди. Тож смугу можна перестрибнути, і
+// «.*x» чи «\s+$» на довгому тексті - лінійні, а не квадратичні. Зворотні посилання (\1) залежать від того, де
+// почалась група, - з ними не можна.
+func _reFindLead(re: ptr<Regex>, root: ptr<ReNode>) {
+    var pc: int64 = 0
+    while pc < re.nprog {
+        if re.prog[pc * 5] == 14 {
+            return
+        }
+        pc = pc + 1
+    }
+    var n = root
+    while (n.kind == 14 || n.kind == 15 || n.kind == 12 || n.kind == 11) && _reNK(n) > 0 {
+        if n.kind == 12 && _reNK(n) != 1 {
+            return
+        }
+        n = _reKid(n, 0)
+    }
+    if n.kind != 13 || n.b != _RE_INTMAX {
+        return
+    }
+    var x = _reKid(n, 0)
+    if x.kind == 1 {
+        re.lead = 1
+        re.leadX = x.a
+    } else if x.kind == 2 {
+        // номер набору - у першій інструкції SET програми: до неї лише OPEN і SPLIT
+        pc = 0
+        while pc < re.nprog && re.prog[pc * 5] != 1 {
+            pc = pc + 1
+        }
+        if pc < re.nprog {
+            re.lead = 2
+            re.leadX = re.prog[pc * 5 + 3]
+        }
+    }
+}
+
 // Розбір і компіляція шаблону в UTF-16. null - помилка (текст у err.msg)
 func regexCompile16(pat: ptr<uint16>, len: int64, err: ptr<RegexError>) -> ptr<Regex> {
     _reInit()
@@ -2767,6 +2808,7 @@ func regexCompile16(pat: ptr<uint16>, len: int64, err: ptr<RegexError>) -> ptr<R
         _reComp(p, _reKid(root, 0), 0)     // група 0 - межі збігу ставить сам пошук
         _reEmit(p, 19, 0, 0, 0)
         re.anchor = _reFindAnchor(root)
+        _reFindLead(re, root)
     }
     // прибирання розбору
     var j: int64 = 0
@@ -3179,6 +3221,15 @@ func regexExec16(re: ptr<Regex>, s: ptr<uint16>, len: int64, from: int64, gstart
                 caps[1] = e
                 result = 1
                 break
+            }
+            if re.lead == 1 {
+                while p < len && int64(s[p]) == re.leadX {
+                    p = p + 1
+                }
+            } else if re.lead == 2 {
+                while p < len && _reSetHas(asptr(fsets[re.leadX]), int64(s[p])) {
+                    p = p + 1
+                }
             }
         }
         p = p + 1
