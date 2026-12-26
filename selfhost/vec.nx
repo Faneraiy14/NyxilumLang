@@ -1,0 +1,248 @@
+// vec.nx - nxc -O: цикл по дробових масивах рахує по кілька елементів за раз (SSE2 на x86-64, NEON на ARM64)
+//
+//   for j in A..B { p[I + j] = вираз }
+//
+// p і масиви справа - локальні ptr<float64>; I - вираз із цілих, які цикл не міняє; у виразі - + - * /,
+// дробові літерали, незмінні дробові змінні та інші елементи q[J + j]. Усе інше - звичайний цикл.
+// Перед звичайним циклом ставиться швидкий: 4 елементи за крок (2 пари). Він не йде, якщо елементів
+// менше 8 або масиви перекриваються так, що порядок записів важливий (перевірка адрес під час роботи). Решту
+// елементів доробляє звичайний цикл - він лишається як був. Кожен елемент рахується тими самими діями, що й по
+// одному, тож результат той самий до останнього біта. Суми (s = s + a[i]) не чіпаються: там порядок
+// додавань змінив би відповідь.
+// Регістри: адреси - rsi, rdi, r8-r11; лічильник - rdx; вираз - xmm0-3; незмінні - xmm4-7 (Windows: xmm4-5).
+
+var ve_ref: ptr<Vec> = null      // різні елементи масивів (N_INDEX); [0] - куди пишемо
+var ve_inv: ptr<Vec> = null      // незмінні дробові: N_NAME або N_NUM
+
+func veReg(i: int64) -> ptr<uint8> {
+    if i == 0 {
+        return "%rsi"
+    } else if i == 1 {
+        return "%rdi"
+    } else if i == 2 {
+        return "%r8"
+    } else if i == 3 {
+        return "%r9"
+    } else if i == 4 {
+        return "%r10"
+    }
+    return "%r11"
+}
+
+// локальна змінна, якої ніхто не змінить через вказівник (нема addr)
+func veLocal(n: ptr<uint8>) -> ptr<Local> {
+    if pr_noReg == null || pr_noReg.has(n) {
+        return asptr(0)
+    }
+    return tryLocal(n)
+}
+
+func veI64(t: ptr<Ty>) -> bool {
+    return tySame(t, T_I64)
+}
+
+// ціле, яке не залежить від змінної циклу
+func veIntInv(e: ptr<Node>, j: ptr<uint8>) -> bool {
+    if e.kind == N_NUM {
+        return e.s2 == null && isIntText(e)
+    }
+    if e.kind == N_NAME {
+        if strEq(e.s1, j) {
+            return false
+        }
+        var v = veLocal(e.s1)
+        return v != null && veI64(v.type)
+    }
+    return e.kind == N_BIN && (strEq(e.s1, "+") || strEq(e.s1, "-") || strEq(e.s1, "*")) && veIntInv(e.a, j) && veIntInv(e.b, j)
+}
+
+// індекс, що росте на 1 разом зі змінною циклу
+func veLinear(e: ptr<Node>, j: ptr<uint8>) -> bool {
+    if e.kind == N_NAME {
+        return strEq(e.s1, j)
+    }
+    if e.kind != N_BIN {
+        return false
+    }
+    if strEq(e.s1, "+") {
+        return (veLinear(e.a, j) && veIntInv(e.b, j)) || (veIntInv(e.a, j) && veLinear(e.b, j))
+    }
+    return strEq(e.s1, "-") && veLinear(e.a, j) && veIntInv(e.b, j)
+}
+
+func veSame(a: ptr<Node>, b: ptr<Node>) -> bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.kind == N_NAME || a.kind == N_NUM {
+        return strEq(a.s1, b.s1) && a.flag == b.flag
+    }
+    if a.kind == N_BIN && !strEq(a.s1, b.s1) {
+        return false
+    }
+    return (a.kind == N_BIN || a.kind == N_INDEX) && veSame(a.a, b.a) && veSame(a.b, b.b)
+}
+
+func veFind(v: ptr<Vec>, e: ptr<Node>) -> int64 {
+    for i in 0..v.len {
+        if veSame(asptr(v.get(i)), e) {
+            return i
+        }
+    }
+    return -1
+}
+
+func veRef(e: ptr<Node>, j: ptr<uint8>) -> bool {
+    if e.kind != N_INDEX || e.a.kind != N_NAME || strEq(e.a.s1, j) || !veLinear(e.b, j) {
+        return false
+    }
+    var p = veLocal(e.a.s1)
+    if p == null || !tySame(p.type, tyPtr(T_F64)) {
+        return false
+    }
+    if veFind(ve_ref, e) < 0 {
+        ve_ref.pushPtr(e)
+    }
+    return ve_ref.len <= 6
+}
+
+func veLeafInv(e: ptr<Node>) -> bool {
+    if e.kind == N_NUM {
+        return e.s2 == null && !isIntText(e)
+    }
+    if e.kind != N_NAME {
+        return false
+    }
+    var v = veLocal(e.s1)
+    return v != null && tySame(v.type, T_F64)
+}
+
+// чи можна порахувати вираз парами; d - перший вільний із xmm0-3
+func veExpr(e: ptr<Node>, j: ptr<uint8>, d: int64) -> bool {
+    if e.kind == N_INDEX {
+        return d <= 3 && veRef(e, j)
+    }
+    if e.kind == N_BIN {
+        if !(strEq(e.s1, "+") || strEq(e.s1, "-") || strEq(e.s1, "*") || strEq(e.s1, "/")) {
+            return false
+        }
+        return veExpr(e.a, j, d) && veExpr(e.b, j, d + 1)
+    }
+    if !veLeafInv(e) || d > 4 {
+        return false
+    }
+    if veFind(ve_inv, e) < 0 {
+        ve_inv.pushPtr(e)
+    }
+    var mx: int64 = 4
+    if cg_win {
+        mx = 2       // xmm6+ на Windows зберігає викликаний
+    }
+    // у xmm0-3 незмінне потрібне лише як лівий операнд
+    return ve_inv.len <= mx
+}
+
+func veX(n: int64) -> ptr<uint8> {
+    return cat("%xmm", its(n))
+}
+
+func veGen(e: ptr<Node>, d: int64, off: int64) {
+    if e.kind == N_INDEX {
+        E(cat6("movupd ", its(off), "(", veReg(veFind(ve_ref, e)), "), ", veX(d)))
+        return
+    }
+    if e.kind != N_BIN {
+        E(cat4("movupd ", veX(4 + veFind(ve_inv, e)), ", ", veX(d)))
+        return
+    }
+    veGen(e.a, d, off)
+    var r = d + 1
+    if e.b.kind == N_NUM || e.b.kind == N_NAME {
+        r = 4 + veFind(ve_inv, e.b)
+    } else {
+        veGen(e.b, r, off)
+    }
+    var op = "addpd "
+    if strEq(e.s1, "-") {
+        op = "subpd "
+    } else if strEq(e.s1, "*") {
+        op = "mulpd "
+    } else if strEq(e.s1, "/") {
+        op = "divpd "
+    }
+    E(cat4(op, veX(r), ", ", veX(d)))
+}
+
+// викликається з stmtFor між обчисленням меж і звичайним циклом; iv і endSlot - де лежать змінна й межа
+func vecFor(fs: ptr<Node>, t: ptr<Ty>, iv: int64, endSlot: int64) {
+    if !cg_opt || cg_check || cg_inlDepth > 0 || !veI64(t) || fs.c.list == null || fs.c.list.len != 1 {
+        return
+    }
+    var j = fs.s1
+    var st = nodeAt(fs.c.list, 0)
+    if st.kind != N_EXPR || st.a.kind != N_BIN || !strEq(st.a.s1, "=") || veLocal(j) == null {
+        return
+    }
+    ve_ref = vecNew()
+    ve_inv = vecNew()
+    var dst = st.a.a
+    var src = st.a.b
+    if !veRef(dst, j) || !veExpr(src, j, 0) {
+        return
+    }
+    var skip = newLabel("vskip")
+    var top = newLabel("vloop")
+    E(cat3("mov ", loc(endSlot), ", %rax"))
+    E(cat3("cmp ", loc(iv), ", %rax"))
+    E(cat("jle ", skip))
+    E(cat3("sub ", loc(iv), ", %rax"))
+    E("cmp $8, %rax")
+    E(cat("jb ", skip))
+    for i in 0..ve_ref.len {
+        var r: ptr<Node> = asptr(ve_ref.get(i))
+        gen(r.b, T_I64)
+        E(cat3("mov ", loc(veLocal(r.a.s1).off), ", %rcx"))
+        E("lea (%rcx,%rax,8), %rax")
+        E(cat("mov %rax, ", veReg(i)))
+    }
+    for q in 0..ve_inv.len {
+        gen(asptr(ve_inv.get(q)), T_F64)
+        E(cat("movapd %xmm0, ", veX(4 + q)))
+    }
+    // далі - готовий код: peephole його не чіпає
+    E("#nxasm{")
+    for u in 0..ve_inv.len {
+        E(cat4("unpcklpd ", veX(4 + u), ", ", veX(4 + u)))
+    }
+    // запис і читання: або та сама адреса, або щонайменше 32 байти між ними
+    for w in 1..ve_ref.len {
+        var ok = newLabel("vok")
+        E("mov %rsi, %rax")
+        E(cat3("sub ", veReg(w), ", %rax"))
+        E("cmp $0, %rax")
+        E(cat("je ", ok))
+        E("add $31, %rax")
+        E("cmp $62, %rax")
+        E(cat("jbe ", skip))
+        L(ok)
+    }
+    E(cat3("mov ", loc(endSlot), ", %rax"))
+    E(cat3("sub ", loc(iv), ", %rax"))
+    E("mov %rax, %rdx")
+    E("shr $2, %rdx")
+    E("and $-4, %rax")
+    E(cat("add %rax, ", loc(iv)))
+    L(top)
+    for h in 0..2 {
+        veGen(src, 0, h * 16)
+        E(cat("movupd %xmm0, ", cat(its(h * 16), "(%rsi)")))
+    }
+    for z in 0..ve_ref.len {
+        E(cat("add $32, ", veReg(z)))
+    }
+    E("sub $1, %rdx")
+    E("cmp $0, %rdx")       // на ARM64 sub прапорців не ставить
+    E(cat("jne ", top))
+    E("#nxasm}")
+    L(skip)
+}
