@@ -92,3 +92,14 @@ leave
 ret
 sqrtsd %xmm3, %xmm9
 sqrtss (%rax), %xmm0
+    movupd (%rsi), %xmm0
+    movupd 16(%r11), %xmm1
+    movupd %xmm0, 16(%rdi)
+    movupd %xmm9, (%r8)
+    movupd %xmm4, %xmm0
+    addpd %xmm1, %xmm0
+    subpd %xmm7, %xmm3
+    mulpd %xmm12, %xmm0
+    divpd %xmm5, %xmm10
+    unpcklpd %xmm4, %xmm4
+    unpcklpd %xmm9, %xmm9
