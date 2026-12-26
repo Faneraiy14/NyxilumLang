@@ -1,0 +1,631 @@
+// lib/mongo.nx — клієнт MongoDB (3.6 і новіші) на чистій NyxilumLang: протокол OP_MSG, вхід SCRAM-SHA-256.
+//
+//   var db = mongoConnect("mongodb://user:pass@host:27017/база?authSource=admin")
+//   var id = mongoInsert(db, "notes", mongoDoc(["title", "Привіт", "n", 1]))
+//   var рядки = mongoFind(db, "notes", mongoDoc(["n", mongoDoc(["$gt", 0])]), mongoDoc(["sort", mongoDoc(["n", -1]), "limit", 10]))
+//   mongoUpdate(db, "notes", mongoDoc(["_id", id]), mongoDoc(["$set", mongoDoc(["title", "Нова"])]), null)
+//   mongoDelete(db, "notes", mongoDoc(["_id", id]))
+//   mongoClose(db)
+//
+// Документ - мапа; mongoDoc([ключ, значення, ...]) складає її одним рядком. Типи (MongoId, MongoDate, байти...) -
+// у lib/bson.nx. mongoPlain(документ) - той самий документ звичайними значеннями (_id і дата - рядками).
+//
+// Адреса: кілька серверів через кому (набір реплік - шукаємо головний); tls=true - TLS з перевіркою сертифіката
+// (tlsAllowInvalidCertificates=true - без перевірки); authSource - де заведено користувача (типово - база з адреси
+// або admin); timeout=секунди, maxMessage=байти, exact=true (цілі поза 2^53 - MongoLong) - як у lib/postgres.nx.
+// mongodb+srv:// не підтримується (потрібен DNS SRV) - Atlas дає і звичайну адресу з переліком серверів.
+import "bytes.nx"
+import "crypto.nx"
+import "url.nx"
+import "bson.nx"
+
+var MG_ERR_TEXT = null
+var MG_ERR_CODE = 0
+
+// Код помилки сервера (11000 - такий ключ уже є), якщо e - саме її текст; інакше 0
+func mongoErrorCode(e) {
+    if MG_ERR_TEXT != null && toString(e) == MG_ERR_TEXT {
+        return MG_ERR_CODE
+    }
+    return 0
+}
+
+func _mgThrow(text, code) {
+    MG_ERR_TEXT = "MongoDB: " + toString(text) + " [" + toString(code) + "]"
+    MG_ERR_CODE = code
+    throw MG_ERR_TEXT
+}
+
+// [ключ, значення, ключ, значення...] -> документ
+func mongoDoc(list) {
+    if len(list) % 2 != 0 {
+        throw "mongoDoc: пари ключ, значення - кількість має бути парною"
+    }
+    var m = newMap()
+    var i = 0
+    while i < len(list) {
+        if !isString(list[i]) {
+            throw "mongoDoc: ключ - рядок (маємо " + toString(list[i]) + ")"
+        }
+        mapSet(m, list[i], list[i + 1])
+        i = i + 2
+    }
+    return m
+}
+
+func _mgGet(m, key, other) {
+    if m != null && mapHas(m, key) {
+        return mapGet(m, key)
+    }
+    return other
+}
+
+// ---------------------------------------------------------------- _id
+
+var MG_ID_RANDOM = null
+var MG_ID_NEXT = 0
+
+func mongoNewId() {
+    if MG_ID_RANDOM == null {
+        MG_ID_RANDOM = bytesToHex(secureRandomBytes(5))
+        MG_ID_NEXT = randomInt(0, 16777215)
+    }
+    MG_ID_NEXT = (MG_ID_NEXT + 1) % 16777216
+    var t = u32be(floor(timeMs() / 1000) % 4294967296)
+    return MongoId { hex: bytesToHex(t) + MG_ID_RANDOM + bytesToHex(slice(u32be(MG_ID_NEXT), 1, 4)) }
+}
+
+func mongoId(hex) {
+    if !isString(hex) || !regexTest(hex, "^[0-9a-fA-F]{24}$") {
+        throw "mongoId: 24 шістнадцяткові цифри (маємо " + toString(hex) + ")"
+    }
+    return MongoId { hex: toLower(hex) }
+}
+
+func _mgPad(n, width) {
+    var s = toString(n)
+    while len(s) < width {
+        s = "0" + s
+    }
+    return s
+}
+
+// мілісекунди від 1970 -> "2026-12-25T21:30:00.123Z"
+func _mgIso(ms) {
+    var days = floor(ms / 86400000)
+    var rest = ms - days * 86400000
+    // цивільна дата з номера дня (алгоритм Г. Гіннанта)
+    var z = days + 719468
+    var era = floor(z / 146097)
+    var doe = z - era * 146097
+    var yoe = floor((doe - floor(doe / 1460) + floor(doe / 36524) - floor(doe / 146096)) / 365)
+    var doy = doe - (365 * yoe + floor(yoe / 4) - floor(yoe / 100))
+    var mp = floor((5 * doy + 2) / 153)
+    var d = doy - floor((153 * mp + 2) / 5) + 1
+    var m = mp + 3
+    if m > 12 {
+        m = m - 12
+    }
+    var y = yoe + era * 400
+    if m <= 2 {
+        y = y + 1
+    }
+    return _mgPad(y, 4) + "-" + _mgPad(m, 2) + "-" + _mgPad(d, 2) + "T" + _mgPad(floor(rest / 3600000), 2) + ":" + _mgPad(floor(rest / 60000) % 60, 2) + ":" + _mgPad(floor(rest / 1000) % 60, 2) + "." + _mgPad(rest % 1000, 3) + "Z"
+}
+
+// Документ без особливих типів: MongoId - рядок hex, дата - ISO-рядок UTC, байти - масив, решта - текст
+func mongoPlain(v) {
+    if v == null || isString(v) || isNumber(v) || isBool(v) {
+        return v
+    }
+    if isArray(v) {
+        var out = []
+        for x in v {
+            append(out, mongoPlain(x))
+        }
+        return out
+    }
+    var s = structName(v)
+    if s == "MongoId" {
+        return v.hex
+    }
+    if s == "MongoDate" {
+        return _mgIso(v.ms)
+    }
+    if s == "MongoBytes" {
+        return v.bytes
+    }
+    if s == "MongoLong" || s == "MongoRaw" {
+        return v.text
+    }
+    if s == "MongoDouble" {
+        return v.value
+    }
+    var m = newMap()
+    for k in mapKeys(v) {
+        mapSet(m, k, mongoPlain(mapGet(v, k)))
+    }
+    return m
+}
+
+// ---------------------------------------------------------------- підключення
+
+func mongoConnect(url) {
+    if startsWith(url, "mongodb+srv://") {
+        throw "MongoDB: mongodb+srv:// не підтримується - візьми звичайну адресу mongodb://сервер1,сервер2/..."
+    }
+    if !startsWith(url, "mongodb://") {
+        throw "MongoDB: адреса - mongodb://user:pass@host:порт/база"
+    }
+    var rest = substring(url, 10)
+    var query = ""
+    var q = indexOf(rest, "?")
+    if q >= 0 {
+        query = substring(rest, q)
+        rest = substring(rest, 0, q)
+    }
+    var at = -1
+    for i in 0..len(rest) {
+        if substring(rest, i, 1) == "@" {
+            at = i
+        }
+    }
+    var cred = substring(rest, 0, at + 1)
+    var place = substring(rest, at + 1)
+    var base = ""
+    var slash = indexOf(place, "/")
+    if slash >= 0 {
+        base = urlPercentDecode(substring(place, slash + 1))
+        place = substring(place, 0, slash)
+    }
+    var hosts = split(place, ",")
+    var seen = newMap()
+    var why = ""
+    var i = 0
+    while i < len(hosts) && i < 50 {
+        var host = hosts[i]
+        i = i + 1
+        if mapHas(seen, host) {
+            continue
+        }
+        mapSet(seen, host, true)
+        var cfg = dbParseUrl("mongodb://" + cred + host + "/x" + query, 27017, "")
+        var conn = null
+        try {
+            conn = _mgOpen(cfg, base)
+        } catch (e) {
+            why = toString(e)
+            if len(hosts) == 1 || mongoErrorCode(e) != 0 {
+                throw e
+            }
+            continue
+        }
+        var hello = mapGet(conn, "hello")
+        if _mgGet(hello, "isWritablePrimary", false) == true || (len(hosts) == 1 && !mapHas(cfg, "replicaSet")) {
+            return conn
+        }
+        why = "сервер " + host + " - не головний"
+        mongoClose(conn)
+        // запасний сервер каже, хто головний
+        if mapHas(hello, "primary") {
+            append(hosts, mapGet(hello, "primary"))
+        }
+    }
+    throw "MongoDB: головного сервера не знайдено (" + why + ")"
+}
+
+func _mgOpen(cfg, base) {
+    var conn = dbConnState("MongoDB", cfg)
+    var tls = _mgGet(cfg, "tls", _mgGet(cfg, "ssl", "false"))
+    if tls != "true" && tls != "false" {
+        throw "MongoDB: ?tls= - true або false (маємо \"" + tls + "\")"
+    }
+    var mech = _mgGet(cfg, "authMechanism", "SCRAM-SHA-256")
+    if mech != "SCRAM-SHA-256" {
+        throw "MongoDB: вхід " + mech + " не підтримується (є SCRAM-SHA-256)"
+    }
+    mapSet(conn, "id", 0)
+    mapSet(conn, "base", base)
+    if base == "" {
+        mapSet(conn, "base", "test")
+    }
+    mapSet(conn, "tx", null)
+    mapSet(conn, "sock", tcpConnect(mapGet(cfg, "host"), mapGet(cfg, "port")))
+    var limit = mapGet(conn, "timeoutMs")
+    mapSet(conn, "timeoutMs", 30000)
+    try {
+        if tls == "true" {
+            tcpStartTls(mapGet(conn, "sock"), mapGet(cfg, "host"), _mgGet(cfg, "tlsAllowInvalidCertificates", "false") != "true" && _mgGet(cfg, "tlsInsecure", "false") != "true")
+        }
+        mapSet(conn, "hello", _mgRun(conn, "admin", mongoDoc(["hello", 1])))
+        if mapGet(cfg, "user") != "" {
+            var source = base
+            if source == "" {
+                source = "admin"
+            }
+            _mgLogin(conn, _mgGet(cfg, "authSource", source), mapGet(cfg, "user"), mapGet(cfg, "password"))
+        }
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+    mapSet(conn, "timeoutMs", limit)
+    return conn
+}
+
+func mongoClose(conn) {
+    if !mapGet(conn, "broken") {
+        dbBreak(conn)
+    }
+}
+
+func _mgAttr(text, name) {
+    for part in split(text, ",") {
+        if startsWith(part, name + "=") {
+            return substring(part, len(name) + 1)
+        }
+    }
+    throw "MongoDB: хибна відповідь сервера під час входу"
+}
+
+func _mgLogin(conn, source, user, password) {
+    var nonce = base64Encode(secureRandomBytes(24))
+    var name = replace(replace(user, "=", "=3D"), ",", "=2C")
+    var bare = "n=" + name + ",r=" + nonce
+    var r = _mgRun(conn, source, mongoDoc(["saslStart", 1, "mechanism", "SCRAM-SHA-256",
+        "payload", MongoBytes { bytes: utf8Encode("n,," + bare), sub: 0 }, "options", mongoDoc(["skipEmptyExchange", true])]))
+    var first = utf8Decode(mapGet(r, "payload").bytes)
+    var full = _mgAttr(first, "r")
+    var rounds = _mgAttr(first, "i")
+    // кількість ітерацій задає сервер: межі - від мінімуму зі стандарту до розумного часу рахування
+    if !startsWith(full, nonce) || !regexTest(rounds, "^[0-9]{1,7}$") || toInt(rounds) < 4096 || toInt(rounds) > 1000000 {
+        throw "MongoDB: хибна відповідь сервера під час входу"
+    }
+    var salted = pbkdf2Native(utf8Encode(password), base64Decode(_mgAttr(first, "s")), toInt(rounds), 32)
+    var last = "c=biws,r=" + full
+    var signed = utf8Encode(bare + "," + first + "," + last)
+    var key = hmacSha256(salted, asciiBytes("Client Key"))
+    var proof = bytesXor(key, hmacSha256(sha256(key), signed))
+    r = _mgRun(conn, source, mongoDoc(["saslContinue", 1, "conversationId", mapGet(r, "conversationId"),
+        "payload", MongoBytes { bytes: utf8Encode(last + ",p=" + base64Encode(proof)), sub: 0 }]))
+    // сервер теж має довести, що знає пароль
+    var expected = base64Encode(hmacSha256(hmacSha256(salted, asciiBytes("Server Key")), signed))
+    if _mgAttr(utf8Decode(mapGet(r, "payload").bytes), "v") != expected {
+        throw "MongoDB: підпис сервера не збігся"
+    }
+    if mapGet(r, "done") != true {
+        r = _mgRun(conn, source, mongoDoc(["saslContinue", 1, "conversationId", mapGet(r, "conversationId"), "payload", MongoBytes { bytes: [], sub: 0 }]))
+        if mapGet(r, "done") != true {
+            throw "MongoDB: вхід не завершився"
+        }
+    }
+}
+
+// ---------------------------------------------------------------- обмін
+
+// Команда (документ) у базі base -> відповідь; ok: 0 - виняток
+func _mgRun(conn, base, cmd) {
+    var full = newMap()
+    for k in mapKeys(cmd) {
+        mapSet(full, k, mapGet(cmd, k))
+    }
+    var tx = _mgGet(conn, "tx", null)
+    if tx != null {
+        mapSet(full, "lsid", mapGet(tx, "lsid"))
+        mapSet(full, "txnNumber", mapGet(tx, "number"))
+        mapSet(full, "autocommit", false)
+        if !mapGet(tx, "started") {
+            mapSet(full, "startTransaction", true)
+        }
+    }
+    mapSet(full, "$db", base)
+    var body = bsonEncode(full)
+    var id = mapGet(conn, "id") + 1
+    if id > 2000000000 {
+        id = 1
+    }
+    var out = u32le(len(body) + 21)
+    bytesAppend(out, u32le(id))
+    bytesAppend(out, [0, 0, 0, 0, 221, 7, 0, 0, 0, 0, 0, 0, 0])
+    bytesAppend(out, body)
+    dbBegin(conn)
+    mapSet(conn, "id", id)
+    dbSend(conn, out)
+    if tx != null {
+        mapSet(tx, "started", true)
+    }
+    var head = dbRecv(conn, 16, true)
+    var size = readU32le(head, 0)
+    if size < 26 || size > mapGet(conn, "maxMessage") + 16 {
+        dbBreak(conn)
+        throw "MongoDB: хибна або завелика відповідь сервера (" + toString(size) + " байтів; межа maxMessage = " + toString(mapGet(conn, "maxMessage")) + ")"
+    }
+    var msg = dbRecv(conn, size - 16, false)
+    if readU32le(head, 12) != 2013 || readU32le(head, 8) != id || msg[4] != 0 {
+        dbBreak(conn)
+        throw "MongoDB: неочікувана відповідь (потрібен сервер 3.6 або новіший)"
+    }
+    var doc = null
+    try {
+        var exact = "wire"
+        if mapGet(conn, "exact") != false {
+            exact = mapGet(conn, "exact")
+        }
+        doc = _bsRead(msg, 5, len(msg), false, exact, 0)[0]
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+    mapSet(conn, "busy", false)
+    if _mgGet(doc, "ok", 0) != 1 {
+        _mgThrow(_mgGet(doc, "errmsg", "невідома помилка"), _mgGet(doc, "code", -1))
+    }
+    return doc
+}
+
+
+// Помилки окремих записів: сервер відповідає ok: 1, а вони - у списку
+func _mgWrite(conn, cmd) {
+    var r = _mgRun(conn, mapGet(conn, "base"), cmd)
+    var bad = _mgGet(r, "writeErrors", [])
+    if len(bad) > 0 {
+        _mgThrow(_mgGet(bad[0], "errmsg", "помилка запису"), _mgGet(bad[0], "code", -1))
+    }
+    var wc = _mgGet(r, "writeConcernError", null)
+    if wc != null {
+        _mgThrow(_mgGet(wc, "errmsg", "запис не підтверджено"), _mgGet(wc, "code", -1))
+    }
+    return r
+}
+
+// ---------------------------------------------------------------- для програм
+
+// Будь-яка команда сервера: mongoCommand(db, mongoDoc(["dbStats", 1]))
+func mongoCommand(conn, cmd) {
+    return _mgWrite(conn, cmd)
+}
+
+// Документ або масив документів -> _id нового (або масив _id). Без _id - буде створено MongoId
+func mongoInsert(conn, coll, docs) {
+    var list = docs
+    if !isArray(docs) {
+        list = [docs]
+    }
+    var ids = []
+    var part = []
+    var size = 0
+    for d in list {
+        var one = d
+        if !mapHas(d, "_id") {
+            one = newMap()
+            mapSet(one, "_id", mongoNewId())
+            for k in mapKeys(d) {
+                mapSet(one, k, mapGet(d, k))
+            }
+        }
+        append(ids, mapGet(one, "_id"))
+        var bytes = bsonEncode(one)
+        // команда - теж документ, до 16 МБ разом
+        if len(part) > 0 && (size + len(bytes) > 8000000 || len(part) >= 10000) {
+            _mgInsertPart(conn, coll, part)
+            part = []
+            size = 0
+        }
+        append(part, MongoRaw { type: 3, bytes: bytes, text: "" })
+        size = size + len(bytes)
+    }
+    if len(part) > 0 {
+        _mgInsertPart(conn, coll, part)
+    }
+    if isArray(docs) {
+        return ids
+    }
+    return ids[0]
+}
+
+func _mgInsertPart(conn, coll, part) {
+    _mgWrite(conn, mongoDoc(["insert", coll, "documents", part, "ordered", true]))
+}
+
+// Обхід курсора: fn(документ) поверне true - досить
+func _mgCursor(conn, r, fn) {
+    var cur = mapGet(r, "cursor")
+    var ns = mapGet(cur, "ns")
+    var coll = substring(ns, indexOf(ns, ".") + 1)
+    var batch = mapGet(cur, "firstBatch")
+    while true {
+        var id = mapGet(cur, "id")
+        var more = structName(id) == "MongoLong" || id != 0
+        var stop = false
+        try {
+            for d in batch {
+                if !stop && fn(d) == true {
+                    stop = true
+                }
+            }
+        } catch (e) {
+            if more {
+                _mgKill(conn, coll, id)
+            }
+            throw e
+        }
+        if stop && more {
+            _mgKill(conn, coll, id)
+        }
+        if stop || !more {
+            return null
+        }
+        if isNumber(id) {
+            // getMore приймає лише int64
+            id = MongoLong { text: toFixed(id, 0) }
+        }
+        cur = mapGet(_mgRun(conn, mapGet(conn, "base"), mongoDoc(["getMore", id, "collection", coll])), "cursor")
+        batch = mapGet(cur, "nextBatch")
+    }
+}
+
+func _mgKill(conn, coll, id) {
+    if isNumber(id) {
+        id = MongoLong { text: toFixed(id, 0) }
+    }
+    if !mapGet(conn, "broken") {
+        _mgRun(conn, mapGet(conn, "base"), mongoDoc(["killCursors", coll, "cursors", [id]]))
+    }
+}
+
+func _mgFilter(f) {
+    if f == null {
+        return newMap()
+    }
+    return f
+}
+
+// Документи по одному; opts - мапа: sort, limit, skip, projection (як у команді find) або null
+func mongoEach(conn, coll, filter, opts, fn) {
+    var cmd = mongoDoc(["find", coll, "filter", _mgFilter(filter)])
+    if opts != null {
+        for k in mapKeys(opts) {
+            if !contains(["sort", "limit", "skip", "projection", "hint", "collation", "batchSize", "maxTimeMS"], k) {
+                throw "MongoDB: невідома опція пошуку " + k
+            }
+            mapSet(cmd, k, mapGet(opts, k))
+        }
+    }
+    _mgCursor(conn, _mgRun(conn, mapGet(conn, "base"), cmd), fn)
+}
+
+func mongoFind(conn, coll, filter, opts) {
+    var out = []
+    mongoEach(conn, coll, filter, opts, func(d) {
+        append(out, d)
+        return false
+    })
+    return out
+}
+
+// Перший документ або null
+func mongoOne(conn, coll, filter) {
+    var r = mongoFind(conn, coll, filter, mongoDoc(["limit", 1]))
+    if len(r) == 0 {
+        return null
+    }
+    return r[0]
+}
+
+// Конвеєр [{"$match": ...}, {"$group": ...}] -> масив документів
+func mongoAggregate(conn, coll, pipeline) {
+    var out = []
+    var r = _mgRun(conn, mapGet(conn, "base"), mongoDoc(["aggregate", coll, "pipeline", pipeline, "cursor", newMap()]))
+    _mgCursor(conn, r, func(d) {
+        append(out, d)
+        return false
+    })
+    return out
+}
+
+func mongoCount(conn, coll, filter) {
+    var r = mongoAggregate(conn, coll, [mongoDoc(["$match", _mgFilter(filter)]), mongoDoc(["$count", "n"])])
+    if len(r) == 0 {
+        return 0
+    }
+    return mapGet(r[0], "n")
+}
+
+// change - {"$set": ...} (частково) або цілий новий документ. opts: many - усі, що підходять (типово перший);
+// upsert - створити, якщо нема. -> {matched, modified, id - _id створеного або null}
+func mongoUpdate(conn, coll, filter, change, opts) {
+    var u = mongoDoc(["q", _mgFilter(filter), "u", change, "multi", _mgGet(opts, "many", false), "upsert", _mgGet(opts, "upsert", false)])
+    var r = _mgWrite(conn, mongoDoc(["update", coll, "updates", [u]]))
+    var id = null
+    var made = _mgGet(r, "upserted", [])
+    if len(made) > 0 {
+        id = mapGet(made[0], "_id")
+    }
+    return mongoDoc(["matched", _mgGet(r, "n", 0) - len(made), "modified", _mgGet(r, "nModified", 0), "id", id])
+}
+
+// Видалити всі, що підходять -> скільки. Порожній фільтр - лише явною порожньою мапою, а не null
+func mongoDelete(conn, coll, filter) {
+    if filter == null {
+        throw "MongoDB: mongoDelete без фільтра; усе видалити - newMap()"
+    }
+    return _mgGet(_mgWrite(conn, mongoDoc(["delete", coll, "deletes", [mongoDoc(["q", filter, "limit", 0])]])), "n", 0)
+}
+
+func mongoCollections(conn) {
+    var out = []
+    var r = _mgRun(conn, mapGet(conn, "base"), mongoDoc(["listCollections", 1, "filter", mongoDoc(["type", "collection"]), "nameOnly", true]))
+    _mgCursor(conn, r, func(d) {
+        if !startsWith(mapGet(d, "name"), "system.") {
+            append(out, mapGet(d, "name"))
+        }
+        return false
+    })
+    return sort(out)
+}
+
+// Видалити колекцію; false - її й не було
+func mongoDrop(conn, coll) {
+    try {
+        // сервер 7+ на відсутню колекцію відповідає ok, але без кількості індексів
+        return mapHas(_mgRun(conn, mapGet(conn, "base"), mongoDoc(["drop", coll])), "nIndexesWas")
+    } catch (e) {
+        if mongoErrorCode(e) == 26 {
+            return false
+        }
+        throw e
+    }
+}
+
+// keys - {"title": 1, "n": -1}; unique - true/false
+func mongoIndex(conn, coll, keys, unique) {
+    var name = []
+    for k in mapKeys(keys) {
+        append(name, k + "_" + toString(mapGet(keys, k)))
+    }
+    var ix = mongoDoc(["key", keys, "name", join(name, "_")])
+    if unique == true {
+        mapSet(ix, "unique", true)
+    }
+    _mgWrite(conn, mongoDoc(["createIndexes", coll, "indexes", [ix]]))
+    return join(name, "_")
+}
+
+// Транзакція (лише набір реплік або mongos): виняток усередині - скасувати все. fn(conn) -> її результат
+func mongoTx(conn, fn) {
+    if mapGet(conn, "tx") != null {
+        throw "MongoDB: транзакція в транзакції не підтримується"
+    }
+    var uuid = secureRandomBytes(16)
+    uuid[6] = 64 + uuid[6] % 16
+    uuid[8] = 128 + uuid[8] % 64
+    var tx = mongoDoc(["lsid", mongoDoc(["id", MongoBytes { bytes: uuid, sub: 4 }]), "number", MongoLong { text: "1" }, "started", false])
+    mapSet(conn, "tx", tx)
+    var r = null
+    try {
+        r = fn(conn)
+        if mapGet(tx, "started") {
+            _mgFinish(conn, "commitTransaction")
+        }
+    } catch (e) {
+        try {
+            if mapGet(tx, "started") && !mapGet(conn, "broken") {
+                _mgFinish(conn, "abortTransaction")
+            }
+        } catch (e2) {
+            // сервер уже скасував її сам
+        }
+        mapSet(conn, "tx", null)
+        throw e
+    }
+    mapSet(conn, "tx", null)
+    return r
+}
+
+func _mgFinish(conn, name) {
+    var r = _mgRun(conn, "admin", mongoDoc([name, 1]))
+    var wc = _mgGet(r, "writeConcernError", null)
+    if wc != null {
+        _mgThrow(_mgGet(wc, "errmsg", "запис не підтверджено"), _mgGet(wc, "code", -1))
+    }
+}

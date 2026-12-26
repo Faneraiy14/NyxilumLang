@@ -1,0 +1,256 @@
+// lib/sql.nx: спільні функції й перенесення таблиць між базами. Без адрес живих серверів (NX_TEST_MYSQL_URL,
+// NX_TEST_PG_URL - як у test_mysql.nx і test_postgres.nx) перевіряється лише те, що сервера не потребує.
+import "../lib/testing.nx" { assertEqual, assertTrue }
+import "../lib/sql.nx"
+
+func eq(a, b, what) {
+    assertEqual(toJson(a), toJson(b), what)
+}
+
+func placeholders() {
+    assertEqual(_sqlDollar("SELECT ? + ?"), "SELECT $1 + $2", "знаки питання")
+    assertEqual(_sqlDollar("SELECT '?', 'it''s ?', \"a?\", ? -- ?\n, ?"), "SELECT '?', 'it''s ?', \"a?\", $1 -- ?\n, $2", "лапки й коментар")
+    assertEqual(_sqlDollar("SELECT E'\\'?', 'a\\', ?"), "SELECT E'\\'?', 'a\\', $1", "зворотна риска: лише в E'...'")
+    assertEqual(_sqlDollar("SELECT j ?? 'k' /* ? /* ? */ ? */, $a$ ? $$ ? $a$, ?"), "SELECT j ? 'k' /* ? /* ? */ ? */, $a$ ? $$ ? $a$, $1", "??, коментар у коментарі, $tag$")
+    var bad = 0
+    for url in ["notes.db", "oracle://x/y"] {
+        try {
+            sqlConnect(url)
+        } catch (e) {
+            bad = bad + 1
+        }
+    }
+    assertEqual(bad, 2, "невідомі адреси - помилка")
+}
+
+func one(k, v) {
+    var m = newMap()
+    mapSet(m, k, v)
+    return m
+}
+
+func clean(db, tables) {
+    for t in tables {
+        sqlExec(db, "DROP TABLE IF EXISTS " + sqlIdent(db, t), [])
+    }
+}
+
+// Однакове для кожної бази
+func common(db) {
+    var k = sqlKind(db) + ": "
+    clean(db, ["nx sql"])
+    var id = "id INT AUTO_INCREMENT PRIMARY KEY"
+    var text = "VARCHAR"
+    if sqlKind(db) == "mssql" {
+        text = "NVARCHAR"
+    }
+    if sqlKind(db) == "postgres" {
+        id = "id SERIAL PRIMARY KEY"
+    } else if sqlKind(db) == "mssql" {
+        id = "id INT IDENTITY PRIMARY KEY"
+    }
+    var t = sqlIdent(db, "nx sql")
+    sqlExec(db, "CREATE TABLE " + t + " (" + id + ", name " + text + "(50) UNIQUE, n INT)", [])
+    assertTrue(contains(sqlTables(db), "nx sql"), k + "sqlTables")
+    assertEqual(sqlInsert(db, "nx sql", one("name", "Привіт?")), 1, k + "sqlInsert -> id")
+    assertEqual(sqlInsert(db, "nx sql", newMap()), 2, k + "sqlInsert порожній рядок")
+    eq(sqlOne(db, "SELECT id, name FROM " + t + " WHERE name = ? AND 'a?' = 'a?'", ["Привіт?"]), sqlOne(db, "SELECT id, name FROM " + t + " WHERE id = 1", []), k + "параметр")
+    assertTrue(isNull(sqlOne(db, "SELECT id FROM " + t + " WHERE id = ?", [99])), k + "sqlOne - null")
+    var dup = false
+    try {
+        sqlInsert(db, "nx sql", one("name", "Привіт?"))
+    } catch (e) {
+        dup = sqlIsDuplicate(db, e)
+    }
+    assertTrue(dup, k + "sqlIsDuplicate")
+    // транзакції: відкат, вкладена точка збереження
+    try {
+        sqlTx(db, func(d) {
+            sqlExec(d, "UPDATE " + t + " SET n = 7", [])
+            throw "ні"
+        })
+    } catch (e) {
+        assertEqual(toString(e), "ні", k + "виняток доходить")
+    }
+    assertTrue(isNull(mapGet(sqlOne(db, "SELECT n FROM " + t + " WHERE id = 1", []), "n")), k + "відкат")
+    var res = sqlTx(db, func(d) {
+        sqlExec(d, "UPDATE " + t + " SET n = 1 WHERE id = 1", [])
+        try {
+            sqlTx(d, func(d2) {
+                sqlExec(d2, "UPDATE " + t + " SET n = 2 WHERE id = 1", [])
+                throw "ні"
+            })
+        } catch (e) {
+        }
+        return "готово"
+    })
+    assertEqual(res, "готово", k + "результат sqlTx")
+    assertEqual(mapGet(sqlOne(db, "SELECT n FROM " + t + " WHERE id = 1", []), "n"), 1, k + "вкладена відкотилась, зовнішня - ні")
+    clean(db, ["nx sql"])
+}
+
+var SRC = ["nx_users", "nx_items", "nx_two"]
+
+func fillMysql(my) {
+    clean(my, ["nx_items", "nx_two", "nx_users"])
+    sqlExec(my, "CREATE TABLE nx_users (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(190) NOT NULL UNIQUE, active TINYINT(1) NOT NULL DEFAULT 1, lvl TINYINT(1) DEFAULT 0, role ENUM('a','it''s') DEFAULT 'a', created DATETIME DEFAULT CURRENT_TIMESTAMP, bal DECIMAL(30,10) DEFAULT 0, big BIGINT UNSIGNED, f FLOAT, avatar BLOB, seen TIMESTAMP NULL, tm TIME(3), bt BIT(9), path VARCHAR(20) DEFAULT 'c:\\\\x')", [])
+    sqlExec(my, "CREATE TABLE nx_items (id BIGINT PRIMARY KEY, `user id` INT, txt LONGTEXT, KEY byuser (`user id`), CONSTRAINT nx_fk FOREIGN KEY (`user id`) REFERENCES nx_users(id) ON DELETE CASCADE)", [])
+    sqlExec(my, "CREATE TABLE nx_two (a INT, b INT, t VARCHAR(50), PRIMARY KEY (b, a))", [])
+    sqlExec(my, "SET time_zone = '+03:00'", [])
+    sqlExec(my, "INSERT INTO nx_users VALUES (5, 'a@b', 1, 5, 'it''s', '2026-02-03 04:05:06', 12345678901234567890.0123456789, 18446744073709551615, 16777217, x'00ff80', '2026-01-02 03:04:05', '12:13:14.5', b'101010101', 'y')", [])
+    sqlExec(my, "INSERT INTO nx_users(email, active) VALUES (?, ?)", ["Ю'🗼\\n", false])
+    sqlExec(my, "INSERT INTO nx_items VALUES (9007199254740993, 5, ?), (2, NULL, 'x')", [repeat("щ", 70000)])
+    for i in 0..3 {
+        var marks = []
+        var ps = []
+        for j in 0..150 {
+            append(marks, "(?, ?, ?)")
+            append(ps, i * 150 + j)
+            append(ps, j % 7)
+            append(ps, "рядок " + toString(j))
+        }
+        sqlExec(my, "INSERT INTO nx_two VALUES " + join(marks, ", "), ps)
+    }
+}
+
+func checkCopy(from, to) {
+    var k = sqlKind(from) + " -> " + sqlKind(to) + ": "
+    var rep = sqlCopy(from, to, one("tables", SRC))
+    eq(mapValues(mapGet(rep, "tables")), [2, 2, 450], k + "скільки рядків")
+    for d in [from, to] {
+        mapSet(mapGet(d, "conn"), "exact", true)
+    }
+    var u = sqlOne(to, "SELECT * FROM nx_users WHERE id = 5", [])
+    assertEqual(mapGet(u, "bal"), "12345678901234567890.0123456789", k + "DECIMAL")
+    assertEqual(mapGet(u, "big"), "18446744073709551615", k + "BIGINT UNSIGNED")
+    eq(mapGet(u, "avatar"), [0, 255, 128], k + "байти")
+    assertEqual(mapGet(u, "lvl"), 5, k + "tinyint(1) зі значенням 5 - ціле")
+    assertEqual(toInt(mapGet(u, "bt")), 341, k + "BIT(9)")
+    assertEqual(mapGet(u, "role"), "it's", k + "ENUM")
+    assertTrue(startsWith(mapGet(u, "seen"), "2026-01-02 00:04:05"), k + "TIMESTAMP - за Грінвічем")
+    assertTrue(startsWith(mapGet(u, "created"), "2026-02-03 04:05:06"), k + "DATETIME - без зсуву")
+    assertEqual(mapGet(sqlOne(to, "SELECT email FROM nx_users WHERE id = 6", []), "email"), "Ю'🗼\\n", k + "текст")
+    var h = "SELECT txt, id FROM nx_items ORDER BY id"
+    eq(sqlQuery(to, h, []), sqlQuery(from, h, []), k + "великий текст і ключ поза 2^53")
+    var s = "SELECT b, CAST(COUNT(*) AS CHAR(9)) AS n, CAST(SUM(a) AS CHAR(9)) AS s FROM nx_two GROUP BY b ORDER BY b"
+    eq(mapArr(sqlQuery(to, s, []), func(r) { return trim(mapGet(r, "s")) }), mapArr(sqlQuery(from, s, []), func(r) { return trim(mapGet(r, "s")) }), k + "суми")
+    var pk = newMap()
+    for c in sqlColumns(to, "nx_two") {
+        mapSet(pk, mapGet(c, "name"), mapGet(c, "pk"))
+    }
+    eq([mapGet(pk, "a"), mapGet(pk, "b"), mapGet(pk, "t")], [2, 1, 0], k + "порядок складеного ключа")
+    // лічильник, значення за замовчуванням, унікальність і зовнішній ключ працюють у приймачі
+    assertEqual(sqlInsert(to, "nx_users", one("email", "new")), 7, k + "лічильник іде далі")
+    var n = sqlOne(to, "SELECT * FROM nx_users WHERE id = 7", [])
+    assertTrue(mapGet(n, "active") == true || mapGet(n, "active") == 1, k + "DEFAULT логічної")
+    assertEqual(mapGet(n, "path"), "c:\\x", k + "DEFAULT зі зворотною рискою")
+    assertTrue(!isNull(mapGet(n, "created")), k + "DEFAULT CURRENT_TIMESTAMP")
+    var refused = 0
+    for sql in ["INSERT INTO nx_users(email) VALUES ('new')", "INSERT INTO nx_items(id, " + sqlIdent(to, "user id") + ") VALUES (3, 12345)"] {
+        try {
+            sqlExec(to, sql, [])
+        } catch (e) {
+            refused = refused + 1
+        }
+    }
+    assertEqual(refused, 2, k + "UNIQUE і зовнішній ключ")
+    sqlExec(to, "DELETE FROM nx_users WHERE id = 5", [])
+    assertEqual(toInt(mapGet(sqlOne(to, "SELECT COUNT(*) AS n FROM nx_items", []), "n")), 1, k + "ON DELETE CASCADE")
+    // вдруге - відмова, дані на місці
+    var again = ""
+    try {
+        sqlCopy(from, to, one("tables", SRC))
+    } catch (e) {
+        again = toString(e)
+    }
+    assertTrue(contains(again, "вже є таблиця"), k + "наявна таблиця - відмова")
+    assertEqual(toInt(mapGet(sqlOne(to, "SELECT COUNT(*) AS n FROM nx_two", []), "n")), 450, k + "відмова нічого не змінила")
+    for d in [from, to] {
+        mapSet(mapGet(d, "conn"), "exact", false)
+    }
+}
+
+// Помилка посеред перенесення: у приймачі не лишається нічого, а сеанс - як був
+func checkFailure(from, to) {
+    var k = "невдале " + sqlKind(from) + " -> " + sqlKind(to) + ": "
+    var got = ""
+    var opts = one("tables", SRC)
+    mapSet(opts, "progress", func(t, n) {
+        if t == "nx_two" {
+            throw "обрив"
+        }
+    })
+    try {
+        sqlCopy(from, to, opts)
+    } catch (e) {
+        got = toString(e)
+    }
+    assertEqual(got, "обрив", k + "перша помилка")
+    for t in SRC {
+        assertTrue(!contains(sqlTables(to), t), k + "прибрано " + t)
+    }
+    eq(sqlOne(to, "SELECT 1 AS x", []), one("x", 1), k + "приймач живий")
+    eq(sqlOne(from, "SELECT 1 AS x", []), one("x", 1), k + "джерело живе")
+    if sqlKind(to) == "mysql" {
+        eq(sqlOne(to, "SELECT @@foreign_key_checks AS x", []), one("x", 1), k + "сеанс відновлено")
+    }
+}
+
+func main() {
+    placeholders()
+    var myUrl = osEnv("NX_TEST_MYSQL_URL")
+    var pgUrl = osEnv("NX_TEST_PG_URL")
+    if myUrl == "" || pgUrl == "" {
+        print("NX_TEST_MYSQL_URL і NX_TEST_PG_URL не задано - перевірки з серверами пропущено")
+        return null
+    }
+    var my = sqlConnect(myUrl)
+    var pg = sqlConnect(pgUrl)
+    common(my)
+    common(pg)
+    fillMysql(my)
+    clean(pg, ["nx_items", "nx_two", "nx_users"])
+    checkFailure(my, pg)
+    checkCopy(my, pg)
+    // назад: приймач - той самий сервер MySQL, тож джерело спершу прибираємо
+    clean(pg, ["nx_items", "nx_two", "nx_users"])
+    sqlCopy(my, pg, one("tables", SRC))
+    clean(my, ["nx_items", "nx_two", "nx_users"])
+    checkFailure(pg, my)
+    checkCopy(pg, my)
+    clean(pg, ["nx_items", "nx_two", "nx_users"])
+    clean(my, ["nx_items", "nx_two", "nx_users"])
+    sqlClose(my)
+    sqlClose(pg)
+    if osEnv("NX_TEST_MSSQL_URL") != "" {
+        // SQL Server: з кожної і в кожну
+        var ms = sqlConnect(osEnv("NX_TEST_MSSQL_URL"))
+        common(ms)
+        my = sqlConnect(myUrl)
+        pg = sqlConnect(pgUrl)
+        fillMysql(my)
+        clean(ms, ["nx_items", "nx_two", "nx_users"])
+        checkFailure(my, ms)
+        checkCopy(my, ms)
+        // SQL Server -> Postgres -> SQL Server -> MySQL: ті самі дані
+        clean(ms, ["nx_items", "nx_two", "nx_users"])
+        sqlCopy(my, ms, one("tables", SRC))
+        checkFailure(ms, pg)
+        checkCopy(ms, pg)
+        clean(ms, ["nx_items", "nx_two", "nx_users"])
+        clean(pg, ["nx_items", "nx_two", "nx_users"])
+        sqlCopy(my, pg, one("tables", SRC))
+        checkCopy(pg, ms)
+        clean(ms, ["nx_items", "nx_two", "nx_users"])
+        sqlCopy(pg, ms, one("tables", SRC))
+        clean(my, ["nx_items", "nx_two", "nx_users"])
+        checkFailure(ms, my)
+        checkCopy(ms, my)
+        for d in [my, pg, ms] {
+            clean(d, ["nx_items", "nx_two", "nx_users"])
+            sqlClose(d)
+        }
+    }
+    print("Усі перевірки sql пройдено")
+}
+

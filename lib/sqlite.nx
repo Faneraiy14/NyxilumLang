@@ -1,0 +1,2707 @@
+// lib/sqlite.nx - база SQLite 3 на чистій NyxilumLang (лише nx): читає й пише ті самі файли, що й sqlite3.
+//
+//   import "sqlite"
+//   var db = sqliteOpen("notes.db")                      // немає файла - створиться; ":memory:" - лише в пам'яті
+//   sqliteExec(db, "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL)", [])
+//   var id = sqliteInsert(db, "INSERT INTO notes(title) VALUES (?)", ["Привіт"])      // -> rowid нового рядка
+//   for r in sqliteQuery(db, "SELECT * FROM notes WHERE id > ?", [0]) { print(mapGet(r, "title")) }
+//   sqliteEach(db, "SELECT * FROM notes", [], func(r) { ... })                        // по одному, без накопичення
+//   sqliteScript(db, readFile("schema.sql"))             // кілька команд через ";"
+//   sqliteTx(db, func(db) { ... })                       // транзакція: виняток усередині - відкат
+//   sqliteClose(db)
+//
+// Адреса: "шлях" або "sqlite:шлях?mode=ro&timeout=5&exact=true". mode=ro - лише читання; timeout - скільки секунд
+// чекати, якщо базу тримає інша програма (типово 5); exact=true - цілі понад 2^53 рядками, а не заокругленим числом.
+// Параметри: "?", "?1", ":назва" (за порядком появи). Число без дробу - INTEGER, з дробом - REAL; масив 0..255 - BLOB.
+// sqliteErrorCode(e): UNIQUE, NOTNULL, CHECK, FOREIGNKEY, BUSY, READONLY, CORRUPT, TYPE, SQL, UNSUPPORTED.
+//
+// Немає (явна помилка UNSUPPORTED, а не тиха відмінність): віконні функції, WITH RECURSIVE, JSON, FTS, RIGHT/FULL JOIN,
+// UPDATE FROM, запис у таблиці з тригерами чи WITHOUT ROWID, обчислювані колонки, перейменування й вилучення колонок,
+// VACUUM, ATTACH, auto_vacuum, UTF-16. База в режимі WAL відкривається, якщо її не тримає інша програма.
+import "sqlite_select.nx"
+
+struct SqDb {
+    st: any
+    tabs: any           // назва малими -> SqTab
+    idxs: any
+    cookie: f64         // версія схеми, за якою її прочитано (-1 - не прочитано)
+    version: f64        // росте з кожною зміною схеми: готові запити застарівають
+    txn: bool
+    saves: any          // [[назва, скільки точок було], ...]
+    fk: bool
+    exact: bool
+    changes: f64
+    total: f64
+    lastId: any
+    reading: f64
+    cache: any
+    deferred: any       // відкладені перевірки зовнішніх ключів
+    keep: bool          // помилка з дією FAIL - зроблене цією командою лишається
+    kill: bool          // помилка з дією ROLLBACK - скасувати всю транзакцію
+    closed: bool
+    bumped: bool        // схему змінено в цій транзакції (після скасування - перечитати)
+    epoch: f64          // st.epoch, за якого схему прочитано чи змінено
+}
+
+func sqliteOpen(url) {
+    var path = url
+    var ro = false
+    var timeout = 5000
+    var exact = false
+    if startsWith(url, "sqlite:") || startsWith(url, "file:") {
+        path = substring(url, indexOf(url, ":") + 1)
+        if startsWith(path, "//") {
+            path = substring(path, 2)
+        }
+        var q = indexOf(path, "?")
+        if q >= 0 {
+            for part in split(substring(path, q + 1), "&") {
+                var kv = split(part, "=")
+                if len(kv) != 2 {
+                    throw "SQLite: параметр адреси " + part
+                }
+                if kv[0] == "mode" && (kv[1] == "ro" || kv[1] == "rw" || kv[1] == "rwc") {
+                    ro = kv[1] == "ro"
+                    if kv[1] == "rw" && !fileExists(substring(path, 0, q)) {
+                        throw "SQLite: немає файла " + substring(path, 0, q)
+                    }
+                } else if kv[0] == "timeout" && regexTest(kv[1], "^[0-9]+(\\.[0-9]+)?$") {
+                    timeout = floor(toDouble(kv[1]) * 1000)
+                } else if kv[0] == "exact" && (kv[1] == "true" || kv[1] == "false") {
+                    exact = kv[1] == "true"
+                } else {
+                    throw "SQLite: параметр адреси " + part
+                }
+            }
+            path = substring(path, 0, q)
+        }
+    }
+    if path == "" {
+        throw "SQLite: порожній шлях до бази"
+    }
+    return SqDb { st: _sqStoreOpen(path, ro, timeout), tabs: newMap(), idxs: newMap(), cookie: -1, version: 0, txn: false, saves: [], fk: false, exact: exact,
+        changes: 0, total: 0, lastId: 0, reading: 0, cache: newMap(), deferred: [], keep: false, kill: false, closed: false, bumped: false, epoch: 0 }
+}
+
+// Незавершена транзакція скасовується
+func sqliteClose(db) {
+    if db.closed {
+        return null
+    }
+    db.closed = true
+    _sqRollback(db.st)
+    _sqStoreClose(db.st)
+}
+
+func sqliteErrorCode(e) {
+    if SQ_ERR_TEXT != null && contains(toString(e), SQ_ERR_TEXT) {
+        return SQ_ERR_CODE
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------- схема
+
+func _sqSchemaTable(name) {
+    var p = _sqLex("(type TEXT, name TEXT, tbl_name TEXT, rootpage INT, sql TEXT)")
+    var t = _sqTableBody(p, name)
+    t.root = 1
+    return t
+}
+
+func _sqLoadSchema(db) {
+    var st = db.st
+    var cookie = 0
+    if len(st.head) > 0 {
+        cookie = readU32be(st.head, 40)
+    }
+    // скасована зміна схеми: її номер міг узяти хтось інший
+    if db.bumped && st.epoch != db.epoch {
+        db.cookie = -1
+    }
+    if db.cookie == cookie {
+        return null
+    }
+    db.epoch = st.epoch
+    db.tabs = newMap()
+    db.idxs = newMap()
+    db.version = db.version + 1
+    if len(st.head) > 0 {
+        var rows = []
+        _sqScanTable(st, 1, null, func(rowid, cell) {
+            append(rows, [rowid, _sqTableRecord(st, cell, 5)])
+            return false
+        }, 0)
+        var later = []
+        for r in rows {
+            var v = r[1]
+            if v[0] == "table" || v[0] == "view" {
+                _sqAddObject(db, r[0], v)
+            } else {
+                append(later, r)
+            }
+        }
+        for r in later {
+            _sqAddObject(db, r[0], r[1])
+        }
+    }
+    db.cookie = cookie
+}
+
+// Рядок sqlite_schema -> таблиця, індекс чи подання в пам'яті. Чого не розуміємо - те стає помилкою при зверненні
+func _sqAddObject(db, rid, v) {
+    var low = toLower(v[1])
+    if v[0] == "table" {
+        var tab = null
+        try {
+            tab = _sqParseTable(v[4])
+        } catch (e) {
+            mapSet(db.tabs, low, toString(e))
+            return null
+        }
+        tab.name = v[1]
+        tab.root = v[3]
+        tab.sql = v[4]
+        tab.rid = rid
+        if tab.root == 0 {
+            mapSet(db.tabs, low, "SQLite: віртуальна таблиця " + v[1] + " не підтримується")
+            return null
+        }
+        mapSet(db.tabs, low, tab)
+    } else if v[0] == "view" {
+        try {
+            var p = _sqLex(v[4])
+            _sqNeed(p, "CREATE")
+            _sqNeed(p, "VIEW")
+            _sqTableName(p)
+            var names = null
+            if _sqIs(p, "(") {
+                names = _sqNames(p)
+            }
+            _sqNeed(p, "AS")
+            var view = _sqEmptyTab(v[1])
+            view.view = _sqSelect(p)
+            view.viewCols = names
+            view.sql = v[4]
+            view.rid = rid
+            mapSet(db.tabs, low, view)
+        } catch (e) {
+            mapSet(db.tabs, low, toString(e))
+        }
+    } else if v[0] == "trigger" {
+        var t = _sqOr(_sqMapGet(db.tabs, toLower(v[2])), "")
+        if !isString(t) {
+            t.triggers = true
+        }
+    } else if v[0] == "index" {
+        var tb = _sqMapGet(db.tabs, toLower(v[2]))
+        if tb == null || isString(tb) {
+            return null
+        }
+        try {
+            var ix = null
+            if v[4] == null {
+                // автоматичний індекс UNIQUE чи PRIMARY KEY: номер - за порядком оголошення
+                var num = toInt(regexMatch(v[1], "[0-9]+$"))
+                ix = _sqAutoIndex(tb, num - 1, v[1])
+            } else {
+                var p2 = _sqLex(v[4])
+                _sqNeed(p2, "CREATE")
+                var uniq = _sqTake(p2, "UNIQUE")
+                _sqNeed(p2, "INDEX")
+                ix = _sqIndexBody(p2, _sqTableName(p2))
+                ix.uniq = uniq
+                ix.sql = v[4]
+                _sqBindIndex(tb, ix)
+            }
+            ix.name = v[1]
+            ix.tab = tb.name
+            ix.root = v[3]
+            ix.rid = rid
+            append(tb.idx, ix)
+            mapSet(db.idxs, low, ix)
+        } catch (e) {
+            // без цього індексу писати в таблицю не можна: він би застарів
+            mapSet(db.tabs, toLower(v[2]), toString(e))
+        }
+    }
+}
+
+func _sqMapGet(m, k) {
+    if mapHas(m, k) {
+        return mapGet(m, k)
+    }
+    return null
+}
+
+func _sqEmptyTab(name) {
+    return _sqTableBody(_sqLex("(x)"), name)
+}
+
+func _sqParseTable(sql) {
+    var p = _sqLex(sql)
+    _sqNeed(p, "CREATE")
+    if _sqIs(p, "VIRTUAL") {
+        _sqUnsup("віртуальна таблиця")
+    }
+    _sqNeed(p, "TABLE")
+    var name = _sqTableName(p)
+    return _sqTableBody(p, name)
+}
+
+func _sqAutoIndex(tab, k, name) {
+    var u = tab.uniques[k]
+    var ix = SqIdx { name: name, tab: tab.name, root: 0, uniq: true, cols: [], info: [], where: null, act: u[2], auto: true, sql: null, rid: 0 }
+    var i = 0
+    while i < len(u[0]) {
+        append(ix.cols, [u[0][i], ["col", null, tab.cols[u[0][i]].name, false], u[1][i], u[4][i]])
+        append(ix.info, [u[1][i], u[4][i]])
+        i = i + 1
+    }
+    append(ix.info, [null, false])
+    return ix
+}
+
+// Назви колонок індексу -> номери
+func _sqBindIndex(tab, ix) {
+    for c in ix.cols {
+        if (c[1][0] == "col" && c[1][1] == null) || (c[1][0] == "lit" && isString(c[1][1])) {
+            var nm = c[1][1]
+            if c[1][0] == "col" {
+                nm = c[1][2]
+            }
+            var k = 0
+            while k < len(tab.cols) {
+                if tab.cols[k].low == toLower(nm) {
+                    c[0] = k
+                }
+                k = k + 1
+            }
+            if c[0] < 0 {
+                _sqFail("SQL", "у таблиці " + tab.name + " немає колонки " + nm)
+            }
+        }
+        if c[2] == 0 {
+            c[2] = null
+            if c[0] >= 0 {
+                c[2] = tab.cols[c[0]].coll
+            }
+        } else if c[2] == "BINARY" {
+            c[2] = null
+        }
+        append(ix.info, [c[2], c[3]])
+    }
+    append(ix.info, [null, false])
+}
+
+func _sqFindTable(db, name) {
+    var low = toLower(name)
+    if low == "sqlite_master" || low == "sqlite_schema" {
+        return _sqSchemaTable("sqlite_schema")
+    }
+    if !mapHas(db.tabs, low) {
+        _sqFail("SQL", "немає таблиці " + name + " (no such table)")
+    }
+    var t = mapGet(db.tabs, low)
+    if isString(t) {
+        _sqFail("UNSUPPORTED", "таблиця " + name + " недоступна: " + replace(t, "SQLite: ", ""))
+    }
+    return t
+}
+
+func _sqWritable(db, name) {
+    var t = _sqFindTable(db, name)
+    if t.view != null {
+        _sqFail("SQL", name + " - подання, писати в нього не можна")
+    }
+    if t.root == 1 {
+        _sqFail("SQL", name + " напряму не змінюється")
+    }
+    if t.worowid {
+        _sqUnsup("запис у таблицю WITHOUT ROWID (" + name + ")")
+    }
+    if t.triggers {
+        _sqUnsup("запис у таблицю з тригером (" + name + ")")
+    }
+    return t
+}
+
+// ---------------------------------------------------------------- запис рядків
+
+struct SqW {
+    S: any
+    R: any
+    checks: any         // [замикання, текст]
+    idx: any            // [SqIdx, [замикання ключа], замикання WHERE або null]
+    dflt: any           // замикання DEFAULT або null
+}
+
+func _sqWriter(db, tab) {
+    if tab.w != null {
+        return tab.w
+    }
+    var C = SqCtx { db: db, P: [], exec: [0], views: 0 }
+    var S = _sqTabScope(tab, tab.name)
+    var w = SqW { S: S, R: S.R, checks: [], idx: [], dflt: [] }
+    for c in tab.checks {
+        append(w.checks, [_sqX(C, S, c[0]).f, c[1]])
+    }
+    for ix in tab.idx {
+        append(w.idx, _sqIndexFns(C, S, tab, ix))
+    }
+    for c in tab.cols {
+        if c.dflt == null {
+            append(w.dflt, null)
+        } else {
+            append(w.dflt, _sqX(C, _sqScope(null, null), c.dflt).f)
+        }
+    }
+    tab.w = w
+    return w
+}
+
+func _sqIndexFns(C, S, tab, ix) {
+    var fs = []
+    for c in ix.cols {
+        append(fs, _sqX(C, S, c[1]).f)
+    }
+    var where = null
+    if ix.where != null {
+        where = _sqX(C, S, ix.where).f
+    }
+    return [ix, fs, where]
+}
+
+func _sqTabScope(tab, alias) {
+    var S = _sqScope(null, null)
+    _sqTabSource(S, tab, alias)
+    return S
+}
+
+func _sqTabSource(S, tab, alias) {
+    var s = SqSrc { alias: toLower(alias), name: alias, names: [], low: [], tab: tab, q: null, rowsFn: null, aff: [], coll: [], base: len(S.R), n: len(tab.cols), want: 0,
+        hidden: newMap(), join: "", on: [] }
+    for c in tab.cols {
+        append(s.names, c.name)
+        append(s.low, c.low)
+        append(s.aff, c.aff)
+        append(s.coll, c.coll)
+        append(S.R, null)
+    }
+    append(S.R, null)
+    append(S.src, s)
+    return s
+}
+
+// Ключ індексу для рядка в w.R (без rowid) або null, якщо частковий індекс його не містить
+func _sqIndexKey(e) {
+    var where = e[2]
+    if where != null && _sqTruth(where()) != true {
+        return null
+    }
+    var key = []
+    for f in e[1] {
+        append(key, f())
+    }
+    return key
+}
+
+// rowid рядка з таким самим ключем унікального індексу або null
+func _sqIndexHit(st, ix, key) {
+    for v in key {
+        if v == null {
+            return null
+        }
+    }
+    var hit = [null]
+    _sqScanIndex(st, ix.root, key, ix.info, func(k) {
+        if _sqCmpKeys(k, key, ix.info) == 0 {
+            hit[0] = k[len(k) - 1]
+        }
+        return true
+    }, 0)
+    return hit[0]
+}
+
+func _sqReadRow(db, tab, R, base, rowid) {
+    var cell = _sqFindRow(db.st, tab.root, rowid)
+    if cell == null {
+        return false
+    }
+    _sqLoad(db.st, tab, R, base, rowid, cell, len(tab.cols))
+    return true
+}
+
+// Вилучити рядок з індексами; дії зовнішніх ключів - окремо (_sqParentGone)
+func _sqDropRow(db, tab, rowid) {
+    var w = _sqWriter(db, tab)
+    if !_sqReadRow(db, tab, w.R, 0, rowid) {
+        return null
+    }
+    var old = slice(w.R, 0, len(tab.cols))
+    for e in w.idx {
+        var key = _sqIndexKey(e)
+        if key != null {
+            append(key, rowid)
+            if !_sqDeleteKey(db.st, e[0].root, key, e[0].info) {
+                _sqCorrupt("в індексі " + e[0].name + " немає рядка " + _sqIntText(rowid))
+            }
+        }
+    }
+    _sqDeleteRow(db.st, tab.root, rowid)
+    return old
+}
+
+func _sqActFail(db, act, code, text) {
+    if act == "FAIL" {
+        db.keep = true
+    } else if act == "ROLLBACK" {
+        db.kill = true
+    }
+    _sqFail(code, text)
+}
+
+func _sqPickAct(stmt, own) {
+    if stmt != "" {
+        return stmt
+    }
+    if own == null || own == "" {
+        return "ABORT"
+    }
+    return own
+}
+
+// Записати рядок. vals - значення всіх колонок, rowid - null для нового автоматичного; oldId/old - рядок, що змінюється.
+// onHit(rowid, індекс або null) -> true, якщо конфлікт залагоджено (upsert); onHit(null, null) - перелік умов ON CONFLICT. -> rowid або null, якщо рядок пропущено
+func _sqStoreRow(db, tab, vals, rowid, act, oldId, old, onHit) {
+    var w = _sqWriter(db, tab)
+    var st = db.st
+    var n = len(tab.cols)
+    var R = w.R
+    var i = 0
+    while i < n {
+        var col = tab.cols[i]
+        var v = vals[i]
+        if i == tab.ipk {
+            if v != null {
+                rowid = v
+            }
+        } else {
+            v = _sqAff(v, col.aff)
+            if v == null && col.notnull != null {
+                var a = _sqPickAct(act, col.notnull)
+                if a == "REPLACE" && w.dflt[i] != null {
+                    var df = w.dflt[i]
+                    v = _sqAff(df(), col.aff)
+                }
+                if v == null {
+                    if a == "IGNORE" {
+                        return null
+                    }
+                    _sqActFail(db, a, "NOTNULL", tab.name + "." + col.name + " не може бути NULL (NOT NULL constraint failed)")
+                }
+            }
+            if tab.strict && v != null {
+                _sqStrict(tab, col, v)
+            }
+        }
+        vals[i] = v
+        i = i + 1
+    }
+    if rowid == null {
+        rowid = _sqNextRow(db, tab)
+    } else {
+        rowid = _sqAff(rowid, "I")
+        if !_sqIsNum(rowid) || !_sqIsInt(rowid) {
+            _sqFail("TYPE", tab.name + ": ключ INTEGER PRIMARY KEY - ціле число (datatype mismatch)")
+        }
+    }
+    if tab.ipk >= 0 {
+        vals[tab.ipk] = rowid
+    }
+    var fill = func() {
+        var k = 0
+        while k < n {
+            R[k] = vals[k]
+            k = k + 1
+        }
+        R[n] = rowid
+    }
+    fill()
+    for c in w.checks {
+        var cf = c[0]
+        if _sqTruth(cf()) == false {
+            if act == "IGNORE" {
+                return null
+            }
+            _sqActFail(db, _sqPickAct(act, ""), "CHECK", tab.name + ": не виконано CHECK (" + c[1] + ") (CHECK constraint failed)")
+        }
+    }
+    // унікальність
+    var keys = []
+    for e in w.idx {
+        append(keys, _sqIndexKey(e))
+    }
+    for x in _sqCheckOrder(tab, w, keys, act, onHit) {
+            var hit = null
+            var ix = null
+            var own = tab.ipkAct
+            if x >= 0 {
+                ix = w.idx[x][0]
+                own = ix.act
+                hit = _sqIndexHit(st, ix, keys[x])
+            } else if _sqFindRow(st, tab.root, rowid) != null {
+                hit = rowid
+            }
+            if hit == null || (oldId != null && _sqCmpNum(hit, oldId) == 0) {
+                continue
+            }
+            if onHit != null && onHit(hit, ix) {
+                return null
+            }
+            var a = _sqPickAct(act, own)
+            if a == "IGNORE" {
+                return null
+            }
+            if a == "REPLACE" {
+                _sqReplaceRow(db, tab, hit)
+                fill()
+                continue
+            }
+            if ix == null {
+                var kn = "rowid"
+                if tab.ipk >= 0 {
+                    kn = tab.cols[tab.ipk].name
+                }
+                _sqActFail(db, a, "UNIQUE", "рядок з " + tab.name + "." + kn + " = " + _sqIntText(rowid) + " уже є (UNIQUE constraint failed)")
+            }
+            var cn = []
+            for c in ix.cols {
+                if c[0] >= 0 {
+                    append(cn, tab.name + "." + tab.cols[c[0]].name)
+                } else {
+                    append(cn, "індекс " + ix.name)
+                }
+            }
+            _sqActFail(db, a, "UNIQUE", "таке значення вже є: " + join(cn, ", ") + " (UNIQUE constraint failed)")
+    }
+    if oldId != null {
+        _sqDropRow(db, tab, oldId)
+        fill()
+    }
+    _sqPutRow(st, tab.root, rowid, _sqRecordOf(tab, vals))
+    i = 0
+    while i < len(keys) {
+        if keys[i] != null {
+            append(keys[i], rowid)
+            _sqPutKey(st, w.idx[i][0].root, keys[i], w.idx[i][0].info)
+        }
+        i = i + 1
+    }
+    if tab.autoinc && oldId == null {
+        _sqSequence(db, tab, rowid)
+    }
+    if db.fk {
+        _sqChildCheck(db, tab, vals)
+        if oldId != null {
+            _sqParentChanged(db, tab, old, vals)
+        }
+    }
+    return rowid
+}
+
+// Порядок перевірок унікальності, як у SQLite: номери в w.idx, -1 - rowid. Спершу цілі ON CONFLICT(...) DO, тоді те, що може
+// відмовити чи пропустити рядок (новіші індекси раніше), і лише потім оголошене REPLACE: інакше заміна видалила б рядки,
+// а новий так і не записався б
+func _sqCheckOrder(tab, w, keys, act, onHit) {
+    var plain = []
+    var late = []
+    var x = len(w.idx) - 1
+    while x >= 0 {
+        if w.idx[x][0].uniq && keys[x] != null {
+            if w.idx[x][0].act == "REPLACE" {
+                append(late, x)
+            } else {
+                append(plain, x)
+            }
+        }
+        x = x - 1
+    }
+    for y in late {
+        append(plain, y)
+    }
+    var ups = []
+    if onHit != null {
+        ups = onHit(null, null)
+    }
+    var out = []
+    if len(ups) == 0 || ups[0][0] == null {
+        if tab.ipkAct == "REPLACE" && act == "" && len(ups) == 0 {
+            append(plain, -1)
+            return plain
+        }
+        append(out, -1)
+    }
+    var isRow = func(u) { return len(u[0]) == 1 && u[0][0] == tab.ipk }
+    var i = 0
+    while i < len(ups) && ups[i][0] != null {
+        if isRow(ups[i]) {
+            if !contains(out, -1) {
+                append(out, -1)
+            }
+        } else {
+            for y in plain {
+                if !contains(out, y) && _sqSameCols(w.idx[y][0], ups[i][0]) {
+                    append(out, y)
+                    break
+                }
+            }
+            if !contains(out, -1) && (i + 1 >= len(ups) || ups[i + 1][0] == null || isRow(ups[i + 1])) {
+                append(out, -1)
+            }
+        }
+        i = i + 1
+    }
+    for y in plain {
+        if !contains(out, y) {
+            append(out, y)
+        }
+    }
+    return out
+}
+
+func _sqReplaceRow(db, tab, rowid) {
+    var old = _sqDropRow(db, tab, rowid)
+    if db.fk {
+        _sqParentGone(db, tab, old)
+    }
+}
+
+func _sqRecordOf(tab, vals) {
+    if tab.ipk < 0 {
+        return vals
+    }
+    // псевдонім rowid у записі - NULL
+    var rec = slice(vals, 0, len(vals))
+    rec[tab.ipk] = null
+    return rec
+}
+
+func _sqStrict(tab, col, v) {
+    var t = toUpper(col.type)
+    var ok = true
+    if t == "INT" || t == "INTEGER" {
+        ok = _sqIsNum(v) && _sqIsInt(v)
+    } else if t == "REAL" {
+        ok = _sqIsNum(v)
+    } else if t == "TEXT" {
+        ok = isString(v)
+    } else if t == "BLOB" {
+        ok = isArray(v)
+    }
+    if !ok {
+        _sqFail("TYPE", tab.name + "." + col.name + ": значення не типу " + t + " (STRICT)")
+    }
+}
+
+func _sqNextRow(db, tab) {
+    var top = _sqMaxRow(db.st, tab.root)
+    if top == null {
+        top = 0
+    }
+    if tab.autoinc {
+        var s = _sqSeqRow(db, tab.name)
+        if s[1] != null && _sqCmpNum(s[1], top) > 0 {
+            top = s[1]
+        }
+    }
+    if _sqIsBig(top) && top.hi == 2147483647 && top.lo == 4294967295 {
+        // найбільший номер уже зайнято: як SQLite, шукаємо випадковий вільний
+        if !tab.autoinc {
+            for t in 0..100 {
+                var r = _sqBig(floor(randomDouble(0, 1073741824)), floor(randomDouble(0, SQ_TWO32)))
+                if _sqFindRow(db.st, tab.root, r) == null {
+                    return r
+                }
+            }
+        }
+        _sqFail("SQL", tab.name + ": rowid закінчились (database or disk is full)")
+    }
+    return _sqArith("+", top, 1)
+}
+
+// Рядок sqlite_sequence: [rowid або null, seq]
+func _sqSeqRow(db, name) {
+    var t = _sqFindTable(db, "sqlite_sequence")
+    var out = [null, null]
+    var st = db.st
+    _sqScanTable(st, t.root, null, func(rowid, cell) {
+        var r = _sqTableRecord(st, cell, 2)
+        if r[0] == name {
+            out[0] = rowid
+            out[1] = r[1]
+            return true
+        }
+        return false
+    }, 0)
+    return out
+}
+
+func _sqSequence(db, tab, rowid) {
+    var s = _sqSeqRow(db, tab.name)
+    if s[1] == null || _sqCmpNum(rowid, s[1]) > 0 {
+        var t = _sqFindTable(db, "sqlite_sequence")
+        if s[0] == null {
+            s[0] = _sqOr(_sqMaxRow(db.st, t.root), 0) + 1
+        }
+        _sqPutRow(db.st, t.root, s[0], [tab.name, rowid])
+    }
+}
+
+// ---------------------------------------------------------------- зовнішні ключі
+
+func _sqParent(db, fk) {
+    var p = _sqFindTable(db, fk.ref)
+    var cols = []
+    if fk.refCols == null {
+        cols = p.pk
+    } else {
+        for n in fk.refCols {
+            var k = 0
+            var at = -1
+            while k < len(p.cols) {
+                if p.cols[k].low == toLower(n) {
+                    at = k
+                }
+                k = k + 1
+            }
+            append(cols, at)
+        }
+    }
+    var ok = len(cols) == len(fk.cols) && !contains(cols, -1)
+    if ok && !(len(cols) == 1 && cols[0] == p.ipk) {
+        // батьківські колонки мають бути ключем чи унікальним індексом зі своїм порядком сортування
+        ok = false
+        for ix in p.idx {
+            if ix.uniq && ix.where == null && _sqSameCols(ix, cols) {
+                var same = true
+                for c in ix.cols {
+                    same = same && _sqOr(c[2], "BINARY") == _sqOr(p.cols[c[0]].coll, "BINARY")
+                }
+                ok = ok || same
+            }
+        }
+        ok = ok || p.worowid
+    }
+    if !ok {
+        _sqFail("SQL", "зовнішній ключ на " + fk.ref + " не відповідає її колонкам (foreign key mismatch)")
+    }
+    return [p, cols]
+}
+
+// Рядки таблиці, де cols = vals: rowid у масиві (limit - скільки досить). par - [батько, його колонки], коли vals - значення
+// батька, а шукаємо дітей: порівнює порядок сортування (collation) батька, а числа й текст зводяться, як у "батько = дитина"
+func _sqRowsWhere(db, tab, cols, vals, limit, par) {
+    var st = db.st
+    var out = []
+    for v in vals {
+        if v == null {
+            return out
+        }
+    }
+    if tab.worowid {
+        _sqUnsup("зовнішній ключ на таблицю WITHOUT ROWID")
+    }
+    var want = []
+    var colls = []
+    var conv = []
+    var plain = true        // значення в колонках порівнюються, як лежать
+    var k = 0
+    while k < len(cols) {
+        var own = tab.cols[cols[k]]
+        if par == null {
+            append(want, _sqAff(vals[k], own.aff))
+            append(colls, own.coll)
+            append(conv, "")
+        } else {
+            var pc = par[0].cols[par[1][k]]
+            var cv = _sqConv(pc.aff, own.aff)
+            append(want, _sqAff(_sqAff(vals[k], pc.aff), cv[0]))
+            append(colls, pc.coll)
+            append(conv, cv[1])
+            plain = plain && cv[1] == ""
+        }
+        k = k + 1
+    }
+    if len(cols) == 1 && cols[0] == tab.ipk {
+        var r = _sqRowidOf(want[0])
+        if r != null && _sqFindRow(st, tab.root, r) != null {
+            append(out, r)
+        }
+        return out
+    }
+    for ix in tab.idx {
+        if plain && ix.where == null && len(ix.cols) >= len(cols) {
+            var key = []
+            k = 0
+            while k < len(cols) {
+                var at = _sqFind(cols, ix.cols[k][0])
+                if at < 0 || _sqOr(ix.cols[k][2], "BINARY") != _sqOr(colls[at], "BINARY") {
+                    break
+                }
+                append(key, want[at])
+                k = k + 1
+            }
+            if len(key) == len(cols) {
+                _sqScanIndex(st, ix.root, key, ix.info, func(x) {
+                    if _sqCmpKeys(x, key, ix.info) != 0 {
+                        return true
+                    }
+                    append(out, x[len(x) - 1])
+                    return len(out) >= limit
+                }, 0)
+                return out
+            }
+        }
+    }
+    var n = len(tab.cols)
+    var R = []
+    while len(R) <= n {
+        append(R, null)
+    }
+    _sqScanTable(st, tab.root, null, func(rowid, cell) {
+        _sqLoad(st, tab, R, 0, rowid, cell, n)
+        var j = 0
+        while j < len(cols) {
+            if R[cols[j]] == null || _sqCmp(_sqAff(R[cols[j]], conv[j]), want[j], colls[j]) != 0 {
+                return false
+            }
+            j = j + 1
+        }
+        append(out, rowid)
+        return len(out) >= limit
+    }, 0)
+    return out
+}
+
+func _sqTake2(vals, cols) {
+    var out = []
+    for c in cols {
+        append(out, vals[c])
+    }
+    return out
+}
+
+// Перевірка [таблиця-дитина, ключ, значення]: порушено, якщо дитина з таким значенням є, а батька немає
+func _sqLater(db, tab, fk, vals, fromParent) {
+    for v in vals {
+        if v == null {
+            return null
+        }
+    }
+    append(db.deferred, [tab, fk, vals, fk.deferred, fromParent])
+}
+
+func _sqChildCheck(db, tab, vals) {
+    for fk in tab.fks {
+        _sqLater(db, tab, fk, _sqTake2(vals, fk.cols), false)
+    }
+}
+
+func _sqRunChecks(db, all) {
+    var keep = []
+    var list = db.deferred
+    db.deferred = []
+    for d in list {
+        if d[3] && !all {
+            append(keep, d)
+        } else {
+            var p = _sqParent(db, d[1])
+            // значення батька шукаємо серед дітей за правилами батька, а своє дитина знає й так
+            var par = null
+            if d[4] {
+                par = p
+            }
+            if len(_sqRowsWhere(db, p[0], p[1], d[2], 1, null)) == 0 && len(_sqRowsWhere(db, d[0], d[1].cols, d[2], 1, par)) > 0 {
+                // відкладена перевірка на COMMIT: транзакція лишається відкритою, її можна виправити
+                db.deferred = list
+                _sqFail("FOREIGNKEY", d[0].name + ": немає рядка в " + d[1].ref + " (FOREIGN KEY constraint failed)")
+            }
+        }
+    }
+    db.deferred = keep
+}
+
+// Таблиці, що посилаються на tab: [[дитина, ключ, колонки батька], ...]
+func _sqChildren(db, tab) {
+    var out = []
+    for t in mapValues(db.tabs) {
+        if !isString(t) {
+            for fk in t.fks {
+                if toLower(fk.ref) == toLower(tab.name) {
+                    append(out, [t, fk, _sqParent(db, fk)[1]])
+                }
+            }
+        }
+    }
+    return out
+}
+
+func _sqParentGone(db, tab, old) {
+    for c in _sqChildren(db, tab) {
+        _sqFkAction(db, tab, c, _sqTake2(old, c[2]), null, c[1].del)
+    }
+}
+
+func _sqParentChanged(db, tab, old, vals) {
+    for c in _sqChildren(db, tab) {
+        var a = _sqTake2(old, c[2])
+        var b = _sqTake2(vals, c[2])
+        var same = true
+        var i = 0
+        while i < len(a) {
+            if _sqCmp(a[i], b[i], tab.cols[c[2][i]].coll) != 0 {
+                same = false
+            }
+            i = i + 1
+        }
+        if !same {
+            _sqFkAction(db, tab, c, a, b, c[1].upd)
+        }
+    }
+}
+
+func _sqFkAction(db, tab, c, old, new, act) {
+    var kid = c[0]
+    var fk = c[1]
+    if act == "NO ACTION" {
+        return _sqLater(db, kid, fk, old, true)
+    }
+    var rows = _sqRowsWhere(db, kid, fk.cols, old, 1000000000, [tab, c[2]])
+    if len(rows) == 0 {
+        return null
+    }
+    if act == "RESTRICT" {
+        _sqFail("FOREIGNKEY", "на рядок посилається " + kid.name + " (FOREIGN KEY constraint failed)")
+    }
+    _sqWritable(db, kid.name)
+    if act == "CASCADE" && new == null {
+        for r in rows {
+            var gone = _sqDropRow(db, kid, r)
+            if gone != null {
+                _sqParentGone(db, kid, gone)
+            }
+        }
+        return null
+    }
+    var w = _sqWriter(db, kid)
+    for r in rows {
+        if _sqReadRow(db, kid, w.R, 0, r) {
+            var before = slice(w.R, 0, len(kid.cols))
+            var vals = slice(before, 0, len(before))
+            var i = 0
+            while i < len(fk.cols) {
+                var v = null
+                if act == "CASCADE" {
+                    v = new[i]
+                } else if act == "SET DEFAULT" && w.dflt[fk.cols[i]] != null {
+                    var df = w.dflt[fk.cols[i]]
+                    v = df()
+                }
+                vals[fk.cols[i]] = v
+                i = i + 1
+            }
+            _sqStoreRow(db, kid, vals, r, "", r, before, null)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- INSERT, UPDATE, DELETE
+
+// [WITH ...] INSERT|REPLACE|UPDATE|DELETE -> замикання run(onRow) -> кількість змінених рядків
+func _sqDml(C, p) {
+    var with = _sqWith(p)
+    var ctes = null
+    if len(with) > 0 {
+        ctes = [with, null, null]
+    }
+    if _sqIs(p, "INSERT") || _sqIs(p, "REPLACE") {
+        return _sqInsertStmt(C, p, ctes)
+    }
+    if _sqIs(p, "UPDATE") {
+        return _sqUpdateStmt(C, p, ctes)
+    }
+    if _sqIs(p, "DELETE") {
+        return _sqDeleteStmt(C, p, ctes)
+    }
+    _sqSyntax(p)
+}
+
+func _sqColNum(tab, name) {
+    var k = 0
+    while k < len(tab.cols) {
+        if tab.cols[k].low == toLower(name) {
+            return k
+        }
+        k = k + 1
+    }
+    var low = toLower(name)
+    if low == "rowid" || low == "_rowid_" || low == "oid" {
+        if tab.ipk >= 0 {
+            return tab.ipk
+        }
+        return len(tab.cols)
+    }
+    _sqFail("SQL", "у таблиці " + tab.name + " немає колонки " + name + " (no such column)")
+}
+
+// RETURNING -> [назви, замикання рядка] або null; рядок - у R області S
+func _sqReturning(C, p, S) {
+    if !_sqTake(p, "RETURNING") {
+        return null
+    }
+    var names = []
+    var fs = []
+    for c in _sqResultCols(p) {
+        if c[0] == "*" && len(c) == 2 {
+            var k = 0
+            while k < S.src[0].n {
+                append(names, S.src[0].names[k])
+                append(fs, _sqX(C, S, ["slotOf", 0, k]).f)
+                k = k + 1
+            }
+        } else {
+            var x = _sqX(C, S, c[0])
+            append(fs, x.f)
+            if c[1] != null {
+                append(names, c[1])
+            } else if c[0][0] == "col" {
+                append(names, _sqRealName(S, c[0]))
+            } else {
+                append(names, c[2])
+            }
+        }
+    }
+    return [names, fs]
+}
+
+func _sqRetRow(ret) {
+    var row = []
+    for f in ret[1] {
+        append(row, f())
+    }
+    return row
+}
+
+func _sqInsertStmt(C, p, ctes) {
+    var act = ""
+    if _sqTake(p, "REPLACE") {
+        act = "REPLACE"
+    } else {
+        _sqNeed(p, "INSERT")
+        if _sqTake(p, "OR") {
+            act = _sqAction(p)
+        }
+    }
+    _sqNeed(p, "INTO")
+    var db = C.db
+    var tab = _sqWritable(db, _sqTableName(p))
+    var alias = tab.name
+    if _sqTake(p, "AS") {
+        alias = _sqName(p)
+    }
+    var n = len(tab.cols)
+    var cols = []
+    if _sqIs(p, "(") {
+        for nm in _sqNames(p) {
+            append(cols, _sqColNum(tab, nm))
+        }
+    } else {
+        for k in 0..n {
+            append(cols, k)
+        }
+    }
+    var q = null
+    if _sqTake(p, "DEFAULT") {
+        _sqNeed(p, "VALUES")
+    } else {
+        q = _sqCompile(C, _sqScope(null, ctes), _sqSelect(p))
+        if len(q.names) != len(cols) {
+            _sqFail("SQL", tab.name + ": колонок " + toString(len(cols)) + ", а значень " + toString(len(q.names)))
+        }
+    }
+    // ON CONFLICT: область - рядок таблиці й excluded
+    var ups = []
+    var S = _sqTabScope(tab, alias)
+    var excl = _sqTabSource(S, tab, "excluded")
+    for c in tab.cols {
+        // без назви таблиці колонка - з рядка, що вже є; excluded.x - лише повністю
+        mapSet(excl.hidden, c.low, true)
+    }
+    while _sqTake(p, "ON") {
+        _sqNeed(p, "CONFLICT")
+        var target = null
+        if _sqIs(p, "(") {
+            p.i = p.i + 1
+            target = []
+            for t in _sqOrderTerms(p) {
+                var te = t[0]
+                if te[0] == "coll" {
+                    te = te[1]
+                }
+                if te[0] != "col" {
+                    _sqUnsup("ON CONFLICT за виразом")
+                }
+                append(target, _sqColNum(tab, te[2]))
+            }
+            _sqNeed(p, ")")
+            if _sqTake(p, "WHERE") {
+                _sqExpr(p)
+            }
+            var found = len(target) == 1 && target[0] == tab.ipk
+            for ix in tab.idx {
+                found = found || (ix.uniq && _sqSameCols(ix, target))
+            }
+            if !found {
+                _sqFail("SQL", "ON CONFLICT не відповідає жодному PRIMARY KEY чи UNIQUE")
+            }
+        }
+        _sqNeed(p, "DO")
+        if _sqTake(p, "NOTHING") {
+            append(ups, [target, null, null])
+        } else {
+            _sqNeed(p, "UPDATE")
+            _sqNeed(p, "SET")
+            var sets = _sqSets(C, p, S, tab)
+            var where = null
+            if _sqTake(p, "WHERE") {
+                where = _sqX(C, S, _sqExpr(p)).f
+            }
+            append(ups, [target, sets, where])
+        }
+    }
+    var RS = _sqTabScope(tab, tab.name)
+    var ret = _sqReturning(C, p, RS)
+    var insert = func(vals, rowid, emit) {
+        var w = _sqWriter(db, tab)
+        var changed = [null]
+        var hit = null
+        if len(ups) > 0 {
+            hit = func(rowId, ix) {
+                if rowId == null {
+                    return ups
+                }
+                for u in ups {
+                    var mine = u[0] == null || (ix == null && len(u[0]) == 1 && u[0][0] == tab.ipk) || (ix != null && _sqSameCols(ix, u[0]))
+                    if mine {
+                        if u[1] == null {
+                            return true
+                        }
+                        _sqReadRow(db, tab, S.R, 0, rowId)
+                        var k = 0
+                        while k < n {
+                            S.R[n + 1 + k] = vals[k]
+                            k = k + 1
+                        }
+                        S.R[2 * n + 1] = rowid
+                        if tab.ipk >= 0 {
+                            S.R[2 * n + 1] = vals[tab.ipk]
+                        }
+                        var where = u[2]
+                        if where != null && _sqTruth(where()) != true {
+                            return true
+                        }
+                        changed[0] = _sqApplySets(db, tab, S.R, u[1], rowId, "ABORT")
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+        var id = _sqStoreRow(db, tab, vals, rowid, act, null, null, hit)
+        if id != null {
+            db.lastId = id
+        } else {
+            id = changed[0]
+        }
+        if id == null {
+            return 0
+        }
+        if ret != null {
+            _sqReadRow(db, tab, RS.R, 0, id)
+            emit(_sqRetRow(ret))
+        }
+        return 1
+    }
+    var run = func(emit) {
+        var w = _sqWriter(db, tab)
+        var rows = [[]]
+        if q != null {
+            // спершу зібрати все: запит може читати ту саму таблицю
+            rows = []
+            var rf = q.run
+            rf(func(row) {
+                append(rows, row)
+                return false
+            })
+        }
+        var count = 0
+        for row in rows {
+            var vals = []
+            var k = 0
+            while k < n {
+                append(vals, null)
+                k = k + 1
+            }
+            var given = newMap()
+            var rowid = null
+            k = 0
+            if q != null {
+                while k < len(cols) {
+                    if cols[k] == n {
+                        rowid = row[k]
+                    } else if !mapHas(given, cols[k]) {
+                        vals[cols[k]] = row[k]
+                    }
+                    mapSet(given, cols[k], true)
+                    k = k + 1
+                }
+            }
+            k = 0
+            while k < n {
+                if !mapHas(given, k) && w.dflt[k] != null {
+                    var df = w.dflt[k]
+                    vals[k] = df()
+                }
+                k = k + 1
+            }
+            count = count + insert(vals, rowid, emit)
+        }
+        return count
+    }
+    return [run, ret]
+}
+
+func _sqSameCols(ix, target) {
+    if len(ix.cols) != len(target) {
+        return false
+    }
+    for c in ix.cols {
+        if !contains(target, c[0]) {
+            return false
+        }
+    }
+    return true
+}
+
+func _sqSets(C, p, S, tab) {
+    var sets = []
+    while true {
+        if _sqIs(p, "(") {
+            _sqUnsup("SET (a, b) = (...)")
+        }
+        var k = _sqColNum(tab, _sqName(p))
+        if !_sqTake(p, "=") {
+            _sqNeed(p, "==")
+        }
+        append(sets, [k, _sqX(C, S, _sqExpr(p)).f])
+        if !_sqTake(p, ",") {
+            return sets
+        }
+    }
+}
+
+// Рядок rowid прочитано в R (місця від 0): обчислити нові значення й записати. -> новий rowid або null
+func _sqApplySets(db, tab, R, sets, rowid, act) {
+    var n = len(tab.cols)
+    var old = slice(R, 0, n)
+    var vals = slice(R, 0, n)
+    var id = rowid
+    for s in sets {
+        var f = s[1]
+        var v = f()
+        if s[0] == n {
+            id = v
+        } else {
+            vals[s[0]] = v
+            if s[0] == tab.ipk {
+                if v == null {
+                    _sqFail("TYPE", tab.name + ": ключ INTEGER PRIMARY KEY - ціле число (datatype mismatch)")
+                }
+                id = v
+            }
+        }
+    }
+    return _sqStoreRow(db, tab, vals, id, act, rowid, old, null)
+}
+
+// Рядки таблиці для UPDATE/DELETE: спершу всі rowid, тоді зміни
+func _sqPickRows(C, S, where) {
+    var rows = _sqRows(C, S, where, null, false)[0]
+    var R = S.R
+    var at = S.src[0].n
+    return func() {
+        var ids = []
+        rows(func() {
+            append(ids, R[at])
+            return false
+        })
+        return ids
+    }
+}
+
+func _sqNoLimit(p) {
+    if _sqIs(p, "ORDER") || _sqIs(p, "LIMIT") {
+        _sqUnsup("ORDER BY/LIMIT в UPDATE і DELETE")
+    }
+}
+
+func _sqUpdateStmt(C, p, ctes) {
+    _sqNeed(p, "UPDATE")
+    var act = ""
+    if _sqTake(p, "OR") {
+        act = _sqAction(p)
+    }
+    var db = C.db
+    var tab = _sqWritable(db, _sqTableName(p))
+    var alias = tab.name
+    if _sqTake(p, "AS") {
+        alias = _sqName(p)
+    }
+    _sqIndexedBy(p)
+    _sqNeed(p, "SET")
+    var S = _sqTabScope(tab, alias)
+    S.ctes = ctes
+    var sets = _sqSets(C, p, S, tab)
+    if _sqIs(p, "FROM") {
+        _sqUnsup("UPDATE ... FROM")
+    }
+    var where = null
+    if _sqTake(p, "WHERE") {
+        where = _sqExpr(p)
+    }
+    var F = _sqTabScope(tab, alias)
+    F.ctes = ctes
+    var ids = _sqPickRows(C, F, where)
+    var RS = _sqTabScope(tab, alias)
+    var ret = _sqReturning(C, p, RS)
+    _sqNoLimit(p)
+    return [func(emit) {
+        var count = 0
+        for id in ids() {
+            // рядок міг зникнути через REPLACE чи каскад
+            if _sqReadRow(db, tab, S.R, 0, id) {
+                var now = _sqApplySets(db, tab, S.R, sets, id, act)
+                if now != null {
+                    count = count + 1
+                    if ret != null {
+                        _sqReadRow(db, tab, RS.R, 0, now)
+                        emit(_sqRetRow(ret))
+                    }
+                }
+            }
+        }
+        return count
+    }, ret]
+}
+
+func _sqDeleteStmt(C, p, ctes) {
+    _sqNeed(p, "DELETE")
+    _sqNeed(p, "FROM")
+    var db = C.db
+    var tab = _sqWritable(db, _sqTableName(p))
+    var alias = tab.name
+    if _sqTake(p, "AS") {
+        alias = _sqName(p)
+    }
+    _sqIndexedBy(p)
+    var where = null
+    if _sqTake(p, "WHERE") {
+        where = _sqExpr(p)
+    }
+    var F = _sqTabScope(tab, alias)
+    F.ctes = ctes
+    var ids = _sqPickRows(C, F, where)
+    var RS = _sqTabScope(tab, alias)
+    var ret = _sqReturning(C, p, RS)
+    _sqNoLimit(p)
+    var all = where == null && ret == null
+    return [func(emit) {
+        if all && (!db.fk || len(_sqChildren(db, tab)) == 0) {
+            // уся таблиця: звільнити сторінки, не чіпаючи рядків
+            var n = _sqCountRows(db.st, tab.root, 0)
+            _sqDropTree(db.st, tab.root, true, true, 0)
+            for ix in tab.idx {
+                _sqDropTree(db.st, ix.root, false, true, 0)
+            }
+            return n
+        }
+        var count = 0
+        for id in ids() {
+            if ret != null && _sqReadRow(db, tab, RS.R, 0, id) {
+                emit(_sqRetRow(ret))
+            }
+            var old = _sqDropRow(db, tab, id)
+            if old != null {
+                count = count + 1
+                if db.fk {
+                    _sqParentGone(db, tab, old)
+                }
+            }
+        }
+        return count
+    }, ret]
+}
+
+// ---------------------------------------------------------------- CREATE, DROP, ALTER
+
+func _sqBumpSchema(db) {
+    var c = (readU32be(db.st.head, 40) + 1) % SQ_TWO32
+    _sqHeadSet(db.st, 40, c)
+    db.cookie = c
+    db.bumped = true
+    db.epoch = db.st.epoch
+    db.version = db.version + 1
+}
+
+func _sqAddSchemaRow(db, type, name, tab, root, sql) {
+    var rid = _sqOr(_sqMaxRow(db.st, 1), 0) + 1
+    var v = [type, name, tab, root, sql]
+    _sqPutRow(db.st, 1, rid, v)
+    _sqAddObject(db, rid, v)
+}
+
+func _sqFreeName(db, name) {
+    var low = toLower(name)
+    if startsWith(low, "sqlite_") {
+        _sqFail("SQL", "назви sqlite_... зайняті самою базою")
+    }
+    if mapHas(db.tabs, low) {
+        _sqFail("SQL", "таблиця " + name + " уже є (table already exists)")
+    }
+    if mapHas(db.idxs, low) {
+        _sqFail("SQL", "індекс " + name + " уже є (index already exists)")
+    }
+}
+
+func _sqCreate(C, p, sql) {
+    var db = C.db
+    _sqNeed(p, "CREATE")
+    if _sqIs(p, "TEMP") || _sqIs(p, "TEMPORARY") {
+        _sqUnsup("CREATE TEMP")
+    }
+    if _sqIs(p, "TRIGGER") || _sqIs(p, "VIRTUAL") {
+        _sqUnsup("CREATE " + p.u[p.i])
+    }
+    var uniq = _sqTake(p, "UNIQUE")
+    var kind = p.u[p.i]
+    if (kind != "TABLE" && kind != "INDEX" && kind != "VIEW") || (uniq && kind != "INDEX") {
+        _sqSyntax(p)
+    }
+    p.i = p.i + 1
+    var soft = false
+    if _sqTake(p, "IF") {
+        _sqNeed(p, "NOT")
+        _sqNeed(p, "EXISTS")
+        soft = true
+    }
+    var at = p.at[p.i]
+    if _sqAt(p, 1, ".") {
+        at = p.at[p.i + 2]
+    }
+    var name = _sqTableName(p)
+    if soft && ((kind == "INDEX" && mapHas(db.idxs, toLower(name))) || (kind != "INDEX" && mapHas(db.tabs, toLower(name)))) {
+        while p.t[p.i] != "e" && !_sqIs(p, ";") {
+            p.i = p.i + 1
+        }
+        return func(emit) { return 0 }
+    }
+    _sqFreeName(db, name)
+    var tail = func() { return substring(sql, at, p.to[p.i - 1] - at) }
+    if kind == "TABLE" {
+        if _sqTake(p, "AS") {
+            return _sqCreateAs(C, name, _sqSelect(p))
+        }
+        var tab = _sqTableBody(p, name)
+        if tab.worowid {
+            _sqUnsup("CREATE TABLE ... WITHOUT ROWID")
+        }
+        for c in tab.checks {
+            _sqOnlyRow(c[0], "CHECK")
+        }
+        _sqWriter(db, tab)
+        var text = "CREATE TABLE " + tail()
+        return func(emit) {
+            _sqMakeTable(db, name, text)
+            return 0
+        }
+    }
+    if kind == "VIEW" {
+        if _sqIs(p, "(") {
+            _sqNames(p)
+        }
+        _sqNeed(p, "AS")
+        _sqSelect(p)
+        var vt = "CREATE VIEW " + tail()
+        return func(emit) {
+            _sqAddSchemaRow(db, "view", name, name, 0, vt)
+            _sqBumpSchema(db)
+            return 0
+        }
+    }
+    var ix = _sqIndexBody(p, name)
+    ix.uniq = uniq
+    var word = "CREATE INDEX "
+    if uniq {
+        word = "CREATE UNIQUE INDEX "
+    }
+    var it = word + tail()
+    var on = _sqWritable(db, ix.tab)
+    _sqBindIndex(on, ix)
+    // перевірити вирази до змін
+    for c in ix.cols {
+        _sqOnlyRow(c[1], "індексі")
+    }
+    _sqOnlyRow(ix.where, "індексі")
+    var S = _sqTabScope(on, on.name)
+    var fns = _sqIndexFns(C, S, on, ix)
+    return func(emit) {
+        ix.root = _sqNewTree(db.st, false)
+        _sqFillIndex(db, on, S, fns)
+        _sqAddSchemaRow(db, "index", name, on.name, ix.root, it)
+        on.w = null
+        _sqBumpSchema(db)
+        return 0
+    }
+}
+
+// Наповнити новий індекс: ключі за зростанням, тоді дописування в кінець
+func _sqFillIndex(db, tab, S, fns) {
+    var st = db.st
+    var ix = fns[0]
+    var keys = []
+    _sqScanTable(st, tab.root, null, func(rowid, cell) {
+        _sqLoad(st, tab, S.R, 0, rowid, cell, len(tab.cols))
+        var key = _sqIndexKey(fns)
+        if key != null {
+            append(key, rowid)
+            append(keys, key)
+        }
+        return false
+    }, 0)
+    keys = sort(keys, func(a, b) { return _sqCmpKeys(a, b, ix.info) })
+    var n = len(ix.cols)
+    var i = 0
+    while i < len(keys) {
+        if ix.uniq && i > 0 {
+            var a = slice(keys[i - 1], 0, n)
+            var hasNull = false
+            for v in a {
+                hasNull = hasNull || v == null
+            }
+            if !hasNull && _sqCmpKeys(a, keys[i], ix.info) == 0 {
+                _sqFail("UNIQUE", "індекс " + ix.name + ": у таблиці є однакові значення (UNIQUE constraint failed)")
+            }
+        }
+        _sqPutKey(st, ix.root, keys[i], ix.info)
+        i = i + 1
+    }
+}
+
+func _sqMakeTable(db, name, text) {
+    var tab = _sqParseTable(text)
+    if tab.autoinc && !mapHas(db.tabs, "sqlite_sequence") {
+        _sqAddSchemaRow(db, "table", "sqlite_sequence", "sqlite_sequence", _sqNewTree(db.st, true), "CREATE TABLE sqlite_sequence(name,seq)")
+    }
+    _sqAddSchemaRow(db, "table", name, name, _sqNewTree(db.st, true), text)
+    var k = 0
+    while k < len(tab.uniques) {
+        _sqAddSchemaRow(db, "index", "sqlite_autoindex_" + name + "_" + toString(k + 1), name, _sqNewTree(db.st, false), null)
+        k = k + 1
+    }
+    _sqBumpSchema(db)
+}
+
+func _sqQuoteName(n) {
+    return "\"" + replace(n, "\"", "\"\"") + "\""
+}
+
+func _sqCreateAs(C, name, sel) {
+    var db = C.db
+    var q = _sqCompile(C, null, sel)
+    var types = newMap()
+    mapSet(types, "I", " INT")
+    mapSet(types, "N", " NUM")
+    mapSet(types, "R", " REAL")
+    mapSet(types, "T", " TEXT")
+    var cols = []
+    var i = 0
+    while i < len(q.names) {
+        append(cols, _sqQuoteName(q.names[i]) + _sqOr(_sqMapGet(types, q.aff[i]), ""))
+        i = i + 1
+    }
+    var text = "CREATE TABLE " + _sqQuoteName(name) + "(" + join(cols, ", ") + ")"
+    return func(emit) {
+        var rows = []
+        var rf = q.run
+        rf(func(row) {
+            append(rows, row)
+            return false
+        })
+        _sqMakeTable(db, name, text)
+        var tab = _sqFindTable(db, name)
+        for row in rows {
+            _sqStoreRow(db, tab, slice(row, 0, len(row)), null, "", null, null, null)
+        }
+        return 0
+    }
+}
+
+func _sqDeleteSchema(db, rid) {
+    _sqDeleteRow(db.st, 1, rid)
+}
+
+func _sqDrop(C, p) {
+    var db = C.db
+    _sqNeed(p, "DROP")
+    var kind = p.u[p.i]
+    if kind != "TABLE" && kind != "INDEX" && kind != "VIEW" {
+        _sqUnsup("DROP " + toString(p.v[p.i]))
+    }
+    p.i = p.i + 1
+    var soft = false
+    if _sqTake(p, "IF") {
+        _sqNeed(p, "EXISTS")
+        soft = true
+    }
+    var name = _sqTableName(p)
+    var low = toLower(name)
+    if kind == "INDEX" {
+        if !mapHas(db.idxs, low) {
+            if soft {
+                return func(emit) { return 0 }
+            }
+            _sqFail("SQL", "немає індексу " + name + " (no such index)")
+        }
+        var ix = mapGet(db.idxs, low)
+        if ix.auto {
+            _sqFail("SQL", "індекс " + name + " належить обмеженню UNIQUE або PRIMARY KEY")
+        }
+        var tab = _sqWritable(db, ix.tab)
+        return func(emit) {
+            _sqDropTree(db.st, ix.root, false, false, 0)
+            _sqDeleteSchema(db, ix.rid)
+            var keep = []
+            for x in tab.idx {
+                if x.name != ix.name {
+                    append(keep, x)
+                }
+            }
+            tab.idx = keep
+            tab.w = null
+            mapRemove(db.idxs, low)
+            _sqBumpSchema(db)
+            return 0
+        }
+    }
+    if !mapHas(db.tabs, low) && soft {
+        return func(emit) { return 0 }
+    }
+    var t = _sqFindTable(db, name)
+    if (kind == "VIEW") != (t.view != null) {
+        _sqFail("SQL", name + " - не " + kind)
+    }
+    if startsWith(low, "sqlite_") {
+        _sqFail("SQL", "таблицю " + name + " вилучити не можна")
+    }
+    if kind == "TABLE" {
+        t = _sqWritable(db, name)
+    }
+    return func(emit) {
+        if kind == "TABLE" {
+            var kids = []
+            if db.fk {
+                kids = _sqChildren(db, t)
+            }
+            if len(kids) > 0 {
+                // рядки зникають за правилами зовнішніх ключів
+                var ids = []
+                _sqScanTable(db.st, t.root, null, func(rowid, cell) {
+                    append(ids, rowid)
+                    return false
+                }, 0)
+                for id in ids {
+                    var old = _sqDropRow(db, t, id)
+                    if old != null {
+                        _sqParentGone(db, t, old)
+                    }
+                }
+                _sqRunChecks(db, true)
+            }
+            for x in t.idx {
+                _sqDropTree(db.st, x.root, false, false, 0)
+                _sqDeleteSchema(db, x.rid)
+                mapRemove(db.idxs, toLower(x.name))
+            }
+            _sqDropTree(db.st, t.root, true, false, 0)
+            if t.autoinc {
+                var s = _sqSeqRow(db, t.name)
+                if s[0] != null {
+                    _sqDeleteRow(db.st, _sqFindTable(db, "sqlite_sequence").root, s[0])
+                }
+            }
+        }
+        _sqDeleteSchema(db, t.rid)
+        mapRemove(db.tabs, low)
+        _sqBumpSchema(db)
+        return 0
+    }
+}
+
+func _sqAlter(C, p, sql) {
+    var db = C.db
+    _sqNeed(p, "ALTER")
+    _sqNeed(p, "TABLE")
+    var tab = _sqWritable(db, _sqTableName(p))
+    if _sqTake(p, "RENAME") {
+        if !_sqTake(p, "TO") {
+            _sqUnsup("ALTER TABLE ... RENAME COLUMN")
+        }
+        return _sqRenameTable(C, tab, _sqName(p))
+    }
+    if _sqIs(p, "DROP") {
+        _sqUnsup("ALTER TABLE ... DROP COLUMN")
+    }
+    _sqNeed(p, "ADD")
+    _sqTake(p, "COLUMN")
+    var from = p.at[p.i]
+    while p.t[p.i] != "e" && !_sqIs(p, ";") {
+        p.i = p.i + 1
+    }
+    var def = substring(sql, from, p.to[p.i - 1] - from)
+    // дописати колонку після останньої в тексті CREATE TABLE
+    var lp = _sqLex(tab.sql)
+    var probe = _sqTableBody(_sqLex("(" + def + ")"), tab.name)
+    if len(probe.cols) != 1 || len(probe.uniques) > 0 || probe.ipk >= 0 {
+        _sqFail("SQL", "ADD COLUMN: колонка не може бути PRIMARY KEY чи UNIQUE")
+    }
+    for c in probe.checks {
+        _sqOnlyRow(c[0], "CHECK")
+    }
+    var col = probe.cols[0]
+    var has = false
+    if col.dflt != null {
+        if col.dflt[0] != "lit" && col.dflt[0] != "neg" {
+            _sqFail("SQL", "ADD COLUMN: DEFAULT має бути сталою")
+        }
+        has = _sqAddedDefault(col) != null
+    }
+    if col.notnull != null && !has {
+        _sqFail("SQL", "ADD COLUMN ... NOT NULL вимагає DEFAULT")
+    }
+    if len(probe.fks) > 0 && has && db.fk {
+        _sqFail("SQL", "ADD COLUMN з REFERENCES: DEFAULT має бути NULL")
+    }
+    // SQLite дописує перед останньою дужкою тіла таблиці
+    var depth = 0
+    var close = -1
+    var i = 0
+    while i < len(lp.t) && close < 0 {
+        if lp.t[i] == "o" && lp.v[i] == "(" {
+            depth = depth + 1
+        } else if lp.t[i] == "o" && lp.v[i] == ")" {
+            depth = depth - 1
+            if depth == 0 {
+                close = lp.at[i]
+            }
+        }
+        i = i + 1
+    }
+    var constraintAt = _sqConstraintStart(lp)
+    var text = ""
+    if constraintAt >= 0 {
+        // обмеження таблиці мають лишитись після колонок
+        text = substring(tab.sql, 0, constraintAt) + def + ", " + substring(tab.sql, constraintAt)
+    } else {
+        text = substring(tab.sql, 0, close) + ", " + def + substring(tab.sql, close)
+    }
+    _sqParseTable(text)
+    return func(emit) {
+        _sqPutRow(db.st, 1, tab.rid, ["table", tab.name, tab.name, tab.root, text])
+        if len(probe.checks) > 0 {
+            _sqReloadSchema(db)
+            var t2 = _sqFindTable(db, tab.name)
+            var w = _sqWriter(db, t2)
+            _sqScanTable(db.st, t2.root, null, func(rowid, cell) {
+                _sqLoad(db.st, t2, w.R, 0, rowid, cell, len(t2.cols))
+                for c in w.checks {
+                    var cf = c[0]
+                    if _sqTruth(cf()) == false {
+                        _sqFail("CHECK", tab.name + ": наявні рядки не проходять CHECK (" + c[1] + ")")
+                    }
+                }
+                return false
+            }, 0)
+        }
+        // стара програма формату 1 не знає колонок, доданих пізніше
+        if readU32be(db.st.head, 44) < 3 {
+            _sqHeadSet(db.st, 44, 4)
+        }
+        _sqReloadSchema(db)
+        return 0
+    }
+}
+
+func _sqReloadSchema(db) {
+    _sqBumpSchema(db)
+    db.cookie = -1
+    _sqLoadSchema(db)
+}
+
+// Де в тексті CREATE TABLE починаються обмеження таблиці (після колонок) або -1
+func _sqConstraintStart(p) {
+    var depth = 0
+    var i = 0
+    while i < len(p.t) {
+        if p.t[i] == "o" && p.v[i] == "(" {
+            depth = depth + 1
+        } else if p.t[i] == "o" && p.v[i] == ")" {
+            depth = depth - 1
+        } else if depth == 1 && p.t[i] == "o" && p.v[i] == "," && p.t[i + 1] == "w" && contains(["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"], p.u[i + 1]) {
+            return p.at[i + 1]
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Слово i - назва таблиці перед ".колонка"
+func _sqQualifies(p, i) {
+    return i + 1 < len(p.t) && contains(["w", "d", "q"], p.t[i]) && p.t[i + 1] == "o" && p.v[i + 1] == "." && !(i > 0 && p.t[i - 1] == "o" && p.v[i - 1] == ".")
+}
+
+// CHECK і вирази індексів мають залежати лише від рядка - інакше SQLite не відкриє таку базу
+func _sqOnlyRow(e, where) {
+    if !isArray(e) {
+        return null
+    }
+    if len(e) > 0 && isString(e[0]) {
+        if e[0] == "sub" || e[0] == "exists" || (e[0] == "in" && !isArray(e[2])) {
+            _sqFail("SQL", "підзапит у " + where + " заборонено")
+        }
+        if e[0] == "par" {
+            _sqFail("SQL", "параметр у " + where + " заборонено")
+        }
+        if e[0] == "fn" && (contains(["random", "randomblob", "changes", "total_changes", "last_insert_rowid"], toLower(e[1])) || _sqIsAgg(toLower(e[1]), len(e[2]), e[4])) {
+            _sqFail("SQL", "функцію " + e[1] + "() у " + where + " заборонено")
+        }
+        if e[0] == "lit" {
+            return null
+        }
+    }
+    for x in e {
+        _sqOnlyRow(x, where)
+    }
+}
+
+func _sqRenameTable(C, tab, new) {
+    var db = C.db
+    if toLower(new) != toLower(tab.name) {
+        _sqFreeName(db, new)
+    }
+    var low = toLower(tab.name)
+    // подання й тригери з цією назвою довелося б переписувати
+    for t in mapValues(db.tabs) {
+        if !isString(t) && t.view != null && _sqMentions(t.sql, low) {
+            _sqUnsup("перейменування таблиці, на яку посилається подання " + t.name + ",")
+        }
+    }
+    return func(emit) {
+        var rows = []
+        _sqScanTable(db.st, 1, null, func(rowid, cell) {
+            append(rows, [rowid, _sqTableRecord(db.st, cell, 5)])
+            return false
+        }, 0)
+        for r in rows {
+            var v = r[1]
+            var mine = toLower(v[2]) == low
+            var change = false
+            if v[4] != null && v[0] == "table" {
+                var p = _sqLex(v[4])
+                var out = []
+                var from = 0
+                var i = 0
+                while i < len(p.t) {
+                    var isRef = i > 0 && p.t[i - 1] == "w" && p.u[i - 1] == "REFERENCES"
+                    var isOwn = mine && (i == 2 || _sqQualifies(p, i))
+                    if p.t[i] != "e" && (isRef || isOwn) && isString(p.v[i]) && toLower(p.v[i]) == low {
+                        append(out, substring(v[4], from, p.at[i] - from))
+                        append(out, _sqQuoteName(new))
+                        from = p.to[i]
+                        change = true
+                    }
+                    i = i + 1
+                }
+                v[4] = join(out, "") + substring(v[4], from)
+            } else if v[4] != null && v[0] == "index" && mine {
+                var p2 = _sqLex(v[4])
+                var j = 0
+                while !(p2.t[j] == "w" && p2.u[j] == "ON") {
+                    j = j + 1
+                }
+                var parts = []
+                var done = 0
+                for k in 0..len(p2.t) {
+                    if k == j + 1 || (k > j && _sqQualifies(p2, k) && toLower(p2.v[k]) == low) {
+                        append(parts, substring(v[4], done, p2.at[k] - done) + _sqQuoteName(new))
+                        done = p2.to[k]
+                    }
+                }
+                v[4] = join(parts, "") + substring(v[4], done)
+                change = true
+            }
+            if mine {
+                change = true
+                v[2] = new
+                if v[0] == "table" {
+                    v[1] = new
+                } else if v[4] == null {
+                    v[1] = "sqlite_autoindex_" + new + "_" + regexMatch(v[1], "[0-9]+$")
+                }
+            }
+            if change {
+                _sqPutRow(db.st, 1, r[0], v)
+            }
+        }
+        if tab.autoinc {
+            var s = _sqSeqRow(db, tab.name)
+            if s[0] != null {
+                _sqPutRow(db.st, _sqFindTable(db, "sqlite_sequence").root, s[0], [new, s[1]])
+            }
+        }
+        _sqReloadSchema(db)
+        return 0
+    }
+}
+
+func _sqMentions(sql, low) {
+    var p = _sqLex(sql)
+    var i = 0
+    while i < len(p.t) {
+        if (p.t[i] == "w" || p.t[i] == "q" || p.t[i] == "d") && toLower(p.v[i]) == low {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- PRAGMA
+
+func _sqPragmaNames(kind) {
+    if kind == "table_info" {
+        return ["cid", "name", "type", "notnull", "dflt_value", "pk"]
+    }
+    if kind == "index_list" {
+        return ["seq", "name", "unique", "origin", "partial"]
+    }
+    if kind == "index_info" {
+        return ["seqno", "cid", "name"]
+    }
+    if kind == "foreign_key_list" {
+        return ["id", "seq", "table", "from", "to", "on_update", "on_delete", "match"]
+    }
+    _sqUnsup("PRAGMA " + kind)
+}
+
+func _sqPragmaRows(db, kind, args) {
+    var out = []
+    var name = ""
+    if len(args) > 0 {
+        name = _sqOr(_sqText(args[0]), "")
+    }
+    var low = toLower(name)
+    if kind == "index_info" {
+        if mapHas(db.idxs, low) {
+            var ix = mapGet(db.idxs, low)
+            var t0 = _sqFindTable(db, ix.tab)
+            var k = 0
+            for c in ix.cols {
+                if c[0] >= 0 {
+                    append(out, [k, c[0], t0.cols[c[0]].name])
+                } else {
+                    append(out, [k, -2, null])
+                }
+                k = k + 1
+            }
+        }
+        return out
+    }
+    if !mapHas(db.tabs, low) {
+        return out
+    }
+    var t = _sqFindTable(db, name)
+    if kind == "table_info" {
+        if t.view != null {
+            var C = SqCtx { db: db, P: [], exec: [0], views: 0 }
+            var q = _sqRename(_sqCompile(C, null, t.view), t.viewCols, t.name)
+            for i in 0..len(q.names) {
+                append(out, [i, q.names[i], "", 0, null, 0])
+            }
+            return out
+        }
+        var i2 = 0
+        for c in t.cols {
+            append(out, [i2, c.name, c.type, _sqFlag(c.notnull != null), c.dfltText, c.pk])
+            i2 = i2 + 1
+        }
+    } else if kind == "index_list" {
+        var n = len(t.idx)
+        var j = 0
+        while j < n {
+            var x = t.idx[n - 1 - j]
+            var origin = "c"
+            if x.auto {
+                origin = "u"
+                if t.uniques[toInt(regexMatch(x.name, "[0-9]+$")) - 1][3] {
+                    origin = "pk"
+                }
+            }
+            append(out, [j, x.name, _sqFlag(x.uniq), origin, _sqFlag(x.where != null)])
+            j = j + 1
+        }
+    } else if kind == "foreign_key_list" {
+        var id = 0
+        for f in reverse(t.fks) {
+            var s = 0
+            while s < len(f.cols) {
+                var to = null
+                if f.refCols != null {
+                    to = f.refCols[s]
+                }
+                append(out, [id, s, f.ref, t.cols[f.cols[s]].name, to, f.upd, f.del, "NONE"])
+                s = s + 1
+            }
+            id = id + 1
+        }
+    }
+    return out
+}
+
+// -> [назви, рядки]
+func _sqPragma(db, p) {
+    _sqNeed(p, "PRAGMA")
+    var name = toLower(_sqTableName(p))
+    var val = null
+    if _sqTake(p, "=") || _sqTake(p, "(") {
+        var neg = _sqTake(p, "-")
+        val = toString(p.v[p.i])
+        if p.t[p.i] == "e" {
+            _sqSyntax(p)
+        }
+        if neg {
+            val = "-" + val
+        }
+        p.i = p.i + 1
+        _sqTake(p, ")")
+    }
+    var low = toLower(toString(val))
+    var on = low == "1" || low == "on" || low == "true" || low == "yes"
+    var st = db.st
+    var one = func(v) { return [[name], [[v]]] }
+    if contains(["table_info", "index_list", "index_info", "foreign_key_list"], name) {
+        return [_sqPragmaNames(name), _sqPragmaRows(db, name, [val])]
+    }
+    if name == "foreign_keys" {
+        if val == null {
+            return one(_sqFlag(db.fk))
+        }
+        if !db.txn {
+            db.fk = on
+        }
+        return [[], []]
+    }
+    if name == "user_version" || name == "application_id" {
+        var at = 60
+        if name == "application_id" {
+            at = 68
+        }
+        if val == null {
+            if len(st.head) == 0 {
+                return one(0)
+            }
+            return one(readI32be(st.head, at))
+        }
+        if !regexTest(val, "^-?[0-9]{1,10}$") {
+            _sqFail("SQL", "PRAGMA " + name + " - ціле число")
+        }
+        _sqWriteBegin(db)
+        _sqHeadSet(st, at, (toDouble(val) + SQ_TWO32) % SQ_TWO32)
+        return [[], []]
+    }
+    if name == "schema_version" && val == null {
+        if len(st.head) == 0 {
+            return one(0)
+        }
+        return one(readU32be(st.head, 40))
+    }
+    if name == "page_count" {
+        return one(st.nPages)
+    }
+    if name == "page_size" {
+        if val != null && len(st.head) == 0 {
+            var size = toDouble(val)
+            if contains([512, 1024, 2048, 4096, 8192, 16384, 32768, 65536], size) {
+                st.pageSize = size
+                st.usable = size
+            }
+            return [[], []]
+        }
+        return one(st.pageSize)
+    }
+    if name == "freelist_count" {
+        if len(st.head) == 0 {
+            return one(0)
+        }
+        return one(readU32be(st.head, 36))
+    }
+    if name == "encoding" {
+        return one("UTF-8")
+    }
+    if name == "journal_mode" {
+        if st.file == null {
+            return one("memory")
+        }
+        if val != null && low != "wal" && len(st.head) > 0 && st.head[18] == 2 {
+            // WAL уже перенесено в базу: далі - звичайний журнал
+            _sqWriteBegin(db)
+            _sqHeadSet(st, 40, readU32be(st.head, 40))
+            st.head[18] = 1
+            st.head[19] = 1
+            return one("delete")
+        }
+        if len(st.head) > 0 && st.head[18] == 2 {
+            return one("wal")
+        }
+        return one("delete")
+    }
+    if name == "busy_timeout" {
+        if val != null {
+            st.timeoutMs = max([0, toDouble(val)])
+        }
+        return [["timeout"], [[st.timeoutMs]]]
+    }
+    if name == "database_list" {
+        return [["seq", "name", "file"], [[0, "main", st.path]]]
+    }
+    // на вміст і правильність не впливають
+    if contains(["synchronous", "cache_size", "temp_store", "mmap_size", "locking_mode", "journal_size_limit", "wal_autocheckpoint", "optimize", "threads", "cell_size_check", "analysis_limit", "wal_checkpoint"], name) {
+        return [[], []]
+    }
+    _sqUnsup("PRAGMA " + name)
+}
+
+// ---------------------------------------------------------------- команди
+
+func _sqStart(db) {
+    _sqLockShared(db.st)
+    _sqLoadSchema(db)
+    if db.txn && len(db.st.frames) == 0 {
+        _sqPush(db.st)
+    }
+}
+
+func _sqWriteBegin(db) {
+    if db.reading > 0 {
+        _sqFail("BUSY", "запис усередині sqliteEach - спершу дочитай рядки (sqliteQuery)")
+    }
+    if len(db.st.frames) == 0 {
+        _sqLockWrite(db.st)
+        _sqPush(db.st)
+    }
+    _sqBeginWrite(db.st)
+}
+
+func _sqCommitAll(db) {
+    var st = db.st
+    if len(db.deferred) > 0 {
+        _sqRunChecks(db, true)
+    }
+    // точки збереження більше не потрібні, але до запису у файл лишаються: BUSY - і транзакцію можна повторити
+    try {
+        _sqCommit(st)
+    } catch (e) {
+        if len(st.frames) == 0 {
+            // запис перервано посередині: журнал поверне старий стан
+            _sqEnd(db)
+        }
+        throw e
+    }
+    st.frames = []
+    db.bumped = false
+    _sqEnd(db)
+}
+
+func _sqEnd(db) {
+    db.txn = false
+    db.saves = []
+    db.deferred = []
+    db.st.dirty = newMap()
+    _sqUnlock(db.st)
+}
+
+func _sqAbortAll(db) {
+    _sqRollback(db.st)
+    _sqEnd(db)
+}
+
+func _sqParams(db, prep, params) {
+    if isNull(params) {
+        params = []
+    }
+    if len(params) != prep[2] {
+        _sqFail("SQL", "параметрів у запиті " + toString(prep[2]) + ", а передано " + toString(len(params)))
+    }
+    var P = prep[1]
+    var i = 0
+    while i < len(params) {
+        var v = params[i]
+        if isBool(v) {
+            v = _sqFlag(v)
+        } else if isNumber(v) {
+            // цілі поза 2^53 double тримає неточно - як є; NaN - NULL
+            if v != v {
+                v = null
+            } else if floor(v) == v && abs(v) >= SQ_SAFE {
+                v = _sqRealToInt(SqReal { v: v })
+            }
+        } else if isArray(v) {
+            if len(v) > 0 && (min(v) < 0 || max(v) > 255) {
+                _sqFail("TYPE", "параметр-масив - це байти, числа 0..255")
+            }
+        } else if v != null && !isString(v) && structName(v) != "SqReal" && structName(v) != "SqBig" {
+            _sqFail("TYPE", "параметр " + toString(i + 1) + ": непридатний тип")
+        }
+        P[i] = v
+        i = i + 1
+    }
+    prep[3].exec[0] = prep[3].exec[0] + 1
+}
+
+// REAL з цілим значенням як параметр (sqliteReal(5) - це 5.0)
+func sqliteReal(x) {
+    return SqReal { v: x }
+}
+
+// Ціле 64 біти рядком цифр
+func sqliteInt(text) {
+    var v = _sqParseInt(text)
+    if !regexTest(text, "^[+-]?[0-9]+$") || v == null {
+        _sqFail("TYPE", "не ціле 64-бітне число: " + text)
+    }
+    return v
+}
+
+func _sqOut(db, v) {
+    if isNumber(v) || v == null || isString(v) {
+        return v
+    }
+    var s = structName(v)
+    if s == "SqReal" {
+        return v.v
+    }
+    if s == "SqBig" {
+        if db.exact {
+            return _sqIntText(v)
+        }
+        return _sqDouble(v)
+    }
+    return v
+}
+
+// Готовий запит: [вид, параметри, скільки їх, контекст, назви колонок, run, версія схеми, зайнятий, розбір]
+func _sqPrepare(db, sql) {
+    if mapHas(db.cache, sql) {
+        var c = mapGet(db.cache, sql)
+        if c[6] == db.version && !c[7] {
+            return c
+        }
+    }
+    var p = _sqLex(sql)
+    var C = SqCtx { db: db, P: [], exec: [0], views: 0 }
+    var prep = _sqPrepareAt(db, p, sql, C)
+    _sqTake(p, ";")
+    if p.t[p.i] != "e" {
+        if prep[0] == "select" || prep[0] == "dml" {
+            _sqSyntax(p)
+        }
+        _sqFail("SQL", "одна команда за раз; кілька - sqliteScript")
+    }
+    if prep[0] == "select" || prep[0] == "dml" {
+        if len(db.cache) >= 200 {
+            db.cache = newMap()
+        }
+        mapSet(db.cache, sql, prep)
+    }
+    return prep
+}
+
+func _sqPrepareAt(db, p, sql, C) {
+    if _sqTake(p, "EXPLAIN") {
+        _sqUnsup("EXPLAIN")
+    }
+    var u = p.u[p.i]
+    var kind = ""
+    var names = []
+    var run = null
+    // WITH може бути й перед INSERT/UPDATE/DELETE
+    var word = u
+    if u == "WITH" {
+        var save = p.i
+        _sqWith(p)
+        word = p.u[p.i]
+        p.i = save
+        p.np = 0
+        p.names = newMap()
+    }
+    if word == "SELECT" || word == "VALUES" {
+        kind = "select"
+        var q = _sqCompile(C, null, _sqSelect(p))
+        names = q.names
+        run = q.run
+    } else if word == "INSERT" || word == "REPLACE" || word == "UPDATE" || word == "DELETE" {
+        kind = "dml"
+        var d = _sqDml(C, p)
+        run = d[0]
+        if d[1] != null {
+            names = d[1][0]
+        }
+    } else if u == "CREATE" {
+        kind = "ddl"
+        run = _sqCreate(C, p, sql)
+    } else if u == "DROP" {
+        kind = "ddl"
+        run = _sqDrop(C, p)
+    } else if u == "ALTER" {
+        kind = "ddl"
+        run = _sqAlter(C, p, sql)
+    } else if contains(["VACUUM", "ATTACH", "DETACH", "ANALYZE", "REINDEX"], u) {
+        _sqUnsup("команда " + u)
+    } else {
+        _sqSyntax(p)
+    }
+    while len(C.P) < p.np {
+        append(C.P, null)
+    }
+    return [kind, C.P, p.np, C, names, run, db.version, false]
+}
+
+var SQ_CONTROL = ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE", "PRAGMA"]
+
+// Виконати одну команду. onRow(рядок, назви) -> true - досить. -> кількість змінених рядків
+func _sqRun(db, sql, params, onRow) {
+    if db.closed {
+        throw "SQLite: базу закрито"
+    }
+    var word = regexMatch(sql, "^\\s*[A-Za-z]+")
+    if word != null && contains(SQ_CONTROL, toUpper(trim(word))) {
+        var cp = _sqLex(sql)
+        var n = _sqControl(db, cp, onRow)
+        _sqTake(cp, ";")
+        if cp.t[cp.i] != "e" {
+            _sqSyntax(cp)
+        }
+        return n
+    }
+    var st = db.st
+    var writing = false
+    var first = len(st.frames) == 0
+    try {
+        _sqStart(db)
+        var prep = _sqPrepare(db, sql)
+        _sqParams(db, prep, params)
+        if prep[0] == "select" {
+            var names = prep[4]
+            var rf = prep[5]
+            prep[7] = true
+            db.reading = db.reading + 1
+            try {
+                rf(func(row) { return onRow(row, names) })
+            } catch (e) {
+                prep[7] = false
+                db.reading = db.reading - 1
+                throw e
+            }
+            prep[7] = false
+            db.reading = db.reading - 1
+            if !db.txn && db.reading == 0 {
+                _sqUnlock(st)
+            }
+            return 0
+        }
+        // запис: схема могла змінитись, поки чекали замка
+        if db.reading > 0 {
+            _sqWriteBegin(db)
+        }
+        if st.lock < 2 {
+            if first {
+                // ще нічого не прочитано: можна відпустити замок і дочекатись черги на запис
+                st.frames = []
+                _sqUnlock(st)
+            }
+            _sqWriteBegin(db)
+            var v = db.version
+            _sqLoadSchema(db)
+            if v != db.version {
+                prep = _sqPrepare(db, sql)
+                _sqParams(db, prep, params)
+            }
+        }
+        writing = true
+        db.keep = false
+        db.kill = false
+        _sqPush(st)
+        var rows = []
+        var run = prep[5]
+        var count = run(func(row) {
+            append(rows, row)
+            return false
+        })
+        if len(db.deferred) > 0 {
+            _sqRunChecks(db, false)
+        }
+        _sqRelease(st)
+        writing = false
+        if prep[0] == "dml" {
+            db.changes = count
+            db.total = db.total + count
+        }
+        if !db.txn {
+            _sqCommitAll(db)
+        }
+        for r in rows {
+            onRow(r, prep[4])
+        }
+        return count
+    } catch (e) {
+        if writing {
+            if db.keep && !db.kill {
+                _sqRelease(st)
+            } else {
+                _sqUndo(st)
+            }
+            var left = []
+            for d in db.deferred {
+                if d[3] {
+                    append(left, d)
+                }
+            }
+            db.deferred = left
+        }
+        if db.kill && db.txn {
+            _sqAbortAll(db)
+        } else if !db.txn && db.reading == 0 {
+            if db.keep && len(st.frames) > 0 {
+                _sqCommitAll(db)
+            } else {
+                _sqAbortAll(db)
+            }
+        }
+        db.keep = false
+        db.kill = false
+        throw e
+    }
+}
+
+func _sqControl(db, p, onRow) {
+    try {
+        return _sqControlRun(db, p, onRow)
+    } catch (e) {
+        // поза транзакцією після помилки не лишається ні замків, ні змін
+        if !db.txn && db.reading == 0 {
+            _sqAbortAll(db)
+        }
+        throw e
+    }
+}
+
+func _sqControlRun(db, p, onRow) {
+    var st = db.st
+    if _sqIs(p, "PRAGMA") {
+        _sqStart(db)
+        var res = _sqPragma(db, p)
+        if !db.txn && db.reading == 0 {
+            _sqCommitAll(db)
+        }
+        for r in res[1] {
+            onRow(r, res[0])
+        }
+        return 0
+    }
+    if db.reading > 0 {
+        _sqFail("BUSY", "транзакція всередині sqliteEach - спершу дочитай рядки (sqliteQuery)")
+    }
+    if _sqTake(p, "BEGIN") {
+        var now = _sqTake(p, "IMMEDIATE") || _sqTake(p, "EXCLUSIVE")
+        _sqTake(p, "DEFERRED")
+        _sqTake(p, "TRANSACTION")
+        if db.txn {
+            _sqFail("SQL", "транзакцію вже почато")
+        }
+        if now {
+            _sqWriteBegin(db)
+        }
+        db.txn = true
+        return 0
+    }
+    if _sqTake(p, "COMMIT") || _sqTake(p, "END") {
+        _sqTake(p, "TRANSACTION")
+        if !db.txn {
+            _sqFail("SQL", "немає транзакції (cannot commit - no transaction is active)")
+        }
+        _sqCommitAll(db)
+        return 0
+    }
+    if _sqTake(p, "ROLLBACK") {
+        _sqTake(p, "TRANSACTION")
+        if !_sqTake(p, "TO") {
+            if !db.txn {
+                _sqFail("SQL", "немає транзакції (cannot rollback - no transaction is active)")
+            }
+            _sqAbortAll(db)
+            return 0
+        }
+        _sqTake(p, "SAVEPOINT")
+        var at = _sqSaveAt(db, _sqName(p))
+        while len(st.frames) > db.saves[at][1] {
+            _sqUndo(st)
+        }
+        _sqPush(st)
+        db.saves = slice(db.saves, 0, at + 1)
+        db.deferred = slice(db.deferred, 0, min([len(db.deferred), db.saves[at][2]]))
+        return 0
+    }
+    if _sqTake(p, "SAVEPOINT") {
+        var name = _sqName(p)
+        var outer = !db.txn
+        db.txn = true
+        try {
+            _sqStart(db)
+        } catch (e) {
+            db.txn = !outer
+            throw e
+        }
+        append(db.saves, [toLower(name), len(st.frames), len(db.deferred), outer])
+        _sqPush(st)
+        return 0
+    }
+    _sqNeed(p, "RELEASE")
+    _sqTake(p, "SAVEPOINT")
+    var r = _sqSaveAt(db, _sqName(p))
+    if db.saves[r][3] {
+        // точка почала транзакцію - RELEASE її завершує
+        _sqCommitAll(db)
+        return 0
+    }
+    while len(st.frames) > db.saves[r][1] {
+        _sqRelease(st)
+    }
+    db.saves = slice(db.saves, 0, r)
+    return 0
+}
+
+func _sqSaveAt(db, name) {
+    var i = len(db.saves) - 1
+    while i >= 0 {
+        if db.saves[i][0] == toLower(name) {
+            return i
+        }
+        i = i - 1
+    }
+    _sqFail("SQL", "немає точки збереження " + name + " (no such savepoint)")
+}
+
+func _sqRowMap(db, row, names) {
+    var m = newMap()
+    var i = 0
+    while i < len(names) {
+        mapSet(m, names[i], _sqOut(db, row[i]))
+        i = i + 1
+    }
+    return m
+}
+
+// ---------------------------------------------------------------- для програм
+
+// -> масив мап {колонка: значення}
+func sqliteQuery(db, sql, params) {
+    var out = []
+    _sqRun(db, sql, params, func(row, names) {
+        append(out, _sqRowMap(db, row, names))
+        return false
+    })
+    return out
+}
+
+// Рядки по одному; fn поверне true - досить. Писати в базу всередині fn не можна
+func sqliteEach(db, sql, params, fn) {
+    _sqRun(db, sql, params, func(row, names) { return fn(_sqRowMap(db, row, names)) == true })
+}
+
+// -> кількість змінених рядків
+func sqliteExec(db, sql, params) {
+    return _sqRun(db, sql, params, func(row, names) { return false })
+}
+
+// -> rowid нового рядка
+func sqliteInsert(db, sql, params) {
+    _sqRun(db, sql, params, func(row, names) { return false })
+    return _sqOut(db, db.lastId)
+}
+
+// Кілька команд через ";" (без параметрів)
+func sqliteScript(db, text) {
+    var p = _sqLex(text)
+    var from = 0
+    var i = 0
+    while i < len(p.t) {
+        if (p.t[i] == "o" && p.v[i] == ";") || p.t[i] == "e" {
+            if i > from {
+                sqliteExec(db, substring(text, p.at[from], p.to[i - 1] - p.at[from]), [])
+            }
+            from = i + 1
+        }
+        i = i + 1
+    }
+}
+
+// fn(db) у транзакції: виняток - відкат і далі; вкладений виклик - точка збереження
+func sqliteTx(db, fn) {
+    var nested = db.txn
+    var name = "nx" + toString(len(db.saves))
+    if nested {
+        sqliteExec(db, "SAVEPOINT " + name, [])
+    } else {
+        sqliteExec(db, "BEGIN IMMEDIATE", [])
+    }
+    var res = null
+    try {
+        res = fn(db)
+        if nested {
+            sqliteExec(db, "RELEASE " + name, [])
+        } else {
+            sqliteExec(db, "COMMIT", [])
+        }
+    } catch (e) {
+        if db.txn {
+            if nested {
+                sqliteExec(db, "ROLLBACK TO " + name, [])
+                sqliteExec(db, "RELEASE " + name, [])
+            } else {
+                sqliteExec(db, "ROLLBACK", [])
+            }
+        }
+        throw e
+    }
+    return res
+}
