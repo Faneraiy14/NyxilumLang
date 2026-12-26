@@ -38,9 +38,16 @@ def serve():
                 if not part:
                     break
                 d += part
+            head, _, body = d.partition(b"\r\n\r\n")
+            need = [int(x.split(b":")[1]) for x in head.split(b"\r\n") if x.lower().startswith(b"content-length:")]
+            while need and len(body) < need[0]:     # не дочитане тіло дало б RST замість відповіді
+                part = s.recv(65536)
+                if not part:
+                    break
+                body += part
             if d:
                 s.sendall(reply(d.split(b" ")[1]))
-        except OSError:
+        except (OSError, ValueError, IndexError):
             pass
         s.close()
 
