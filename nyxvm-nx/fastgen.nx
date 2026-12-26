@@ -276,6 +276,21 @@ func fxTag(t: int64) -> int64 {
     return 65531
 }
 
+// вказівник з регістра g - у rax так, як його тримає VM (0 там, де буває null, - це null)
+func fxBoxPtr(j: ptr<FJ>, g: int64, t: int64) {
+    gmBoxPtr(j, g, fxTag(t))
+    if fxNul(t) {
+        fmOrNull(j, g)
+    }
+}
+
+// масив чи структура p з регістра g, до якої зараз звернуться: null - вихід, і помилку скаже VM
+func fxSome(j: ptr<FJ>, p: ptr<FDesc>, g: int64, out: int64) {
+    if fxNul(p.t) {
+        fmBrZero(j, g, out)
+    }
+}
+
 // символ на місці i стека -> рядок з одного символу (готові - vm.CHARS; нема готового - вихід, і VM його
 // зробить). Для VM це те саме значення, тож і знімок стека для наступних виходів - уже з рядком
 func fxAsStr(j: ptr<FJ>, i: int64) {
@@ -303,7 +318,7 @@ func fxBoxed(j: ptr<FJ>, p: ptr<FDesc>) -> bool {
     } else if p.t == FT_BOOL {
         gmBoxBool(j, fxG(j, p))
     } else {
-        gmBoxPtr(j, fxG(j, p), fxTag(p.t))
+        fxBoxPtr(j, fxG(j, p), p.t)
     }
     return false
 }
@@ -466,7 +481,7 @@ func fxEmitStubs(j: ptr<FJ>) {
                 if w.type == FT_NUM {
                     fmSt(j, w.reg, XB_SP, w.home)
                 } else {
-                    gmBoxPtr(j, w.reg, fxTag(w.type))
+                    fxBoxPtr(j, w.reg, w.type)
                     gmSt(j, 0, XB_SP, w.home)
                 }
             }
@@ -646,6 +661,15 @@ func fxCompare(j: ptr<FJ>, op: int64) {
         var same: int64 = 0
         if x.t == y.t {
             same = 1
+        } else if fxNul(x.t) || fxNul(y.t) {
+            // а масив чи структура - може бути й null
+            var p0 = x
+            if x.t == FT_NULL {
+                p0 = y
+            }
+            fmIsZero(j, fxG(j, p0), op == 9)
+            fxCmpDone(j)
+            return
         }
         if op == 9 {
             same = 1 - same
@@ -790,6 +814,13 @@ func fxStoreVar(j: ptr<FJ>, vi: int64) {
         fxFree(j, x)
         return
     }
+    if v.type == FT_NULL {
+        // досі тут бував лише null: регістра в такої змінної нема
+        gmImm(j, 0, V_NULL)
+        gmSt(j, 0, base, disp)
+        fxFree(j, x)
+        return
+    }
     if v.type == FT_BOOL {
         if x.k == FK_CONST {
             gmImm(j, 0, V_FALSE + x.bits)
@@ -805,7 +836,7 @@ func fxStoreVar(j: ptr<FJ>, vi: int64) {
         gmMov(j, v.reg, g)
     }
     if home {
-        gmBoxPtr(j, g, fxTag(v.type))
+        fxBoxPtr(j, g, v.type)
         gmSt(j, 0, base, disp)
     }
     fxFree(j, x)
@@ -817,6 +848,7 @@ func fxGet(j: ptr<FJ>, et: int64) {
     fxPop(j, j.x)
     var idx = fxF(j, j.y)
     var arr = fxG(j, j.x)
+    fxSome(j, j.x, arr, out)
     if et == FT_NUM {
         var d = fxAllocF(j)
         fmGetNum(j, d, arr, idx, out)
@@ -831,7 +863,7 @@ func fxGet(j: ptr<FJ>, et: int64) {
     } else if et == FT_CHAR {
         fmGetChar(j, g, arr, idx, out)
     } else {
-        fmGetPtr(j, g, arr, idx, fxTag(et), out)
+        fmGetPtr(j, g, arr, idx, fxTag(et), fxNul(et), out)
     }
     fxFree(j, j.x)
     fxFree(j, j.y)
@@ -847,6 +879,7 @@ func fxPut(j: ptr<FJ>) {
     fxReady(j, j.z)
     var arr = fxG(j, j.x)
     var idx = fxF(j, j.y)
+    fxSome(j, j.x, arr, out)
     if fxIsPtr(j.z.t) {
         fmBarrier(j, arr, out)
     }
@@ -865,6 +898,7 @@ func fxAppend(j: ptr<FJ>) {
     fxPop(j, j.x)
     fxReady(j, j.z)
     var arr = fxG(j, j.x)
+    fxSome(j, j.x, arr, out)
     if fxIsPtr(j.z.t) {
         fmBarrier(j, arr, out)
     }
@@ -895,6 +929,7 @@ func fxGetField(j: ptr<FJ>, k: int64) {
     fxPop(j, j.x)
     fxKey(j, j.y, int64(vptr(key)), out)
     var d = fxG(j, j.x)
+    fxSome(j, j.x, d, out)
     fmField(j, d, key, x.b, j.f.find, out)
     fxFree(j, j.x)
     if x.et == FT_NUM {
@@ -915,7 +950,7 @@ func fxTake(j: ptr<FJ>, g: int64, t: int64, out: int64) {
     if t == FT_BOOL {
         fmTakeBool(j, g, out)
     } else {
-        fmTakePtr(j, g, fxTag(t), out)
+        fmTakePtr(j, g, fxTag(t), fxNul(t), out)
     }
 }
 
@@ -930,6 +965,7 @@ func fxPutField(j: ptr<FJ>, k: int64) {
     fxKey(j, j.y, int64(vptr(key)), out)
     fxReady(j, j.z)
     var d = fxG(j, j.x)
+    fxSome(j, j.x, d, out)
     if fxIsPtr(j.z.t) {
         fmBarrier(j, d, out)
     }
@@ -976,7 +1012,10 @@ func fxCallFn(j: ptr<FJ>, k: int64) {
     if x.op == 57 {
         // той самий тип, що в зразка
         var o1 = fxOut(j)
-        fmField(j, fxG(j, j.d + (j.nd - n)), x.key, x.hint, j.f.find, o1)
+        var me = j.d + (j.nd - n)
+        var g1 = fxG(j, me)
+        fxSome(j, me, g1, o1)
+        fmField(j, g1, x.key, x.hint, j.f.find, o1)
         fmIs(j, x.is, o1)
     } else if x.op == 62 {
         extra = 1
@@ -1182,7 +1221,7 @@ func fxVmOp(c: ptr<FCtx>) -> int64 {
     var v = vm.STACK[vm.SP]
     var i2 = vm.SP - base
     vm.SP = base
-    if vm.HEAP_BYTES >= vm.GC_TRIGGER || vm.GC_REQUESTED || vm.GC_FORCE || fxTypeOf(v) != c.hArgc || isInt(v) {
+    if vm.HEAP_BYTES >= vm.GC_TRIGGER || vm.GC_REQUESTED || vm.GC_FORCE || !fxFits(v, c.hArgc) || isInt(v) {
         at[i2] = v
         return x + 2
     }
@@ -1203,7 +1242,7 @@ func fxReturn(j: ptr<FJ>) {
     if x.t == FT_NUM {
         var r = fxF(j, x)
         fmMov(j, 0, r)
-    } else if x.t != FT_NULL {
+    } else {
         gmMov(j, 2, fxG(j, x))
         gmMov(j, 0, 2)
     }
@@ -1261,6 +1300,10 @@ func fxIns(j: ptr<FJ>, k: int64) -> bool {
             fmLd(j, g, XB_GLOB, fxHomeDisp(j, v))
             fmBrNaN(j, g, fxOut(j))
             fxPushF(j, g)
+            return true
+        }
+        if v.type == FT_NULL {
+            fxPush(j, FK_CONST, FT_NULL)
             return true
         }
         var q = fxPush(j, FK_VAR, v.type)
@@ -1326,6 +1369,7 @@ func fxIns(j: ptr<FJ>, k: int64) -> bool {
     if op == 49 || (op == 56 && x.et == FX_LEN) {
         fxPop(j, j.x)
         var a = fxG(j, j.x)
+        fxSome(j, j.x, a, fxOut(j))
         var d2 = fxAllocF(j)
         fmLen(j, d2, a)
         fxFree(j, j.x)
@@ -1777,6 +1821,18 @@ func fxCompile(vm: ptr<VM>, fnc: bool, start: int64, end: int64, sig: int64, arg
     var perm = vm.PERM_ALL
     fxRegNew(j, fnc, start, end, ui)
     var ok = !j.fail && fxAnalyze(j)
+    f.again = false
+    if j.nulls {
+        // елемент чи поле в зразка - null (лист дерева, кінець ланцюжка): за мить тут буде інший зразок
+        if f.late == null {
+            f.late = asptr(alloc(vm.CODE_LEN * 4))
+        }
+        if f.late[start] < 8 {
+            f.late[start] = int32(int64(f.late[start]) + 1)
+            f.again = true
+            ok = false
+        }
+    }
     if ok && !fnc && !fxTurns(asptr(j.regs[0])) {
         ok = false
     }
@@ -1821,6 +1877,10 @@ func fxCompile(vm: ptr<VM>, fnc: bool, start: int64, end: int64, sig: int64, arg
             fxUnitFree(asptr(f.units[f.nunits]))
         }
         ui = -1
+        if f.again {
+            f.nunits = u0
+            fxUnitFree(u)
+        }
     }
     // зразки відповідей нових функцій - свої; усе, що вигадано під час перекладу, більше не потрібне
     var tmp = vm.PERM_ALL
@@ -1904,7 +1964,7 @@ func fastLoop(vm: ptr<VM>, ip0: int64) -> int64 {
             if g.type != FT_NUM {
                 return fastMiss(vm, u, ip0)
             }
-        } else if fxTypeOf(val) != g.type || (g.type == FT_NUM && !g.mayInt) {
+        } else if !fxFits(val, g.type) || (g.type == FT_NUM && !g.mayInt) {
             return fastMiss(vm, u, ip0)
         }
     }
@@ -2006,7 +2066,7 @@ func fxBox(vm: ptr<VM>, t: int64, v: int64) -> int64 {
     if t == FT_BOOL {
         return V_FALSE + v
     }
-    if fxIsPtr(t) {
+    if fxIsPtr(t) && v != 0 {
         return mkptr(fxTag(t), asptr(v))
     }
     if t == FT_CHAR {
@@ -2035,6 +2095,19 @@ func fastOff(vm: ptr<VM>, ip0: int64) {
 // HOT[ip] - скільки разів обернувся цикл чи викликано функцію з цього місця; -1 - не перекладати;
 // коли FCODE[ip] уже 160 (цикл) чи 161 (функція) - номер одиниці.
 
+// переклад відкладено (fxCompile): ще кілька разів - і знову
+func fxLater(vm: ptr<VM>, ip0: int64, hot: int64) {
+    var f: ptr<Fast> = asptr(vm.FAST)
+    if f == null || !f.again {
+        return
+    }
+    f.again = false
+    vm.HOT[ip0] = 0
+    if hot > 7 {
+        vm.HOT[ip0] = int32(hot - 7)
+    }
+}
+
 // JUMP назад на ip0 (ціль to): обернулось достатньо разів - перекласти
 func fastHeat(vm: ptr<VM>, ip0: int64, to: int64) {
     var n = int64(vm.HOT[ip0]) + 1
@@ -2048,6 +2121,9 @@ func fastHeat(vm: ptr<VM>, ip0: int64, to: int64) {
     }
     var ui = fxCompile(vm, false, to, ip0 + 5, 0, asptr(0), 0)
     vm.HOT[ip0] = int32(ui)
+    if ui < 0 {
+        fxLater(vm, ip0, FX_HOT_LOOP)
+    }
     if ui >= 0 {
         vm.FCODE[ip0] = 160
     }
@@ -2067,6 +2143,26 @@ func fxSigOf(vm: ptr<VM>, n: int64) -> int64 {
     return sig
 }
 
+// чи ті самі типи в аргументів на стеку
+func fxSigFits(vm: ptr<VM>, n: int64, sig: int64) -> bool {
+    for i in 0..n {
+        var v = vm.STACK[vm.SP - n + i]
+        if !fxFits(v, (sig >> (4 * i)) & 15) || isInt(v) {
+            return false
+        }
+    }
+    return true
+}
+
+func fxHasNull(vm: ptr<VM>, n: int64) -> bool {
+    for i in 0..n {
+        if vm.STACK[vm.SP - n + i] == V_NULL {
+            return true
+        }
+    }
+    return false
+}
+
 // CALL на ip0 (ціль to), аргументи вже на стеку
 func fastHeatFn(vm: ptr<VM>, ip0: int64, to: int64) {
     var n = int64(vm.HOT[ip0]) + 1
@@ -2081,6 +2177,10 @@ func fastHeatFn(vm: ptr<VM>, ip0: int64, to: int64) {
     }
     var sig = fxSigOf(vm, np)
     if sig < 0 {
+        if fxHasNull(vm, np) && n < FX_HOT_CALL + 1000 {
+            // якого типу цей аргумент, за null не видно - дочекатись справжнього
+            vm.HOT[ip0] = int32(n)
+        }
         return
     }
     var f = fxStart(vm)
@@ -2094,6 +2194,8 @@ func fastHeatFn(vm: ptr<VM>, ip0: int64, to: int64) {
             vm.HOT[ip0] = int32(ui)
             vm.FCODE[ip0] = 161
         }
+    } else {
+        fxLater(vm, ip0, FX_HOT_CALL)
     }
 }
 
@@ -2110,7 +2212,7 @@ func fastFn(vm: ptr<VM>, ip0: int64) -> int64 {
     if vm.PROF_ON || vm.NCALLS >= 10000 {
         return 0
     }
-    if vm.SP < n || fxSigOf(vm, n) != u.sig {
+    if vm.SP < n || !fxSigFits(vm, n, u.sig) {
         return fastMiss(vm, u, ip0)
     }
     var c = f.ctx
@@ -2235,6 +2337,7 @@ func fastFree(vm: ptr<VM>) {
         free(f.exits)
         free(f.sites)
         free(f.links)
+        free(f.late)
         free(f.ctx)
         fxUnmap(f.code, FX_CODE_CAP)
         fxUnmap(f.stack, FX_STACK)

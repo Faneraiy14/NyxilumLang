@@ -1,8 +1,8 @@
 #!/bin/bash
 # tests/fuzz/fast/run.sh NX [КІЛЬКІСТЬ=200] [ПЕРШЕ_ЗЕРНО=1] - гарячі цикли машинним кодом (nyxvm-nx/fast.nx) дають те
-# саме, що звичайна VM: tests/test_fast_loops.nx, test_fast_objects.nx і випадкові програми (gen.py - числа, gen_obj.py -
-# рядки, структури, методи) - без машинного коду (NX_FAST=0), як завжди (1) і з ним одразу (2: перекладається все, що
-# обернулось двічі). NX - nx або nyxvm; з nyxvm можна й NX_GC_STRESS=3: збирач працює весь час.
+# саме, що звичайна VM: tests/test_fast_loops.nx, test_fast_objects.nx, test_fast_nulls.nx і випадкові програми (gen.py -
+# числа, gen_obj.py - рядки, структури, методи, gen_null.py - дерева й ланцюжки, де буває null) - без машинного коду
+# (NX_FAST=0), як завжди (1) і з ним одразу (2: перекладається все, що обернулось двічі). NX - nx або nyxvm; з nyxvm можна й NX_GC_STRESS=3: збирач працює весь час.
 #   NX_FAST_ANY=1 - не вимагати, щоб машинний код справді працював (процесор, для якого його ще нема)
 # Повторити одну: run.sh NX 1 ЗЕРНО
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -39,14 +39,51 @@ check() {   # check НАЗВА ПРОГРАМА РЕЖИМИ...
     same=$((same + 1))
 }
 
-for t in test_fast_loops test_fast_objects; do
+for t in test_fast_loops test_fast_objects test_fast_nulls; do
     cp "$ROOT/tests/$t.nx" table.nx
     check $t.nx table.nx 1 2
 done
-for g in gen gen_obj; do
+for g in gen gen_obj gen_null; do
     "$PY" "$HERE/$g.py" "$S" $((S + N)) . || exit 1
     for ((k = S; k < S + N; k++)); do check "$g.py, зерно $k" "$k.nx" 2; done
 done
+# Швидкість, а не лише відповідь: на листі дерева й у кінці ланцюжка (null) машинний код не має виходити у VM.
+# Входів у нього тут 21, обертів - 80 786; якби кожен null виганяв - 669 входів, а без перекладу - жодного оберту
+cat > trees.nx <<'NX'
+struct Node { v: f64  left: f64  right: f64 }
+func grow(d, v) {
+    if d == 0 { return null }
+    return Node { v: v, left: grow(d - 1, v * 2), right: grow(d - 1, v * 2 + 1) }
+}
+func total(n) {
+    if n == null { return 0 }
+    return n.v + total(n.left) + total(n.right)
+}
+var root = grow(9, 1)
+var s = 0
+for i in 0..200 { s = s + total(root) }
+print(s)
+var head = null
+for i in 0..400 { head = Node { v: i, left: head, right: null } }
+for k in 0..200 {
+    var c = head
+    while c != null {
+        s = s + c.v
+        c = c.left
+    }
+}
+print(s)
+NX
+if [ -z "${NX_FAST_ANY:-}" ]; then
+    set -- $(NX_GC_STRESS= NX_FAST=2 NX_FAST_STATS=1 timeout "${NX_TIMEOUT:-20}" "$NX" trees.nx 2>&1 </dev/null | tr -d '\r' | tr '\n' ' ')
+    if [ "${1:-} ${2:-}" != "26163200 42123200" ]; then bad=$((bad + 1)); echo "РІЗНЕ: дерево й ланцюжок: $*"
+    else
+        f="$(tr -dc '0-9' <<< "${7:-}")"; e="$(tr -dc '0-9' <<< "${9:-}")"; t="$(tr -dc '0-9' <<< "${11:-}")"
+        if [ "${f:-0}" -lt 2 ] || [ "${e:-999}" -gt 100 ] || [ "${t:-0}" -lt 40000 ]; then
+            bad=$((bad + 1)); echo "ПОВІЛЬНО: дерево з null не йде машинним кодом або виходить з нього: $*"
+        fi
+    fi
+fi
 echo "гарячі цикли: однаково $same, різне $bad, задовгих $slow; машинним кодом - циклів $loops, обертів $turns"
 if [ -z "${NX_FAST_ANY:-}" ] && [ "$turns" -lt 10000 ]; then echo "машинний код майже не працював - перевіряти було нічого"; exit 1; fi
 [ $bad = 0 ]

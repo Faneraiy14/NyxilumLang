@@ -11,6 +11,7 @@ import os, subprocess, sys, tempfile, time, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 NX = sys.argv[1]
 fails = 0
+bad = []
 
 def check(name, got, want):
     global fails
@@ -18,6 +19,7 @@ def check(name, got, want):
         print("  OK", name)
     else:
         fails += 1
+        bad.append("%s: маємо %r, чекали %r" % (name, got, want))
         print("  ПРОВАЛ", name, "- маємо", repr(got), "чекали", repr(want))
 
 env = dict(os.environ, NX_HEADLESS="1", NX_NO_CACHE="1")
@@ -39,7 +41,7 @@ def x11_part():
     xv = subprocess.Popen(["Xvfb", "-displayfd", str(wfd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
                           pass_fds=(wfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.close(wfd)
-    num = os.read(rfd, 32).decode().strip()
+    num = os.fdopen(os.dup(rfd)).readline().strip()   # увесь рядок: закрити раніше - і Xvfb впаде на записі "\n"
     os.close(rfd)
     app = None
     try:
@@ -127,7 +129,7 @@ def first_frame():
     rfd, wfd = os.pipe()
     xv = subprocess.Popen(["Xvfb", "-displayfd", str(wfd), "-screen", "0", "800x600x24", "-nolisten", "tcp"], pass_fds=(wfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.close(wfd)
-    dn = ":" + os.read(rfd, 32).decode().strip()
+    dn = ":" + os.fdopen(os.dup(rfd)).readline().strip()   # увесь рядок: закрити раніше - і Xvfb впаде на записі "\n"
     os.close(rfd)
     app = None
     try:
@@ -147,8 +149,11 @@ def first_frame():
                     time.sleep(0.05)   # менеджер вікон відповідає не миттю
                     ev.window.map()
                     d.sync()
-                    time.sleep(0.4)
-                    px = bytes(ev.window.get_image(50, 50, 1, 1, X.ZPixmap, 0xffffffff).data)[:3].hex()
+                    # завантажена машина малює не миттю; програма ще 4 с спить і подій не читає
+                    late = time.time() + 1.2
+                    while time.time() < late and px != "0000ff":
+                        time.sleep(0.05)
+                        px = bytes(ev.window.get_image(50, 50, 1, 1, X.ZPixmap, 0xffffffff).data)[:3].hex()
             time.sleep(0.02)
         check("перший кадр видно без читання подій", px, "0000ff")
     finally:
@@ -159,5 +164,5 @@ def first_frame():
 
 x11_part()
 first_frame()
-print("window_test:", "OK" if fails == 0 else "ПРОВАЛІВ %d" % fails)
+print("window_test:", "OK" if fails == 0 else "ПРОВАЛІВ %d: %s" % (fails, "; ".join(bad)))   # одним рядком: CI показує лише останній
 sys.exit(1 if fails else 0)
