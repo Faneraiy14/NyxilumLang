@@ -48,7 +48,7 @@ def x11_part():
     xv = subprocess.Popen(["Xvfb", "-displayfd", str(wfd), "-screen", "0", "1024x768x24", "-nolisten", "tcp"],
                           pass_fds=(wfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.close(wfd)
-    num = os.read(rfd, 32).decode().strip()
+    num = os.fdopen(os.dup(rfd)).readline().strip()   # увесь рядок: закрити раніше - і Xvfb впаде на записі "\n"
     os.close(rfd)
     app = None
     try:
@@ -226,7 +226,7 @@ def argb_part():
     xv = subprocess.Popen(["Xvfb", "-displayfd", str(wfd), "-screen", "0", "800x600x24", "-nolisten", "tcp"],
                           pass_fds=(wfd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.close(wfd)
-    num = os.read(rfd, 32).decode().strip()
+    num = os.fdopen(os.dup(rfd)).readline().strip()   # увесь рядок: закрити раніше - і Xvfb впаде на записі "\n"
     os.close(rfd)
     app = None
     tmp = tempfile.mkdtemp()
