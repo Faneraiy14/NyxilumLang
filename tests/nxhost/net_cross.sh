@@ -25,7 +25,7 @@ G="$ROOT/tests/golden/net"
 if nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ]; then SIDES="cs nn"; else SIDES="nn"; fi
 gold() {   # gold <файл-логу> <ключ>: записати в золото або взяти з нього
     if [ -n "${NX_GOLDEN_WRITE:-}" ]; then mkdir -p "$G"; cp "$1" "$G/$2"
-    elif [ "$SIDES" = nn ]; then cp "$G/$2" "$1" 2>/dev/null || { echo "  ПРОВАЛ нема золота tests/golden/net/$2"; fail=$((fail + 1)); }; fi
+    elif [ "$SIDES" = nn ]; then cp "$G/$2" "$1" 2>/dev/null || { echo "  ПРОВАЛ нема золота tests/golden/net/$2"; fail=$((fail + 1)); why="$why; нема золота $2"; }; fi
 }
 export NX_NO_CACHE=1
 unset NX_HTTP_HOST
@@ -86,7 +86,7 @@ for p in csnn nncs nnnn; do
     check "клієнт ($p)" cl_cscs.log "cl_$p.log"
     check "сервер ($p)" srv_cscs.log "srv_$p.log"
 done
-grep -q "^кінець$" cl_cscs.log || { echo "  ПРОВАЛ клієнт C# не дійшов до кінця"; fail=$((fail + 1)); }
+grep -q "^кінець$" cl_cscs.log || { echo "  ПРОВАЛ клієнт C# не дійшов до кінця"; fail=$((fail + 1)); why="$why; клієнт C# не дійшов до кінця"; }
 
 if command -v openssl >/dev/null; then
     echo "2. TLS (openssl s_server)"
@@ -112,7 +112,7 @@ if command -v openssl >/dev/null; then
         sed -i -E 's/^(receive => \[23, 3, 3, )[0-9]+\]$/\1*]/' tls_cs.log tls_nn.log
         check "$1" tls_cs.log tls_nn.log
         if grep -q "^tcpStartTls.* !! " tls_nn.log && grep -q "^receive => \[99, 98, 97, 10\]" tls_nn.log; then
-            fail=$((fail + 1)); echo "  ПРОВАЛ $1: сертифікат відкинуто, а сервер отримав дані як прикладні TLS (cba)"
+            fail=$((fail + 1)); why="$why; $1: сервер отримав cba"; echo "  ПРОВАЛ $1: сертифікат відкинуто, а сервер отримав дані як прикладні TLS (cba)"
         fi
     }
     tls_n=0
