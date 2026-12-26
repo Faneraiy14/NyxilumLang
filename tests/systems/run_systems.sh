@@ -7,6 +7,7 @@
 #   gen_java.py - ділення, d2i/f2l, %, float32, зсуви - побітово проти справжньої Java;
 #   errors/*.nx - компіляція має впасти з "// expect-error: текст".
 #   tips/*.nx - «Порада: ...» під помилкою ("// expect-tip: текст" або "// no-tip").
+#   oom/*.nx - забракло пам'яті: повідомлення й код 1.
 #   learn/*.nx - нові фішки (LEARN_ROADMAP B), лише nxc: вивід = learn/*.expected.
 #   check/*.nx - nxc --check (B6): текст помилки пам'яті в stderr і код виходу.
 #   opt_* - [0-9]*.nx і learn/*.nx ще раз з nxc -O (Q2): вивід той самий.
@@ -255,6 +256,13 @@ for f in tips/*.nx; do
     if [ $code -eq 0 ]; then bad "порада: $(basename "$f" .nx)" "мало не скомпілюватись"
     elif { [ -n "$want" ] && printf '%s' "$tip" | grep -qF -- "$want"; } || { [ -z "$want" ] && [ -z "$tip" ]; }; then ok "порада: $(basename "$f" .nx)"
     else bad "порада: $(basename "$f" .nx)" "чекав «${want:-нічого}», отримав: $out"; fi
+done
+# забракло пам'яті (oom/*.nx під ulimit -v): дрібний alloc і spawn кажуть про це й виходять з кодом 1, а не падають
+for f in oom/*.nx; do
+    n="oom_$(basename "${f%.nx}")"
+    if ! out=$(nxc_elf "$f" "$W/$n" 2>&1); then bad "$n" "$out"; continue; fi
+    out=$(ulimit -c 0; ulimit -v 200000; timeout 60 "$W/$n" 2>&1); code=$?
+    if [ $code -eq 1 ] && [ "$out" = "Забракло пам'яті: система більше не дає її програмі" ]; then ok "$n"; else bad "$n" "код $code: $out"; fi
 done
 # LEARN (LEARN_ROADMAP, B): нові фішки мови, яких C# не знає (const...) - лише nxc, вивід як .expected
 for f in learn/*.nx; do

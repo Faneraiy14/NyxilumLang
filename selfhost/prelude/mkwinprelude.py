@@ -41,6 +41,10 @@ func __nx_mmap(n: int64) -> ptr<uint8> {
     // VirtualAlloc(null, n, MEM_COMMIT|MEM_RESERVE, PAGE_READWRITE) - пам'ять уже в нулях
     return asptr(wincall("VirtualAlloc", 0, n, 12288, 4))
 }''')
+r('func __nx_oom_exit', '''
+func __nx_oom_exit() {
+    wincall("ExitProcess", 1)
+}''')
 r('func __nx_release_u', '''
 func __nx_release_u(p: ptr<void>) {
     if p == null {
