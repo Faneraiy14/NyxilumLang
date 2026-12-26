@@ -6,7 +6,8 @@
 // Модель (SELFHOST_ROADMAP.md, ARM64 крок 2):
 //   регістри   rax x0, rcx x1, rdx x2, rbx x3, rsi x4, rdi x5, r8 x6, r9 x7, r10 x9, r11 x10,
 //              r12..r15 x11..x14, rbp x29, rsp x28 (емульований стек: слоти по 8 байт, як у x86,
-//              бо справжній sp на Linux мусить бути вирівняний на 16); xmmN - dN/sN;
+//              бо справжній sp на Linux мусить бути вирівняний на 16); xmm0-7 - d0-d7, xmm8-15 - d21-d28
+//              (не d8-d15: їх у C зберігає викликаний, а функції Nx кличе й C - AppKit, JNI);
 //              x15..x17 - тимчасові транслятора, x30 - лише для виклику helper-ів.
 //   call/ret   буквально: адреса повернення на емульованому стеку (код покладається на розмітку
 //              кадру x86: [rbp+8] - адреса повернення, [rbp+16] - аргументи в стеку); перехід - bl/blr,
@@ -390,6 +391,15 @@ func xParseReg(s: ptr<uint8>, n: int64) -> int64 {
     return o.reg
 }
 
+// номер xmm -> номер d-регістра. xmm8-15 - дробові змінні nxc -O (cg_fregOn): d21-d28 вільні (d16-d20 - пари
+// push/pop, xpPlan; d29-d31 - __nx_fprem і віртуальний x87)
+func xXmmReg(k: int64) -> int64 {
+    if k >= 8 && k <= 15 {
+        return k + 13
+    }
+    return k
+}
+
 func xOperand(s0: ptr<uint8>, n0: int64) -> ptr<XO> {
     var n: int64 = 0
     var s = a64Trim(s0, n0, addr(n))
@@ -417,7 +427,7 @@ func xOperand(s0: ptr<uint8>, n0: int64) -> ptr<XO> {
     if s[0] == 37 {
         if n > 4 && s[1] == 120 && s[2] == 109 && s[3] == 109 {
             o.kind = XK_XMM
-            o.reg = xNum(s + 4, n - 4)
+            o.reg = xXmmReg(xNum(s + 4, n - 4))
             return o
         }
         if n >= 4 && s[1] == 102 && s[2] == 115 && s[3] == 58 {
@@ -1917,10 +1927,12 @@ func xOpenFlags(r: int64, tag: ptr<uint8>) {
 
 // __nx_fprem - спільний для Linux і macOS
 func xFprem(o: ptr<StrBuf>) {
-    // __nx_fprem: d31 = fmod(d31, d30) точно (залишок зі знаком діленого); d28, d29, x15..x17
+    // __nx_fprem: d31 = fmod(d31, d30) точно (залишок зі знаком діленого); d29, x16; d26-d28 (xmm13-15 -
+    // можуть бути дробовими змінними викликача) зберігаються на емульованому стеку
     o.add("__nx_fprem:\n")
     o.add("    fcmp d31, d31\n    b.vs .Lfp_ret\n")
     o.add("    fcmp d30, d30\n    b.vs .Lfp_b\n")
+    o.add("    sub x28, x28, #24\n    str d26, [x28]\n    str d27, [x28, #8]\n    str d28, [x28, #16]\n")
     o.add("    fabs d29, d31\n    fabs d28, d30\n")
     o.add("    fmov x16, d29\n    lsr x16, x16, #52\n    cmp x16, #2047\n    b.eq .Lfp_nan\n")
     o.add("    fcmp d28, #0\n    b.eq .Lfp_nan\n")
@@ -1929,9 +1941,10 @@ func xFprem(o: ptr<StrBuf>) {
     o.add(".Lfp_dbl:\n    fadd d26, d27, d27\n    fcmp d26, d29\n    b.gt .Lfp_sub\n    fmov d27, d26\n    b .Lfp_dbl\n")
     o.add(".Lfp_sub:\n    fsub d29, d29, d27\n    b .Lfp_loop\n")
     o.add(".Lfp_done:\n    fmov x16, d31\n    tbz x16, #63, .Lfp_pos\n    fneg d29, d29\n")
-    o.add(".Lfp_pos:\n    fmov d31, d29\n    ret\n")
+    o.add(".Lfp_pos:\n    fmov d31, d29\n    b .Lfp_out\n")
     o.add(".Lfp_b:\n    fmov d31, d30\n    ret\n")
     o.add(".Lfp_nan:\n    movz x16, #65528, lsl #48\n    fmov d31, x16\n")
+    o.add(".Lfp_out:\n    ldr d26, [x28]\n    ldr d27, [x28, #8]\n    ldr d28, [x28, #16]\n    add x28, x28, #24\n")
     o.add(".Lfp_ret:\n    ret\n")
 }
 
@@ -2061,18 +2074,20 @@ func xSoExit(o: ptr<StrBuf>) {
 
 // виклик функції C (AAPCS64) з nx - той самий блок, що й .Lm_ccall на macOS ARM64 (lib/sys/objc.nx ocRun):
 // [0] адреса, [1..8] x0-x7, [9..16] d0-d7, [17] відповідь x0, [18..21] d0-d3, [22..29] 64 байти стеку.
-// Регістри x86, яких AAPCS не зберігає (r8, r9, r12-r15 = x6, x7, x11-x14) і xmm0-7 (d0-d7) - на x28;
+// Регістри x86, яких AAPCS не зберігає (r8, r9, r12-r15 = x6, x7, x11-x14) і xmm0-15 (d0-d7, d21-d28) - на x28;
 // rdx/rbx/rsi/rdi/r10 відновлює .Lsys_out. sp - стек потоку викликача (nx його не чіпає), вирівняний на 16.
 func xSoCcall(o: ptr<StrBuf>) {
-    o.add(".Lso_ccall:\n    cbnz x20, .Lsys_nosys\n    mov x9, x0\n    sub x28, x28, #128\n    stp x6, x7, [x28]\n    stp x11, x12, [x28, #16]\n    stp x13, x14, [x28, #32]\n")
+    o.add(".Lso_ccall:\n    cbnz x20, .Lsys_nosys\n    mov x9, x0\n    sub x28, x28, #192\n    stp x6, x7, [x28]\n    stp x11, x12, [x28, #16]\n    stp x13, x14, [x28, #32]\n")
     o.add("    stp d0, d1, [x28, #48]\n    stp d2, d3, [x28, #64]\n    stp d4, d5, [x28, #80]\n    stp d6, d7, [x28, #96]\n    str x9, [x28, #112]\n")
+    o.add("    stp d21, d22, [x28, #128]\n    stp d23, d24, [x28, #144]\n    stp d25, d26, [x28, #160]\n    stp d27, d28, [x28, #176]\n")
     o.add("    ldp d0, d1, [x9, #72]\n    ldp d2, d3, [x9, #88]\n    ldp d4, d5, [x9, #104]\n    ldp d6, d7, [x9, #120]\n")
     o.add("    sub sp, sp, #64\n    ldp x16, x17, [x9, #176]\n    stp x16, x17, [sp]\n    ldp x16, x17, [x9, #192]\n    stp x16, x17, [sp, #16]\n")
     o.add("    ldp x16, x17, [x9, #208]\n    stp x16, x17, [sp, #32]\n    ldp x16, x17, [x9, #224]\n    stp x16, x17, [sp, #48]\n")
     o.add("    ldr x16, [x9]\n    ldp x0, x1, [x9, #8]\n    ldp x2, x3, [x9, #24]\n    ldp x4, x5, [x9, #40]\n    ldp x6, x7, [x9, #56]\n    blr x16\n    add sp, sp, #64\n")
     o.add("    ldr x9, [x28, #112]\n    str x0, [x9, #136]\n    stp d0, d1, [x9, #144]\n    stp d2, d3, [x9, #160]\n")
+    o.add("    ldp d21, d22, [x28, #128]\n    ldp d23, d24, [x28, #144]\n    ldp d25, d26, [x28, #160]\n    ldp d27, d28, [x28, #176]\n")
     o.add("    ldp x6, x7, [x28]\n    ldp x11, x12, [x28, #16]\n    ldp x13, x14, [x28, #32]\n")
-    o.add("    ldp d0, d1, [x28, #48]\n    ldp d2, d3, [x28, #64]\n    ldp d4, d5, [x28, #80]\n    ldp d6, d7, [x28, #96]\n    add x28, x28, #128\n    mov x0, #0\n    b .Lsys_out\n")
+    o.add("    ldp d0, d1, [x28, #48]\n    ldp d2, d3, [x28, #64]\n    ldp d4, d5, [x28, #80]\n    ldp d6, d7, [x28, #96]\n    add x28, x28, #192\n    mov x0, #0\n    b .Lsys_out\n")
 }
 
 // міст JNI (5.7): static native int run(String[] args) у класі --jni -> nx_main(n, argv, 0).
@@ -2689,17 +2704,19 @@ func xRuntimeMac() {
     // [176..240) - 64 байти аргументів у стеку (розкладку Apple arm64 - за природним розміром - пише
     // викликач), копіюються на справжній sp перед викликом.
     // Цілі й дробові аргументи йдуть у свої регістри незалежно - так передає C будь-яку не-variadic
-    // функцію (objc_msgSend теж). Регістри x86 зберігаються: r8, r9, r12-r15, xmm0-7 - на емульованому
+    // функцію (objc_msgSend теж). Регістри x86 зберігаються: r8, r9, r12-r15, xmm0-15 - на емульованому
     // стеку (решту зберігає __nx_sys або C як callee-saved); справжній sp окремий від x28 (вхід dyld).
-    o.add(".Lm_ccall:\n    mov x9, x0\n    sub x28, x28, #128\n    stp x6, x7, [x28]\n    stp x11, x12, [x28, #16]\n    stp x13, x14, [x28, #32]\n")
+    o.add(".Lm_ccall:\n    mov x9, x0\n    sub x28, x28, #192\n    stp x6, x7, [x28]\n    stp x11, x12, [x28, #16]\n    stp x13, x14, [x28, #32]\n")
     o.add("    stp d0, d1, [x28, #48]\n    stp d2, d3, [x28, #64]\n    stp d4, d5, [x28, #80]\n    stp d6, d7, [x28, #96]\n    str x9, [x28, #112]\n")
+    o.add("    stp d21, d22, [x28, #128]\n    stp d23, d24, [x28, #144]\n    stp d25, d26, [x28, #160]\n    stp d27, d28, [x28, #176]\n")
     o.add("    ldp d0, d1, [x9, #72]\n    ldp d2, d3, [x9, #88]\n    ldp d4, d5, [x9, #104]\n    ldp d6, d7, [x9, #120]\n")
     o.add("    sub sp, sp, #64\n    ldp x16, x17, [x9, #176]\n    stp x16, x17, [sp]\n    ldp x16, x17, [x9, #192]\n    stp x16, x17, [sp, #16]\n")
     o.add("    ldp x16, x17, [x9, #208]\n    stp x16, x17, [sp, #32]\n    ldp x16, x17, [x9, #224]\n    stp x16, x17, [sp, #48]\n")
     o.add("    ldr x16, [x9]\n    ldp x0, x1, [x9, #8]\n    ldp x2, x3, [x9, #24]\n    ldp x4, x5, [x9, #40]\n    ldp x6, x7, [x9, #56]\n    blr x16\n    add sp, sp, #64\n")
     o.add("    ldr x9, [x28, #112]\n    str x0, [x9, #136]\n    stp d0, d1, [x9, #144]\n    stp d2, d3, [x9, #160]\n")
+    o.add("    ldp d21, d22, [x28, #128]\n    ldp d23, d24, [x28, #144]\n    ldp d25, d26, [x28, #160]\n    ldp d27, d28, [x28, #176]\n")
     o.add("    ldp x6, x7, [x28]\n    ldp x11, x12, [x28, #16]\n    ldp x13, x14, [x28, #32]\n")
-    o.add("    ldp d0, d1, [x28, #48]\n    ldp d2, d3, [x28, #64]\n    ldp d4, d5, [x28, #80]\n    ldp d6, d7, [x28, #96]\n    add x28, x28, #128\n    b .Lm_out\n")
+    o.add("    ldp d0, d1, [x28, #48]\n    ldp d2, d3, [x28, #64]\n    ldp d4, d5, [x28, #80]\n    ldp d6, d7, [x28, #96]\n    add x28, x28, #192\n    b .Lm_out\n")
     // cimp(n) - адреса імпорту з libSystem: 0 - dlopen, 1 - dlsym (решта функцій - через них)
     o.add(".Lm_cimp:\n    cbnz x0, .Lm_ci1\n    adrp x16, __nx_imp_dlopen\n    ldr x0, [x16, :lo12:__nx_imp_dlopen]\n    b .Lm_out\n")
     o.add(".Lm_ci1:\n    cmp x0, #1\n    b.ne .Lm_nosys\n    adrp x16, __nx_imp_dlsym\n    ldr x0, [x16, :lo12:__nx_imp_dlsym]\n    b .Lm_out\n")
@@ -2801,7 +2818,7 @@ func xRuntimeMac() {
 // (ціле) або d(16+d) (дробове), d < XP_MAX. Бар'єр (будь-що, крім звичайних інструкцій: мітка,
 // директива, коментар, j*, call, ret, leave, syscall, rep, lock, інше згадування %rsp) скасовує всі
 // відкриті push - вони лишаються в пам'яті, як були. Рантайм: x22-x26 займає лише __nx_sys macOS
-// (syscall - бар'єр), d16-d20 не чіпає ніхто (__nx_fprem - d27-d31).
+// (syscall - бар'єр), d16-d20 не чіпає ніхто (__nx_fprem - d29-d31, а d26-d28 зберігає).
 var XP_MAX: int64 = 5
 var xa_pp: ptr<int64> = null   // на рядок: 0 - як є; 1 - пропустити; t*100+d (+ рег*1000) - пара
 
@@ -2896,7 +2913,7 @@ func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
         var e1: int64 = 0
         var x = xpXmm(s, 10, n, addr(e1))
         if x >= 0 && n - e1 == 8 && xpPre(s + e1, 8, ", (%rsp)") {
-            reg[0] = x
+            reg[0] = xXmmReg(x)
             return 5
         }
         // інший movsd без %rsp (у -8(%rbp), (%rax), між xmm) значень у d16-d20 не чіпає
@@ -2909,7 +2926,7 @@ func xpKind(s0: ptr<uint8>, n0: int64, reg: ptr<int64>) -> int64 {
         var e2: int64 = 0
         var x2 = xpXmm(s, 18, n, addr(e2))
         if x2 >= 0 && e2 == n {
-            reg[0] = x2
+            reg[0] = xXmmReg(x2)
             return 6
         }
         return 1

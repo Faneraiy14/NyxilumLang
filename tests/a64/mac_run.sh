@@ -34,6 +34,9 @@ if tmo 60 "$A/mac_sig"; then :; else echo "❌ mac_sig: код $?"; fail=1; fi
 # GUI Cocoa (крок 3.26): вікно на справжньому Mac (раннер GitHub має сесію Aqua) - кадр, розмір, закриття
 chmod +x "$A/mac_cocoa"
 if tmo 60 "$A/mac_cocoa"; then :; else echo "❌ mac_cocoa: код $?"; fail=1; fi
+# виклик C не псує дробових змінних nxc -O, що лежать у регістрах
+chmod +x "$A/mac_clob"
+if cc -O1 -dynamiclib -o "$W/clob.dylib" tests/a64/mac_clob.c && tmo 60 "$A/mac_clob" "$W/clob.dylib"; then :; else echo "❌ mac_clob: код $?"; fail=1; fi
 # surface* у nx - справжнє вікно (без NX_HEADLESS)
 if tmo 20 "$A/forms" 2>&1 | cmp -s - "$A/forms.expected"; then echo "✅ forms = x86"; else echo "❌ forms"; "$A/forms" 2>&1 | diff - "$A/forms.expected" | head; fail=1; fi
 P=selfhost/prelude/X64Prelude.nx

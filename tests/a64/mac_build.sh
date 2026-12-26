@@ -19,7 +19,7 @@ for f in tests/systems/[0-9][0-9]_*.nx; do
     cp tests/systems/$b.expected "$OUT/"
 done
 # швидкість (крок 3.24): bench.nx - на машині ARM64 поруч із bench.c від місцевого компілятора
-"$NXC" tests/bench/static/bench.nx -o "$OUT/nx_bench" --macho --prelude $P
+"$NXC" tests/bench/static/bench.nx -O -o "$OUT/nx_bench" --macho --prelude $P
 for t in div0 forms; do
     "$NXC" tests/a64/$t.nx -o "$OUT/$t" --macho --prelude $P
 done
@@ -27,6 +27,7 @@ done
 "$NXC" tests/a64/mac_sig.nx -o "$OUT/mac_sig" --macho --prelude $P --lib lib
 # GUI Cocoa (крок 3.26): міст викликів C, рантайм Objective-C, вікно AppKit
 "$NXC" tests/a64/mac_cocoa.nx -o "$OUT/mac_cocoa" --macho --prelude $P --lib lib
+"$NXC" tests/a64/mac_clob.nx -O -o "$OUT/mac_clob" --macho --prelude $P --lib lib
 W="$(mktemp -d)"
 "$NXC" tests/a64/forms.nx -o "$W/fx" --elf --prelude $P
 "$W/fx" > "$OUT/forms.expected"
