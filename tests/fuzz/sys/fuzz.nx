@@ -1,0 +1,265 @@
+// tests/fuzz/sys/fuzz.nx - зіпсовані вхідні дані для розбирачів lib/sys (картинки, шрифти, JSON, сертифікати, DNS,
+// HTTP, WebSocket, zip, tar). Збирається з прелюдією-«огорожею» (mkfence.py): кожен блок пам'яті впритул до
+// забороненої сторінки, тож вихід за межі хоч на байт і звертання до звільненого - одразу падіння.
+//   fuzz вид файл скільки сім'я мітка     // мітка - файл, куди пишеться номер спроби: після падіння - винна
+// Запуск усього - tests/fuzz/sys/run.sh
+import "sys/std"
+import "sys/image"
+import "sys/ttf"
+import "sys/json"
+import "sys/x509"
+import "sys/dns"
+import "sys/http"
+import "sys/ws"
+import "sys/zip"
+import "sys/tar"
+
+var RS: int64 = 1
+var SLOWAT: int64 = 0
+var DEEP: int64 = 0      // скільки спроб розібралось: 0 - фазинг не доходить до суті
+func rnd(n: int64) -> int64 {
+    RS = RS ^ (RS << 13)
+    RS = RS ^ ((RS >> 7) & 0x1ffffffffffffff)
+    RS = RS ^ (RS << 17)
+    return ((RS >> 11) & 0xfffffffffff) % n
+}
+
+func mutate(src: ptr<uint8>, n0: int64, nout: ptr<int64>) -> ptr<uint8> {
+    var n = n0
+    var cut = rnd(6)
+    if cut == 0 && n > 1 {
+        n = 1 + rnd(n)
+    }
+    var d: ptr<uint8> = asptr(alloc(n))
+    memcpy(d, src, n)
+    var span = n
+    if rnd(2) == 0 && span > 600 {
+        span = 600
+    }
+    var k = 1 + rnd(8)
+    for i in 0..k {
+        var p = rnd(span)
+        var m = rnd(6)
+        if m < 2 {
+            d[p] = uint8(rnd(256))
+        } else if m == 2 {
+            d[p] = uint8(int64(d[p]) ^ (1 << rnd(8)))
+        } else if m == 3 {
+            d[p] = 255
+            if p + 1 < n {
+                d[p + 1] = 255
+            }
+        } else if m == 4 {
+            d[p] = 0
+            if p + 1 < n {
+                d[p + 1] = uint8(rnd(4))
+            }
+        } else {
+            var q = rnd(n)
+            var l = 1 + rnd(16)
+            if p + l <= n && q + l <= n {
+                memmove(d + p, d + q, l)
+            }
+        }
+    }
+    nout[0] = n
+    return d
+}
+
+func feed(d: ptr<uint8>, n: int64) -> ptr<HttpConn> {
+    var sv = stackbuf(16)
+    syscall(53, 1, 1, 0, sv)
+    var fds: ptr<int32> = asptr(sv)
+    var w = int64(fds[1])
+    var m = n
+    if m > 100000 {
+        m = 100000
+    }
+    fdWrite(w, d, m)
+    fdClose(w)
+    return httpConnNew(int64(fds[0]), 200)
+}
+
+func outDir() -> ptr<uint8> {
+    var sb = strBufNew()
+    sb.add("o/")
+    sb.addInt(RS & 0xffffffffff)
+    return sb.dup()
+}
+
+func archive(kind: ptr<uint8>, d: ptr<uint8>, n: int64) {
+    if strEq(kind, "tar") {
+        // перерахувати контрольні суми схожих на заголовки блоків
+        var o: int64 = 0
+        while o + 512 <= n {
+            var h = d + o
+            if h[257] == 117 && h[258] == 115 {
+                var sum: int64 = 256
+                for i in 0..512 {
+                    if i < 148 || i > 155 {
+                        sum = sum + int64(h[i])
+                    }
+                }
+                for i in 0..6 {
+                    h[148 + i] = uint8(48 + ((sum >> (3 * (5 - i))) & 7))
+                }
+                h[154] = 0
+                h[155] = 32
+            }
+            o = o + 512
+        }
+    }
+    var fd = syscall(2, "in", 577, 420)
+    syscall(1, fd, d, n)
+    syscall(3, fd)
+    if strEq(kind, "tar") {
+        var e = new(TarError)
+        var v = tarEntries("in", e)
+        if v != null {
+            tarNamesFree(v)
+            DEEP = DEEP + 1
+        }
+        if tarExtract("in", outDir(), 3000000, e) > 0 {
+            DEEP = DEEP + 1
+        }
+        free(e.msg)
+        free(e)
+    } else {
+        var e2 = new(ZipError)
+        var v2 = zipEntries("in", e2)
+        if v2 != null {
+            zipNamesFree(v2)
+            DEEP = DEEP + 1
+        }
+        if zipExtract("in", outDir(), e2) > 0 {
+            DEEP = DEEP + 1
+        }
+        free(e2.msg)
+        free(e2)
+    }
+}
+
+func one(kind: ptr<uint8>, d: ptr<uint8>, n: int64) {
+    if strEq(kind, "tar") || strEq(kind, "zip") {
+        archive(kind, d, n)
+    } else if strEq(kind, "img") {
+        var im = imageDecode(d, n)
+        if im.err == 0 {
+            DEEP = DEEP + 1
+        }
+        imageFree(im)
+    } else if strEq(kind, "ttf") {
+        var t = ttfOpen(d, n)
+        if t != null {
+            DEEP = DEEP + 1
+            var px: ptr<uint32> = asptr(alloc(40 * 40 * 4))
+            var gs: ptr<int64> = asptr(alloc(8 * 8))
+            for i in 0..8 {
+                gs[i] = t.glyph(65 + rnd(1200))
+                t.drawGlyph(gs[i], px, 40, 40, 4.0, 30.0, 24.0, 0xffffffff)
+            }
+            free(gs)
+            free(px)
+        }
+    } else if strEq(kind, "json") {
+        var e: JsonError
+        var j = jsonParseN(d, n, e)
+        if j != null {
+            DEEP = DEEP + 1
+            jsonFree(j)
+        }
+    } else if strEq(kind, "x509") {
+        var c = new(X509)
+        if x509Parse(d, n, c) {
+            DEEP = DEEP + 1
+            x509MatchHost(c, "example.com")
+        }
+        free(c)
+    } else if strEq(kind, "dns") {
+        var cur: ptr<uint8> = asptr(alloc(256))
+        strCopyTo(cur, "alias.test")
+        var out: uint32 = 0
+        if n > 12 {
+            if dnsParseReply(d, n, (int64(d[0]) << 8) | int64(d[1]), cur, addr(out)) == 0 {
+                DEEP = DEEP + 1
+            }
+        }
+        free(cur)
+    } else if strEq(kind, "http") {
+        var c2 = feed(d, n)
+        var h = httpHeadersNew()
+        var line = strBufNew()
+        var body = strBufNew()
+        if _httpReadHeaders(c2, h, line, 65536) == 0 {
+            _httpContentLength(h)
+            if _httpReadChunked(c2, body, line, 1000000) == 0 {
+                DEEP = DEEP + 1
+            }
+        }
+        body.release()
+        line.release()
+        h.release()
+        c2.close()
+    } else if strEq(kind, "ws") {
+        var ws = _wsNew(feed(d, n), rnd(2) == 0)
+        ws.maxMsg = 1000000
+        for i in 0..20 {
+            if ws.recv(50) < 0 {
+                break
+            }
+            DEEP = DEEP + 1
+        }
+        ws.release()
+    }
+}
+
+func strCopyTo(d: ptr<uint8>, s: ptr<uint8>) {
+    memcpy(d, s, strLen(s) + 1)
+}
+
+func slurp(path: ptr<uint8>, n: ptr<int64>) -> ptr<uint8> {
+    var fd = syscall(2, path, 0, 0)
+    var cap: int64 = 8000000
+    var b: ptr<uint8> = asptr(alloc(cap))
+    n[0] = 0
+    while true {
+        var r = syscall(0, fd, b + n[0], cap - n[0])
+        if r <= 0 {
+            break
+        }
+        n[0] = n[0] + r
+    }
+    syscall(3, fd)
+    return b
+}
+
+func main() -> int32 {
+    var kind = arg(1)
+    var sz: int64 = 0
+    var src = slurp(arg(2), addr(sz))
+    var mk = syscall(2, arg(5), 66, 420)
+    var mb: ptr<int64> = asptr(stackbuf(8))
+    var cnt = parseInt(arg(3))
+    var seed = parseInt(arg(4))
+    var slow: int64 = 0
+    for i in 0..cnt {
+        RS = (seed + i) * 2654435761 + 88172645463325252
+        for q in 0..4 {
+            rnd(2)
+        }
+        mb[0] = seed + i
+        syscall(18, mk, mb, 8, 0)
+        var n: int64 = 0
+        var d = mutate(src, sz, addr(n))
+        var t0 = monoNanos()
+        one(kind, d, n)
+        var ms = (monoNanos() - t0) / 1000000
+        if ms > slow {
+            slow = ms
+            SLOWAT = seed + i
+        }
+        free(d)
+    }
+    print("добре ${cnt}, розібрано ${DEEP}, найдовше ${slow} мс на ${SLOWAT}")
+    return 0
+}

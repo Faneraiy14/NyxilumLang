@@ -257,6 +257,8 @@ for f in tips/*.nx; do
     elif { [ -n "$want" ] && printf '%s' "$tip" | grep -qF -- "$want"; } || { [ -z "$want" ] && [ -z "$tip" ]; }; then ok "порада: $(basename "$f" .nx)"
     else bad "порада: $(basename "$f" .nx)" "чекав «${want:-нічого}», отримав: $out"; fi
 done
+# зіпсовані дані для розбирачів lib/sys (картинки, шрифт, JSON, DNS, HTTP, архіви...) з пам'яттю-«огорожею»
+if out=$(NXC="$NXC" bash ../fuzz/sys/run.sh 300 2>&1); then ok "$(printf '%s\n' "$out" | tail -1)"; else bad "фазинг lib/sys" "$out"; fi
 # забракло пам'яті (oom/*.nx під ulimit -v): дрібний alloc і spawn кажуть про це й виходять з кодом 1, а не падають
 for f in oom/*.nx; do
     n="oom_$(basename "${f%.nx}")"
