@@ -765,6 +765,14 @@ func main() {
 - `httpServer` listens on `localhost` only; `NX_HTTP_HOST=0.0.0.0` in the environment - all interfaces (needed in Docker / on hosts like Render)
 - ⚠️ `substring(s, start, length)` - the third argument is a LENGTH (like C#), while `slice(arr, start, end)` takes an END index
 
+### Fast loops - automatic, nothing to mark
+`nx` translates long-running loops and frequently called functions into machine code while the program runs (x86-64: Linux,
+Windows, Intel macOS). You do not have to do anything, and the result is always the same as without it. What gets faster:
+numbers, `true`/`false`, arrays of numbers (`a[i]`, `len(a)`, `m[i][j]`), conditions, calls to your own numeric functions and
+`abs`, `sqrt`, `floor`, `min` and so on. Strings, maps, structs, `print` and `append` run as usual; a loop that contains them
+still works, just not faster. There is no machine code on ARM64 or in the sandbox (`NX_SANDBOX=1`). `NX_FAST=0` in the
+environment turns it off everywhere.
+
 ### System mode: calling the OS's foreign libraries (`sys/dyn`, S10; Linux x86-64)
 A program built by `nxc` (the static "like C" mode) can load a system `.so` at run time and call its functions
 through the C ABI - needed only for the graphics driver (OpenGL: `libGL.so.1`, window - `libX11.so.6`):

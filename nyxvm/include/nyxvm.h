@@ -162,7 +162,7 @@ enum {
     NYX_ALLOW_FILES = 1,  /* readFile, writeFile, appendFile, readLines, fileExists, deleteFile */
     NYX_ALLOW_STDIN = 2,  /* readLine, readInt, readDouble */
     NYX_ALLOW_EXIT = 4,   /* exit(n) завершує виконання скрипта */
-    NYX_ALLOW_ALL = 7
+    NYX_ALLOW_ALL = 7     /* libnyxvm-nx: лише тоді гарячі цикли - машинним кодом (чужому скрипту - ні) */
 };
 void nyx_allow(NyxVM *vm, unsigned flags);
 /* Ліміти (0 - без ліміту, так за замовчуванням). Інструкції - на кожен
