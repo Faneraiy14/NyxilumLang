@@ -37,8 +37,10 @@ def ref(font, size, s, w, h, x, y):
     ImageDraw.Draw(big).text((x * k, y * k), s, fill=255, font=f, anchor="ls", **kw)
     return big.resize((w, h), Image.BOX), f.getlength(s, **kw) / k
 
-def text(name, font, size, s):
-    if not os.path.exists(font): return
+skipped = 0
+def text(name, font, size, s, limit=0.05):
+    global skipped
+    if not os.path.exists(font) or not RAQM and "Noto" not in font: skipped += 1; print("  ПРОПУЩЕНО " + name); return
     w, h = int(size * len(s) * 0.9) + 20, size * 2
     out = os.path.join(T, "t.png")
     r = ttf(font, size, out, s, w, h, 5, int(size * 1.4))
@@ -46,15 +48,19 @@ def text(name, font, size, s):
     exp, width = ref(font, size, s, w, h, 5, int(size * 1.4))
     got = Image.open(out).convert("L")
     d = ImageChops.difference(got, exp); ink = ImageStat.Stat(exp).sum[0]; off = ImageStat.Stat(d).sum[0]
-    ok(name, ink > 0 and off / ink < 0.05 and abs(float(r.stdout) - width) < max(1.0, width * 0.01),
+    ok(name, ink > 0 and off / ink < limit and abs(float(r.stdout) - width) < max(1.0, width * 0.01),
        "різниця %.3f, найбільша %s, ширина %s / %.2f" % (off / max(ink, 1), d.getextrema(), r.stdout.strip(), width))
 
 D = "/usr/share/fonts/truetype/dejavu/"
 for size in (12, 20, 48, 120): text("NotoSans %d" % size, FONT, size, "Привіт, Їжак! Ґава &@8")
 text("NotoSans: складені гліфи", FONT, 40, "ÀÉîõüçŻŘ йїё")
-if RAQM: text("DejaVu з кернінгом", D + "DejaVuSans.ttf", 40, "AVAToWaTeLTYo")
+text("DejaVu з кернінгом", D + "DejaVuSans.ttf", 40, "AVAToWaTeLTYo")
 text("DejaVuSans-Bold", D + "DejaVuSans-Bold.ttf", 32, "Острів і Рама")
 text("DejaVuSansMono", D + "DejaVuSansMono.ttf", 24, "if x == 5 { print(x) }")
+
+# по одному гліфу: зсунутий чи зниклий знак не сховається за рештою рядка
+for c in "їґЇÅộ½ﬃỗ": text("гліф " + c, FONT, 60, c, 0.03)
+for c in "їґÅ½@Щ": text("DejaVu, гліф " + c, D + "DejaVuSans.ttf", 60, c, 0.03)
 
 two = ttf(FONT, 20, "-", "ab\nabcd").stdout; ok("«\\n»: ширина найдовшого рядка", two == ttf(FONT, 20, "-", "abcd").stdout, two)
 ok("порожній рядок", ttf(FONT, 20, "-", "").stdout.strip() in ("0", "0.0"))
@@ -62,19 +68,59 @@ for name, a in (("текст за краями", (30, 10, -40, 5)), ("текст
     ok(name, ttf(FONT, 60, "-", "Щось довге", *a).returncode == 0)
 ok("розмір 0 і від'ємний", all(ttf(FONT, z, "-", "а", 9, 9, 1, 8).returncode == 0 for z in (0, -5)))
 
-data = open(FONT, "rb").read(); rnd = random.Random(26); bad = []; p = os.path.join(T, "m.ttf")
-tabs = {data[12 + i * 16:16 + i * 16].decode(): struct.unpack(">II", data[20 + i * 16:28 + i * 16]) for i in range(struct.unpack(">H", data[4:6])[0])}
-for i in range(300):
-    b = bytearray(data)
-    if i % 10 == 0: b = b[:rnd.randrange(len(b))]
-    else:
-        off, ln = tabs[rnd.choice(["head", "hhea", "maxp", "cmap", "loca", "glyf", "hmtx"])] if i % 10 != 1 else (0, 300)
-        for _ in range(rnd.choice([1, 3, 20, 400])): b[off + rnd.randrange(min(ln, len(b) - off))] = rnd.choice([0, 1, 127, 128, 255, rnd.randrange(256)])
-    open(p, "wb").write(b)
-    try: c = ttf(p, 30, "-", "Привіт Їжак ÀÉ", 300, 60, 5, 40, timeout=20).returncode
+rnd = random.Random(26); bad = []; p = os.path.join(T, "m.ttf")
+for fz in [f for f in (FONT, D + "DejaVuSans.ttf") if os.path.exists(f)]:
+  data = open(fz, "rb").read()
+  tabs = {data[12 + i * 16:16 + i * 16].decode(): struct.unpack(">II", data[20 + i * 16:28 + i * 16]) for i in range(struct.unpack(">H", data[4:6])[0])}
+  for i in range(300):
+      b = bytearray(data)
+      if i % 10 == 0: b = b[:rnd.randrange(len(b))]
+      else:
+          off, ln = tabs[rnd.choice(["head", "hhea", "maxp", "cmap", "loca", "glyf", "hmtx"] + (["kern"] if "kern" in tabs else []))] if i % 10 != 1 else (0, 300)
+          for _ in range(rnd.choice([1, 3, 20, 400])): b[off + rnd.randrange(min(ln, len(b) - off))] = rnd.choice([0, 1, 127, 128, 255, rnd.randrange(256)])
+      open(p, "wb").write(b)
+      try: c = ttf(p, 30, "-", "Привіт Їжак ÀÉ", 300, 60, 5, 40, timeout=20).returncode
+      except subprocess.TimeoutExpired: c = "зависло"
+      if c not in (0, 2): bad.append((os.path.basename(fz), i, c)); open(os.path.join(T, "bad%d.ttf" % i), "wb").write(b)
+ok("по 300 зіпсованих шрифтів", not bad, bad)
+
+def font(glyphs, cmap=None, upem=1000, **over):
+    """мінімальний TrueType: гліф 0 - для кожного символу; over - підмінені таблиці"""
+    loca, glyf = [0], b""
+    for g in glyphs: glyf += g + b"\0" * (-len(g) % 4); loca.append(len(glyf))
+    n = len(glyphs)
+    t = {"head": struct.pack(">18xH30xhh", upem, 1, 0), "hhea": struct.pack(">4xhhh24xH", 800, -200, 0, 1),
+         "maxp": struct.pack(">IH", 0x10000, n), "hmtx": struct.pack(">Hh", 500, 0) + b"\0\0" * (n - 1),
+         "cmap": struct.pack(">HHHHI", 0, 1, 3, 10, 12) + (cmap or struct.pack(">HHIIIIII", 12, 0, 28, 0, 1, 32, 0x10FFFF, 0)),
+         "loca": struct.pack(">%dI" % len(loca), *loca), "glyf": glyf}
+    t.update(over); out = struct.pack(">IHHHH", 0x10000, len(t), 0, 0, 0); body = b""
+    for k, v in t.items(): out += k.encode() + struct.pack(">III", 0, 12 + 16 * len(t) + len(body), len(v)); body += v + b"\0" * (-len(v) % 4)
+    return out + body
+def simple(pts, ends=None):
+    """простий гліф з точок на кривій, координати по 2 байти"""
+    ends = ends or [len(pts) - 1]; b = struct.pack(">hhhhh", len(ends), 0, 0, 1000, 1000) + struct.pack(">%dH" % len(ends), *ends) + b"\0\0" + b"\1" * len(pts)
+    for k in (0, 1): b += b"".join(struct.pack(">h", q[k] - (pts[m - 1][k] if m else 0)) for m, q in enumerate(pts))
+    return b
+def comp(parts):
+    return struct.pack(">hhhhh", -1, 0, 0, 1000, 1000) + b"".join(struct.pack(">HHhh", 3 | (32 if m < len(parts) - 1 else 0), g, 0, 0) for m, g in enumerate(parts))
+box = simple([(0, 0), (0, 700), (700, 700), (700, 0)])
+def hostile(name, data, want=(0, 2), size=500):
+    open(p, "wb").write(data)
+    try: c = ttf(p, size, "-", "AAA", 1600, 900, 5, 700, timeout=8).returncode
     except subprocess.TimeoutExpired: c = "зависло"
-    if c not in (0, 2): bad.append((i, c)); open(os.path.join(T, "bad%d.ttf" % i), "wb").write(b)
-ok("300 зіпсованих шрифтів", not bad, bad)
+    ok("ворожий: " + name, c in want, c)
+hostile("звичайний квадрат", font([box]), (0,))
+hostile("пилка на 19999 точок", font([simple([(20000 - k, (k & 1) * 1500 - 300) for k in range(19999)])]), size=1000)
+hostile("пилка впоперек", font([simple([((k & 1) * 1500, k // 14) for k in range(19999)])]), size=1000)
+hostile("складений з циклом", font([comp([0, 0, 0, 0])]))
+hostile("складені: 60 частин у 5 рівнів", font([comp([k + 1] * 60) for k in range(5)] + [box]))
+hostile("кінці контурів спадають", font([simple([(0, 0), (9, 900), (900, 0), (5, 5)], [3, 1])]))
+hostile("upem 0", font([box], upem=0)); hostile("upem 1", font([box], upem=1))
+hostile("cmap 12: мільярд груп", font([box], struct.pack(">HHIII", 12, 0, 28, 0, 1 << 30)))
+hostile("cmap 4: rangeOffset за файлом", font([box], struct.pack(">HHHHHHHHHHHH", 4, 32, 0, 2, 0, 0, 0, 0xFFFF, 0, 0, 0, 0xFFFE)))
+hostile("kern: довжина 0", font([box], kern=struct.pack(">HHHHHHHHH", 0, 9, 0, 0, 0, 5, 0, 0, 0)))
+hostile("kern: пар більше, ніж файлу", font([box], kern=struct.pack(">HHHHHHHHH", 0, 1, 0, 14, 1, 65535, 0, 0, 0)))
+hostile("порожній файл", b"", (2,)); hostile("11 байтів", b"\0\1\0\0\0\7\0\0\0\0\0", (2,))
 
 def pngcase(name, im):
     im = im.convert("RGBA"); raw = os.path.join(T, "p.raw"); out = os.path.join(T, "p.png")
@@ -90,4 +136,4 @@ pngcase("PNG шум з альфою", Image.frombytes("RGBA", (97, 61), rnd.rand
 pngcase("PNG велика", Image.effect_mandelbrot((1500, 900), (-2, -1, 1, 1), 60))
 pngcase("PNG однотонна", Image.new("RGB", (640, 480), (20, 200, 90)))
 ok("PNG неправильний розмір", png(os.path.join(T, "p.raw"), 0, 5, os.path.join(T, "z.png")).returncode == 1)
-print("ttf: %d добре, %d погано" % (passes, fails)); sys.exit(1 if fails else 0)
+print("ttf: %d добре, %d погано, %d пропущено (нема DejaVu чи raqm)" % (passes, fails, skipped)); sys.exit(1 if fails else 0)
