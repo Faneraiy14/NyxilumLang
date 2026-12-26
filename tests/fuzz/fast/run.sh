@@ -84,6 +84,83 @@ if [ -z "${NX_FAST_ANY:-}" ]; then
         fi
     fi
 fi
+# Те саме посеред позначення збирача: запис старого рядка чи масиву (a[i] = v, поле, append, у функції) у вже
+# переглянутий об'єкт не має виганяти з машинного коду щоразу - інакше цикл назавжди лишається без нього (аудит 26.12:
+# 0,18 с -> 2,3 с). Входів тут ~27 050, обертів 6 547 000; з тією хибою обертів 556 318, а коли виганяє кожен
+# запис - 466 000 входів
+cat > marks.nx <<'NX'
+struct Box { v: f64 }
+var live = []
+for i in 0..120000 { append(live, [i]) }
+var words = []
+for i in 0..64 { append(words, "слово" + i) }
+var rows = [[1], null, [2, 3], null]
+var a = []
+var b = []
+for i in 0..1000 {
+    append(a, "x")
+    append(b, null)
+}
+b[0] = rows[0]
+var box = Box { v: "x" }
+func put(i, v) {
+    a[i] = v
+    return i + 1
+}
+var n = 0
+for r in 0..1500 {
+    var t = []
+    for i in 0..100 { append(t, [i]) }
+    for i in 0..1000 { a[i] = words[i % 64] }
+    for i in 0..1000 { b[i] = rows[i % 4] }
+    for i in 0..1000 { box.v = words[(i + r) % 64] }
+    for i in 0..1000 { n = n + put(i, words[(i + 7) % 64]) }
+    var c = []
+    for i in 0..200 { append(c, words[i % 64]) }
+    n = n + len(c)
+}
+print(n)
+print(a[999] + " " + box.v + " " + toJson(b[998]))
+NX
+if [ -z "${NX_FAST_ANY:-}" ]; then
+    got=$(NX_GC_STRESS= NX_FAST=2 NX_FAST_STATS=1 timeout "${NX_TIMEOUT:-20}" "$NX" marks.nx 2>&1 </dev/null | tr -d '\r')
+    t=$(sed -n 's/^fast:.*обертів \([0-9]*\).*/\1/p' <<< "$got")
+    e=$(sed -n 's/^fast:.*входів \([0-9]*\).*/\1/p' <<< "$got")
+    if [ "$(head -2 <<< "$got" | tr '\n' ' ')" != "751050000 слово46 слово2 [2,3] " ]; then bad=$((bad + 1)); echo "РІЗНЕ: записи посеред позначення: $got"
+    elif [ "${t:-0}" -lt 6000000 ] || [ "${e:-999999}" -gt 100000 ]; then bad=$((bad + 1)); echo "ПОВІЛЬНО: запис посеред позначення виганяє з машинного коду: $got"
+    fi
+fi
+# А цикл і функція, що виходять на кожному оберті (тут - не той тип), мають вимкнутись і посеред позначення: збирач крокує
+# лише після нових об'єктів, тож без них воно «застигає» до кінця програми. Входів ~850, з тією хибою - по 2 000 000
+cat > stuck.nx <<'NX'
+var live = []
+for i in 0..120000 { append(live, [i]) }
+var xs = [1]
+for i in 1..1000 { append(xs, "a") }
+func get(i) { return xs[i] }
+var c = 0
+var w = get(0) + get(0) + get(0)
+for r in 0..1000 {
+    for i in 1..1000 {
+        var x = xs[i]
+        c = c + 1
+    }
+}
+for r in 0..1000 {
+    for i in 1..1000 {
+        var y = get(i)
+        c = c + 1
+    }
+}
+print(c)
+NX
+if [ -z "${NX_FAST_ANY:-}" ]; then
+    got=$(NX_GC_STRESS= NX_FAST=1 NX_FAST_STATS=1 timeout "${NX_TIMEOUT:-20}" "$NX" stuck.nx 2>&1 </dev/null | tr -d '\r')
+    e=$(sed -n 's/^fast:.*входів \([0-9]*\).*/\1/p' <<< "$got")
+    if [ "$(head -1 <<< "$got")" != "1998000" ]; then bad=$((bad + 1)); echo "РІЗНЕ: виходи посеред позначення: $got"
+    elif [ "${e:-999999}" -gt 20000 ]; then bad=$((bad + 1)); echo "ПОВІЛЬНО: невигідний переклад не вимикається посеред позначення: $got"
+    fi
+fi
 echo "гарячі цикли: однаково $same, різне $bad, задовгих $slow; машинним кодом - циклів $loops, обертів $turns"
 if [ -z "${NX_FAST_ANY:-}" ] && [ "$turns" -lt 10000 ]; then echo "машинний код майже не працював - перевіряти було нічого"; exit 1; fi
 [ $bad = 0 ]

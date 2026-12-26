@@ -405,6 +405,7 @@ func fxStub(j: ptr<FJ>, ip: int64, d: ptr<FDesc>, nd: int64) -> int64 {
     s.lab = fmLab(j)
     s.ip = ip
     s.nd = nd
+    s.gc = false
     s.d = asptr(alloc(FX_MAXSTK * sizeof(FDesc) + sizeof(FDesc)))
     memcpy(s.d, d, nd * sizeof(FDesc))
     return s.lab
@@ -431,6 +432,13 @@ func fxOut(j: ptr<FJ>) -> int64 {
     return j.curExit
 }
 
+// те саме для бар'єра збирача: він минеться, коли позначення закінчиться, тож переклад не винен (fastLoop, fastFn)
+func fxOutGc(j: ptr<FJ>) -> int64 {
+    var l = fxStub(j, j.r.ins[j.cur].ip, j.snap, j.nsnap)
+    j.stubs[j.nstubs - 1].gc = true
+    return l
+}
+
 func fxExitNew(f: ptr<Fast>, ip: int64) -> int64 {
     if f.nexits == f.capExits {
         f.capExits = f.capExits * 2 + 64
@@ -442,6 +450,7 @@ func fxExitNew(f: ptr<Fast>, ip: int64) -> int64 {
     e.ts = 0
     e.unit = 0
     e.live = 0
+    e.gc = false
     f.nexits = f.nexits + 1
     return f.nexits - 1
 }
@@ -490,6 +499,7 @@ func fxEmitStubs(j: ptr<FJ>) {
         j.f.exits[x].ts = ts
         j.f.exits[x].unit = j.r.unit
         j.f.exits[x].live = live
+        j.f.exits[x].gc = s.gc
         gmImm(j, 0, x + 1)
         fmJmpAt(j, j.f.leave)
         free(s.d)
@@ -881,7 +891,7 @@ func fxPut(j: ptr<FJ>) {
     var idx = fxF(j, j.y)
     fxSome(j, j.x, arr, out)
     if fxIsPtr(j.z.t) {
-        fmBarrier(j, arr, out)
+        fmBarrier(j, arr, fxG(j, j.z), fxNul(j.z.t), fxOutGc(j))
     }
     fmAddr(j, arr, idx, out)
     fmStIdx(j, fxBoxed(j, j.z))
@@ -900,7 +910,7 @@ func fxAppend(j: ptr<FJ>) {
     var arr = fxG(j, j.x)
     fxSome(j, j.x, arr, out)
     if fxIsPtr(j.z.t) {
-        fmBarrier(j, arr, out)
+        fmBarrier(j, arr, fxG(j, j.z), fxNul(j.z.t), fxOutGc(j))
     }
     fmEnd(j, arr, out)
     fmStIdx(j, fxBoxed(j, j.z))
@@ -967,7 +977,7 @@ func fxPutField(j: ptr<FJ>, k: int64) {
     var d = fxG(j, j.x)
     fxSome(j, j.x, d, out)
     if fxIsPtr(j.z.t) {
-        fmBarrier(j, d, out)
+        fmBarrier(j, d, fxG(j, j.z), fxNul(j.z.t), fxOutGc(j))
     }
     fmField(j, d, key, x.b, j.f.find, out)
     fmStAt(j, fxBoxed(j, j.z), 8)
@@ -1987,8 +1997,10 @@ func fastLoop(vm: ptr<VM>, ip0: int64) -> int64 {
         pv[0] = fxCanonV(pv[0])
     }
     fxLeave(vm, f, rc - 1)
-    u.enters = u.enters + 1
     u.iters = u.iters + c.iters
+    if !f.exits[rc - 1].gc {
+        u.enters = u.enters + 1
+    }
     f.enters = f.enters + 1
     f.turns = f.turns + c.iters
     if u.enters >= 200 {
@@ -2232,14 +2244,19 @@ func fastFn(vm: ptr<VM>, ip0: int64) -> int64 {
     c.globals = int64(vm.GLOBALS)
     c.depth = fxDepth(vm, f)
     var rc = callptr(f.code + f.enterFn, c, f.code + u.code)
-    u.enters = u.enters + 1
+    var gc = rc != 0 && f.exits[rc - 1].gc
+    if !gc {
+        u.enters = u.enters + 1
+    }
     f.enters = f.enters + 1
     vm.SP = vm.SP - n
     vm.IP = ip0 + 5
     if rc != 0 {
         // спинилась посередині: далі з того самого місця - VM
         fxLeave(vm, f, rc - 1)
-        u.iters = u.iters + 1
+        if !gc {
+            u.iters = u.iters + 1
+        }
         if u.iters >= 20 && u.iters * 4 > u.enters {
             fastOff(vm, ip0)
         }

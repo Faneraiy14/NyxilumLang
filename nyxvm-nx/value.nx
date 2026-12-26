@@ -317,6 +317,15 @@ func gcBarrier(vm: ptr<VM>, p: ptr<void>) {
     }
 }
 
+// Те саме, коли записали одне значення v (append, a[i] = v, поле, ключ мапи): позначити саме його, а контейнер лишити
+// чорним. Зворотний бар'єр змушував переглядати великий масив з початку після майже кожного кроку збирача (аудит
+// 26.12: паузи до 180 мс замість 1). Зсуви й нові об'єкти, де змінилось багато елементів, - gcBarrier.
+func gcWrote(vm: ptr<VM>, p: ptr<void>, v: int64) {
+    if vm.GC_PHASE == 1 && gcHdr(p).mark == 1 {
+        gcMarkVal(vm, v)
+    }
+}
+
 func gcAccount(vm: ptr<VM>, n: int64) {
     if !vm.PERM_MODE {
         vm.HEAP_BYTES = vm.HEAP_BYTES + n
@@ -854,25 +863,44 @@ struct Arr {
     items: ptr<int64>
 }
 
+// Елементи невеликого нового масиву (до 23) лежать одразу за ним, в одному блоці: одне виділення замість двох.
+// Переріс - дістає окремий буфер, а місце за об'єктом лишається до його кінця.
+func arrInline(a: ptr<Arr>) -> bool {
+    return int64(a.items) == int64(a) + 24
+}
+
 func arrNew(vm: ptr<VM>, cap: int64) -> ptr<Arr> {
-    var a: ptr<Arr> = asptr(gcNew(vm, 2, 24))
-    a.len = 0
-    a.cap = cap
-    if a.cap <= 0 {
-        a.cap = 4
+    var n = cap
+    if n <= 0 {
+        n = 4
     }
-    a.items = asptr(alloc(a.cap * 8))
-    gcAccount(vm, a.cap * 8)
+    var a: ptr<Arr> = asptr(0)
+    if n <= 23 {
+        a = asptr(gcNewAt(vm, 2, 24, asptr(alloc(56 + n * 8))))
+        a.items = asptr(int64(a) + 24)
+    } else {
+        a = asptr(gcNew(vm, 2, 24))
+        a.items = asptr(alloc(n * 8))
+    }
+    a.len = 0
+    a.cap = n
+    gcAccount(vm, n * 8)
     return a
 }
 
 func arrPush(vm: ptr<VM>, a: ptr<Arr>, v: int64) {
     if a.len == a.cap {
         gcAccount(vm, a.cap * 8)
+        if arrInline(a) {
+            var p: ptr<int64> = asptr(alloc(a.cap * 16))
+            memcpy(p, a.items, a.cap * 8)
+            a.items = p
+        } else {
+            a.items = asptr(realloc(a.items, a.cap * 16))
+        }
         a.cap = a.cap * 2
-        a.items = asptr(realloc(a.items, a.cap * 8))
     }
-    gcBarrier(vm, a)
+    gcWrote(vm, a, v)
     a.items[a.len] = v
     a.len = a.len + 1
 }
@@ -960,11 +988,45 @@ func dictFind(d: ptr<Dict>, key: int64, h: int64) -> int64 {
     return -1
 }
 
+// записи й кошики структури, створеної за готовим розкладом (structMake), лежать одразу за нею
+func dictInline(d: ptr<Dict>) -> bool {
+    return int64(d.ents) == int64(d) + 48
+}
+
+// чи кошики - окремий блок (між двома блоками завжди є заголовок, тож випадково поруч вони не стануть)
+func dictBucketsOwn(d: ptr<Dict>) -> bool {
+    return int64(d.buckets) != int64(d.ents) + d.cap * 32
+}
+
+// звільнити записи й кошики
+func dictDrop(d: ptr<Dict>) {
+    if dictBucketsOwn(d) {
+        free(d.buckets)
+    }
+    if !dictInline(d) {
+        free(d.ents)
+    }
+}
+
 func dictResize(vm: ptr<VM>, d: ptr<Dict>, ncap: int64) {
     gcAccount(vm, (ncap - d.cap) * 40)
-    d.ents = asptr(realloc(d.ents, ncap * 32))
-    free(d.buckets)
-    d.buckets = asptr(alloc(ncap * 8))
+    if dictInline(d) || ncap <= 64 {
+        // невеликі: записи й кошики одним блоком (кошики - за записами)
+        var p: ptr<DEnt> = asptr(vmAllocNz(ncap * 40))
+        memcpy(p, d.ents, d.count * 32)
+        dictDrop(d)
+        d.ents = p
+        d.buckets = asptr(p + ncap)
+        memset(d.buckets, 0, ncap * 8)
+    } else {
+        // великі: realloc записів часто обходиться без копіювання
+        var own = dictBucketsOwn(d)
+        if own {
+            free(d.buckets)
+        }
+        d.ents = asptr(realloc(d.ents, ncap * 32))
+        d.buckets = asptr(alloc(ncap * 8))
+    }
     d.cap = ncap
     for i in 0..d.count {
         if !dictLive(d, i) {
@@ -1021,7 +1083,8 @@ func dictGetC(d: ptr<Dict>, c: ptr<uint8>, out: ptr<int64>) -> bool {
 }
 
 func dictSet(vm: ptr<VM>, d: ptr<Dict>, key: int64, val: int64) {
-    gcBarrier(vm, d)
+    gcWrote(vm, d, key)
+    gcWrote(vm, d, val)
     var h = keyHash(key)
     var i = dictFind(d, key, h)
     if i >= 0 {
@@ -1050,6 +1113,100 @@ func dictSet(vm: ptr<VM>, d: ptr<Dict>, key: int64, val: int64) {
     d.ents[idx].hash = h
     d.ents[idx].next = d.buckets[b] - 1
     d.buckets[b] = idx + 1
+}
+
+// ---------- Структури за готовим розкладом ----------
+// `P { x: 1, y: 2 }` на тому самому місці коду щоразу має ті самі ключі в тому самому порядку, тож записи й кошики
+// виходять однакові до біта, крім самих значень: перший раз - через dictSet, далі - копія.
+struct StructTpl {
+    ip: int64
+    gen: int64
+    n: int64             // скільки пар
+    cap: int64
+    keys: [int64; 16]    // за порядком на стеку
+    img: ptr<int64>      // cap записів (DEnt), за ними cap кошиків
+}
+
+// at - пари «ключ, значення» (за порядком на стеку); null - розкладу для них нема
+func structMake(vm: ptr<VM>, ip: int64, n: int64, at: ptr<int64>) -> ptr<Dict> {
+    var t: ptr<StructTpl> = asptr(vm.TPLS[ip & 63])
+    if t == null || t.ip != ip || t.gen != vm.GEN || t.n != n {
+        return asptr(0)
+    }
+    for i in 0..n {
+        if at[i * 2] != t.keys[i] {
+            return asptr(0)
+        }
+    }
+    var words = t.cap * 5
+    var h: ptr<int64> = asptr(vmAllocNz(80 + words * 8))
+    h[0] = 0
+    h[1] = 0
+    h[2] = 0
+    h[3] = 0
+    var d: ptr<Dict> = asptr(gcNewAt(vm, 3, 48, asptr(h)))
+    var to = h + 10
+    var img = t.img
+    for i in 0..words {
+        to[i] = img[i]
+    }
+    // пари беруться зі стека з кінця (opStructNew), тож остання - запис 0
+    var v = n * 2 - 1
+    for i in 0..n {
+        to[i * 4 + 1] = at[v]
+        v = v - 2
+    }
+    d.ents = asptr(to)
+    d.buckets = to + t.cap * 4
+    d.count = n
+    d.cap = t.cap
+    d.freeList = -1
+    d.freeCount = 0
+    gcAccount(vm, words * 8)
+    gcBarrier(vm, d)
+    return d
+}
+
+// d щойно створено з n пар at через dictSet: запам'ятати розклад. Лише ключі-константи (вони не звільняються, тож
+// тотожність вказівника - це той самий рядок) і без повторів
+func structLearn(vm: ptr<VM>, ip: int64, n: int64, at: ptr<int64>, d: ptr<Dict>) {
+    if n < 1 || n > 16 || d.count != n || d.freeCount != 0 || vm.PERM_MODE {
+        return
+    }
+    for i in 0..n {
+        if gcHdr(vptr(at[i * 2])).mark != 2 {
+            return
+        }
+    }
+    var t: ptr<StructTpl> = asptr(vm.TPLS[ip & 63])
+    if t == null {
+        t = new(StructTpl)
+        vm.TPLS[ip & 63] = int64(t)
+    } else {
+        free(t.img)
+    }
+    t.ip = ip
+    t.gen = vm.GEN
+    t.n = n
+    t.cap = d.cap
+    t.img = asptr(alloc(d.cap * 40))
+    memcpy(t.img, d.ents, n * 32)
+    memcpy(t.img + d.cap * 4, d.buckets, d.cap * 8)
+    for i in 0..n {
+        t.keys[i] = at[i * 2]
+        t.img[i * 4 + 1] = V_NULL
+    }
+}
+
+func structForget(vm: ptr<VM>) {
+    for i in 0..64 {
+        var t: ptr<StructTpl> = asptr(vm.TPLS[i])
+        if t != null {
+            free(t.img)
+            free(t)
+        }
+        vm.TPLS[i] = 0
+    }
 }
 
 func dictRemove(d: ptr<Dict>, key: int64) -> bool {
