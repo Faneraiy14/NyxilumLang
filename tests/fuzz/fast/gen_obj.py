@@ -33,6 +33,7 @@ class Gen:
         self.fns = []
         self.methods = []
         self.twins = []
+        self.mixes = []
 
     def p(self, line):
         self.out.append('    ' * self.ind + line)
@@ -290,6 +291,7 @@ class Gen:
             (0.7, lambda: self.mapping(s), True),
             (0.7, lambda: self.swap(s)),
             (0.6, lambda: self.twin(s)),
+            (0.6 if self.mixes else 0, lambda: self.usemix(s), True),
             (0.3, lambda: self.p('gx = %s' % self.r.choice(['5', '"х"', '6.5', '"ю"']))),
             (2 if depth < 4 else 0, lambda: self.branch(s, depth)),
             (1.2 if self.loops < 2 else 0, lambda: self.loop(s, depth)),
@@ -339,6 +341,30 @@ class Gen:
         self.ind -= 1
         self.p('}')
         self.loops -= 1
+
+    def mixed(self, g):
+        """функція, що повертає то один тип, то інший"""
+        name = self.new('mix')
+        a, b = self.r.sample(['num', 'str', 'bool', 'obj', 'arr', 'sarr', 'map', 'null'], 2)
+        val = lambda t: {'null': 'null', 'map': self.r.choice(['box', 'newMap()']), 'arr': self.r.choice(['[]', 'ga', '[k, 2]'])}.get(t) or self.ex(t, g, 2)
+        c = 'k %% %d %s %d' % (self.r.choice([2, 7, 11]), self.r.choice(['==', '!=', '>']), self.r.randrange(2))
+        self.p('func %s(k) {' % name)
+        self.p('    if %s { return %s }' % (c, val(a)))
+        self.p('    return %s' % val(b))
+        self.p('}')
+        self.mixes.append(name)
+
+    def usemix(self, s):
+        """відповідь такої функції - за справжнім типом"""
+        t = self.new('t')
+        self.p('var %s = %s(%s)' % (t, self.r.choice(self.mixes), s.idx or self.ex('num', s, 2)))
+        for ty, do in self.r.sample([
+                ('number', 'gn = gn + %s'), ('string', 'seen = cut(seen + %s)'), ('bool', 'gb = %s'),
+                ('struct', 'gn = gn + %s.m'), ('struct', 'gs = cut(%s.s)'), ('struct', 'gn = gn + %s.a[0]'),
+                ('array', 'gn = gn + len(%s)'), ('array', 'if len(%s) > 1 { seen = cut(seen + {0}[1]) }'),
+                ('map', 'gn = gn + len(mapKeys(%s))'), ('map', 'if mapHas(%s, "k") { gn = mapGet({0}, "k") }')], 4):
+            do = do.replace('{0}', t)
+            self.p('if typeOf(%s) == "%s" { %s }' % (t, ty, do % t))
 
     def func(self, globs):
         name = self.new('f')
@@ -407,6 +433,8 @@ class Gen:
             g.w[t].append(n)
         g.v['obj'].append('root')
         g.v['map'].append('box')
+        for _ in range(self.r.choice([0, 1, 2])):
+            self.mixed(g)
         for _ in range(self.r.randint(1, 4)):
             self.func(g)
         top = self.r.random() < 0.4
