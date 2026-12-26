@@ -116,13 +116,20 @@ func gcPopGray(vm: ptr<VM>) -> int64 {
 func gcFreeObj(vm: ptr<VM>, h: ptr<GcHdr>) {
     var obj: ptr<void> = asptr(int64(h) + 32)
     var str = (h.type == 1 || h.type == 7) && h.size > 65488
+    var more: int64 = 0      // скільки байтів елементів лежить в одному блоці з об'єктом
     if h.type == 2 {
         var a: ptr<Arr> = asptr(obj)
-        free(a.items)
+        if arrInline(a) {
+            more = a.cap * 8
+        } else {
+            free(a.items)
+        }
     } else if h.type == 3 {
         var d: ptr<Dict> = asptr(obj)
-        free(d.ents)
-        free(d.buckets)
+        if dictInline(d) {
+            more = d.cap * 40
+        }
+        dictDrop(d)
     } else if h.type == 4 {
         var f: ptr<Func> = asptr(obj)
         free(f.capSlots)
@@ -134,7 +141,7 @@ func gcFreeObj(vm: ptr<VM>, h: ptr<GcHdr>) {
     }
     if vm.GC_STRESS || vm.GC_STRESS2 {
         // тест збирача: звільнений об'єкт - сміття, тож забутий корінь чи бар'єр одразу падає
-        memset(h, 255, 32 + h.size)
+        memset(h, 255, 32 + h.size + more)
     }
     if str {
         bigGive(vm, h)
@@ -272,6 +279,7 @@ func gcWork(vm: ptr<VM>, budget: int64, deadline: int64, minWork: int64) -> bool
         last = monoNanos()
     }
     var slice: int64 = 0
+    var seen: int64 = 0      // work під час останнього погляду на годинник
     while true {
         work = work + gcUnit(vm)
         if vm.GC_DONE {
@@ -281,7 +289,10 @@ func gcWork(vm: ptr<VM>, budget: int64, deadline: int64, minWork: int64) -> bool
         if budget >= 0 && n >= budget {
             break
         }
-        if deadline > 0 && (n & 7) == 0 {
+        // годинник - системний виклик: питати його за зробленою роботою (десятки мікросекунд), а не за кожні
+        // кілька дрібних об'єктів
+        if deadline > 0 && (work - seen >= 6000 || (n & 31) == 0) {
+            seen = work
             var t = monoNanos()
             if t - last > slice {
                 slice = t - last
