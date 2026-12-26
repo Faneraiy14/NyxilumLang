@@ -154,6 +154,18 @@ if [ "${MUTATE:-0}" -gt 0 ]; then
     done
 fi
 
+# пам'ять під довгі рядки (лише nyxvm-nx; нема чого звіряти - є ліміт): 6500 рядків «шапка + x» по 1 КБ - запас дістає
+# лише перше продовження (аудит 26.12: діставало кожне, і програма не вміщалась у свій ліміт); а текст, що росте,
+# мусить лишитись лінійним
+printf 'var a = repeat("a", 200) + repeat("b", 270)\nvar r = []\nfor i in 0..6500 { append(r, a + "x") }\nprint(len(r))\n' > "$W/share.nx"
+printf 'var s = ""\nfor i in 0..200000 { s = s + "рядок тексту " }\nprint(len(s))\n' > "$W/grow.nx"
+for want in "share.nx 6500 --max-mem 8000000" "grow.nx 2600000"; do
+    set -- $want; f=$1; w=$2; shift 2
+    got=$(timeout $T "$NYXVM_NX" "$@" "$W/$f" 2>&1 </dev/null | tr -d '\r'); total=$((total+1))
+    if [ "$got" = "$w" ]; then pass=$((pass+1))
+    else echo "❌ $f: чекали $w, а вийшло: ${got:0:200}"; fail=$((fail+1)); failed+=("$f"); fi
+done
+
 # зіпсовані .nxb: завантажувач і VM - чесна помилка, без падіння
 if [ "${MUTATE:-0}" -gt 0 ]; then
     seeds=()
