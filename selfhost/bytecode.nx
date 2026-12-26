@@ -228,6 +228,9 @@ var bcTryDepth: int64 = 0
 var bcGlobalNames: ptr<Map> = null
 var bcTopNames: ptr<Map> = null         // ті з них, що їх оголошує верхній рівень файлу bcTopFile
 var bcTopFile: int64 = -1
+var bcHidNames: ptr<Vec> = null         // слоти, сховані на час іншого файлу (import посеред файлу): ім'я, слот, чий файл
+var bcHidSlots: ptr<Vec> = null
+var bcHidFiles: ptr<Vec> = null
 
 // глобальні імена: var на верхньому рівні, зокрема всередині for/if/while/try/match/defer верхнього рівня
 // (12.12, як cgCollectGlobals у compiler/codegen.nx - обидва фронтенди мають давати той самий байткод).
@@ -326,11 +329,13 @@ func bcTopGlobal(name: ptr<uint8>) -> bool {
     return bcAtTopLevel && bcTopNames.has(name)
 }
 
-// далі - оператори файлу fi: зібрати його імена; слоти, які вони мали від циклів інших файлів, забути
+// далі - оператори файлу fi: зібрати його імена; слоти, які вони мали від циклів інших файлів, сховати, доки ті не
+// продовжаться
 func bcEnterFile(stmts: ptr<Vec>, fileIdx: ptr<Vec>, fi: int64) {
     if fi == bcTopFile {
         return
     }
+    var left = bcTopFile
     bcTopFile = fi
     bcTopNames = mapNew()
     if fi == 0 && bcKnownGlobals != null {
@@ -346,7 +351,16 @@ func bcEnterFile(stmts: ptr<Vec>, fileIdx: ptr<Vec>, fi: int64) {
     var old = bcVars
     for i in 0..old.keys.len {
         if bcTopNames.has(old.keyAt(i)) {
+            bcHidNames.push(old.keys.get(i))
+            bcHidSlots.push(old.valAt(i))
+            bcHidFiles.push(left)
             bcDropVar(old.keyAt(i))
+        }
+    }
+    for i in 0..bcHidNames.len {
+        if bcHidFiles.get(i) == fi {
+            bcVars.put(asptr(bcHidNames.get(i)), bcHidSlots.get(i))
+            bcHidFiles.set(i, -1)
         }
     }
 }
@@ -372,6 +386,20 @@ func bcLoadName(name: ptr<uint8>) {
         bcEmit1(BC_GET_GLOBAL, bcAddConst(bcConstStr(name)))
     } else {
         bcEmit1(BC_LOAD_VAR, bcVars.get(name))
+    }
+}
+
+// Лямбда в тілі for чи catch верхнього рівня бере копію змінної, якою та є зараз: її могла змінити функція, а в слоті
+// може бути лічильник циклу. Тож копія - в окремому слоті, і лямбда бачить його
+func bcCopyTop(vars: ptr<OMap>) {
+    for i in 0..vars.keys.len {
+        var name = vars.keyAt(i)
+        if bcTopNames.has(name) {
+            bcEmit1(BC_GET_GLOBAL, bcAddConst(bcConstStr(name)))
+            bcEmit1(BC_STORE_VAR, bcVarCounter)
+            bcVars.put(name, bcVarCounter)
+            bcVarCounter = bcVarCounter + 1
+        }
     }
 }
 
@@ -732,6 +760,9 @@ func bcReset() {
     bcGlobalNames = mapNew()
     bcTopNames = mapNew()
     bcTopFile = -1
+    bcHidNames = vecNew()
+    bcHidSlots = vecNew()
+    bcHidFiles = vecNew()
     bcAtTopLevel = false
     bcExterns = omapNew()
     bcCompiledNames = mapNew()
@@ -2023,6 +2054,11 @@ func bcCompileExpression(ex: ptr<Node>) {
         // _vars.Values.Distinct() як double
         var captured = vecNew()
         var seenSlots = mapNew()
+        var oldVars = bcVars.copy()
+        var oldCounter = bcVarCounter
+        if bcAtTopLevel {
+            bcCopyTop(oldVars)
+        }
         var buf = stackbuf(32)
         var vi: int64 = 0
         while vi < bcVars.keys.len {
@@ -2038,8 +2074,6 @@ func bcCompileExpression(ex: ptr<Node>) {
         var skipPos = bcCode.len - BC_ARG_SIZE
         var lambdaAddr = bcCode.len
 
-        var oldVars = bcVars.copy()
-        var oldCounter = bcVarCounter
         var oldTop = bcAtTopLevel
         var oldEns = bcEns      // return у лямбді - вихід із лямбди, не з функції з ensures
         bcEns = asptr(0)

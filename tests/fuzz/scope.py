@@ -4,7 +4,8 @@
 
 Правило: ім'я, яке верхній рівень файлу десь оголошує через var, - одна змінна, і функції бачать її ж. for x і
 catch (x) пишуть у неї. Окремо живе лише лічильник for i in a..b: його зсуває «i = ...» прямо в тілі, але не «var i»,
-не вкладений for i чи catch (i) і не функція; після циклу i - лічильник.
+не вкладений for i чи catch (i) і не функція; після вкладеного for i (хоч і порожнього) i - знову лічильник зовнішнього,
+після самого циклу - теж. Лямбда в тілі for x чи catch (x) бере копію x, якою вона є тоді; деінде - бачить саму змінну.
 (27.12.2026: «var i = 1» після «for i in 0..3 { }» мовчки не діяв, а try без помилки з catch (e) обнуляв e.)
 
 NXC=nxc - ще й байткод: nxc --bytecode і компілятор, вшитий у NX (NX --build), мають дати ті самі байти.
@@ -37,7 +38,8 @@ class TooLong(Exception):
 
 class Gen:
     """оператори - кортежі: ('print', x) ('set', x, вираз) ('var', x, вираз) ('if', умова, тіло, інакше) ('for', x, a, b, тіло)
-    ('each', x, [числа], тіло) ('while', t, n, тіло) ('try', тіло, x, catch) ('throw', n) ('break',) ('continue',) ('w', x, n) ('r', x)"""
+    ('each', x, [числа], тіло) ('while', t, n, тіло) ('try', тіло, x, catch) ('throw', n) ('break',) ('continue',) ('w', x, n) ('r', x)
+    ('keep', x) - held = func() { return x }, ('call',) - print(held())"""
 
     def __init__(self, seed):
         self.r = random.Random(seed)
@@ -53,10 +55,12 @@ class Gen:
     def stmt(self, d, loop):
         r = self.r
         x = r.choice(NAMES)
-        kinds = ['print', 'print', 'set', 'var', 'var', 'w', 'r'] + (['if', 'for', 'each', 'while', 'try', 'try'] if d < 4 else [])
+        kinds = ['print', 'print', 'set', 'var', 'var', 'w', 'r', 'keep', 'call'] + (['if', 'for', 'each', 'while', 'try', 'try'] if d < 4 else [])
         k = r.choice(kinds + (['break', 'continue'] if loop else []))
-        if k in ('print', 'r'):
+        if k in ('print', 'r', 'keep'):
             return (k, x)
+        if k == 'call':
+            return (k,)
         if k == 'w':
             return (k, x, r.randint(50, 99))
         if k in ('set', 'var'):
@@ -94,6 +98,10 @@ def text(body, ind=0):
             lines = ['print(%s)' % s[1]]
         elif k == 'r':
             lines = ['print(read_%s())' % s[1]]
+        elif k == 'keep':
+            lines = ['held = func() { return %s }' % s[1]]
+        elif k == 'call':
+            lines = ['print(held())']
         elif k == 'w':
             lines = ['write_%s(%d)' % s[1:]]
         elif k == 'set':
@@ -123,6 +131,8 @@ class Run:
         # лічильники for x in a..b навколо, внутрішній - останній: ім'я -> [[лічильник, окремо], ...]; окремо - вище за
         # текстом тіла x уже оголошено ще раз, і «x = ...» лічильника не чіпає
         self.count = {n: [] for n in NAMES}
+        self.inside = {n: 0 for n in NAMES}     # у скількох тілах for x і catch (x) ми зараз
+        self.held = lambda: 0
 
     def ex(self, e):
         return e[0] if len(e) == 1 else self.v[e[0]] + e[1]
@@ -170,11 +180,20 @@ class Run:
             if size:
                 self.count[n][-1][1] = apart
 
-    # тіло одного оберту; False - break
-    def turn(self, place, body):
-        self.back(place)
+    def within(self, x, body):
+        if x:
+            self.inside[x] += 1
         try:
             self.block(body)
+        finally:
+            if x:
+                self.inside[x] -= 1
+
+    # тіло одного оберту; False - break
+    def turn(self, place, body, x=None):
+        self.back(place)
+        try:
+            self.within(x, body)
         except Break:
             return False
         except Continue:
@@ -186,6 +205,11 @@ class Run:
         k = s[0]
         if k in ('print', 'r'):
             self.out.append(str(self.v[s[1]]))
+        elif k == 'keep':
+            now, x = self.v[s[1]], s[1]
+            self.held = (lambda: now) if self.inside[x] else (lambda: self.v[x])
+        elif k == 'call':
+            self.out.append(str(self.held()))
         elif k == 'w':
             self.v[s[1]] = s[2]
         elif k in ('set', 'var'):
@@ -215,7 +239,7 @@ class Run:
                 while outer[-1][0] < end:
                     self.tick()
                     self.v[x] = outer[-1][0]
-                    if not self.turn(inner, s[4]):
+                    if not self.turn(inner, s[4], x):
                         break
                     outer[-1][0] += 1
                 self.v[x] = outer[-1][0]
@@ -226,7 +250,7 @@ class Run:
                 inner = self.place()
                 for q in s[2]:
                     self.v[x] = q
-                    if not self.turn(inner, s[3]):
+                    if not self.turn(inner, s[3], x):
                         break
                 self.back(here)
             self.skipped([s])
@@ -250,7 +274,7 @@ class Run:
                 self.skipped(s[1])
                 self.v[s[2]] = t.args[0]
                 self.apart(s[2])
-                self.block(s[3])
+                self.within(s[2], s[3])
         else:
             raise {'throw': Thrown, 'break': Break, 'continue': Continue}[k](*s[1:])
 
@@ -270,7 +294,7 @@ def main():
         def one(seed):
             body = Gen(seed).program()
             # кожне ім'я десь оголошено: хоч би в гілці, якої не проходять
-            src = '\n'.join(funcs + text(body) + ['if false { var %s = 0 }' % a for a in NAMES]) + '\n'
+            src = '\n'.join(funcs + ['var held = func() { return 0 }'] + text(body) + ['if false { var %s = 0 }' % a for a in NAMES]) + '\n'
             r = Run()
             try:
                 r.block(body)
