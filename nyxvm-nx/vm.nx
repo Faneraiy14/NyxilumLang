@@ -1470,7 +1470,7 @@ func exec(vm: ptr<VM>, batch: bool, callFloor: int64) -> int64 {
             }
             continue
         } else if op == 62 {
-            if opCallValue(vm) < 0 {
+            if opCallValue(vm, safe) < 0 {
                 return -1
             }
             continue
@@ -2045,10 +2045,29 @@ func opMakeClosure(vm: ptr<VM>) -> int64 {
     return 0
 }
 
-func opCallValue(vm: ptr<VM>) -> int64 {
+// чи варто питати fastInvoke: переклад увімкнено, функція своя, ще не вимкнена, і параметри в неї є
+func canFast(vm: ptr<VM>, f: ptr<Func>, argc: int64) -> bool {
+    return vm.HOT != null && argc > 0 && f.native == null && f.gen == int32(vm.GEN) && f.addr >= 0 && f.addr < vm.CODE_LEN && vm.HOT[f.addr] >= 0
+}
+
+func opCallValue(vm: ptr<VM>, safe: bool) -> int64 {
     var argc = readArg(vm)
     if argc < 0 || argc > vm.SP + 256 {
         return corruptArgc(vm, argc)
+    }
+    if safe && argc < vm.SP && isFunc(vm.STACK[vm.SP - argc - 1]) && canFast(vm, vfunc(vm.STACK[vm.SP - argc - 1]), argc) {
+        var fr = V_NULL
+        var how = fastInvoke(vm, vfunc(vm.STACK[vm.SP - argc - 1]), vm.STACK + (vm.SP - argc), argc, argc + 1, addr(fr))
+        if how == 1 {
+            push(vm, fr)
+            return 0
+        }
+        if how < 0 {
+            return -1
+        }
+        if how == 2 {
+            return 0
+        }
     }
     var args = popArgs(vm, argc)
     if vm.SP == 0 {
@@ -2200,20 +2219,30 @@ func vmInvoke(vm: ptr<VM>, f: ptr<Func>, args: ptr<int64>, argc0: int64, out: pt
         return failC(vm, "Занадто глибока вкладеність колбеків вбудованих функцій (понад 200) - рекурсія крізь sort/mapArr/filter?")
     }
     var argc = argc0
-    if !argsOk(vm, f.addr, addr(argc), true) {
-        return false
-    }
     var saved = vm.IP
     var target = vm.NCALLS
     var savedFloor = vm.INVOKE_HFLOOR
-    if !pushCall(vm, f.addr) {
-        return false
+    var fast: int64 = 0
+    if canFast(vm, f, argc) {
+        fast = fastInvoke(vm, f, args, argc, 0, out)
+        if fast == 1 {
+            return true
+        }
     }
-    applyCaptured(vm, f)
-    for i in 0..argc {
-        push(vm, args[i])
+    if fast == 0 {
+        if !argsOk(vm, f.addr, addr(argc), true) || !pushCall(vm, f.addr) {
+            return false
+        }
+        applyCaptured(vm, f)
+        for i in 0..argc {
+            push(vm, args[i])
+        }
     }
     vm.INVOKE_HFLOOR = vm.NHANDLERS
+    if fast < 0 && stepFail(vm) == 2 {
+        vm.INVOKE_HFLOOR = savedFloor
+        return false
+    }
     while vm.NCALLS > target {
         // як step, але пакетом інструкцій до повернення з колбека (exec сам зупиниться на NCALLS <= target)
         var r: int64 = 0

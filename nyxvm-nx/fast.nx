@@ -160,6 +160,8 @@ struct FUnit {
     iters: int64
     misses: int64
     samples: [int64; 8]
+    ncap: int64         // лямбда: останні ncap параметрів - захоплені змінні, і в які слоти вони йдуть
+    capSlots: [int64; 8]
 }
 
 struct FSlot {
@@ -533,6 +535,24 @@ func fxFind(r: ptr<FReg>, ip: int64) -> int64 {
 }
 
 // ---------- розбір байткоду в інструкції ----------
+func fxInsInit(x: ptr<FIns>, ip: int64, op: int64) {
+    x.ip = ip
+    x.op = op
+    x.a = 0
+    x.b = 0
+    x.v = -1
+    x.depth = -1
+    x.ts = 0
+    x.live = 0
+    x.lab = -1
+    x.tgt = false
+    x.back = false
+    x.sup = false
+    x.vop = false
+    x.et = 0
+    x.ld = 0
+}
+
 // Цикл - рівно [start, end); функція - від початку тіла до місця, куди далі ніхто не переходить.
 func fxDecode(j: ptr<FJ>, r: ptr<FReg>) {
     var vm = j.vm
@@ -548,6 +568,25 @@ func fxDecode(j: ptr<FJ>, r: ptr<FReg>) {
     }
     r.map = asptr(alloc(cap * 4 + 16))
     var limit = r.start + cap
+    if r.fn {
+        // захоплені змінні лямбди лежать на вершині стека, над параметрами: у слоти їх кладуть такі самі
+        // STORE_VAR, яких у байткоді нема (у VM це applyCaptured). Виходу в них не буває: тип такої змінної
+        // задає саме цей запис. У r.map їх нема - перехід на початок функції йде вже за них
+        var u: ptr<FUnit> = asptr(j.f.units[r.unit])
+        var c = u.ncap
+        while c > 0 {
+            c = c - 1
+            if u.capSlots[c] < 0 || u.capSlots[c] >= 1024 {
+                j.fail = true
+                return
+            }
+            var y = r.ins + r.nins
+            fxInsInit(y, r.start, 2)
+            y.a = u.capSlots[c]
+            y.v = fxVarOf(j, r, FV_SLOT, y.a)
+            r.nins = r.nins + 1
+        }
+    }
     while !stop && p < limit {
         if r.nins >= FX_MAXINS {
             j.fail = true
@@ -556,21 +595,7 @@ func fxDecode(j: ptr<FJ>, r: ptr<FReg>) {
         var op = int64(vm.CODE[p])
         var n = fxArgs(op)
         var x = r.ins + r.nins
-        x.ip = p
-        x.op = op
-        x.a = 0
-        x.b = 0
-        x.v = -1
-        x.depth = -1
-        x.ts = 0
-        x.live = 0
-        x.lab = -1
-        x.tgt = false
-        x.back = false
-        x.sup = false
-        x.vop = false
-        x.et = 0
-        x.ld = 0
+        fxInsInit(x, p, op)
         if op > 67 || p + 1 + 4 * n > limit {
             // зіпсований код чи обрізана інструкція: далі не розбираємо
             x.op = 255
@@ -962,7 +987,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         return 1
     }
     if op == 25 {
-        return fxCallT(j, r, k, x.a, fxParams(vm, x.a), 0)
+        return fxCallT(j, r, k, x.a, fxParams(vm, x.a), 0, asptr(0))
     }
     if op == 57 {
         // метод: структура під аргументами, тип - зі зразка (у машинному коді звіряється щоразу)
@@ -973,7 +998,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
         if ma < 0 || fxParams(vm, ma) != x.b + 1 {
             return 0
         }
-        return fxCallT(j, r, k, ma, x.b + 1, 0)
+        return fxCallT(j, r, k, ma, x.b + 1, 0, asptr(0))
     }
     if op == 62 {
         if x.a < 0 || x.a >= sp || j.st[sp - 1 - x.a] != FT_FUNC || j.sm[sp - 1 - x.a] == 0 {
@@ -984,7 +1009,7 @@ func fxStepT(j: ptr<FJ>, r: ptr<FReg>, k: int64) -> int64 {
             return 0
         }
         x.is = fv.addr
-        return fxCallT(j, r, k, fv.addr, x.a, 1)
+        return fxCallT(j, r, k, fv.addr, x.a, 1, fv)
     }
     if op == 26 {
         if !r.fn || sp != 1 || j.si[0] != 0 {
@@ -1362,11 +1387,16 @@ func fxField(j: ptr<FJ>, r: ptr<FReg>, k: int64, pos: int64, sample: int64) -> p
 }
 
 // виклик своєї функції: чи є (чи буде) її машинний код для цих типів аргументів
-// a - її адреса, n - скільки в неї параметрів, extra - скільки ще зняти під аргументами (сама функція-значення)
-func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int64) -> int64 {
+// a - її адреса, n - скільки в неї параметрів, extra - скільки ще зняти під аргументами (сама функція-значення);
+// fv - значення-зразок, коли кличуть лямбду: захоплені нею змінні - ще параметри, після справжніх
+func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int64, fv: ptr<Func>) -> int64 {
     var vm = j.vm
     var x = r.ins + k
-    if a < 0 || a >= vm.CODE_LEN || n > 8 || n > j.sp || !fxFlat(j) {
+    var all = n
+    if fv != null {
+        all = n + int64(fv.ncap)
+    }
+    if a < 0 || a >= vm.CODE_LEN || all > 8 || n > j.sp || !fxFlat(j) {
         return 0
     }
     var sig: int64 = 0
@@ -1390,15 +1420,30 @@ func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int6
         }
         sig = sig | (at << (4 * i))
     }
-    var ui = fxUnitFind(j.f, a, sig)
+    for i in n..all {
+        var cv = fv.capVals[i - n]
+        var ct = fxTypeOf(cv)
+        if ct == FT_NULL {
+            nul = true
+            ct = fxNullArg(j.f, a, i)
+        }
+        if isInt(cv) || (ct != FT_NUM && ct != FT_BOOL && !fxIsPtr(ct)) {
+            return 0
+        }
+        sig = sig | (ct << (4 * i))
+    }
+    var ui = fxUnitFind(j.f, a, sig, fv)
     if ui < 0 {
         if j.nregs >= 32 || nul {
             return 0
         }
-        ui = fxUnitNew(j, true, a, sig, n)
+        ui = fxUnitNew(j, true, a, sig, all, fv)
         var u0: ptr<FUnit> = asptr(j.f.units[ui])
         for i in 0..n {
             u0.samples[i] = j.sm[j.sp - n + i]
+        }
+        for i in n..all {
+            u0.samples[i] = fxSampleOf(fv.capVals[i - n])
         }
         fxRegNew(j, true, a, 0, ui)
         j.changed = true
@@ -1437,8 +1482,8 @@ func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int6
     }
     x.et = ui
     j.sp = j.sp - n - extra
-    if n > r.maxOut {
-        r.maxOut = n
+    if all > r.maxOut {
+        r.maxOut = all
     }
     fxPushT(j, u.ret, u.retSample, 0)
     return 1
@@ -1502,17 +1547,34 @@ func fxNullArg(f: ptr<Fast>, a: int64, i: int64) -> int64 {
     return FT_NONE
 }
 
-func fxUnitFind(f: ptr<Fast>, a: int64, sig: int64) -> int64 {
+// чи захопила лямбда fv (null - звичайна функція) ті самі слоти, на які розраховує переклад u
+func fxCapSame(u: ptr<FUnit>, fv: ptr<Func>) -> bool {
+    if fv == null {
+        return u.ncap == 0
+    }
+    if u.ncap != int64(fv.ncap) {
+        return false
+    }
+    for i in 0..u.ncap {
+        if u.capSlots[i] != fv.capSlots[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func fxUnitFind(f: ptr<Fast>, a: int64, sig: int64, fv: ptr<Func>) -> int64 {
     for i in 0..f.nunits {
         var u: ptr<FUnit> = asptr(f.units[i])
-        if u.fn && u.addr == a && u.sig == sig {
+        if u.fn && u.addr == a && u.sig == sig && fxCapSame(u, fv) {
             return i
         }
     }
     return -1
 }
 
-func fxUnitNew(j: ptr<FJ>, fnc: bool, a: int64, sig: int64, n: int64) -> int64 {
+// n - усі параметри, разом із захопленими
+func fxUnitNew(j: ptr<FJ>, fnc: bool, a: int64, sig: int64, n: int64, fv: ptr<Func>) -> int64 {
     var f = j.f
     if f.nunits == f.capUnits {
         f.capUnits = f.capUnits * 2 + 16
@@ -1523,6 +1585,12 @@ func fxUnitNew(j: ptr<FJ>, fnc: bool, a: int64, sig: int64, n: int64) -> int64 {
     u.addr = a
     u.sig = sig
     u.nparams = n
+    if fv != null {
+        u.ncap = int64(fv.ncap)
+        for i in 0..u.ncap {
+            u.capSlots[i] = fv.capSlots[i]
+        }
+    }
     f.units[f.nunits] = int64(u)
     f.nunits = f.nunits + 1
     return f.nunits - 1
