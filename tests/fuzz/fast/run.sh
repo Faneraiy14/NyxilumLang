@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/fuzz/fast/run.sh NX [КІЛЬКІСТЬ=200] [ПЕРШЕ_ЗЕРНО=1] - гарячі цикли машинним кодом (nyxvm-nx/fast.nx) дають те
-# саме, що звичайна VM: tests/test_fast_loops.nx, test_fast_objects.nx і випадкові програми (gen.py - числа, gen_obj.py -
-# рядки, структури, методи) - без машинного коду (NX_FAST=0), як завжди (1) і з ним одразу (2: перекладається все, що
+# саме, що звичайна VM: tests/test_fast_loops.nx, test_fast_objects.nx, test_fast_nulls.nx і випадкові програми (gen.py -
+# числа, gen_obj.py - рядки, структури, методи, gen_null.py - дерева й ланцюжки, де буває null) - без машинного коду (NX_FAST=0), як завжди (1) і з ним одразу (2: перекладається все, що
 # обернулось двічі). NX - nx або nyxvm; з nyxvm можна й NX_GC_STRESS=3: збирач працює весь час.
 #   NX_FAST_ANY=1 - не вимагати, щоб машинний код справді працював (процесор, для якого його ще нема)
 # Повторити одну: run.sh NX 1 ЗЕРНО
@@ -39,11 +39,11 @@ check() {   # check НАЗВА ПРОГРАМА РЕЖИМИ...
     same=$((same + 1))
 }
 
-for t in test_fast_loops test_fast_objects; do
+for t in test_fast_loops test_fast_objects test_fast_nulls; do
     cp "$ROOT/tests/$t.nx" table.nx
     check $t.nx table.nx 1 2
 done
-for g in gen gen_obj; do
+for g in gen gen_obj gen_null; do
     "$PY" "$HERE/$g.py" "$S" $((S + N)) . || exit 1
     for ((k = S; k < S + N; k++)); do check "$g.py, зерно $k" "$k.nx" 2; done
 done
