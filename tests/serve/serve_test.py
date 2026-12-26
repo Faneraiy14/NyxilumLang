@@ -148,6 +148,12 @@ for name, raw in [("CL + TE", b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length
                   ("понад 200 заголовків", b"GET / HTTP/1.1\r\nHost: x\r\n" + b"".join(b"X-%d: 1\r\n" % i for i in range(250)) + b"\r\n")]:
     st = split(http(raw))[0]
     ok("400: " + name, st.startswith("HTTP/1.1 400"), st)
+# 13 тис. різних імен у 64 КБ: кожне звірялось з усіма попередніми - 0,6 с процесора на запит, сервер стояв для всіх
+abc = "abcdefghijklmnopqrstuvwxyz"
+many = "".join(a + b + c + ":\r\n" for a in abc for b in abc for c in abc[:18]).encode()
+one = b"GET / HTTP/1.1\r\nHost: x\r\n" + many + b"\r\n"
+t0 = time.time(); res = [split(http(one))[0][9:12] for _ in range(5)]; dt = time.time() - t0
+ok("5 запитів по 12 тис. заголовків - 400 одразу", res == ["400"] * 5 and dt < 1.5, "%r %.2f с" % (res, dt))
 # потік \r\n без запиту і chunked-рядок без кінця - не ростуть у пам'яті
 s8 = conn()
 closed = False
