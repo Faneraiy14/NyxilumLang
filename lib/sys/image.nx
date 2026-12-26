@@ -533,6 +533,7 @@ struct _JComp {
     scanned: bool         // уже був скан цієї компоненти (повторний - відкинути: інакше DoS)
     coefs: ptr<int16>     // прогресивний: bw*bh блоків по 64 коефіцієнти (порядок зигзагу), до кінця всіх сканів
     nz: ptr<int64>        // прогресивний: на блок - біти ненульових коефіцієнтів (уточнення порожніх блоків - O(1))
+    got: int64            // прогресивний: біти коефіцієнтів, що дійшли до останнього уточнення (Al = 0)
     qtab: ptr<int32>      // прогресивний: таблиця квантування на момент першого скану компоненти (як libjpeg)
 }
 
@@ -556,6 +557,7 @@ struct _Jpg {
     orient: int64
     bad: bool
     pad: int64            // скільки нульових байтів підставлено після кінця даних скану
+    short: bool           // скан скінчився маркером раніше, ніж блоки: файл зіпсовано, а не недокачано
     cut: bool             // файл обірвано посеред картинки (недокачане фото): лишається те, що розібрано
     prog: bool            // прогресивний (SOF2): коефіцієнти накопичуються сканами, IDCT - у кінці
     eobrun: int64         // прогресивний AC: скільки ще блоків до кінця смуги без даних
@@ -649,6 +651,13 @@ func _jFill(j: ptr<_Jpg>) {
 // останній блок уже читав підставлені нулі, бо скінчився сам файл (а не скан - там маркер)
 func _jEnded(j: ptr<_Jpg>) -> bool {
     return !j.marker && j.pos >= j.n && j.pad * 8 > j.nbits
+}
+
+// кінець скану: чи не бракувало даних до маркера
+func _jShort(j: ptr<_Jpg>) {
+    if j.marker && j.pad * 8 > j.nbits {
+        j.short = true
+    }
 }
 
 // файл обірвано після done блоків (MCU) скану, у ряду їх row: чи є що показати. У першому скані - щонайменше
@@ -874,6 +883,11 @@ func _jRestart(j: ptr<_Jpg>) {
             j.pad = 0   // лише справжній RSTn: без нього ліміт нулів діє на весь скан
             break
         }
+        // EOI, SOS чи DHT - даних цього скану більше нема; решта FF xx - зіпсований байт, шукаємо RSTn далі
+        if j.d[j.pos] == 255 && (j.d[j.pos + 1] == 217 || j.d[j.pos + 1] == 218 || j.d[j.pos + 1] == 196) {
+            j.marker = true
+            break
+        }
         j.pos = j.pos + 1
     }
     for i in 0..j.nc {
@@ -1021,6 +1035,7 @@ func _jScan(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
     if j.cut {
         return _jCut(j, done, row)
     }
+    _jShort(j)
     // далі - до наступного маркера
     while j.pos + 1 < j.n && !(j.d[j.pos] == 255 && j.d[j.pos + 1] != 0 && (int64(j.d[j.pos + 1]) < 208 || int64(j.d[j.pos + 1]) > 215)) {
         j.pos = j.pos + 1
@@ -1350,6 +1365,15 @@ func _jScanProg(j: ptr<_Jpg>, p0: int64, len: int64) -> int64 {
     if j.cut {
         return _jCut(j, done, row)
     }
+    _jShort(j)
+    if al == 0 && !j.bad {
+        for i6 in 0..ns {
+            var cd: ptr<_JComp> = j.comps + sc[i6]
+            for k in ss..(se + 1) {
+                cd.got = cd.got | (1 << k)
+            }
+        }
+    }
     while j.pos + 1 < j.n && !(j.d[j.pos] == 255 && j.d[j.pos + 1] != 0 && (int64(j.d[j.pos + 1]) < 208 || int64(j.d[j.pos + 1]) > 215)) {
         j.pos = j.pos + 1
     }
@@ -1497,15 +1521,12 @@ func _jClamp(v: int64) -> int64 {
     return v
 }
 
-// файл скінчився без EOI: базовий, де прочитано всі компоненти, - цілий (EOI дехто не пише); інакше бракує сканів
+// файл скінчився без EOI: якщо прийшли всі компоненти (прогресивний - усі коефіцієнти до останнього біта), він
+// цілий (EOI дехто не пише); інакше бракує сканів
 func _jNoEnd(j: ptr<_Jpg>) {
-    if j.prog {
-        j.cut = true
-        return
-    }
     for i in 0..j.nc {
         var cp: ptr<_JComp> = j.comps + i
-        if !cp.scanned {
+        if (j.prog && cp.got != -1) || (!j.prog && !cp.scanned) {
             j.cut = true
         }
     }
@@ -1553,7 +1574,7 @@ func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
             continue
         }
         if j.pos + 2 > n {
-            if !scanned {
+            if !scanned || j.short {
                 err = IMG_BAD
             }
             _jNoEnd(j)
@@ -1566,7 +1587,7 @@ func _jpgDecode(data: ptr<uint8>, n: int64) -> ptr<Img> {
         }
         if j.pos + len > n {
             // обірвано між сканами - досі розібране лишається
-            if !scanned {
+            if !scanned || j.short {
                 err = IMG_BAD
             }
             _jNoEnd(j)

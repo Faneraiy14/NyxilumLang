@@ -207,10 +207,10 @@ ok("прогресивний JPEG: 16384x2441 і 2000 сканів з EOB-сер
    isinstance(r, str) and r.startswith("ERR") and time.time() - t0 < 10, r)
 
 # --- недокачаний JPEG: файл обірвано на кожному байті ---
-def cuts(data, mcu):
+def cuts(data, mcu, hi=""):
     p = os.path.join(T, "cut.jpg"); open(p, "wb").write(data)
     r = subprocess.run([NX, os.path.join(HERE, "cuts.nx")], capture_output=True, text=True, timeout=120,
-                       env=dict(os.environ, NX_NO_CACHE="1", NX_HEADLESS="1", IMG_FILE=p, IMG_MCU=str(mcu)))
+                       env=dict(os.environ, NX_NO_CACHE="1", NX_HEADLESS="1", IMG_FILE=p, IMG_MCU=str(mcu), IMG_HI=str(hi)))
     return (r.stdout + r.stderr).strip()
 small = photo.resize((48, 40))
 for name, kw, mcu in [("4:2:0", dict(quality=60, subsampling=2), 16), ("4:4:4", dict(quality=60, subsampling=0), 8)]:
@@ -230,6 +230,36 @@ def far(cut):
     return 999 if px is None else sum(abs((a >> s & 255) - (b >> s & 255)) for a, b in zip(px, full) for s in (0, 8, 16)) / (3 * len(full))
 e = [far(c) for c in (0.3, 0.6, 0.9, 1)]
 ok("прогресивний: що більше прийшло, то ближче до цілої (похибки %s)" % ", ".join("%.2f" % v for v in e), e[0] < 40 and e[0] > e[1] > e[2] > e[3] == 0, e)
+odd = photo.resize((45, 37))
+got = cuts(jpg(odd, quality=60, subsampling=1), 16, 8)
+ok("недокачаний JPEG 4:2:2, 45x37", got.startswith("показано True хиб 0 без ознаки 0 цілий True"), got)
+def mark(data):   # None - не розібрано, інакше ознака неповної картинки (і та сама після imageResize)
+    p = os.path.join(T, "m.jpg"); open(p, "wb").write(data)
+    q = os.path.join(T, "m.nx")
+    open(q, "w").write("""import "image"
+var m = imageDecode(readFileBytes(osEnv("IMG_FILE")))
+if m == null { print("null") } else { print(toString(imagePartial(m)) + " " + toString(imagePartial(imageResize(m, 9, 9)))) }
+""")
+    r = subprocess.run([NX, q], capture_output=True, text=True, timeout=60, env=dict(os.environ, NX_NO_CACHE="1", NX_HEADLESS="1", IMG_FILE=p))
+    return {"null": None, "True True": True, "False False": False}.get(r.stdout.strip(), r.stdout + r.stderr)
+base = jpg(photo, quality=80); prog_ = jpg(photo, quality=80, progressive=True)
+ok("JPEG без EOI (базовий і прогресивний) - цілий", [mark(d) for d in (base, base[:-2], prog_, prog_[:-2])] == [False] * 4, [mark(d) for d in (base, base[:-2], prog_, prog_[:-2])])
+ok("обірваний: ознака є, і після imageResize теж", mark(base[:len(base) * 2 // 3]) is True)
+over = base[:-400] + b"\xff\xe1\xff\xff" + base[-396:]
+ok("JPEG: маркер з довжиною за кінець файлу посеред даних -> зіпсовано", mark(over) is None, mark(over))
+try:
+    rst = jpg(photo.resize((400, 400)), quality=80, restart_marker_rows=2)
+    at = [i for i in range(len(rst) - 1) if rst[i] == 255 and 0xd0 <= rst[i + 1] <= 0xd7]
+    lost = mark(rst[:at[-1]] + b"\xff\xd9")
+    ok("JPEG з RST: бракує останнього інтервалу, а EOI є -> не «недокачаний»", lost is not True, lost)
+    got = cuts(jpg(small, quality=60, subsampling=2, restart_marker_rows=1), 16)
+    ok("недокачаний JPEG з RST", got.startswith("показано True хиб 0 без ознаки 0 цілий True"), got)
+except TypeError:
+    print("  (Pillow без restart_marker_rows - обрив з RST пропущено)")
+# прогресивний, обірваний у першому (DC) скані: верх уже кольоровий, низ сірий
+first = prog_.index(b"\xff\xda"); second = prog_.index(b"\xff\xda", first + 2)
+sz, px = dump(prog_[:first + (second - first) // 2])
+ok("прогресивний, обірваний у першому скані: низ сірий, верх ні", px is not None and set(px[-sz[0]:]) == {0xff808080} and set(px[:sz[0]]) != {0xff808080}, sz)
 # крихітний файл з величезним SOF, обірваний у даних, - і далі зіпсовано
 t0 = time.time()
 r, _ = dump(jbig(1)[:-2] + b"\x00" * 40, True)
