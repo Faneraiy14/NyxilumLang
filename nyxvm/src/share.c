@@ -18,7 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { PK_STR = 1, PK_ARR, PK_MAP, PK_DICT, PK_FUNC, PK_HOST, PK_STATIC, PK_GLOBALS };
+enum { PK_STR = 1, PK_ARR, PK_MAP, PK_DICT, PK_FUNC, PK_HOST, PK_GLOBALS };
 
 typedef struct PNode {
     int kind;
@@ -35,7 +35,6 @@ typedef struct PNode {
     void (*retain)(void *ptr, void *ud);
     void (*release)(void *ptr, void *ud);
     void *ud;
-    Opaque *stat;              /* PK_STATIC: службові об'єкти VM (статичні, лише читання) */
 } PNode;
 
 struct NyxPack {
@@ -142,12 +141,6 @@ static Val pack_val(Packer *k, Val v)
     case TAG_FUNC: idx = new_node(k->p, PK_FUNC); break;
     case TAG_OPAQUE: {
         Opaque *o = obj;
-        if (o->kind == OPQ_VM || o->kind == OPQ_NATIVES) {
-            idx = new_node(k->p, PK_STATIC);
-            k->p->nodes[idx].stat = o;
-            seen_put(&k->seen, obj, idx);
-            return ref(tag, idx);
-        }
         if (o->kind == OPQ_HOST) {
             HostObj *h = obj;
             if (!h->cls || !h->cls->share) { k->err = "object"; return V_NULL; }
@@ -372,7 +365,6 @@ static bool unpack_all(NyxVM *vm, const NyxPack *p, bool count, Val **out_made)
             made[i] = nyx_object(vm, c, nd->ptr);
             break;
         }
-        case PK_STATIC: made[i] = MKPTR(TAG_OPAQUE, nd->stat); break;
         default: made[i] = V_NULL; break;
         }
         if (count && (nd->kind == PK_ARR || nd->kind == PK_MAP || nd->kind == PK_DICT)) vm->allocated++;

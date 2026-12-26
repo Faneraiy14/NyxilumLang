@@ -266,7 +266,6 @@ NATIVE(n_typeOf)
     if (is_host_obj(v)) { *out = strv(((HostObj *)PTR(v))->cls->name); return true; }
     const char *t = IS_ARR(v) ? "array" : IS_MAP(v) ? "map" : IS_FUNC(v) ? "function" : IS_DICT(v) ? "struct"
                   : IS_STR(v) ? "string" : IS_BOOL(v) ? "bool" : IS_NUMBER(v) ? "number" : IS_NULL(v) ? "null"
-                  : (IS_OPAQUE(v) && ((Opaque *)PTR(v))->kind == OPQ_VM) ? "VirtualMachine"
                   : as_coro(v) ? "coroutine" : "Dictionary`2";
     *out = strv(str_c(t));
     return true;
