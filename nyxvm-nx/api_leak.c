@@ -152,6 +152,22 @@ static void round_trip(const char *nxb)
     strcpy(big + 70009, "\"\nvar t = \"\"\nfor i in 0..200 { t = s + \"x\" }\n");
     if (nyx_load_source(vm, "c.nx", big, strlen(big)) != NYX_OK || nyx_run(vm) != NYX_OK) { printf("api_leak: %s\n", nyx_error(vm)); exit(2); }
     nyx_free(vm);
+
+    /* текст циклічного значення не має обрізати текст наступного */
+    vm = nyx_new();
+    src = "func c() { var a = [1]\nappend(a, a)\nappend(a, a)\nreturn a }\nfunc d() { return [2, 3] }\n";
+    if (nyx_load_source(vm, "e.nx", src, strlen(src)) != NYX_OK || nyx_run(vm) != NYX_OK) { printf("api_leak: %s\n", nyx_error(vm)); exit(2); }
+    NyxVal cyc, plain;
+    nyx_call(vm, "c", 0, NULL, &cyc);
+    nyx_to_string(vm, cyc);
+    nyx_call(vm, "d", 0, NULL, &plain);
+    nyx_call(vm, "c", 0, NULL, &cyc);
+    nyx_call(vm, "d", 0, NULL, &plain);
+    int keep = nyx_pin(vm, plain);
+    nyx_to_string(vm, cyc);
+    if (strcmp(nyx_to_string(vm, plain), "[2, 3]")) { printf("❌ nyx_to_string після циклічного: %s\n", nyx_to_string(vm, plain)); exit(1); }
+    nyx_unpin(vm, keep);
+    nyx_free(vm);
     vm = nyx_new();
     src = "func f( {\n";
     nyx_load_source(vm, "b.nx", src, strlen(src));

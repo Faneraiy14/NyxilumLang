@@ -167,7 +167,10 @@ const char *nyx_to_string(NyxVM *vm, NyxVal v)
         return vm->tostr_buf;
     }
     Str *s;
+    int saved = (int)vm->heap.bomb;   /* запобіжник від попереднього значення не має обрізати це */
+    vm->heap.bomb = 0;
     IN_HEAP(vm, s = format_value(v));
+    if (saved) vm->heap.bomb = saved;
     vm->tostr_buf = str_to_utf8(s, NULL);
     return vm->tostr_buf;
 }

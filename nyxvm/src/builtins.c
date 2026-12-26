@@ -613,7 +613,7 @@ static void json_str(SB *b, const Str *s)
 
 static void json_write(SB *b, Val v, int depth)
 {
-    if (b->over) return;
+    if (b->over || (nx_heap && nx_heap->bomb)) return;
     if (depth > NX_MAX_DEPTH && (IS_ARR(v) || IS_MAP(v) || IS_DICT(v))) {   /* цикл у даних (Фаза E6) */
         if (nx_heap && !nx_heap->bomb) nx_heap->bomb = NX_BOMB_DEEP;
         return;
@@ -626,13 +626,13 @@ static void json_write(SB *b, Val v, int depth)
     else if (IS_ARR(v)) {
         Arr *a = AS_ARR(v);
         sb_putc(b, '[');
-        for (int32_t i = 0; i < a->len && !b->over; i++) { if (i) sb_putc(b, ','); json_write(b, a->items[i], depth + 1); }
+        for (int32_t i = 0; i < a->len && !b->over && !(nx_heap && nx_heap->bomb); i++) { if (i) sb_putc(b, ','); json_write(b, a->items[i], depth + 1); }
         sb_putc(b, ']');
     } else if (IS_MAP(v) || IS_DICT(v)) {
         Dict *d = AS_DICT(v);
         bool first = true;
         sb_putc(b, '{');
-        for (int32_t i = 0; i < d->count && !b->over; i++) {
+        for (int32_t i = 0; i < d->count && !b->over && !(nx_heap && nx_heap->bomb); i++) {
             if (!dict_live(d, i)) continue;
             Val k = d->ents[i].key;
             if (IS_DICT(v) && IS_STR(k) && str_eq_c(AS_STR(k), "__type")) continue;

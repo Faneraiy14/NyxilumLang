@@ -1452,6 +1452,8 @@ struct NxRegex {
     int32_t *namelen, *nameidx;
     int32_t nregs;            /* 2*G меж груп, далі початки груп і позиції циклів */
     int anchor;               /* 1 - лише з початку тексту, 2 - лише з \G */
+    int lead;                 /* 1 - починається з повтору символу lead_x, 2 - набору номер lead_x (find_lead) */
+    int32_t lead_x;
 };
 
 /* ---------- Дерево шаблону ---------- */
@@ -2568,6 +2570,25 @@ static int find_anchor(const ANode *root)
     return 0;
 }
 
+/* Шаблон починається з X*, X+ чи X{n,}: невдача з позиції p означає невдачу з кожної наступної в тій самій смузі X,
+ * тож її можна перестрибнути (як _reFindLead у lib/sys/regex.nx). Із зворотними посиланнями - ні. */
+static void find_lead(NxRegex *re, const ANode *root)
+{
+    for (int32_t i = 0; i < re->nprog; i++) if (re->prog[i].op == I_BREF) return;
+    const ANode *n = root;
+    while ((n->kind == A_CAP || n->kind == A_GROUP || n->kind == A_ALT || n->kind == A_CAT) && n->nkid > 0) {
+        if (n->kind == A_ALT && n->nkid != 1) return;
+        n = n->kid[0];
+    }
+    if (n->kind != A_REP || n->b != INT32_MAX) return;
+    const ANode *x = n->kid[0];
+    if (x->kind == A_CHAR) { re->lead = 1; re->lead_x = n->kid[0]->a; }
+    else if (x->kind == A_SET) {
+        for (int32_t i = 0; i < re->nprog; i++)
+            if (re->prog[i].op == I_SET) { re->lead = 2; re->lead_x = re->prog[i].x; return; }
+    }
+}
+
 /* Розбір і компіляція; помилка - longjmp сюди, 0 (текст у p->err) */
 static int compile_into(P *p)
 {
@@ -2612,6 +2633,7 @@ static int compile_into(P *p)
     comp(p, root->kid[0], 0);   /* група 0 - межі збігу ставить сам пошук */
     emit(p, I_SUCCEED, 0, 0, 0);
     re->anchor = find_anchor(root);
+    find_lead(re, root);
     return 1;
 }
 
@@ -2876,6 +2898,8 @@ int nxre_exec(const NxRegex *re, const uint16_t *s, int32_t len, int32_t from, i
             result = 1;
             break;
         }
+        if (re->lead == 1) while (p < len && s[p] == (uint16_t)re->lead_x) p++;
+        else if (re->lead == 2) while (p < len && set_has(re->sets[re->lead_x], s[p])) p++;
     }
     free(m.regs);
     free(m.bt);

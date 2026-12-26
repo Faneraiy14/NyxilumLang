@@ -43,7 +43,8 @@ SKIP="test_graphics2d.nx test_graphics3d.nx test_graphics_image_sound.nx calcula
 #   бази даних - 25.12: lib/sqlite, redis, mongo, clickhouse, mssql, sql, db_copy - файли з довільним доступом є лише в nx
 #   test_char_literal.nx - 26.12: символьні літерали 'a' (C# їх не знає)
 #   test_big_strings.nx, test_regex_lead.nx - 26.12: швидкість довгих рядків і регулярних виразів (у C# повільно)
-AFTER_CS="test_clickhouse.nx test_db_copy.nx test_mongo.nx test_mssql.nx test_redis.nx test_sql.nx test_sql_copy.nx test_sql_lite.nx test_sqlite.nx test_toplevel_block_var.nx test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx test_calls.nx test_char_literal.nx test_big_strings.nx test_regex_lead.nx"
+#   test_surface_huge.nx, test_cyclic_print.nx - 26.12: велетенські фігури й друк циклічних даних (C# висне)
+AFTER_CS="test_clickhouse.nx test_db_copy.nx test_mongo.nx test_mssql.nx test_redis.nx test_sql.nx test_sql_copy.nx test_sql_lite.nx test_sqlite.nx test_toplevel_block_var.nx test_bitwise_wide.nx test_trig_large.nx test_contracts.nx test_redeclare.nx test_calls.nx test_char_literal.nx test_big_strings.nx test_regex_lead.nx test_surface_huge.nx test_cyclic_print.nx"
 # вивід залежить від процесу, а не від мови: пам'ять процесу, кількість
 # процесів ОС і вільне місце на диску; complex_demo друкує now() - два
 # запуски в різні секунди розходяться
@@ -96,9 +97,9 @@ compare() {
         same=$((same+1))
         return
     fi
-    if grep -q "Функція '[^']*' недоступна" "$WORK/nn"; then
+    if grep -q "Функція '[^']*' недоступна\|extern-функція '[^']*' .*не зареєстрована" "$WORK/nn"; then
         local fn
-        fn=$(grep -o "Функція '[^']*' недоступна" "$WORK/nn" | head -1 | sed "s/Функція '\([^']*\)'.*/\1/")
+        fn=$(grep -o "ункція '[^']*'" "$WORK/nn" | head -1 | sed "s/ункція '\([^']*\)'/\1/")
         echo "⏭️  $name — не підтримано ($fn)"
         unsup=$((unsup+1)); unsups+=("$name ($fn)")
         return

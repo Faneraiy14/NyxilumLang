@@ -586,7 +586,7 @@ void sb_format_value(SB *b, Val v)
         Arr *a = AS_ARR(v);
         fmt_depth++;
         sb_putc(b, '[');
-        for (int32_t i = 0; i < a->len && !b->over; i++) {
+        for (int32_t i = 0; i < a->len && !b->over && !(nx_heap && nx_heap->bomb); i++) {
             if (i) sb_putc8(b, ", ");
             sb_format_value(b, a->items[i]);
         }
@@ -599,7 +599,7 @@ void sb_format_value(SB *b, Val v)
         bool first = true;
         fmt_depth++;
         sb_putc(b, '{');
-        for (int32_t i = 0; i < d->count && !b->over; i++) {
+        for (int32_t i = 0; i < d->count && !b->over && !(nx_heap && nx_heap->bomb); i++) {
             if (!dict_live(d, i)) continue;
             if (!first) sb_putc8(b, ", ");
             first = false;
