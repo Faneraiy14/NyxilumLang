@@ -32,6 +32,7 @@ class Gen:
         self.out, self.ind, self.uid, self.loops, self.budget = [], 0, 0, 0, 0
         self.fns = []
         self.methods = []
+        self.twins = []
 
     def p(self, line):
         self.out.append('    ' * self.ind + line)
@@ -115,6 +116,7 @@ class Gen:
             (0.8, lambda: '(%s + %s)' % (self.ex('str', s, 3), self.ex(self.r.choice(['str', 'num', 'bool']), s, 3)), True),
             (0.4, lambda: 'toString(%s)' % self.ex(self.r.choice(['num', 'bool', 'str']), s, n), True),
             (0.3, lambda: '(%s + gx)' % self.ex('str', s, 3), True),
+            (0.4 if s.v['obj'] else 0, lambda: '(%s + %s.half())' % (self.ex('str', s, 3), self.var('obj', s)), True),
             (0.4, lambda: '%s(%s)' % (self.r.choice(['toUpper', 'toLower', 'trim', 'reverse']), self.ex('str', s, n)), True),
             (0.3, lambda: 'typeOf(%s)' % self.ex(self.r.choice(TYPES), s, 4), True),
             (self.has('str', d), lambda: self.call('str', s, d), True))
@@ -199,6 +201,26 @@ class Gen:
         if self.r.random() < 0.5 and not self.plain:
             self.p('%s.q = P { n: %s.n, m: 1, s: "нова", b: true, a: [7], q: null }' % (t, t))
 
+    def twin(self, s):
+        """та сама змінна - то одна функція, то інша; глобальна, якій функція міняє тип; змінна без значення"""
+        k = self.r.random()
+        if k < 0.4 and self.twins:
+            f = self.r.choice(self.twins)
+            self.p('if %s { v%s = %sb } else { v%s = %s }' % (self.ex('bool', s, 2), f, f, f, f))
+        elif k < 0.7 and not self.plain:
+            self.p('gx = %s' % (s.idx or '3'))
+            if self.r.random() < 0.5:
+                self.p('gn = gn + retype(%s)' % self.ex('num', s, 2))
+            else:
+                self.p('gn = gn + setgx(%s)' % self.r.choice(['"ю"', self.ex('str', s, 3), self.ex('num', s, 3), 'true']))
+            self.p(self.r.choice(['seen = cut(seen + gx)', 'seen = cut(seen + (gx + 1))', 'try { gn = gn + gx * 2 } catch (e) { gn = 1 }']))
+        else:
+            t = self.new('t')
+            self.p('var %s' % t)
+            self.p('if %s { %s = %s }' % (self.ex('bool', s, 2), t, self.ex('num', s, 2)))
+            s.v['num'].append(t)
+            s.w['num'].append(t)
+
     def assign(self, s):
         t = self.r.choice([x for x in TYPES if s.w[x] and x != 'map'] or ['none'])
         if t == 'none':
@@ -231,7 +253,7 @@ class Gen:
 
     def mess(self, s):
         """те, після чого машинний код має вийти чи помилитись"""
-        k = self.r.randrange(6)
+        k = self.r.randrange(7)
         c = '(%s %% %d == %d)' % (s.idx, self.r.choice([5, 9, 13]), self.r.randrange(5)) if s.idx else self.ex('bool', s, 2)
         if k == 0:
             self.p('if %s { print(%s) }' % (c, self.ex('str', s, 2)))
@@ -249,6 +271,10 @@ class Gen:
             self.p('} catch (e) { print(e) }')
         elif k == 4 and s.v['arr']:
             self.p('if %s { print(%s[%s]) }' % (c, self.var('arr', s), self.r.choice(['0', '1000'])))
+        elif k == 5 and s.w['num']:
+            # помилка всередині вбудованої: важить і рядок, на якому вона сталась
+            t = '%s = charCode(substring(%s, %s, 1))' % (self.r.choice(s.w['num']), self.ex('str', s, 3), self.r.choice('0012'))
+            self.p(t if self.r.random() < 0.2 else 'if %s { %s }' % (c, t))
         elif s.v['oarr']:
             self.p('if %s { append(%s, root) }' % (c, self.var('oarr', s)))
 
@@ -263,6 +289,7 @@ class Gen:
             (2, lambda: self.element(s)),
             (0.7, lambda: self.mapping(s), True),
             (0.7, lambda: self.swap(s)),
+            (0.6, lambda: self.twin(s)),
             (0.3, lambda: self.p('gx = %s' % self.r.choice(['5', '"х"', '6.5', '"ю"']))),
             (2 if depth < 4 else 0, lambda: self.branch(s, depth)),
             (1.2 if self.loops < 2 else 0, lambda: self.loop(s, depth)),
@@ -325,8 +352,10 @@ class Gen:
             s.w[t].append(n)
         method = 'do' + name if types[0] == 'obj' else ''
         if method:
-            # той самий код - методом P (через нього) і, з іншого типу, - методом Q
-            self.methods.append('    func %s(%s) { return %s(self%s) }' % (method, ', '.join(names[1:]), name, ''.join(', ' + n for n in names[1:])))
+            # той самий метод у P і в Q, але в Q він робить іще дещо: переплутаний тип видно одразу
+            call = 'return %s(self%s) }' % (name, ''.join(', ' + n for n in names[1:]))
+            head = '    func %s(%s) { ' % (method, ', '.join(names[1:]))
+            self.methods.append((head + call, head + 'gn = gn + 1  ' + call))
         self.p('func %s(%s) {' % (name, ', '.join(names)))
         self.ind = 1
         self.budget = 9
@@ -341,10 +370,13 @@ class Gen:
         self.loops = 0
         self.plain, plain = False, self.plain
         if plain:
-            # усі локальні - у відповідь: жодна не зникне непомітно
-            for t in ('num', 'str', 'bool'):
-                for x in s.v[t]:
-                    self.p('seen = cut(seen + %s)' % x)
+            # інколи - на друк: print виганяє у VM, а всі локальні щойно були лише в регістрах
+            self.p('steps = steps + 1')
+            self.p('if steps %% %d == 0 {' % self.r.choice([3, 5]))
+            for t in ('num', 'str', 'bool', 'arr', 'sarr'):
+                for x in dict.fromkeys(s.v[t]):
+                    self.p('    print(%s)' % x)
+            self.p('}')
         if deep and ret in ('num', 'str'):
             args = ['(%s %% 7) - 1' % names[0]] + names[1:]
             self.p('var back = %s(%s)' % (name, ', '.join(args)))
@@ -357,13 +389,16 @@ class Gen:
             self.p('var v%s = func(%s) { return %s(%s) }' % (name, ', '.join(names), name, ', '.join(names)))
         else:
             self.p('var v%s = %s' % (name, name))
+        if self.r.random() < 0.6:
+            self.p('func %sb(%s) { gn = gn + 2  return %s(%s) }' % (name, ', '.join(names), name, ', '.join(names)))
+            self.twins.append(name)
         self.fns.append((name, types, ret, method))
 
     def program(self):
         self.globs = ['gs', 'gt', 'go', 'ga', 'gn', 'gb']
         self.out += ['STRUCTS', 'var steps = 0', 'var letters = "abвг ,яюxyz1"',
                      'var root = P { n: 1, m: 2, s: "корінь", b: true, a: [5, 6], q: null }', 'root.q = root', 'var box = newMap()', 'var gx = 1', 'var seen = ""', 'var words = ["раз", "два"]',
-                     'mapSet(box, "k", 1)', 'var gn = 3', 'var gs = "г"', 'var gb = false', 'var ga = [1, 2, 3, 4]',
+                     'mapSet(box, "k", 1)', 'var gn = 3', 'func retype(k) { if k % 7 == 5 { gx = "ж" + k }  return 1 }', 'func setgx(v) { gx = v  return 1 }', 'var gs = "г"', 'var gb = false', 'var ga = [1, 2, 3, 4]',
                      'var go = P { n: 0, m: 1, s: "go", b: false, a: ga, q: root }', 'var pool = []',
                      'for k in 0..%d { append(pool, P { n: k, m: k * 2, s: "п" + k, b: true, a: [k], q: root }) }' % self.r.choice([3, 20, 90])]
         g = Scope()
@@ -391,10 +426,13 @@ class Gen:
             self.declare(s)
         for f, types, ret, m in self.fns:
             i, t = self.new('i'), Scope(s)
+            safe = self.r.random() < 0.7     # помилка - ще не кінець програми
+            if safe:
+                self.p('try {')
             t.v['num'] = [i, i] + t.v['num']
             t.idx = i
             self.p('for %s in 0..%d {' % (i, self.r.choice([8, 25])))
-            self.p('    steps = 0')
+            self.p('    steps = %s' % i)
             self.p('    seen = ""')
             if m and self.r.random() < 0.7:
                 self.p('    var got = %s.%s(%s)' % (self.var('obj', t), m, ', '.join(self.ex(x, t, 2) for x in types[1:])))
@@ -403,9 +441,16 @@ class Gen:
             self.p('    print(%s)' % ('got.n' if ret == 'obj' else 'got'))
             self.p('    print(seen)')
             self.p('}')
+            if safe:
+                self.p('} catch (e) { print(e) }')
         for _ in range(self.r.randint(1, 3)):
             self.p('steps = 0')
+            safe = self.r.random() < 0.7
+            if safe:
+                self.p('try {')
             self.loop(s, 0)
+            if safe:
+                self.p('} catch (e) { print(e) }')
         for t in ('num', 'str', 'bool'):
             for x in s.v[t]:
                 self.p('print(%s)' % x)
@@ -421,8 +466,10 @@ class Gen:
         self.out.insert(1, 'func show(o) { return o.n + "|" + o.m + "|" + o.s + "|" + o.b + "|" + toJson(o.a) + "|" + o.q.n + "|" + toJson(mapKeysOf(o)) }')
         self.out.insert(1, 'func cut(s) { if len(s) > 40 { return substring(s, 0, 40) }  return s }')
         self.out.insert(1, 'func mapKeysOf(o) { return [isNull(o), typeOf(o.n), typeOf(o.s)] }')
-        body = ['    n: i32', '    m: i32', '    s: string', '    b: bool', '    a: i32', '    q: i32'] + self.methods
-        self.out[self.out.index('STRUCTS')] = '\n'.join(['struct P {'] + body + ['}', 'struct Q {'] + body + ['}'])
+        body = ['    n: i32', '    m: i32', '    s: string', '    b: bool', '    a: i32', '    q: i32']
+        self.methods.append(('    func half() { return self.n / 2 }', '    func half() { return self.n + "/2" }'))
+        self.out[self.out.index('STRUCTS')] = '\n'.join(['struct P {'] + body + [m[0] for m in self.methods] + [
+            '}', 'struct Q {'] + body + [m[1] for m in self.methods] + ['}'])
         return '\n'.join(self.out) + '\n'
 
 
