@@ -251,11 +251,25 @@ try:
     rst = jpg(photo.resize((400, 400)), quality=80, restart_marker_rows=2)
     at = [i for i in range(len(rst) - 1) if rst[i] == 255 and 0xd0 <= rst[i + 1] <= 0xd7]
     lost = mark(rst[:at[-1]] + b"\xff\xd9")
+    # FF C4 / DA / D9 сміттям посеред інтервалу: решта інтервалів має відновитись на наступному RST
+    whole = dump(rst)[1]; mid = (at[0] + at[1]) // 2; back = []
+    for x in (0xd9, 0xda, 0xc4):
+        sz, px = dump(rst[:mid] + bytes([255, x]) + rst[mid + 2:])
+        back.append(px is not None and px[96 * 400:] == whole[96 * 400:] and mark(rst[:mid] + bytes([255, x]) + rst[mid + 2:]) is False)
+    ok("JPEG з RST, маркер-сміття в одному інтервалі: решта картинки ціла", back == [True] * 3, back)
     ok("JPEG з RST: бракує останнього інтервалу, а EOI є -> не «недокачаний»", lost is not True, lost)
     got = cuts(jpg(small, quality=60, subsampling=2, restart_marker_rows=1), 16)
     ok("недокачаний JPEG з RST", got.startswith("показано True хиб 0 без ознаки 0 цілий True"), got)
 except TypeError:
     print("  (Pillow без restart_marker_rows - обрив з RST пропущено)")
+sos = [i for i in range(len(prog_) - 1) if prog_[i:i + 2] == b"\xff\xda"]
+ok("прогресивний: зіпсована довжина SOS у файлі з EOI -> зіпсовано", mark(prog_[:sos[3] + 2] + b"\xff\xff" + prog_[sos[3] + 4:]) is None)
+# один скан DC, обірваний на кожному байті: блок 8x8 - або як у цілому скані, або сірий (недочитаний - стертий)
+gray = jpg(small.convert("L"), quality=60, progressive=True)
+gs = gray.index(b"\xff\xda"); ge = gray.index(b"\xff", gs + 2)
+while gray[ge + 1] == 0: ge = gray.index(b"\xff", ge + 2)
+got = cuts(gray[:ge] + b"\xff\xd9", 8)
+ok("прогресивний, обрив DC-скану на кожному байті: блок цілий або сірий", got.startswith("показано True хиб 0 без ознаки 0 цілий True"), got)
 # прогресивний, обірваний у першому (DC) скані: верх уже кольоровий, низ сірий
 first = prog_.index(b"\xff\xda"); second = prog_.index(b"\xff\xda", first + 2)
 sz, px = dump(prog_[:first + (second - first) // 2])
