@@ -364,6 +364,12 @@ static void put_where(NyxVM *vm, SB *b, int32_t ip)
 
 static Str *function_name_at(NyxVM *vm, int32_t ip)
 {
+    /* перша інструкція (JUMP) перестрибує тіла всіх функцій: усе після її цілі - основний код */
+    if (vm->code_len >= 5 && vm->code[0] == 23) {
+        int32_t to;
+        memcpy(&to, vm->code + 1, 4);
+        if (ip >= to) return NULL;
+    }
     Str *best = NULL;
     int32_t best_addr = -1;
     for (int32_t i = 0; i < vm->nfuncs; i++)
@@ -409,9 +415,10 @@ static void build_traceback(NyxVM *vm, SB *b)
             put_file(vm, b, fr[i].ip);
             snprintf(tmp, sizeof tmp, "рядок %d, у ", fr[i].line);
             sb_putc8(b, tmp);
-            if (fr[i].name) sb_putstr(b, fr[i].name);
-            else sb_putc8(b, "<основний код>");
-            sb_putc8(b, "()\n");
+            if (fr[i].name) {
+                sb_putstr(b, fr[i].name);
+                sb_putc8(b, "()\n");
+            } else sb_putc8(b, "<основний код>\n");
         }
     }
     free(fr);
