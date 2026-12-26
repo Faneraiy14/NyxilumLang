@@ -251,6 +251,14 @@ for want in "leak.nx 2400000 0" "moves.nx 247340 2" "barrier.nx 86930 2" "barrie
     else echo "❌ $1: чекали $2, а вийшло: ${got:0:200}"; fail=$((fail+1)); failed+=("$1"); fi
 done
 
+# нові мапи в гарячому циклі: збирач мусить встигати (машинний код виходить йому назустріч), а їхню пам'ять - рахувати
+printf 'func maps(n) {\n    var s = 0\n    for i in 0..n {\n        var m = newMap()\n        mapSet(m, "a", i)\n        s = s + mapGet(m, "a")\n    }\n    return s\n}\nprint(maps(600000))\n' > "$W/newmaps.nx"
+printf 'var keep = []\nfor i in 0..40000 { append(keep, newMap()) }\nprint(len(keep))\n' > "$W/keep.nx"
+got=$( ulimit -v 90000 2>/dev/null; ulimit -c 0; timeout $T "$NYXVM_NX" "$W/newmaps.nx" 2>&1 </dev/null | tr -d '\r'); total=$((total+1))
+if [ "$got" = 179999700000 ]; then pass=$((pass+1)); else echo "❌ newmaps.nx: ${got:0:200}"; fail=$((fail+1)); failed+=("newmaps.nx"); fi
+got=$(timeout $T "$NYXVM_NX" --max-mem 8000000 "$W/keep.nx" 2>&1 </dev/null | tr -d '\r'); total=$((total+1))
+case "$got" in *"понад ліміт"*) pass=$((pass+1)) ;; *) echo "❌ keep.nx: 40000 мап по 240 байтів мали не вміститись у 8 МБ, а вийшло: ${got:0:200}"; fail=$((fail+1)); failed+=("keep.nx") ;; esac
+
 # зіпсовані .nxb: завантажувач і VM - чесна помилка, без падіння
 if [ "${MUTATE:-0}" -gt 0 ]; then
     seeds=()
