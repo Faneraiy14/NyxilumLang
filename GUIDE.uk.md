@@ -793,6 +793,34 @@ TLS libc), без колбеків із C у NyxilumLang, без структу�
 `wglGetProcAddress` для GL > 1.1 (приклад - `tests/systems/win_gl.nx`, перевірка `win_gl.sh` під wine в Xvfb).
 Звук на Windows - waveOut (`winmm.dll`, кільце з 4 буферів); пристрій `"null"` - віртуальний (тести), `"0"`, `"1"` - номер.
 
+### Текст на картинці й запис PNG (`sys/ttf`, `sys/pngenc`)
+
+`import "sys/ttf"` пише текст будь-яким шрифтом TrueType (`.ttf`) у буфер пікселів ARGB; `import "sys/pngenc"` записує такий
+буфер у PNG (читає PNG, JPEG і WebP у такий самий буфер `sys/image`). Усе своє, без бібліотек:
+
+```nx
+import "sys/std"
+import "sys/ttf"
+import "sys/pngenc"
+
+func main() {
+    var n: int64 = 0
+    var file = fileReadAll("шрифт.ttf", addr(n))
+    var font = ttfOpen(file, n)             // null - не TrueType або зіпсований
+    var px: ptr<uint32> = asptr(alloc(400 * 100 * 4))
+    for i in 0..400 * 100 { px[i] = 0xFF14141C }
+    ttfText(font, px, 400, 100, 20.0, 60.0, 40.0, 0xFF2ECC71, "Привіт!")
+    pngSave("привіт.png", px, 400, 100)
+    free(px)
+    ttfFree(font)
+    free(file)
+}
+```
+
+`ttfText(шрифт, px, w, h, x, y, розмір, колір, текст)`: `(x, y)` - початок базової лінії, `\n` - новий рядок, усе за краєм
+картинки відсікається; повертає ширину. `ttfWidth(шрифт, розмір, текст)` лише міряє (щоб поставити напис посередині),
+`ttfAscent` і `ttfLineHeight` - для розкладки по вертикалі. Не вміє: `.otf` з контурами CFF, `.ttc`, кернінг GPOS.
+
 ### Звук у системному режимі (`sys/sound`, S10; Linux x86-64 і Windows x64)
 `import "sys/sound"` - вивід PCM через `libasound.so.2` (ALSA; PipeWire і PulseAudio працюють через нього - плагіни
 `pipewire-alsa`/`pulse`; сирий `/dev/snd` програма відібрала б у PipeWire). Формат: 16 біт зі знаком, interleaved, 1-2 канали.

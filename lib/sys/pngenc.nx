@@ -1,0 +1,176 @@
+// sys/pngenc - запис PNG (RFC 2083 / ISO 15948) з пікселів ARGB: 8 біт, RGB (якщо все непрозоре) або RGBA; фільтр
+// кожного рядка - з найменшою сумою модулів; стискання - свій deflate. Читає PNG sys/image (imageDecode).
+//
+//   var n: int64 = 0
+//   var file = pngEncode(px, w, h, addr(n))      // n байтів, звільнити free; null - неправильний розмір
+//   pngSave("малюнок.png", px, w, h)             // true - записано
+import "deflate.nx"
+
+func _pngePut32(p: ptr<uint8>, v: int64) {
+    p[0] = uint8((v >> 24) & 255)
+    p[1] = uint8((v >> 16) & 255)
+    p[2] = uint8((v >> 8) & 255)
+    p[3] = uint8(v & 255)
+}
+
+// чанк: довжина, назва, дані (вже лежать на p + 8), CRC; повертає місце після нього
+func _pngeChunk(p: ptr<uint8>, name: ptr<uint8>, n: int64) -> ptr<uint8> {
+    _pngePut32(p, n)
+    memcpy(p + 4, name, 4)
+    _pngePut32(p + 8 + n, int64(crc32(0, p + 4, n + 4)))
+    return p + n + 12
+}
+
+func _pngeAdler(p: ptr<uint8>, n: int64) -> int64 {
+    var a: int64 = 1
+    var b: int64 = 0
+    var i: int64 = 0
+    while i < n {
+        var end = i + 5000                                           // скільки можна додавати без переповнення 32 біт
+        if end > n {
+            end = n
+        }
+        while i < end {
+            a = a + int64(p[i])
+            b = b + a
+            i = i + 1
+        }
+        a = a % 65521
+        b = b % 65521
+    }
+    return (b << 16) | a
+}
+
+func _pngeAbs(v: int64) -> int64 {
+    if v < 0 {
+        return 0 - v
+    }
+    return v
+}
+
+// рядок cur (n байтів, up - попередній) з фільтром f у out; повертає суму модулів (байт як число зі знаком)
+func _pngeFilter(f: int64, cur: ptr<uint8>, up: ptr<uint8>, n: int64, bpp: int64, out: ptr<uint8>) -> int64 {
+    var sum: int64 = 0
+    for i in 0..n {
+        var a: int64 = 0
+        var c: int64 = 0
+        var b = int64(up[i])
+        if i >= bpp {
+            a = int64(cur[i - bpp])
+            c = int64(up[i - bpp])
+        }
+        var pred: int64 = 0
+        if f == 1 {
+            pred = a
+        } else if f == 2 {
+            pred = b
+        } else if f == 3 {
+            pred = (a + b) / 2
+        } else if f == 4 {
+            var pa = _pngeAbs(b - c)
+            var pb = _pngeAbs(a - c)
+            var pc = _pngeAbs(a + b - 2 * c)
+            pred = c
+            if pa <= pb && pa <= pc {
+                pred = a
+            } else if pb <= pc {
+                pred = b
+            }
+        }
+        var v = (int64(cur[i]) - pred) & 255
+        out[i] = uint8(v)
+        if v > 127 {
+            v = 256 - v
+        }
+        sum = sum + v
+    }
+    return sum
+}
+
+func pngEncode(px: ptr<uint32>, w: int64, h: int64, outLen: ptr<int64>) -> ptr<uint8> {
+    outLen[0] = 0
+    if px == null || w < 1 || h < 1 || w > 65535 || h > 65535 || w * h > 100000000 {
+        return null
+    }
+    var bpp: int64 = 3
+    for i in 0..w * h {
+        if (px[i] >> 24) != 255 {
+            bpp = 4
+            break
+        }
+    }
+    var stride = w * bpp
+    var raw: ptr<uint8> = asptr(alloc((stride + 1) * h))
+    var cur: ptr<uint8> = asptr(alloc(stride))
+    var up: ptr<uint8> = asptr(alloc(stride))
+    var tmp: ptr<uint8> = asptr(alloc(stride))
+    memset(up, 0, stride)
+    for y in 0..h {
+        for x in 0..w {
+            var v = px[y * w + x]
+            var o = x * bpp
+            cur[o] = uint8((v >> 16) & 255)
+            cur[o + 1] = uint8((v >> 8) & 255)
+            cur[o + 2] = uint8(v & 255)
+            if bpp == 4 {
+                cur[o + 3] = uint8(v >> 24)
+            }
+        }
+        var line = raw + y * (stride + 1)
+        var best: int64 = -1
+        for f in 0..5 {
+            var sum = _pngeFilter(f, cur, up, stride, bpp, tmp)
+            if best < 0 || sum < best {
+                best = sum
+                line[0] = uint8(f)
+                memcpy(line + 1, tmp, stride)
+            }
+        }
+        var t = up
+        up = cur
+        cur = t
+    }
+    free(cur)
+    free(up)
+    free(tmp)
+    var rawN = (stride + 1) * h
+    var zn: int64 = 0
+    var z = deflateBuf(raw, rawN, addr(zn))
+    var file: ptr<uint8> = asptr(alloc(zn + 128))
+    memcpy(file, ".PNG....", 8)
+    file[0] = 0x89
+    file[4] = 13
+    file[5] = 10
+    file[6] = 26
+    file[7] = 10
+    var p = file + 8
+    _pngePut32(p + 8, w)
+    _pngePut32(p + 12, h)
+    p[16] = 8
+    p[17] = uint8(bpp * 4 - 10)                                      // 3 байти - тип 2 (RGB), 4 - тип 6 (RGBA)
+    p[18] = 0
+    p[19] = 0
+    p[20] = 0
+    p = _pngeChunk(p, "IHDR", 13)
+    p[8] = 0x78
+    p[9] = 0x9C
+    memcpy(p + 10, z, zn)
+    _pngePut32(p + 10 + zn, _pngeAdler(raw, rawN))
+    p = _pngeChunk(p, "IDAT", zn + 6)
+    p = _pngeChunk(p, "IEND", 0)
+    free(z)
+    free(raw)
+    outLen[0] = p - file
+    return file
+}
+
+func pngSave(path: ptr<uint8>, px: ptr<uint32>, w: int64, h: int64) -> bool {
+    var n: int64 = 0
+    var file = pngEncode(px, w, h, addr(n))
+    if file == null {
+        return false
+    }
+    var ok = fileWriteAll(path, file, n) >= 0
+    free(file)
+    return ok
+}

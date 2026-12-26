@@ -1,0 +1,952 @@
+// sys/ttf - шрифти TrueType (.ttf) і текст на картинці: свій код за специфікацією (cmap 4/12, loca, glyf - прості
+// й складені гліфи, hmtx, hhea, kern 0), згладжування 16 підрядків на піксель із точним покриттям по x, без хінтингу.
+// Не вміє: OpenType з контурами CFF (.otf) і збірки .ttc (ttfOpen дає null), кернінг GPOS, лігатури, письмо справа наліво.
+//
+//   var n: int64 = 0
+//   var file = fileReadAll("Шрифт.ttf", addr(n))
+//   var font = ttfOpen(file, n)                              // null - не TrueType або зіпсований; file має жити далі
+//   ttfText(font, px, w, h, 20.0, 60.0, 32.0, 0xFFFFFFFF, "Привіт")
+//   ttfFree(font)                                            // file звільняє той, хто його читав
+//
+// px - пікселі ARGB (0xAARRGGBB) w x h, як у sys/image; (x, y) - початок рядка на базовій лінії (низ літер без хвостиків);
+// розмір - висота em у пікселях. «\n» - новий рядок. Один шрифт - один потік одночасно (font.budget змінюється).
+import "std.nx"
+
+struct Ttf {
+    d: ptr<uint8>
+    n: int64
+    upem: int64
+    ascent: int64            // hhea, одиниці шрифту
+    descent: int64           // від'ємне
+    lineGap: int64
+    numHM: int64
+    numGlyphs: int64
+    longLoca: bool
+    glyf: int64
+    loca: int64
+    hmtx: int64
+    cmap: int64              // початок підтаблиці cmap
+    cmapFmt: int64           // 4 або 12
+    kern: int64              // перша пара kern формату 0 або -1
+    kernN: int64
+    budget: int64            // скільки ще точок/частин можна розібрати для поточного символу (зіпсований шрифт не підвісить програму)
+}
+
+var TT_BUDGET: int64 = 20000
+
+func ttfFree(t: ptr<Ttf>) {
+    if t != null {
+        free(t)
+    }
+}
+
+func ttU16(d: ptr<uint8>, o: int64) -> int64 {
+    return (int64(d[o]) << 8) | int64(d[o + 1])
+}
+
+func ttI16(d: ptr<uint8>, o: int64) -> int64 {
+    var v = ttU16(d, o)
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+func ttU32(d: ptr<uint8>, o: int64) -> int64 {
+    return (ttU16(d, o) << 16) | ttU16(d, o + 2)
+}
+
+// зсув таблиці tag, якщо вона є й не коротша за minLen, інакше -1
+func ttTableMin(d: ptr<uint8>, n: int64, tag: ptr<uint8>, minLen: int64) -> int64 {
+    var off = ttTable(d, n, tag)
+    if off < 0 || ttU32(d, 12 + ttTableIdx * 16 + 12) < minLen {
+        return -1
+    }
+    return off
+}
+
+var ttTableIdx: int64 = 0
+
+// зсув таблиці tag (4 літери) або -1
+func ttTable(d: ptr<uint8>, n: int64, tag: ptr<uint8>) -> int64 {
+    if n < 12 {
+        return -1
+    }
+    var cnt = ttU16(d, 4)
+    var i: int64 = 0
+    while i < cnt {
+        var r = 12 + i * 16
+        if r + 16 > n {
+            return -1
+        }
+        if d[r] == tag[0] && d[r + 1] == tag[1] && d[r + 2] == tag[2] && d[r + 3] == tag[3] {
+            ttTableIdx = i
+            var off = ttU32(d, r + 8)
+            if off + ttU32(d, r + 12) > n {
+                return -1
+            }
+            return off
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// розібрати файл (дані не копіюються - d має жити, поки живе шрифт); null - не TrueType або бракує таблиць
+func ttfOpen(d: ptr<uint8>, n: int64) -> ptr<Ttf> {
+    if d == null || n < 12 || ttU32(d, 0) != 0x00010000 {
+        return null
+    }
+    var head = ttTableMin(d, n, "head", 54)
+    var hhea = ttTableMin(d, n, "hhea", 36)
+    var maxp = ttTableMin(d, n, "maxp", 6)
+    var cmap = ttTableMin(d, n, "cmap", 4)
+    var t = new(Ttf)
+    t.d = d
+    t.n = n
+    t.glyf = ttTable(d, n, "glyf")
+    t.loca = ttTable(d, n, "loca")
+    t.hmtx = ttTable(d, n, "hmtx")
+    if head < 0 || hhea < 0 || maxp < 0 || cmap < 0 || t.glyf < 0 || t.loca < 0 || t.hmtx < 0 {
+        free(t)
+        return null
+    }
+    t.upem = ttU16(d, head + 18)
+    t.longLoca = ttI16(d, head + 50) == 1
+    t.ascent = ttI16(d, hhea + 4)
+    t.descent = ttI16(d, hhea + 6)
+    t.lineGap = ttI16(d, hhea + 8)
+    t.numHM = ttU16(d, hhea + 34)
+    t.numGlyphs = ttU16(d, maxp + 4)
+    t.budget = 0
+    // межі, які далі не перевіряються на кожному читанні: hmtx і loca цілком у файлі
+    var locaEnd = t.loca + (t.numGlyphs + 1) * 2
+    if t.longLoca {
+        locaEnd = t.loca + (t.numGlyphs + 1) * 4
+    }
+    if t.numHM < 1 || t.hmtx + t.numHM * 4 > n || locaEnd > n {
+        free(t)
+        return null
+    }
+    // підтаблиця Unicode: (3,10) формат 12 - уся площина, інакше (3,1)/(0,*) формат 4
+    t.cmap = -1
+    t.cmapFmt = 0
+    var cnt = ttU16(d, cmap + 2)
+    var i: int64 = 0
+    while i < cnt && cmap + 4 + i * 8 + 8 <= n {
+        var r = cmap + 4 + i * 8
+        var pid = ttU16(d, r)
+        var eid = ttU16(d, r + 2)
+        var sub = cmap + ttU32(d, r + 4)
+        if sub + 16 <= n {
+            var fmt = ttU16(d, sub)
+            // підтаблиця має вміститись у файл цілком (далі читається без перевірок)
+            var fits = false
+            if fmt == 12 {
+                fits = sub + 16 + ttU32(d, sub + 12) * 12 <= n
+            } else if fmt == 4 {
+                var segX2 = ttU16(d, sub + 6)
+                fits = (segX2 & 1) == 0 && sub + 16 + segX2 * 4 <= n
+            }
+            if !fits {
+                fmt = 0
+            }
+            if fmt == 12 && (pid == 0 || (pid == 3 && eid == 10)) {
+                t.cmap = sub
+                t.cmapFmt = 12
+            } else if fmt == 4 && (pid == 0 || (pid == 3 && eid == 1)) && t.cmapFmt != 12 {
+                t.cmap = sub
+                t.cmapFmt = 4
+            }
+        }
+        i = i + 1
+    }
+    if t.cmap < 0 || t.upem <= 0 {
+        free(t)
+        return null
+    }
+    ttKernOpen(t)
+    return t
+}
+
+// kern версії 0: перша горизонтальна підтаблиця формату 0 (пари за зростанням: лівий, правий, поправка)
+func ttKernOpen(t: ptr<Ttf>) {
+    t.kern = -1
+    t.kernN = 0
+    var d = t.d
+    var k = ttTableMin(d, t.n, "kern", 4)
+    if k < 0 || ttU16(d, k) != 0 {
+        return
+    }
+    var cnt = ttU16(d, k + 2)
+    var p = k + 4
+    for i in 0..cnt {
+        if p + 14 > t.n {
+            return
+        }
+        var pairs = ttU16(d, p + 6)
+        // coverage: молодший байт 1 - горизонтальна, без «мінімумів» і «поперек»; старший - формат 0
+        if ttU16(d, p + 4) == 1 && p + 14 + pairs * 6 <= t.n {
+            t.kern = p + 14
+            t.kernN = pairs
+            return
+        }
+        var len = ttU16(d, p + 2)
+        if len < 14 {
+            return
+        }
+        p = p + len
+    }
+}
+
+// поправка відстані між гліфами a і b (одиниці шрифту, зазвичай від'ємна)
+func Ttf.kerning(a: int64, b: int64) -> int64 {
+    var want = (a << 16) | b
+    var lo: int64 = 0
+    var hi = self.kernN - 1
+    while lo <= hi {
+        var m = (lo + hi) / 2
+        var got = ttU32(self.d, self.kern + m * 6)
+        if got == want {
+            return ttI16(self.d, self.kern + m * 6 + 4)
+        }
+        if got < want {
+            lo = m + 1
+        } else {
+            hi = m - 1
+        }
+    }
+    return 0
+}
+
+// номер гліфа для коду символу (0 - нема)
+func Ttf.glyph(c: int64) -> int64 {
+    var d = self.d
+    var s = self.cmap
+    if self.cmapFmt == 12 {
+        var lo: int64 = 0
+        var hi = ttU32(d, s + 12) - 1
+        while lo <= hi {                                             // групи за зростанням
+            var m = (lo + hi) / 2
+            var g = s + 16 + m * 12
+            if c < ttU32(d, g) {
+                hi = m - 1
+            } else if c > ttU32(d, g + 4) {
+                lo = m + 1
+            } else {
+                return ttU32(d, g + 8) + c - ttU32(d, g)
+            }
+        }
+        return 0
+    }
+    if c > 65535 {
+        return 0
+    }
+    var segX2 = ttU16(d, s + 6)
+    var ends = s + 14
+    var starts = ends + segX2 + 2
+    var deltas = starts + segX2
+    var ranges = deltas + segX2
+    var k: int64 = 0
+    while k < segX2 {
+        if c <= ttU16(d, ends + k) {
+            var st = ttU16(d, starts + k)
+            if c < st {
+                return 0
+            }
+            var ro = ttU16(d, ranges + k)
+            if ro == 0 {
+                return (c + ttU16(d, deltas + k)) & 65535
+            }
+            var a = ranges + k + ro + 2 * (c - st)
+            if a + 2 > self.n {
+                return 0
+            }
+            var g = ttU16(d, a)
+            if g == 0 {
+                return 0
+            }
+            return (g + ttU16(d, deltas + k)) & 65535
+        }
+        k = k + 2
+    }
+    return 0
+}
+
+// ширина кроку гліфа (одиниці шрифту)
+func Ttf.advance(g: int64) -> int64 {
+    if g < 0 {
+        return 0
+    }
+    if g < self.numHM {
+        return ttU16(self.d, self.hmtx + g * 4)
+    }
+    return ttU16(self.d, self.hmtx + (self.numHM - 1) * 4)
+}
+
+// межі даних гліфа в glyf: [a, b); a == b - порожній (пробіл)
+func Ttf.glyphRange(g: int64, ab: ptr<int64>) -> bool {
+    if g < 0 || g >= self.numGlyphs {
+        return false
+    }
+    if self.longLoca {
+        ab[0] = ttU32(self.d, self.loca + g * 4)
+        ab[1] = ttU32(self.d, self.loca + g * 4 + 4)
+    } else {
+        ab[0] = ttU16(self.d, self.loca + g * 2) * 2
+        ab[1] = ttU16(self.d, self.loca + g * 2 + 2) * 2
+    }
+    ab[0] = ab[0] + self.glyf
+    ab[1] = ab[1] + self.glyf
+    return ab[0] <= ab[1] && ab[1] <= self.n
+}
+
+// ---- контур -> відрізки (у пікселях цілі, y донизу)
+
+struct TtEdges {
+    v: ptr<float64>          // по 4: x0 y0 x1 y1
+    n: int64
+    cap: int64
+}
+
+func ttEdge(e: ptr<TtEdges>, x0: float64, y0: float64, x1: float64, y1: float64) {
+    if y0 == y1 {
+        return                                                       // горизонтальні не перетинають підрядків
+    }
+    if e.n == e.cap {
+        var nc = e.cap * 2 + 64
+        var nv: ptr<float64> = asptr(alloc(nc * 32))
+        if e.n > 0 {
+            memcpy(nv, e.v, e.n * 32)
+            free(e.v)
+        }
+        e.v = nv
+        e.cap = nc
+    }
+    var o = e.n * 4
+    e.v[o] = x0
+    e.v[o + 1] = y0
+    e.v[o + 2] = x1
+    e.v[o + 3] = y1
+    e.n = e.n + 1
+}
+
+// квадратична крива (x0,y0)-(cx,cy)-(x1,y1) ламаною
+func ttQuad(e: ptr<TtEdges>, x0: float64, y0: float64, cx: float64, cy: float64, x1: float64, y1: float64) {
+    var dx = x0 - 2.0 * cx + x1
+    var dy = y0 - 2.0 * cy + y1
+    var dd = dx * dx + dy * dy
+    var steps: int64 = 1
+    while steps < 16 && dd > 0.1 * float64(steps * steps) * float64(steps * steps) {
+        steps = steps * 2
+    }
+    var px = x0
+    var py = y0
+    var i: int64 = 1
+    while i <= steps {
+        var t = float64(i) / float64(steps)
+        var u = 1.0 - t
+        var nx = u * u * x0 + 2.0 * u * t * cx + t * t * x1
+        var ny = u * u * y0 + 2.0 * u * t * cy + t * t * y1
+        ttEdge(e, px, py, nx, ny)
+        px = nx
+        py = ny
+        i = i + 1
+    }
+}
+
+// перетворення складеного гліфа: x' = a*x + c*y + dx, y' = b*x + d*y + dy (одиниці шрифту), потім у пікселі
+struct TtXf {
+    a: float64
+    b: float64
+    c: float64
+    d: float64
+    dx: float64
+    dy: float64
+    s: float64               // пікселів на одиницю
+    ox: float64              // початок гліфа в пікселях (базова лінія)
+    oy: float64
+}
+
+func ttPX(t: ptr<TtXf>, x: float64, y: float64) -> float64 {
+    return t.ox + (t.a * x + t.c * y + t.dx) * t.s
+}
+
+func ttPY(t: ptr<TtXf>, x: float64, y: float64) -> float64 {
+    return t.oy - (t.b * x + t.d * y + t.dy) * t.s
+}
+
+// контури гліфа g у e; depth - захист від циклів у складених
+func Ttf.outline(g: int64, xf: ptr<TtXf>, e: ptr<TtEdges>, depth: int64) -> bool {
+    if depth > 8 || self.budget <= 0 {
+        return false
+    }
+    self.budget = self.budget - 1
+    var ab: ptr<int64> = asptr(alloc(16))
+    if !self.glyphRange(g, ab) {
+        free(ab)
+        return false
+    }
+    var p = ab[0]
+    var end = ab[1]
+    free(ab)
+    if p == end {
+        return true
+    }
+    if p + 10 > end {
+        return false
+    }
+    var d = self.d
+    var nc = ttI16(d, p)
+    if nc < 0 {
+        return self.composite(p + 10, end, xf, e, depth)
+    }
+    var ep = p + 10
+    if ep + nc * 2 + 2 > end {
+        return false
+    }
+    var npts: int64 = 0
+    if nc > 0 {
+        npts = ttU16(d, ep + (nc - 1) * 2) + 1
+    }
+    self.budget = self.budget - npts
+    if self.budget < 0 {
+        return false                                                 // забагато точок (складені гліфи множать частини)
+    }
+    var q = ep + nc * 2
+    q = q + 2 + ttU16(d, q)                                          // інструкції пропускаємо
+    var fl: ptr<uint8> = asptr(alloc(npts + 1))
+    var xs: ptr<float64> = asptr(alloc(npts * 8 + 8))
+    var ys: ptr<float64> = asptr(alloc(npts * 8 + 8))
+    var ok = true
+    var i: int64 = 0
+    while i < npts && ok {                                           // прапорці з повтором
+        if q >= end {
+            ok = false
+        } else {
+            var f = d[q]
+            q = q + 1
+            fl[i] = f
+            i = i + 1
+            if (f & 8) != 0 {
+                if q >= end {
+                    ok = false
+                } else {
+                    var rep = int64(d[q])
+                    q = q + 1
+                    while rep > 0 && i < npts {
+                        fl[i] = f
+                        i = i + 1
+                        rep = rep - 1
+                    }
+                }
+            }
+        }
+    }
+    var v: int64 = 0
+    i = 0
+    while i < npts && ok {                                           // x
+        var f = fl[i]
+        if (f & 2) != 0 {
+            if q >= end {
+                ok = false
+            } else {
+                var dv = int64(d[q])
+                q = q + 1
+                if (f & 16) == 0 {
+                    dv = 0 - dv
+                }
+                v = v + dv
+            }
+        } else if (f & 16) == 0 {
+            if q + 2 > end {
+                ok = false
+            } else {
+                v = v + ttI16(d, q)
+                q = q + 2
+            }
+        }
+        xs[i] = float64(v)
+        i = i + 1
+    }
+    v = 0
+    i = 0
+    while i < npts && ok {                                           // y
+        var f = fl[i]
+        if (f & 4) != 0 {
+            if q >= end {
+                ok = false
+            } else {
+                var dv = int64(d[q])
+                q = q + 1
+                if (f & 32) == 0 {
+                    dv = 0 - dv
+                }
+                v = v + dv
+            }
+        } else if (f & 32) == 0 {
+            if q + 2 > end {
+                ok = false
+            } else {
+                v = v + ttI16(d, q)
+                q = q + 2
+            }
+        }
+        ys[i] = float64(v)
+        i = i + 1
+    }
+    if ok {
+        var start: int64 = 0
+        var k: int64 = 0
+        while k < nc {
+            var last = ttU16(d, ep + k * 2)
+            if last < start || last >= npts {
+                ok = false
+                k = nc
+            } else {
+                self.contour(fl, xs, ys, start, last, xf, e)
+                start = last + 1
+                k = k + 1
+            }
+        }
+    }
+    free(fl)
+    free(xs)
+    free(ys)
+    return ok
+}
+
+// один замкнений контур: між двома точками поза кривою - уявна точка на кривій посередині
+func Ttf.contour(fl: ptr<uint8>, xs: ptr<float64>, ys: ptr<float64>, a: int64, b: int64, xf: ptr<TtXf>, e: ptr<TtEdges>) {
+    var n = b - a + 1
+    if n < 2 {
+        return
+    }
+    // початкова точка на кривій
+    var sx: float64 = 0.0
+    var sy: float64 = 0.0
+    var first: int64 = -1
+    var allOff = false
+    var i: int64 = 0
+    while i < n && first < 0 {
+        if (fl[a + i] & 1) != 0 {
+            first = i
+        }
+        i = i + 1
+    }
+    if first < 0 {
+        // усі поза кривою: почати з середини останньої й першої; обійти всі n точок як керуючі, потім закрити в старт
+        sx = (xs[b] + xs[a]) / 2.0
+        sy = (ys[b] + ys[a]) / 2.0
+        first = n - 1
+        allOff = true
+    } else {
+        sx = xs[a + first]
+        sy = ys[a + first]
+    }
+    var cx = sx
+    var cy = sy
+    var hasCtl = false
+    var ctlX: float64 = 0.0
+    var ctlY: float64 = 0.0
+    var last = n
+    if allOff {
+        last = n + 1                                                 // старт - уявна точка, тож точок на одну більше
+    }
+    var k: int64 = 1
+    while k <= last {
+        var j = a + (first + k) % n
+        var px = xs[j]
+        var py = ys[j]
+        var on = (fl[j] & 1) != 0
+        if k == last {
+            px = sx
+            py = sy
+            on = true
+        }
+        if on {
+            if hasCtl {
+                ttQuad(e, ttPX(xf, cx, cy), ttPY(xf, cx, cy), ttPX(xf, ctlX, ctlY), ttPY(xf, ctlX, ctlY), ttPX(xf, px, py), ttPY(xf, px, py))
+            } else {
+                ttEdge(e, ttPX(xf, cx, cy), ttPY(xf, cx, cy), ttPX(xf, px, py), ttPY(xf, px, py))
+            }
+            cx = px
+            cy = py
+            hasCtl = false
+        } else {
+            if hasCtl {
+                var mx = (ctlX + px) / 2.0
+                var my = (ctlY + py) / 2.0
+                ttQuad(e, ttPX(xf, cx, cy), ttPY(xf, cx, cy), ttPX(xf, ctlX, ctlY), ttPY(xf, ctlX, ctlY), ttPX(xf, mx, my), ttPY(xf, mx, my))
+                cx = mx
+                cy = my
+            }
+            ctlX = px
+            ctlY = py
+            hasCtl = true
+        }
+        k = k + 1
+    }
+}
+
+func ttF2Dot14(d: ptr<uint8>, o: int64) -> float64 {
+    return float64(ttI16(d, o)) / 16384.0
+}
+
+// складений гліф: частини з перетворенням (зсув - лише ARGS_ARE_XY_VALUES; прив'язка за точками - пропускається)
+func Ttf.composite(p0: int64, end: int64, xf: ptr<TtXf>, e: ptr<TtEdges>, depth: int64) -> bool {
+    var d = self.d
+    var p = p0
+    var more = true
+    while more {
+        if p + 4 > end {
+            return false
+        }
+        var f = ttU16(d, p)
+        var g = ttU16(d, p + 2)
+        p = p + 4
+        var ax: int64 = 0
+        var ay: int64 = 0
+        if (f & 1) != 0 {
+            if p + 4 > end {
+                return false
+            }
+            ax = ttI16(d, p)
+            ay = ttI16(d, p + 2)
+            p = p + 4
+        } else {
+            if p + 2 > end {
+                return false
+            }
+            ax = int64(d[p])
+            ay = int64(d[p + 1])
+            if ax >= 128 {
+                ax = ax - 256
+            }
+            if ay >= 128 {
+                ay = ay - 256
+            }
+            p = p + 2
+        }
+        var a = 1.0
+        var b = 0.0
+        var c = 0.0
+        var dd = 1.0
+        var need: int64 = 0
+        if (f & 8) != 0 {
+            need = 2
+        } else if (f & 64) != 0 {
+            need = 4
+        } else if (f & 128) != 0 {
+            need = 8
+        }
+        if p + need > end {
+            return false
+        }
+        if (f & 8) != 0 {
+            a = ttF2Dot14(d, p)
+            dd = a
+            p = p + 2
+        } else if (f & 64) != 0 {
+            a = ttF2Dot14(d, p)
+            dd = ttF2Dot14(d, p + 2)
+            p = p + 4
+        } else if (f & 128) != 0 {
+            a = ttF2Dot14(d, p)
+            b = ttF2Dot14(d, p + 2)
+            c = ttF2Dot14(d, p + 4)
+            dd = ttF2Dot14(d, p + 6)
+            p = p + 8
+        }
+        if (f & 2) == 0 {
+            ax = 0                                                   // прив'язка за точками - рідкість, частина лишається на місці
+            ay = 0
+        }
+        // частина: спершу її матриця, потім зсув, потім батьківське перетворення
+        var x = new(TtXf)
+        x.a = xf.a * a + xf.c * b
+        x.b = xf.b * a + xf.d * b
+        x.c = xf.a * c + xf.c * dd
+        x.d = xf.b * c + xf.d * dd
+        x.dx = xf.a * float64(ax) + xf.c * float64(ay) + xf.dx
+        x.dy = xf.b * float64(ax) + xf.d * float64(ay) + xf.dy
+        x.s = xf.s
+        x.ox = xf.ox
+        x.oy = xf.oy
+        var ok = self.outline(g, x, e, depth + 1)
+        free(x)
+        if !ok {
+            return false
+        }
+        more = (f & 32) != 0
+    }
+    return true
+}
+
+// ---- растеризація
+
+// покриття 0..255 у буфер w x h, лівий верхній кут якого - піксель (left, top); ненульовий обхід
+func ttFill(e: ptr<TtEdges>, out: ptr<uint8>, w: int64, h: int64, left: int64, top: int64) {
+    var cov: ptr<float64> = asptr(alloc(w * 8 + 16))
+    var xs: ptr<float64> = asptr(alloc(e.n * 8 + 8))
+    var ws: ptr<int64> = asptr(alloc(e.n * 8 + 8))
+    var SUB: int64 = 16
+    for row in 0..h {
+        for i in 0..w {
+            cov[i] = 0.0
+        }
+        for sub in 0..SUB {
+            var y = float64(top + row) + (float64(sub) + 0.5) / float64(SUB)
+            // перетини підрядка з контуром, за зростанням x
+            var m: int64 = 0
+            for k in 0..e.n {
+                var o = k * 4
+                var y0 = e.v[o + 1]
+                var y1 = e.v[o + 3]
+                var down = y0 < y1
+                if (down && y >= y0 && y < y1) || (!down && y >= y1 && y < y0) {
+                    var x = e.v[o] + (e.v[o + 2] - e.v[o]) * (y - y0) / (y1 - y0) - float64(left)
+                    var j = m
+                    while j > 0 && xs[j - 1] > x {
+                        xs[j] = xs[j - 1]
+                        ws[j] = ws[j - 1]
+                        j = j - 1
+                    }
+                    xs[j] = x
+                    ws[j] = -1
+                    if down {
+                        ws[j] = 1
+                    }
+                    m = m + 1
+                }
+            }
+            var wind: int64 = 0
+            var from: float64 = 0.0
+            for k in 0..m {
+                if wind == 0 {
+                    from = xs[k]
+                }
+                wind = wind + ws[k]
+                if wind == 0 {
+                    ttSpan(cov, w, from, xs[k], 1.0 / float64(SUB))
+                }
+            }
+        }
+        for i in 0..w {
+            var c = cov[i]
+            if c > 1.0 {
+                c = 1.0
+            }
+            out[row * w + i] = uint8(int64(c * 255.0 + 0.5))
+        }
+    }
+    free(cov)
+    free(xs)
+    free(ws)
+}
+
+// проміжок [xa, xb) підрядка вагою wt: повні пікселі - wt, крайні - частка
+func ttSpan(cov: ptr<float64>, w: int64, xa0: float64, xb0: float64, wt: float64) {
+    var xa = xa0
+    var xb = xb0
+    if xa < 0.0 {
+        xa = 0.0
+    }
+    if xb > float64(w) {
+        xb = float64(w)
+    }
+    if xb <= xa {
+        return
+    }
+    var ia = int64(xa)
+    var ib = int64(xb)
+    if ia == ib {
+        cov[ia] = cov[ia] + (xb - xa) * wt
+        return
+    }
+    cov[ia] = cov[ia] + (float64(ia + 1) - xa) * wt
+    for i in ia + 1..ib {
+        cov[i] = cov[i] + wt
+    }
+    if ib < w {
+        cov[ib] = cov[ib] + (xb - float64(ib)) * wt
+    }
+}
+
+// колір argb з покриттям cov (0..255) поверх пікселя under
+func ttBlend(under: uint32, argb: uint32, cov: int64) -> uint32 {
+    var sa = (int64(argb >> 24) * cov + 127) / 255
+    if sa == 0 {
+        return under
+    }
+    var da = int64(under >> 24)
+    var oa = sa * 255 + da * (255 - sa)                              // альфа результату, помножена на 255
+    var r: uint32 = uint32((oa + 127) / 255) << 24
+    for k in 0..3 {
+        var sh = uint32(k * 8)
+        var s = int64((argb >> sh) & 255)
+        var u = int64((under >> sh) & 255)
+        r = r | (uint32((s * sa * 255 + u * da * (255 - sa) + oa / 2) / oa) << sh)
+    }
+    return r
+}
+
+// відсікти до [0, top] ще дробовим: у зіпсованому шрифті координати бувають будь-які
+func ttClamp(v: float64, top: int64) -> int64 {
+    if !(v > 0.0) {
+        return 0
+    }
+    if v >= float64(top) {
+        return top
+    }
+    return int64(v)
+}
+
+// гліф g розміром size з початком (x, y) на базовій лінії поверх px (ARGB, w x h); false - контур зіпсовано
+func Ttf.drawGlyph(g: int64, px: ptr<uint32>, w: int64, h: int64, x: float64, y: float64, size: float64, argb: uint32) -> bool {
+    var xf = new(TtXf)
+    xf.a = 1.0
+    xf.d = 1.0
+    xf.s = size / float64(self.upem)
+    xf.ox = x
+    xf.oy = y
+    var e = new(TtEdges)
+    self.budget = TT_BUDGET
+    var ok = self.outline(g, xf, e, 0)
+    free(xf)
+    if ok && e.n > 0 {
+        var x0 = e.v[0]
+        var x1 = x0
+        var y0 = e.v[1]
+        var y1 = y0
+        for i in 0..e.n * 2 {
+            x0 = ttMin(x0, e.v[i * 2])
+            x1 = 0.0 - ttMin(0.0 - x1, 0.0 - e.v[i * 2])
+            y0 = ttMin(y0, e.v[i * 2 + 1])
+            y1 = 0.0 - ttMin(0.0 - y1, 0.0 - e.v[i * 2 + 1])
+        }
+        var left = ttClamp(x0, w)
+        var top = ttClamp(y0, h)
+        var gw = ttClamp(x1 + 1.0, w) - left
+        var gh = ttClamp(y1 + 1.0, h) - top
+        if gw > 0 && gh > 0 {
+            var cov: ptr<uint8> = asptr(alloc(gw * gh))
+            ttFill(e, cov, gw, gh, left, top)
+            for r in 0..gh {
+                var line = px + (top + r) * w + left
+                for i in 0..gw {
+                    if cov[r * gw + i] != 0 {
+                        line[i] = ttBlend(line[i], argb, int64(cov[r * gw + i]))
+                    }
+                }
+            }
+            free(cov)
+        }
+    }
+    if e.v != null {
+        free(e.v)
+    }
+    free(e)
+    return ok
+}
+
+func ttMin(a: float64, b: float64) -> float64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+// ---- рядки UTF-8
+
+// код символу за адресою s і його довжина в байтах (у used); зіпсований байт - U+FFFD, довжина 1
+func ttChar(s: ptr<uint8>, used: ptr<int64>) -> int64 {
+    var c = int64(s[0])
+    used[0] = 1
+    if c < 0x80 {
+        return c
+    }
+    var more: int64 = 1
+    var low: int64 = 0x80
+    var v = c & 0x1F
+    if c >= 0xF0 {
+        more = 3
+        low = 0x10000
+        v = c & 7
+    } else if c >= 0xE0 {
+        more = 2
+        low = 0x800
+        v = c & 15
+    }
+    if c < 0xC0 || c > 0xF7 {
+        return 0xFFFD
+    }
+    for i in 1..more + 1 {
+        if (int64(s[i]) & 0xC0) != 0x80 {                            // і нуль у кінці рядка теж спиняє
+            return 0xFFFD
+        }
+        v = (v << 6) | (int64(s[i]) & 0x3F)
+    }
+    if v < low || v > 0x10FFFF {
+        return 0xFFFD
+    }
+    used[0] = more + 1
+    return v
+}
+
+// спільний обхід рядка: px == null - лише міряти. Повертає ширину найдовшого рядка в пікселях
+func ttRun(t: ptr<Ttf>, px: ptr<uint32>, w: int64, h: int64, x: float64, y: float64, size: float64, argb: uint32, s: ptr<uint8>) -> float64 {
+    if t == null || s == null || !(size > 0.0) || size > 4096.0 {
+        return 0.0
+    }
+    var k = size / float64(t.upem)
+    var pen: float64 = 0.0
+    var best: float64 = 0.0
+    var base = y
+    var prev: int64 = -1
+    var i: int64 = 0
+    var used: int64 = 0
+    while s[i] != 0 {
+        var c = ttChar(s + i, addr(used))
+        i = i + used
+        if c == 10 {
+            pen = 0.0
+            prev = -1
+            base = base + ttfLineHeight(t, size)
+        } else if c >= 32 {
+            var g = t.glyph(c)
+            if prev >= 0 && t.kernN > 0 {
+                pen = pen + float64(t.kerning(prev, g)) * k
+            }
+            if px != null {
+                t.drawGlyph(g, px, w, h, x + pen, base, size, argb)
+            }
+            pen = pen + float64(t.advance(g)) * k
+            prev = g
+            if pen > best {
+                best = pen
+            }
+        }
+    }
+    return best
+}
+
+// написати рядок кольором argb (0xAARRGGBB) поверх px; усе, що за краєм картинки, відсікається. Повертає ширину
+func ttfText(t: ptr<Ttf>, px: ptr<uint32>, w: int64, h: int64, x: float64, y: float64, size: float64, argb: uint32, s: ptr<uint8>) -> float64 {
+    return ttRun(t, px, w, h, x, y, size, argb, s)
+}
+
+// ширина рядка (найдовшого, якщо є «\n») у пікселях - щоб вирівняти праворуч чи посередині
+func ttfWidth(t: ptr<Ttf>, size: float64, s: ptr<uint8>) -> float64 {
+    return ttRun(t, null, 0, 0, 0.0, 0.0, size, 0, s)
+}
+
+// відстань між базовими лініями сусідніх рядків
+func ttfLineHeight(t: ptr<Ttf>, size: float64) -> float64 {
+    return float64(t.ascent - t.descent + t.lineGap) * size / float64(t.upem)
+}
+
+// скільки пікселів над базовою лінією: щоб верх тексту був на y, пиши на базовій лінії y + ttfAscent(...)
+func ttfAscent(t: ptr<Ttf>, size: float64) -> float64 {
+    return float64(t.ascent) * size / float64(t.upem)
+}

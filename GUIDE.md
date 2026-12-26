@@ -767,6 +767,34 @@ Evaluate arguments BEFORE `dynBegin` (`dynCall`/`dynSym` inside `dynBegin..dynRu
 NyxilumLang, no structs by value, don't use `tls()` in such a program. Example - `tests/systems/gl_triangle.nx`
 (run it only in a virtual screen: `bash tests/systems/gl_triangle.sh`).
 
+### Text on pictures and writing PNG (`sys/ttf`, `sys/pngenc`)
+
+`import "sys/ttf"` draws text with any TrueType (`.ttf`) font into an ARGB pixel buffer; `import "sys/pngenc"` writes such a
+buffer as PNG (`sys/image` reads PNG, JPEG and WebP into the same kind of buffer). Both are our own code, no libraries:
+
+```nx
+import "sys/std"
+import "sys/ttf"
+import "sys/pngenc"
+
+func main() {
+    var n: int64 = 0
+    var file = fileReadAll("font.ttf", addr(n))
+    var font = ttfOpen(file, n)             // null - not TrueType or damaged
+    var px: ptr<uint32> = asptr(alloc(400 * 100 * 4))
+    for i in 0..400 * 100 { px[i] = 0xFF14141C }
+    ttfText(font, px, 400, 100, 20.0, 60.0, 40.0, 0xFF2ECC71, "Hello!")
+    pngSave("hello.png", px, 400, 100)
+    free(px)
+    ttfFree(font)
+    free(file)
+}
+```
+
+`ttfText(font, px, w, h, x, y, size, color, text)`: `(x, y)` is the start of the baseline, `\n` starts a new line, everything
+outside the picture is clipped; it returns the width. `ttfWidth(font, size, text)` only measures (to centre a title),
+`ttfAscent` and `ttfLineHeight` help with vertical layout. Not supported: `.otf` with CFF outlines, `.ttc`, GPOS kerning.
+
 ### Sound in system mode (`sys/sound`, S10; Linux x86-64)
 `import "sys/sound"` - PCM output through `libasound.so.2` (ALSA; PipeWire and PulseAudio work through it via the
 `pipewire-alsa`/`pulse` plugins; raw `/dev/snd` would take the device away from PipeWire). Format: signed 16-bit,
