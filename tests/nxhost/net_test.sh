@@ -77,7 +77,8 @@ if [ $HAVE_TLS = 1 ]; then
     echo "1. HTTP-клієнт, tcp*, WebSocket-клієнт проти python (localhost)"
     for who in c n; do
         timeout 900 "$(bin $who)" net_test_client.nx "$HP" "$TP" "$DEAD" > cl_$who.log 2>&1
-        sed -i "s/$HP/HTTPPORT/g; s/$TP/TCPPORT/g; s/$DEAD/DEAD/g" cl_$who.log
+        # \b: порт 30000 - не частина числа 300000 з самого тесту (CI 26.12)
+        sed -i "s/\b$HP\b/HTTPPORT/g; s/\b$TP\b/TCPPORT/g; s/\b$DEAD\b/DEAD/g" cl_$who.log
     done
     cgold client.log cl_c.log
     check "клієнт http/tcp/ws" cl_c.log cl_n.log
@@ -89,7 +90,7 @@ if [ $HAVE_TLS = 1 ]; then
         for who in c n; do
             if [ $mode = ca ]; then export SSL_CERT_FILE="$W/tls/cert.pem"; else unset SSL_CERT_FILE; fi
             timeout 900 "$(bin $who)" net_test_tls.nx "$SP" "$HP" "$DEAD" > tl_${mode}_$who.log 2>&1
-            sed -i "s/$SP/TLSPORT/g; s/$HP/HTTPPORT/g; s/$DEAD/DEAD/g" tl_${mode}_$who.log
+            sed -i "s/\b$SP\b/TLSPORT/g; s/\b$HP\b/HTTPPORT/g; s/\b$DEAD\b/DEAD/g" tl_${mode}_$who.log
         done
         unset SSL_CERT_FILE
         cgold tls_$mode.log tl_${mode}_c.log
@@ -120,7 +121,7 @@ for sv in c n; do
         timeout 900 "$(bin $cl)" net_test_client2.nx "$port" "$DEAD" > cl2_$sv$cl.log 2>&1
         sleep 1
         kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
-        sed -i "s/$port/PORT/g; s/$DEAD/DEAD/g" srv_$sv$cl.log cl2_$sv$cl.log
+        sed -i "s/\b$port\b/PORT/g; s/\b$DEAD\b/DEAD/g" srv_$sv$cl.log cl2_$sv$cl.log
         # два одночасні WS-з'єднання (one/two) друкують навперемін: print скидається перед wsReceive
         # (12.12), тож порядок МІЖ ними залежить від часу - у їхніх місцях спершу рядки one, потім two
         # (порядок усередині з'єднання зберігається)

@@ -72,7 +72,7 @@ for sv in $SIDES; do
         timeout 120 "$(bin $cl)" net_client.nx "$port" "$dead" > "cl_$sv$cl.log" 2>&1
         sleep 1
         kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
-        sed -i "s/$port/PORT/g; s/$dead/DEAD/g" "srv_$sv$cl.log" "cl_$sv$cl.log"
+        sed -i "s/\b$port\b/PORT/g; s/\b$dead\b/DEAD/g" "srv_$sv$cl.log" "cl_$sv$cl.log"
         # вада .NET HttpListener на IPv6 (сервер C# слухає лише ::1 на деяких
         # машинах): HTTP/1.0 без Host -> "Invalid url: http://[:PORT" (400); на
         # IPv4 той самий C# дає 404, як nx-next - порівнюємо з IPv4-поведінкою
