@@ -1,7 +1,127 @@
 // lib/url.nx — розбір URL підключення до БД (postgres://, mysql://) з
 // percent-декодуванням (пароль з "@", ":" чи кирилицею пишеться як %40, %3A,
 // %D0%9F...). Спільний для lib/postgres.nx і lib/mysql.nx.
+//
+// Тут же - спільне читання з сокета для драйверів БД (dbRecv): запит може думати довше за 30 с тайм-ауту сокета,
+// а після обриву посеред відповіді з'єднання більше не вживається (інакше наступний запит отримав би чужу відповідь).
 import "bytes.nx"
+
+extern func tcpReadable(conn, ms)
+
+// Стан з'єднання драйвера: name - префікс помилок; ?timeout=секунди - найдовше очікування відповіді на запит
+// (0 або нема - без межі), ?maxMessage=байти - межа одного повідомлення сервера (типово 64 МБ)
+func dbConnState(name, cfg) {
+    var conn = newMap()
+    mapSet(conn, "name", name)
+    mapSet(conn, "busy", false)
+    mapSet(conn, "broken", false)
+    mapSet(conn, "timeoutMs", 0)
+    mapSet(conn, "maxMessage", 67108864)
+    // exact: цілі поза 2^53 і DECIMAL/NUMERIC - рядками, без втрати цифр (?exact=true)
+    mapSet(conn, "exact", mapHas(cfg, "exact") && mapGet(cfg, "exact") == "true")
+    if mapHas(cfg, "maxMessage") {
+        // до підключення: хибне значення - помилка без відкритого сокета
+        var mm = mapGet(cfg, "maxMessage")
+        if !regexTest(mm, "^[0-9]{1,10}$") || toDouble(mm) < 1024 || toDouble(mm) > 2147483647 {
+            throw name + ": ?maxMessage= - кількість байтів від 1024 до 2147483647 (маємо \"" + mm + "\")"
+        }
+        mapSet(conn, "maxMessage", toInt(mm))
+    }
+    if mapHas(cfg, "timeout") {
+        var ts = mapGet(cfg, "timeout")
+        if !regexTest(ts, "^[0-9]{1,6}$") {
+            throw name + ": ?timeout= - секунди, 0 - без межі (маємо \"" + ts + "\")"
+        }
+        mapSet(conn, "timeoutMs", toInt(ts) * 1000)
+    }
+    return conn
+}
+
+// З'єднання далі непридатне (обрив, тайм-аут, зіпсована відповідь): закрити
+func dbBreak(conn) {
+    mapSet(conn, "broken", true)
+    try {
+        tcpClose(mapGet(conn, "sock"))
+    } catch (e) {
+    }
+}
+
+// Початок запиту. busy лишається true, якщо попередній запит не дочитано
+func dbBegin(conn) {
+    if mapGet(conn, "broken") {
+        throw mapGet(conn, "name") + ": з'єднання закрите (обрив або помилка раніше) - підключись знову"
+    }
+    if mapGet(conn, "busy") {
+        throw mapGet(conn, "name") + ": попередній запит на цьому з'єднанні ще не завершено"
+    }
+    mapSet(conn, "busy", true)
+}
+
+// Рівно n байтів. Перед першими байтами повідомлення (first) чекає відповіді скільки треба (timeoutMs)
+func dbRecv(conn, n, first) {
+    var sock = mapGet(conn, "sock")
+    if first {
+        var left = mapGet(conn, "timeoutMs")
+        var limited = left > 0
+        while true {
+            var step = 1000000
+            if limited && left < step {
+                step = left
+            }
+            if tcpReadable(sock, step) {
+                break
+            }
+            left = left - step
+            if limited && left <= 0 {
+                dbBreak(conn)
+                throw mapGet(conn, "name") + ": сервер не відповів за " + toString(mapGet(conn, "timeoutMs") / 1000) + " с (?timeout=)"
+            }
+        }
+    }
+    try {
+        return tcpReceive(sock, n)
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+}
+
+func dbSend(conn, bytes) {
+    try {
+        tcpSend(mapGet(conn, "sock"), bytes)
+    } catch (e) {
+        dbBreak(conn)
+        throw e
+    }
+}
+
+// Ціле (рядок цифр) точно вміщується в число? |n| <= 2^53
+func dbSafeInt(text) {
+    var d = text
+    if startsWith(d, "-") {
+        d = substring(d, 1)
+    }
+    if len(d) < 16 {
+        return true
+    }
+    return len(d) == 16 && toDouble(d) <= 9007199254740992 && d != "9007199254740993"
+}
+
+// Для значення в адресі: усе, крім літер, цифр і -_.~, стає %XX (байти UTF-8)
+func urlPercentEncode(s) {
+    if regexTest(s, "^[A-Za-z0-9_.~-]*$") {
+        return s
+    }
+    var out = []
+    for b in utf8Encode(s) {
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126 {
+            append(out, fromCharCode(b))
+        } else {
+            append(out, "%" + toUpper(bytesToHex([b])))
+        }
+    }
+    return join(out, "")
+}
 
 func urlPercentDecode(s) {
     if indexOf(s, "%") < 0 {
@@ -25,6 +145,23 @@ func urlPercentDecode(s) {
 
 // scheme://user:pass@host:port/db?key=value&... -> мапа {user, password,
 // host, port, database, <query-параметри>}. database за замовчуванням = user.
+// Порт не цитуємо: якщо в паролі є незакодовані "/", "?" чи "@", на місці порту опиняється шматок пароля
+func _urlPort(text) {
+    if !regexTest(text, "^[0-9]{1,5}$") || toInt(text) > 65535 || toInt(text) == 0 {
+        throw "адреса бази: порт - число 1..65535 (символи / ? # @ : % у паролі треба кодувати: urlPercentEncode)"
+    }
+    return toInt(text)
+}
+
+// Невідомий параметр адреси - помилка: описка в tls= не має тихо вимкнути шифрування
+func dbKnownParams(conn, cfg, known) {
+    for k in mapKeys(cfg) {
+        if !contains(["user", "password", "host", "port", "database", "timeout", "maxMessage", "exact"], k) && !contains(known, k) {
+            throw mapGet(conn, "name") + ": невідомий параметр адреси ?" + k + "="
+        }
+    }
+}
+
 func dbParseUrl(url, defaultPort, defaultUser) {
     var rest = url
     var schemeEnd = indexOf(rest, "://")
@@ -87,13 +224,27 @@ func dbParseUrl(url, defaultPort, defaultUser) {
         var rb = indexOf(hostPort, "]")
         mapSet(cfg, "host", substring(hostPort, 1, rb - 1))
         if rb + 1 < len(hostPort) && substring(hostPort, rb + 1, 1) == ":" {
-            mapSet(cfg, "port", toInt(substring(hostPort, rb + 2)))
+            mapSet(cfg, "port", _urlPort(substring(hostPort, rb + 2)))
         }
     } else if pc >= 0 {
         mapSet(cfg, "host", substring(hostPort, 0, pc))
-        mapSet(cfg, "port", toInt(substring(hostPort, pc + 1)))
+        mapSet(cfg, "port", _urlPort(substring(hostPort, pc + 1)))
     } else {
         mapSet(cfg, "host", hostPort)
     }
     return cfg
+}
+
+// Параметр-масив - це байти: не 0..255 - помилка ДО відправлення (сокет узяв би лише молодші 8 бітів)
+func dbCheckBytes(conn, v) {
+    var ok = true
+    try {
+        ok = len(v) == 0 || (min(v) >= 0 && max(v) <= 255)
+    } catch (e) {
+        ok = false
+    }
+    if !ok {
+        throw mapGet(conn, "name") + ": параметр-масив - це байти, числа 0..255"
+    }
+    return v
 }

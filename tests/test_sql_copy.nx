@@ -1,0 +1,335 @@
+// lib/sql.nx, sqlCopy: незвичні схеми (аудит 25.12.2026). Кожна перевірка - у своїх порожніх базах nx_copy_a/nx_copy_b
+// (MySQL) і схемах nx_copy_a/nx_copy_b (Postgres). NX_TEST_MARIADB_URL (необов'язково) - ще й MySQL <-> MariaDB.
+import "../lib/testing.nx" { assertEqual, assertTrue }
+import "../lib/sql.nx"
+
+func eq(a, b, what) {
+    assertEqual(toJson(a), toJson(b), what)
+}
+
+func one(k, v) {
+    var m = newMap()
+    mapSet(m, k, v)
+    return m
+}
+
+// Порожня база на тому ж сервері
+func fresh(url, name) {
+    var db = sqlConnect(url)
+    if sqlKind(db) == "mysql" {
+        sqlExec(db, "DROP DATABASE IF EXISTS " + name, [])
+        sqlExec(db, "CREATE DATABASE " + name + " CHARACTER SET utf8mb4", [])
+        sqlExec(db, "USE " + name, [])
+    } else {
+        sqlExec(db, "SET client_min_messages = warning", [])
+        sqlExec(db, "DROP SCHEMA IF EXISTS " + name + " CASCADE", [])
+        sqlExec(db, "CREATE SCHEMA " + name, [])
+        sqlExec(db, "SET search_path = " + name, [])
+    }
+    return db
+}
+
+func done(db, name) {
+    if sqlKind(db) == "mysql" {
+        sqlExec(db, "DROP DATABASE " + name, [])
+    } else {
+        sqlExec(db, "DROP SCHEMA " + name + " CASCADE", [])
+    }
+    sqlClose(db)
+}
+
+func run(db, list) {
+    for q in list {
+        sqlExec(db, q, [])
+    }
+}
+
+func val(db, sql) {
+    return mapValues(sqlOne(db, sql, []))[0]
+}
+
+func noted(rep, part) {
+    for n in mapGet(rep, "notes") {
+        if contains(n, part) {
+            return true
+        }
+    }
+    print(mapGet(rep, "notes"))
+    return false
+}
+
+func fails(fn) {
+    try {
+        fn()
+    } catch (e) {
+        return toString(e)
+    }
+    return ""
+}
+
+func pgToMy(pgUrl, myUrl) {
+    var a = fresh(pgUrl, "nx_copy_a")
+    var b = fresh(myUrl, "nx_copy_b")
+    run(a, ["SET bytea_output = 'escape'", "SET IntervalStyle = 'iso_8601'",
+        "CREATE TYPE mood AS ENUM ('ok', 'no')",
+        "CREATE TABLE t (id bigserial PRIMARY KEY, b bytea, bd bytea DEFAULT '\\x00ff', free numeric, tiny numeric, j jsonb, tags text[], ip inet UNIQUE, m mood, iv interval, ts timestamptz DEFAULT '2026-01-01 10:00:00+00', doc text)",
+        "CREATE INDEX t_doc ON t USING gin (to_tsvector('simple', doc))", "CREATE INDEX t_part ON t (doc) WHERE id > 5",
+        "INSERT INTO t(b, free, tiny, j, tags, ip, m, iv, doc) VALUES ('\\x005c41ff', 1.25, 1e-40, '{\"n\":123456789012345678901234567890,\"s\":\"12345678901234567890\"}', '{a,b}', '10.0.0.1', 'ok', '1 day', repeat('д', 3000))",
+        "INSERT INTO t(id) VALUES (50)", "SELECT setval('t_id_seq', 99)", "DELETE FROM t WHERE id = 50",
+        "CREATE TABLE p (id int PRIMARY KEY)", "CREATE TABLE a_kid (p int CONSTRAINT fk_p REFERENCES p)", "CREATE TABLE b_kid (p int CONSTRAINT fk_p REFERENCES p DEFERRABLE)",
+        "CREATE TABLE usr (id text PRIMARY KEY)", "CREATE TABLE post (id text PRIMARY KEY, author text REFERENCES usr)", "INSERT INTO usr VALUES ('c1')", "INSERT INTO post VALUES ('p1', 'c1')",
+        "CREATE TABLE par (x int)", "CREATE TABLE kid (y int) INHERITS (par)", "INSERT INTO kid VALUES (1, 2)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x", "CREATE SEQUENCE lone", "COMMENT ON TABLE p IS 'щось'"])
+    var rep = sqlCopy(a, b, null)
+    eq(val(b, "SELECT b FROM t"), [0, 92, 65, 255], "bytea за bytea_output = escape")
+    assertEqual(toInt(val(b, "SELECT COUNT(*) FROM t")), 1, "рядки t")
+    assertEqual(toDouble(val(b, "SELECT free FROM t")), 1.25, "numeric без меж")
+    assertEqual(len(val(b, "SELECT tiny FROM t")), 42, "numeric 1e-40 - текстом, без округлення")
+    assertEqual(toInt(val(b, "SELECT COUNT(*) FROM par")), 0, "успадкування: рядок нащадка лише в нащадку")
+    assertEqual(toInt(val(b, "SELECT COUNT(*) FROM kid")), 1, "успадкування: нащадок")
+    assertEqual(sqlInsert(b, "t", one("doc", "x")), 100, "лічильник - як у джерелі")
+    assertEqual(len(sqlForeignKeys(b, "a_kid")) + len(sqlForeignKeys(b, "b_kid")), 2, "однойменні зовнішні ключі")
+    for part in ["t.bd: DEFAULT двійкової", "t.free: numeric без меж", "t.tiny: numeric", "t.j: у JSON", "t.tags: text[]", "t.ip: inet", "t.m: свій тип", "t.iv: interval",
+        "індекс t.t_doc", "індекс t.t_part", "b_kid.fk_p: DEFERRABLE", "успадкування", "матеріалізоване подання mv", "послідовність lone", "коментар p"] {
+        assertTrue(noted(rep, part), "pg -> mysql, у notes: " + part)
+    }
+    assertEqual(val(a, "SHOW bytea_output"), "escape", "сеанс джерела відновлено")
+    done(a, "nx_copy_a")
+    done(b, "nx_copy_b")
+}
+
+func myToPg(myUrl, pgUrl) {
+    var a = fresh(myUrl, "nx_copy_a")
+    var b = fresh(pgUrl, "nx_copy_b")
+    run(a, ["CREATE TABLE u (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50) UNIQUE COLLATE utf8mb4_general_ci DEFAULT 'l1\\nl2\\'q\\\\', b VARBINARY(8) DEFAULT 'ab', bits BIT(8) DEFAULT b'101', one BIT(1) DEFAULT b'1', body TEXT, KEY pre (body(20))) COMMENT 'люди'",
+        "CREATE TABLE posts (id BIGINT UNSIGNED PRIMARY KEY, user_id BIGINT UNSIGNED, KEY byuser (user_id DESC), CONSTRAINT posts_user FOREIGN KEY (user_id) REFERENCES u(id))",
+        "INSERT INTO u(id, name) VALUES (1, 'a')", "INSERT INTO posts VALUES (18446744073709551615, 1)", "INSERT INTO u(id, name) VALUES (40, 'b')", "DELETE FROM u WHERE id = 40"])
+    var rep = sqlCopy(a, b, null)
+    assertEqual(toString(val(b, "SELECT id::text FROM posts WHERE user_id = 1")), "18446744073709551615", "ключ на BIGINT UNSIGNED (Laravel)")
+    // MariaDB до 10.8 саме слово DESC мовчки пропускає
+    var desc = false
+    for ix in sqlIndexes(a, "posts") {
+        desc = desc || (mapGet(ix, "n") == "byuser" && mapGet(ix, "descs")[0])
+    }
+    assertEqual(contains(val(b, "SELECT indexdef FROM pg_indexes WHERE schemaname = 'nx_copy_b' AND indexname LIKE '%byuser'"), "DESC"), desc, "індекс за спаданням")
+    assertEqual(sqlInsert(b, "u", newMap()), 41, "BIGINT UNSIGNED AUTO_INCREMENT -> identity, лічильник джерела")
+    var r = sqlOne(b, "SELECT name, bits, one FROM u WHERE id = 41", [])
+    assertEqual(mapGet(r, "name"), "l1\nl2'q\\", "DEFAULT з переносом, лапкою й рискою")
+    assertEqual(toInt(mapGet(r, "bits")), 5, "DEFAULT b'101'")
+    assertEqual(mapGet(r, "one"), true, "DEFAULT b'1'")
+    for part in ["u.id: BIGINT UNSIGNED", "u.b: DEFAULT двійкової", "індекс u.pre", "u.name: UNIQUE розрізнятиме", "коментар таблиці u"] {
+        assertTrue(noted(rep, part), "mysql -> pg, у notes: " + part)
+    }
+    done(a, "nx_copy_a")
+    done(b, "nx_copy_b")
+}
+
+// Те саме в тій самій базі: рідні типи, префіксні індекси
+func sameMysql(urlA, urlB) {
+    var a = fresh(urlA, "nx_copy_a")
+    var b = fresh(urlB, "nx_copy_b")
+    run(a, ["CREATE TABLE s (id INT AUTO_INCREMENT PRIMARY KEY, e ENUM('x','y;(') DEFAULT 'x', body TEXT, bits BIT(8) DEFAULT b'101', d DATETIME(3), g SET('a','b'), KEY pre (body(20)), UNIQUE KEY two (e, d))",
+        "INSERT INTO s(body, bits, d, g) VALUES ('тіло', b'11', '2026-01-02 03:04:05.678', 'a,b')", "ALTER TABLE s AUTO_INCREMENT = 77"])
+    sqlCopy(a, b, null)
+    var q = "SELECT id, e, body, bits, d, g FROM s"
+    eq(sqlQuery(b, q, []), sqlQuery(a, q, []), "mysql -> mysql: дані")
+    assertEqual(sqlInsert(b, "s", one("body", "ще")), 77, "mysql -> mysql: лічильник")
+    assertEqual(toInt(val(b, "SELECT bits FROM s WHERE id = 77")), 5, "mysql -> mysql: DEFAULT BIT")
+    assertEqual(toInt(mapGet(sqlIndexes(b, "s")[0], "subs")[0]), 20, "mysql -> mysql: префікс індексу")
+    done(a, "nx_copy_a")
+    done(b, "nx_copy_b")
+}
+
+func samePg(url) {
+    var a = fresh(url, "nx_copy_a")
+    var b = fresh(url, "nx_copy_b")
+    run(a, ["CREATE TABLE s (id serial PRIMARY KEY, tags text[] DEFAULT '{a}', iv interval, b bytea DEFAULT '\\x00ff', n numeric, tz timestamptz)",
+        "INSERT INTO s(iv, n, tz) VALUES ('1 day 02:00', 1e-40, '2026-01-01 10:00:00.123456+02')"])
+    sqlCopy(a, b, null)
+    var q = "SELECT id, tags, iv, b, n::text AS n, tz FROM s"
+    eq(sqlQuery(b, q, []), sqlQuery(a, q, []), "pg -> pg: дані")
+    assertEqual(sqlInsert(b, "s", newMap()), 2, "pg -> pg: лічильник")
+    eq(val(b, "SELECT b FROM s WHERE id = 2"), [0, 255], "pg -> pg: DEFAULT bytea")
+    done(a, "nx_copy_a")
+    done(b, "nx_copy_b")
+}
+
+// Дописування в наявні таблиці: усе або нічого, ключі діють, лічильник не йде назад
+func appending(urlA, urlB) {
+    var a = fresh(urlA, "nx_copy_a")
+    var b = fresh(urlB, "nx_copy_b")
+    var k = sqlKind(a) + " -> " + sqlKind(b) + ", append: "
+    var auto = "GENERATED BY DEFAULT AS IDENTITY"
+    if sqlKind(b) == "mysql" {
+        auto = "AUTO_INCREMENT"
+    }
+    run(a, ["CREATE TABLE a_kid (id INT PRIMARY KEY, p INT)", "CREATE TABLE z_par (id INT PRIMARY KEY)", "CREATE TABLE new_t (x INT)",
+        "INSERT INTO z_par VALUES (5)", "INSERT INTO a_kid VALUES (1, 5)", "INSERT INTO new_t VALUES (1)"])
+    run(b, ["CREATE TABLE z_par (id INT " + auto + " PRIMARY KEY)", "CREATE TABLE a_kid (id INT PRIMARY KEY, p INT, CONSTRAINT kid_fk FOREIGN KEY (p) REFERENCES z_par(id))"])
+    if sqlKind(b) == "mysql" {
+        run(b, ["ALTER TABLE z_par AUTO_INCREMENT = 1000"])
+    } else {
+        run(b, ["SELECT setval(pg_get_serial_sequence('z_par', 'id'), 999)"])
+    }
+    var opts = one("append", true)
+    mapSet(opts, "progress", func(t, n) {
+        if t == "new_t" {
+            throw "обрив"
+        }
+    })
+    assertEqual(fails(func() { sqlCopy(a, b, opts) }), "обрив", k + "перша помилка")
+    assertEqual(toInt(val(b, "SELECT COUNT(*) FROM a_kid")) + toInt(val(b, "SELECT COUNT(*) FROM z_par")), 0, k + "при помилці наявні таблиці - як були")
+    assertTrue(!contains(sqlTables(b), "new_t"), k + "нову прибрано")
+    sqlExec(a, "INSERT INTO a_kid VALUES (2, 777)", [])
+    assertTrue(fails(func() { sqlCopy(a, b, one("append", true)) }) != "", k + "рядок-сирота - помилка")
+    sqlExec(a, "DELETE FROM a_kid WHERE id = 2", [])
+    var rep = sqlCopy(a, b, one("append", true))
+    eq([mapGet(mapGet(rep, "tables"), "a_kid"), mapGet(mapGet(rep, "tables"), "z_par"), mapGet(mapGet(rep, "tables"), "new_t")], [1, 1, 1], k + "дописано")
+    assertEqual(sqlInsert(b, "z_par", newMap()), 1000, k + "лічильник не пішов назад")
+    // нова таблиця з посиланням на себе - разом з дописуванням; лічильник джерела - і в наявну
+    run(a, ["DELETE FROM a_kid", "DELETE FROM z_par", "INSERT INTO z_par VALUES (2000)", "DROP TABLE new_t",
+        "CREATE TABLE cat (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES cat(id))", "INSERT INTO cat VALUES (1, NULL)", "INSERT INTO cat VALUES (2, 1)", "UPDATE cat SET parent = 2 WHERE id = 1"])
+    sqlCopy(a, b, one("append", true))
+    assertEqual(toInt(val(b, "SELECT COUNT(*) FROM cat")), 2, k + "нова таблиця з посиланням на себе")
+    assertEqual(sqlInsert(b, "z_par", newMap()), 2001, k + "лічильник пішов уперед")
+    // вужча колонка приймача: помилка, а не тихе округлення
+    for pair in [["DECIMAL(10,4)", "DECIMAL(10,1)", "1.555"], ["TIMESTAMP(6)", "TIMESTAMP(0)", "2026-01-01 10:00:00.9"], ["VARCHAR(10)", "VARCHAR(3)", "abc  "], ["DOUBLE PRECISION", "INT", "1.5"]] {
+        for d in [a, b] {
+            for t in sqlTables(d) {
+                if t == "nar" {
+                    sqlExec(d, "DROP TABLE nar", [])
+                }
+            }
+        }
+        run(a, ["CREATE TABLE nar (v " + pair[0] + ")", "INSERT INTO nar VALUES ('" + pair[2] + "')"])
+        run(b, ["CREATE TABLE nar (v " + pair[1] + ")"])
+        var opt = one("append", true)
+        mapSet(opt, "tables", ["nar"])
+        assertTrue(contains(fails(func() { sqlCopy(a, b, opt) }), "вужчий тип"), k + "вужча колонка " + pair[1])
+    }
+    done(a, "nx_copy_a")
+    done(b, "nx_copy_b")
+}
+
+// Аудит 25.12.2026: NaN та нескінченність Postgres, змішані колонки SQLite
+func odd(pgUrl) {
+    var a = fresh(pgUrl, "nx_copy_a")
+    var l = sqlConnect("sqlite::memory:")
+    run(a, ["CREATE TABLE f (id int PRIMARY KEY, d double precision, r real)", "INSERT INTO f VALUES (1, 'NaN', 'Infinity'), (2, '-Infinity', 1.5)"])
+    var rep = sqlCopy(a, l, null)
+    eq(mapValues(sqlOne(l, "SELECT group_concat(typeof(d) || typeof(r)) AS t, sum(d < 0) AS n, sum(r > 1e300) AS p FROM f", [])), ["nullreal,realreal", 1, 1], "pg -> sqlite: NaN, Infinity")
+    assertTrue(noted(rep, "f.d: NaN у SQLite немає"), "NaN - у notes")
+    run(l, ["DROP TABLE f", "CREATE TABLE mix (id INTEGER PRIMARY KEY, x, y BLOB)", "INSERT INTO mix VALUES (1, 1, 1), (2, x'41', 'txt')"])
+    rep = sqlCopy(l, a, null)
+    for part in ["mix.x: числа й текст", "mix.y: оголошено BLOB"] {
+        assertTrue(noted(rep, part), "sqlite -> pg, у notes: " + part)
+    }
+    sqlClose(l)
+    done(a, "nx_copy_a")
+}
+
+func swallowed(url) {
+    var db = fresh(url, "nx_copy_a")
+    sqlExec(db, "CREATE TABLE t (id INT PRIMARY KEY)", [])
+    var e = fails(func() {
+        sqlTx(db, func(d) {
+            sqlExec(d, "INSERT INTO t VALUES (1)", [])
+            fails(func() { sqlExec(d, "INSERT INTO t VALUES (1)", []) })
+        })
+    })
+    var n = toInt(val(db, "SELECT COUNT(*) FROM t"))
+    // MySQL помилковий запит скасовує сам, решту фіксує; Postgres - усю транзакцію, і про це треба сказати
+    if sqlKind(db) == "mysql" {
+        assertTrue(e == "" && n == 1, "sqlTx з проковтнутою помилкою, mysql")
+    } else {
+        assertTrue(contains(e, "скасував транзакцію") && n == 0, "sqlTx з проковтнутою помилкою, pg")
+    }
+    assertTrue(contains(fails(func() { sqlQuery(db, "SELECT ?", [[300]]) }), "0..255") && contains(fails(func() { sqlQuery(db, "SELECT ?", [["a"]]) }), "0..255"), "параметр-масив не з байтів")
+    assertEqual(toInt(val(db, "SELECT 5 AS x")), 5, "і з'єднання живе")
+    done(db, "nx_copy_a")
+}
+
+// Текст SQLite у наявну колонку часу: точно, за UTC з приміткою або помилка ("")
+func textTime(url, cases) {
+    var to = sqlConnect(url)
+    var lite = sqlConnect("sqlite::memory:")
+    sqlExec(lite, "CREATE TABLE nx_tt (id INTEGER PRIMARY KEY, a TEXT)", [])
+    var opt = one("append", true)
+    mapSet(opt, "tables", ["nx_tt"])
+    for c in cases {
+        sqlExec(to, "DROP TABLE IF EXISTS nx_tt", [])
+        sqlExec(to, "CREATE TABLE nx_tt (id int PRIMARY KEY, a " + c[0] + ")", [])
+        sqlExec(lite, "DELETE FROM nx_tt", [])
+        sqlExec(lite, "INSERT INTO nx_tt VALUES (1, ?)", [c[1]])
+        var what = sqlKind(to) + " " + c[0] + " <- " + c[1]
+        if c[2] == "" {
+            assertTrue(fails(func() { sqlCopy(lite, to, opt) }) != "", what + " - помилка")
+        } else {
+            var rep = sqlCopy(lite, to, opt)
+            var type = "char(40)"
+            if sqlKind(to) == "postgres" {
+                type = "text"
+            }
+            eq(val(to, "SELECT CAST(a AS " + type + ") FROM nx_tt"), c[2], what)
+            assertEqual(contains(toJson(mapGet(rep, "notes")), "за Грінвічем"), len(c) > 3, what + " - примітка")
+        }
+    }
+    sqlExec(to, "DROP TABLE nx_tt", [])
+    sqlClose(lite)
+    sqlClose(to)
+}
+
+func textTimes(my, pg) {
+    textTime(my, [["datetime", "2020-12-10 11:00:00", "2020-12-10 11:00:00"], ["datetime", "2020-02-29T23:00:00-02", "2020-03-01 01:00:00", true], ["datetime", "2021-02-30 10:00:00Z", ""], ["datetime", "2021-01-01 10:00:00.5", ""],
+        ["timestamp NULL", "2021-01-01 10:00:00Z", "2021-01-01 10:00:00"], ["timestamp NULL", "2021-01-01 10:00:00 +05:00", "2021-01-01 05:00:00"], ["time", "100:00:00", "100:00:00"], ["time", "-10:00:00", "-10:00:00"], ["time", "10:00:00  ", "10:00:00"],
+        ["date", "2020-12-10  ", "2020-12-10"], ["date", "2020-12-10 11:00", ""], ["date", "", ""]])
+    textTime(pg, [["timetz", "2024-03-05 10:00:00", ""], ["timetz", "10:00:00+03", "10:00:00+03"]])
+    // числа в колонці часу SQLite - не дата; дата в timetz
+    var lite = sqlConnect("sqlite::memory:")
+    var opt = one("append", true)
+    mapSet(opt, "tables", ["nx_tt"])
+    for c in [["TIMESTAMPTZ", 1700000000, my, "datetime"], ["TIMESTAMPTZ", 1700000000, pg, "timestamp"], ["DATETIME", "2024-03-05 10:00:00", pg, "timetz"]] {
+        var to = sqlConnect(c[2])
+        run(lite, ["DROP TABLE IF EXISTS nx_tt", "CREATE TABLE nx_tt (id INTEGER PRIMARY KEY, a " + c[0] + ")"])
+        sqlExec(lite, "INSERT INTO nx_tt VALUES (1, ?)", [c[1]])
+        run(to, ["DROP TABLE IF EXISTS nx_tt", "CREATE TABLE nx_tt (id int PRIMARY KEY, a " + c[3] + ")"])
+        assertTrue(contains(fails(func() { sqlCopy(lite, to, opt) }), "nx_tt.a: "), c[0] + " -> " + c[3])
+        run(to, ["DROP TABLE nx_tt"])
+        sqlClose(to)
+    }
+    sqlClose(lite)
+    textTime(pg, [["timestamp", "2020-12-10 11:00:00.123456", "2020-12-10 11:00:00.123456"], ["timestamp", "2021-01-01 10:00:00+0530", "2021-01-01 04:30:00", true], ["timestamp", "infinity", "infinity"], ["timestamp", "2021-04-31T23:00:00Z", ""], ["timestamp", "2021-01-01 10:00:00+99:00", ""],
+        ["timestamptz", "2021-01-01 10:00:00+03", "2021-01-01 07:00:00+00"], ["timestamptz", "2021-01-01 10:00:00+00", "2021-01-01 10:00:00+00"], ["date", "2020-12-10 11:00", ""], ["time", "10:00:00", "10:00:00"], ["time", "100:00:00", ""]])
+}
+
+func main() {
+    var my = osEnv("NX_TEST_MYSQL_URL")
+    var pg = osEnv("NX_TEST_PG_URL")
+    var maria = osEnv("NX_TEST_MARIADB_URL")
+    if my == "" || pg == "" {
+        print("NX_TEST_MYSQL_URL і NX_TEST_PG_URL не задано - тест sqlCopy пропущено")
+        return null
+    }
+    textTimes(my, pg)
+    pgToMy(pg, my)
+    myToPg(my, pg)
+    sameMysql(my, my)
+    samePg(pg)
+    odd(pg)
+    for u in [my, pg] {
+        swallowed(u)
+        for v in [my, pg] {
+            appending(u, v)
+        }
+    }
+    if maria != "" {
+        myToPg(maria, pg)
+        pgToMy(pg, maria)
+        sameMysql(my, maria)
+        sameMysql(maria, my)
+        sameMysql(maria, maria)
+        appending(maria, maria)
+        swallowed(maria)
+    }
+    print("Усі перевірки sqlCopy пройдено")
+}

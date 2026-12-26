@@ -1,0 +1,136 @@
+// lib/redis.nx на живому сервері: NX_TEST_REDIS_URL=redis://:пароль@127.0.0.1:6379/5 (базу номер з адреси буде
+// ОЧИЩЕНО). Без змінної перевіряється лише те, що не потребує сервера.
+import "../lib/testing.nx"
+import "../lib/redis.nx"
+import "../lib/bytes.nx"
+
+func code(fn) {
+    try {
+        fn()
+    } catch (e) {
+        return redisErrorCode(e) + "|" + toString(e)
+    }
+    return "нема помилки"
+}
+
+func eq(a, b, what) {
+    assertEqual(toJson(a), toJson(b), what)
+}
+
+func offline() {
+    assertEqual(contains(code(func() { redisConnect("redis://h/назва") }), "база - це номер"), true, "база")
+    assertEqual(contains(code(func() { redisConnect("redis://h/0?tls=так") }), "?tls="), true, "tls")
+    assertEqual(contains(code(func() { redisConnect("redis://h/0?ssl=true") }), "невідомий параметр"), true, "описка в tls")
+    assertEqual(contains(code(func() { redisConnect("rediss://h/0?tls=false") }), "суперечать"), true, "rediss без tls")
+    var bad = code(func() { redisConnect("redis://u:СЕКРЕТ?x@h/0") })
+    eq([contains(bad, "порт"), contains(bad, "СЕКРЕТ")], [true, false], "пароль не потрапляє в помилку")
+}
+
+func online(url) {
+    var r = redisConnect(url)
+    redisCommand(r, ["FLUSHDB"])
+    // значення
+    redisSet(r, "к\r\nлюч", "Привіт 😀\r\n$5", 0)
+    eq(redisGet(r, "к\r\nлюч"), "Привіт 😀\r\n$5", "рядок з \\r\\n")
+    eq(redisGet(r, "нема"), null, "null")
+    redisSet(r, "", "", 0)
+    eq(redisGet(r, ""), "", "порожні")
+    var all = []
+    for i in 0..256 {
+        append(all, i)
+    }
+    redisSet(r, "байти", all, 0)
+    eq(redisBytes(r, ["GET", "байти"]), all, "байти")
+    var big = repeat("abcdefghij", 100000)
+    redisSet(r, "big", big, 0)
+    assertEqual(redisGet(r, "big") == big, true, "мільйон символів")
+    redisSet(r, "t", 1.5, 0.05)
+    eq(redisGet(r, "t"), "1.5", "дробове")
+    sleep(120)
+    eq(redisGet(r, "t"), null, "строк минув")
+    // цілі
+    redisSet(r, "n", "9223372036854775806", 0)
+    var x = redisConnect(url + "?exact=true")
+    eq(redisCommand(x, ["INCR", "n"]), "9223372036854775807", "exact")
+    eq(redisCommand(x, ["DECRBY", "лічильник", 3]), -3, "мале число - числом")
+    redisClose(x)
+    // структури
+    eq(redisCommand(r, ["HSET", "h", "name", "Оля", "age", 12]), 2, "HSET")
+    eq(mapGet(redisHash(r, "h"), "name"), "Оля", "хеш")
+    eq(redisCommand(r, ["RPUSH", "l", 1, 2, 3]), 3, "RPUSH")
+    eq(redisCommand(r, ["LRANGE", "l", 0, -1]), ["1", "2", "3"], "список")
+    eq(redisCommand(r, ["BLPOP", "порожній", 0.01]), null, "масив null")
+    eq(redisDel(r, ["l", "h", "нема"]), 2, "DEL")
+    eq(redisDel(r, []), 0, "DEL нічого")
+    // помилки: з'єднання живе далі
+    redisSet(r, "s", "текст", 0)
+    assertEqual(startsWith(code(func() { redisCommand(r, ["LPUSH", "s", 1]) }), "WRONGTYPE|"), true, "WRONGTYPE")
+    assertEqual(contains(code(func() { redisCommand(r, ["SET", "s", [1, 256]]) }), "0..255"), true, "не байти")
+    assertEqual(contains(code(func() { redisCommand(r, ["SUBSCRIBE", "a"]) }), "redisSubscribe"), true, "SUBSCRIBE")
+    eq(redisGet(r, "s"), "текст", "після помилок")
+    // конвеєр і транзакція
+    var p = redisPipeline(r, [["INCR", "p"], ["LPUSH", "s", 1], ["INCR", "p"]])
+    eq([p[0], p[2]], [1, 2], "конвеєр")
+    assertEqual(startsWith(mapGet(p[1], "error"), "WRONGTYPE"), true, "помилка в конвеєрі")
+    var many = []
+    for i in 0..5000 {
+        append(many, ["SET", "m:" + toString(i), repeat("z", 100)])
+    }
+    eq(len(redisPipeline(r, many)), 5000, "5000 команд")
+    eq(redisTx(r, [["INCR", "q"], ["INCRBY", "q", 10]]), [1, 11], "транзакція")
+    assertEqual(startsWith(code(func() { redisTx(r, [["INCR", "q"], ["НЕМАТАКОЇ"]]) }), "ERR|"), true, "хибна команда")
+    eq(redisGet(r, "q"), "11", "жодна не виконалась")
+    eq(redisTx(r, []), [], "порожня транзакція")
+    // обхід
+    var seen = newMap()
+    redisScan(r, "m:*", func(k) { mapSet(seen, k, true) })
+    eq(len(seen), 5000, "SCAN")
+    // підписка: повідомлення шле друге з'єднання
+    var w = redisConnect(url)
+    redisCommand(w, ["RPUSH", "черга", "x"])
+    var got = []
+    spawnPublisher(url)
+    redisSubscribe(r, ["новини", "події:*"], func(ch, msg) {
+        append(got, ch + "=" + msg)
+        return len(got) == 3
+    })
+    eq(got, ["новини=раз", "події:вхід=два", "новини=три"], "підписка")
+    eq(redisGet(r, "s"), "текст", "після підписки")
+    // межа відповіді й тайм-аут
+    var small = redisConnect(url + "?maxMessage=2000")
+    assertEqual(contains(code(func() { redisGet(small, "big") }), "maxMessage"), true, "межа")
+    assertEqual(contains(code(func() { redisGet(small, "s") }), "закрите"), true, "після обриву")
+    var slow = redisConnect(url + "?timeout=1")
+    assertEqual(contains(code(func() { redisCommand(slow, ["BLPOP", "порожній", 5]) }), "не відповів за 1 с"), true, "тайм-аут")
+    redisCommand(r, ["FLUSHDB"])
+    redisClose(w)
+    redisClose(r)
+}
+
+func publisher(url) {
+    var w = redisConnect(url)
+    // чекаємо, поки підписка з'явиться
+    while redisCommand(w, ["PUBLISH", "новини", "раз"]) == 0 {
+        sleep(20)
+    }
+    while redisCommand(w, ["PUBLISH", "події:вхід", "два"]) == 0 {
+        sleep(20)
+    }
+    redisCommand(w, ["PUBLISH", "новини", "три"])
+    redisClose(w)
+}
+
+func spawnPublisher(url) {
+    spawn(func() { publisher(url) })
+}
+
+func main() {
+    offline()
+    var url = osEnv("NX_TEST_REDIS_URL")
+    if url == null || url == "" {
+        print("redis: ок (без сервера: NX_TEST_REDIS_URL не задано)")
+        return null
+    }
+    online(url)
+    print("redis: ок")
+}
