@@ -672,6 +672,7 @@ func main() {
   `x`, `y`, `button` (1 left, 2 middle, 3 right), `dy` (wheel), `key` (`"a"`, `"Enter"`, `"Left"`, `"F5"`...
   - Latin letter of the physical key even in other layouts), `text` (typed character, layout-aware),
   `ctrl`/`shift`/`alt`, `width`/`height` (resize), `time`.
+  `mouseleave` - the pointer left the window, no coordinates (new `nx`, Linux X11 and Windows): drop the hover highlight.
 - Files dragged from the OS file manager (new `nx`; X11 XDND v5, Windows WM_DROPFILES): event `drop` with `paths` (decoded local `file://` paths: `%XX` is decoded, `%2F` becomes `/`, `%00` and `file://other-host/...` are rejected), `urls` (other URIs), `x`, `y`; on X11 also `dragenter`/`dragover`/`dragleave` for highlighting. In Rama: `ramaOn(node, "drop", ...)`.
 - Polling (games): `surfaceMouseX/Y(s)`, `surfaceMouseDown(s)`, `surfaceKeyDown(s, "Left")`.
 - Misc: `surfaceWidth/Height(s)`, `surfaceTitle(s, title)`, `surfaceGetPixel(s, x, y)`,

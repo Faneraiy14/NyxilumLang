@@ -30,7 +30,8 @@ check("без вікна: стан, resize, помилки", r.stdout.splitlines
     "1920x1080", "False False False 0", "False", "True", "760 8 True True True 20", "200x40", "resize 400x120", "400x120",
     "True", "False 0", "11", "400x120", "400x120", "3 1 1 1920x1080", "False True True", "3",
     "none 0", "top 52", "left 70", "none 0", "3 1", "5",
-    "True", "10 4 120.5 30", "-20 900", "True", "True", "4", "True"])
+    "True", "10 4 120.5 30", "-20 900", "True", "True", "4", "True",
+    "mousemove 2;mouseleave;mousemove 3;"])
 
 def x11_part():
     if not shutil.which("Xvfb"):
@@ -274,12 +275,29 @@ def argb_part():
                     got[k] = (g.depth, rects, hits)
                     open(os.path.join(tmp, k), "w").close()
             time.sleep(0.02)
+        # тягнення за межі вікна: поки кнопку натиснуто, миша ще «у вікні»; відпустили - пішла
+        while time.time() < end and "a5" not in lines:
+            time.sleep(0.02)
+        for f, a in ((X.MotionNotify, (g.x + 60, g.y + 30)), (X.ButtonPress, 1), (X.MotionNotify, (600, 500))):
+            xtest.fake_input(d, f, **(dict(x=a[0], y=a[1]) if f == X.MotionNotify else dict(detail=a)))
+            d.sync()
+            time.sleep(0.2)
+        held = lines[lines.index("a5"):] if "a5" in lines else None
+        xtest.fake_input(d, X.ButtonRelease, 1)
+        d.sync()
+        time.sleep(0.3)
+        open(os.path.join(tmp, "a5"), "w").close()
+        check("альфа: поки тягнуть за межі вікна, mouseleave нема", held, ["a5"])
         check("альфа: без форми мишу ловить усе вікно", got.get("a1"), (32, [(0, 0, 200, 100)], [0, 0]))
         check("альфа: клік поза видимим прямокутником дістає вікно під ним", got.get("a2"), (32, [(20, 10, 80, 40)], [1, 0]))
         check("альфа: після зміни розміру - обрізано вікном", got.get("a3"), (32, [(20, 10, 70, 40)], [1, 0]))
         check("альфа: форму знято - знову все вікно", got.get("a4"), (32, [(0, 0, 90, 100)], [0, 0]))
         app.wait(timeout=20)
+        th.join(timeout=5)
         app = None
+        check("альфа: mouseleave - щойно миша пішла з видимого чи з вікна", lines, [
+            "a1", "mouseup", "mouseup", "a2", "mouseleave", "mouseup", "a3", "mouseleave", "mouseup",
+            "a4", "mouseup", "mouseup", "a5", "mouseup", "mouseleave"])
     finally:
         if app is not None:
             app.kill()
