@@ -168,9 +168,15 @@ except Exception as e:
 c.close()
 ok("wss: після кадру close - close_notify, а не голий FIN", clean is True, clean)
 
-# аудит 13.12: сервер обирає ChaCha20, якщо клієнт його пропонує (AES-GCM на nx у ~10 разів повільніший)
+# сервер обирає швидший набір: з інструкціями AES у процесорі - перший від клієнта (AES-GCM), без них - ChaCha20
+# (27.12; на ARM nx їх не вживає). Клієнт (OpenSSL) пропонує AES першим.
+try:
+    flags = set(next(l for l in open("/proc/cpuinfo") if l.startswith("flags")).split())
+except (OSError, StopIteration):
+    flags = set()
+hw = os.uname().machine == "x86_64" and {"aes", "pclmulqdq", "ssse3"} <= flags
 t = tconn(); suite = t.cipher()[0]; t.close()
-ok("набір шифрів - ChaCha20-Poly1305 (клієнт пропонує AES першим)", suite == "TLS_CHACHA20_POLY1305_SHA256", suite)
+ok("набір шифрів - швидший на цьому процесорі", suite == ("TLS_AES_256_GCM_SHA384" if hw else "TLS_CHACHA20_POLY1305_SHA256"), suite)
 
 # аудит 13.12: запит і close_notify в одному TCP-сегменті - відповідь, close_notify і закриття одразу
 # (раніше сокет мовчав, EOF не наставав, і з'єднання висіло до idleTimeoutMs)
