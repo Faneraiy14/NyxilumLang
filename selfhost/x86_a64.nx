@@ -51,6 +51,7 @@ var xa_df = false        // прапорець напрямку (std/cld) для
 var xa_x87: int64 = 0    // глибина віртуального стека x87 (d30, d31)
 var xa_src: ptr<uint8> = null
 var xa_line: int64 = 0
+var xa_sync = false      // програма кличе codeSync - у рантаймі потрібен __nx_codesync
 var xa_acq = false       // попередній рядок - «# acquire» (atomicLoad): наступне читання (%rax) - ldar
 var xa_mac = false       // ціль macOS (Mach-O, macho.nx): рантайм XNU, вхід від dyld, TLS - змінна
 // ціль .so для Android/Linux ARM64 (5.7, nxc --so): рантайм Linux, але процес чужий (bionic/ART):
@@ -873,6 +874,9 @@ func xSetcc(cc: ptr<uint8>, d: int64) {
 
 // ---------- виклики ----------
 func xCallTo(target: ptr<uint8>, reg: int64) {
+    if target != null && strEq(target, "__nx_codesync") {
+        xa_sync = true
+    }
     var r = xNewLab()
     L0("adr x16, ")
     LL(r)
@@ -2010,6 +2014,16 @@ func xFprem(o: ptr<StrBuf>) {
     o.add(".Lfp_ret:\n    ret\n")
 }
 
+// codeSync(адреса, довжина) - rdi (x5), rsi (x4): D-кеш до точки, спільної з I-кешем, потім скинути I-кеш.
+// Крок 16 - найменший дозволений рядок кешу. dc cvau, x16 і ic ivau, x16 - словами
+func xCodeSync(o: ptr<StrBuf>) {
+    o.add("__nx_codesync:\n    add x4, x4, x5\n    lsr x5, x5, #4\n    lsl x5, x5, #4\n    mov x16, x5\n")
+    o.add(".Lcs_d:\n    cmp x16, x4\n    b.hs .Lcs_d9\n    .word 0xd50b7b30\n    add x16, x16, #16\n    b .Lcs_d\n")
+    o.add(".Lcs_d9:\n    dsb ish\n    mov x16, x5\n")
+    o.add(".Lcs_i:\n    cmp x16, x4\n    b.hs .Lcs_i9\n    .word 0xd50b7530\n    add x16, x16, #16\n    b .Lcs_i\n")
+    o.add(".Lcs_i9:\n    dsb ish\n    isb\n    ldr x30, [x28], #8\n    ret\n")
+}
+
 // .so (5.7): вхід nx_main(argc, argv, envp) за AAPCS64 (envp може бути 0) на потоці викликача (напр. потік Java через JNI).
 // Збережені регістри викликача (x19-x30, d8-d15) - на його стеку, sp - у .Lso_sp; sp далі не чіпаємо (стек
 // потоку викликача - його), емульований стек x28 - власний mmap 64 МБ, нижня сторінка 16 КБ - PROT_NONE.
@@ -2324,6 +2338,9 @@ func xRuntime() {
     // __nx_div0: ділення на нуль - tgkill(getpid, gettid, SIGFPE), як апаратний #DE у x86
     o.add("__nx_div0:\n    mov x8, #178\n    svc #0\n    mov x1, x0\n    mov x8, #172\n    svc #0\n    mov x2, #8\n    mov x8, #131\n    svc #0\n    b __nx_div0\n")
     xFprem(o)
+    if xa_sync {
+        xCodeSync(o)
+    }
     o.add(".section .rodata\n    .balign 2\n.Lsys_tab:\n")
     var t = xSysTable()
     for i in 0..440 {
@@ -2544,6 +2561,9 @@ func xRuntimeMac() {
     // ділення на нуль: kill(getpid(), SIGFPE)
     o.add("__nx_div0:\n    mov x16, #20\n    svc #0x80\n    mov x1, #8\n    mov x16, #37\n    svc #0x80\n    b __nx_div0\n")
     xFprem(o)
+    if xa_sync {
+        xCodeSync(o)
+    }
     o.add("__nx_sys:\n")
     o.add("    sub x28, x28, #48\n")
     o.add("    stp x2, x3, [x28]\n")

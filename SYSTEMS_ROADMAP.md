@@ -207,6 +207,8 @@ NyxilumLang (extern - разом із S10).
 - Атомарні вбудовані: `atomicAdd` (lock xadd), `atomicCas` (lock cmpxchg, повертає старе),
   `atomicSwap`, `atomicLoad`, `atomicStore` (xchg), `fence` (mfence), `cpuPause`; для
   ptr<цілого 8–64>, bool, вказівників.
+- Код, записаний під час роботи (26.12.2026): `codeSync(адреса, довжина)` перед першим викликом - на ARM64 скидає кеш
+  інструкцій, на x86-64 нічого; `isArm64()` - для якого процесора збирають (гілка не для нього не генерується).
 - `Mutex` (lock/unlock/tryLock, futex за Дреппером: 0/1/2) і `Cond` (wait/signal/broadcast) -
   написані на самій мові в прелюдії.
 - `tls()` - пам'ять цього потоку (fs → блок 4 КБ; головний потік отримує блок у `_start`).

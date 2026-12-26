@@ -767,12 +767,12 @@ func main() {
 
 ### Fast loops - automatic, nothing to mark
 `nx` translates long-running loops and frequently called functions into machine code while the program runs (x86-64: Linux,
-Windows, Intel macOS). You do not have to do anything, and the result is always the same as without it. What gets faster:
+Windows, macOS; ARM64: Linux, macOS). You do not have to do anything, and the result is always the same as without it. What gets faster:
 numbers, `true`/`false`, arrays (`a[i]`, `len(a)`, `m[i][j]`, `append`), struct fields and methods, going through a string and
 comparing strings, conditions, calls to your own functions. Joining strings, new arrays and structs, maps and most built-ins
 take as long as before, but a loop with them inside is still faster. `print`, files, functions with `try` or with a `func`
 inside, and callbacks (`sort`, `mapArr`) run as usual. For the best speed keep one type per variable: a loop where `x` is now a
-number, now a string goes back to the ordinary way each time. There is no machine code on ARM64 or in the sandbox
+number, now a string goes back to the ordinary way each time. There is no machine code in the sandbox
 (`NX_SANDBOX=1`). `NX_FAST=0` in the environment turns it off everywhere.
 
 ### System mode: calling the OS's foreign libraries (`sys/dyn`, S10; Linux x86-64)

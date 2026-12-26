@@ -87,6 +87,9 @@ rm -rf "$S"
 # test_chacha20 - швидкість: на раннері macOS pbkdf2 близько межі 5 с, тому пропуск; замір - для журналу
 printf 'import "crypto"\nimport "bytes"\nvar t0 = timestamp()\npbkdf2Native(utf8Encode("p"), utf8Encode("salt"), 600000, 32)\nprint(timestamp() - t0)\n' > "$T/pb.nx"
 echo "pbkdf2 600000 на macOS ARM64: $(cd tests && "$A/nx/nx" "$T/pb.nx") с"
+# гарячі цикли машинним кодом (nyxvm-nx/fasta64.nx) = звичайна VM
+bash tests/fuzz/fast/run.sh "$A/nx/nx" 100 "${GITHUB_RUN_NUMBER:-1}" || fail=1
+for v in 0 1; do echo "vm_bench, NX_FAST=$v:"; NX_FAST=$v "$A/nx/nx" tests/bench/vm_bench.nx | tail -12; done
 NX_EXTRA_SKIP="test_chacha20.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 grep -E -A6 "^(Успішно|  test|Проблемні)|❌" "$T/ra.log" | head -40
 grep -A8 "❌ test_websocket_server" "$T/ra.log" | head -12; echo "--- ws server log:"; head -12 /tmp/nx_ws_server.log 2>/dev/null
