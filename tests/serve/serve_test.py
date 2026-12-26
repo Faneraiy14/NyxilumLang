@@ -569,6 +569,18 @@ ws_send(c2, struct.pack("!H", 4001), op=8)
 c2.close()
 time.sleep(0.3)
 
+# код close, якого не можна слати (RFC 6455 7.4), - 1002, а не відлуння; дозволені краї - тим самим кодом
+got = []
+for code in (999, 1004, 1005, 1006, 1015, 2999, 5000, 65535, 1001, 1007, 1014, 3000, 4999):
+    g, _ = ws_open("gina")
+    ws_recv(g)
+    ws_send(g, struct.pack("!H", code), op=8)
+    op, pl = ws_recv(g)
+    got.append(struct.unpack("!H", pl[:2])[0] if op == 8 else -op)
+    g.close()
+ok("хибний код close - 1002, дозволений - той самий", got == [1002] * 8 + [1001, 1007, 1014, 3000, 4999], repr(got))
+time.sleep(0.3)
+
 # немасковані кадри від клієнта - порушення протоколу
 e, _ = ws_open("eve")
 ws_recv(e)

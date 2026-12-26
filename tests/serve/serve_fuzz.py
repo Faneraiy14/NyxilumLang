@@ -3,12 +3,13 @@
 
 Сервер - tests/serve/server.nx без межі з'єднань на адресу. Він має жити, відповідати на звичайний запит і не роздуватись;
 дрібних витоків (межа - 60 МБ) і правильності відповідей тест не бачить (це serve_test.py). Останні дані - у файлі, шлях друкується при провалі."""
-import atexit, os, random, re, shutil, socket, struct, subprocess, sys, tempfile, time
+import atexit, os, random, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 NX = os.path.abspath(sys.argv[1])
 secs = float(sys.argv[2]) if len(sys.argv) > 2 else 8
 seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 random.seed(seed)
+recent = []        # останні навантаження - надрукувати при провалі
 HERE = os.path.dirname(os.path.abspath(__file__))
 W = tempfile.mkdtemp()
 src = open(HERE + "/server.nx", encoding="utf-8").read()
@@ -22,11 +23,15 @@ log = open(W + "/log", "wb")
 srv = subprocess.Popen([NX, W + "/server.nx"], stdout=log, stderr=log, cwd=W,
                        env=dict(os.environ, SERVE_PORT=str(port), NX_HEADLESS="1", NX_NO_CACHE="1", NX_PATH=HERE + "/../../lib"))
 atexit.register(srv.kill)
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))     # timeout: atexit теж спрацює
 
 
 def fail(why, n):
-    print("ПРОВАЛ: %s після %d спроб, сім'я %d; дані - %s/last" % (why, n, seed, W))
     print(open(W + "/log", "rb").read()[-600:].decode("utf-8", "replace"))
+    for d in recent:
+        print("  дані: %r%s" % (d[:300], " ... (%d Б)" % len(d) if len(d) > 300 else ""))
+    # останнім рядком: у CI вивід іде через tail
+    print("ПРОВАЛ: %s після %d спроб, сім'я %d; останні дані - %s/last" % (why, n, seed, W))
     sys.exit(1)
 
 
@@ -86,7 +91,7 @@ def mutate(b):
 
 def frame():
     op = random.choice([0, 1, 1, 1, 2, 2, 8, 9, 10, 3, 15])
-    fin = random.choice([128, 128, 128, 0, 0xC0, 0x90])
+    fin = random.choice([128] * 12 + [0] * 4 + [0xC0, 0x90])
     n = random.choice([0, 1, 5, 125, 126, 127, 300]) if random.random() < 0.97 else random.choice([65535, 65536, 65537])
     p = random.randbytes(n) if random.random() < 0.3 else b"a" * n
     if op == 8 and random.random() < 0.7:
@@ -112,11 +117,23 @@ def rss():
         return 0        # не Linux
 
 
+def alive():
+    try:
+        s = conn(10)
+        s.sendall(REQ[0])
+        ok = s.recv(100).startswith(b"HTTP/1.1 200")
+        s.close()
+    except OSError:
+        ok = False
+    if not ok:
+        fail("звичайний запит без відповіді", n)
+
+
 t0 = time.time()
 n = 0
 keep = []
 first = 0
-while time.time() - t0 < secs:
+while time.time() - t0 < secs or n < 300:      # не менше 300 спроб і на повільній машині
     n += 1
     kind = random.random()
     big = False
@@ -127,15 +144,18 @@ while time.time() - t0 < secs:
     else:       # конвеєр: кілька запитів одним шматком, серед них велика відповідь і перехід на WebSocket
         big = random.random() < 0.1
         data = b"".join([BIG] * big + [random.choice(REQ) for _ in range(random.randrange(3))]) + mutate(WS + frame())
+    # усе випадкове - до мережі: інакше обрив зсунув би решту потоку, і сім'я не відтворювала б прогін
+    cut = random.randrange(len(data)) if random.random() < 0.3 and len(data) > 3 else 0
+    read, rst, hold = random.random() < 0.7, random.random() < 0.2, random.random() < 0.1
+    recent = recent[-3:] + [data]
     with open(W + "/last", "wb") as f:
         f.write(data)
     try:
         s = conn(0.02)
-        if random.random() < 0.3 and len(data) > 3:
-            i = random.randrange(len(data))
-            s.sendall(data[:i])
+        if cut:
+            s.sendall(data[:cut])
             time.sleep(0.002)
-            s.sendall(data[i:])
+            s.sendall(data[cut:])
         else:
             s.sendall(data)
         if big:
@@ -146,14 +166,14 @@ while time.time() - t0 < secs:
                 if not part:
                     break
                 got += len(part)
-        if random.random() < 0.6:
+        if read:
             try:
                 s.recv(65536)
             except OSError:
                 pass
-        if random.random() < 0.2:
+        if rst:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))      # RST замість FIN
-        if random.random() < 0.1:
+        if hold:
             keep.append(s)
         else:
             s.close()
@@ -165,20 +185,13 @@ while time.time() - t0 < secs:
         pass
     if srv.poll() is not None:
         fail("сервер вийшов з кодом %d" % srv.returncode, n)
-    if n == 300:
+    if n == 100:
         first = rss()
     if n % 200 == 0:
-        try:
-            s = conn(10)
-            s.sendall(REQ[0])
-            ok = s.recv(100).startswith(b"HTTP/1.1 200")
-            s.close()
-        except OSError:
-            ok = False
-        if not ok:
-            fail("звичайний запит без відповіді", n)
+        alive()
 for x in keep:
     x.close()
+alive()
 last = rss()
 if first and last > first + 60000:
     fail("пам'ять росте: %d -> %d КБ" % (first, last), n)
