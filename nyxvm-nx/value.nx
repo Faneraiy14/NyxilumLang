@@ -119,7 +119,6 @@ struct GcHdr {
 // типи об'єктів
 // 1 рядок, 2 масив, 3 словник, 4 функція, 5 корутина
 
-
 func gcNew(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
     return gcNewAt(vm, t, size, asptr(alloc(32 + size)))
 }
@@ -160,9 +159,88 @@ func vmAllocNz(n: int64) -> ptr<void> {
     return b + 2
 }
 
+// Довгі рядки (понад 64 КБ - окремий mmap): кілька звільнених блоків лишаються у vm.BIG й видаються знову. Інакше
+// s = s + "x" у циклі щоразу бере в ядра нову обнулену пам'ять і одразу віддає - 80 тис. додавань тривали 2,8 с.
+// Не більше 64 блоків і 32 МБ разом; у розмірі блока - запас на чверть (недоторкані сторінки пам'яті не займають).
+func bigTake(vm: ptr<VM>, n: int64) -> ptr<void> {
+    var best: int64 = -1
+    var bcap: int64 = n * 2 + 65536     // значно більший за потрібне не брати
+    for i in 0..64 {
+        var p: ptr<int64> = asptr(vm.BIG[i])
+        if p != null {
+            var cap = 0 - p[-2] - 16
+            if cap >= n && cap < bcap {
+                bcap = cap
+                best = i
+            }
+        }
+    }
+    if best >= 0 {
+        var r: ptr<void> = asptr(vm.BIG[best])
+        vm.BIG[best] = 0
+        vm.BIG_SUM = vm.BIG_SUM - bcap
+        return r
+    }
+    if n <= 8388608 {
+        return alloc(n + n / 4)
+    }
+    return alloc(n)
+}
+
+// звільнити рядок: великий блок - у vm.BIG (замість менших, якщо місця нема), решта - free
+func bigGive(vm: ptr<VM>, h: ptr<void>) {
+    var p: ptr<int64> = asptr(h)
+    var cap = 0 - p[-2] - 16
+    if cap <= 65520 || cap > 10485760 {
+        free(h)
+        return
+    }
+    while true {
+        var low: int64 = 0
+        var lcap: int64 = 1 << 40
+        var slot: int64 = -1
+        for i in 0..64 {
+            var q: ptr<int64> = asptr(vm.BIG[i])
+            if q == null {
+                slot = i
+            } else if 0 - q[-2] - 16 < lcap {
+                lcap = 0 - q[-2] - 16
+                low = i
+            }
+        }
+        if slot >= 0 && vm.BIG_SUM + cap <= 33554432 {
+            vm.BIG[slot] = int64(h)
+            vm.BIG_SUM = vm.BIG_SUM + cap
+            return
+        }
+        if lcap >= cap {
+            free(h)
+            return
+        }
+        free(asptr(vm.BIG[low]))
+        vm.BIG[low] = 0
+        vm.BIG_SUM = vm.BIG_SUM - lcap
+    }
+}
+
+func bigFreeAll(vm: ptr<VM>) {
+    for i in 0..64 {
+        if vm.BIG[i] != 0 {
+            free(asptr(vm.BIG[i]))
+            vm.BIG[i] = 0
+        }
+    }
+    vm.BIG_SUM = 0
+}
+
 // без обнулення вмісту (заголовок заповнюється тут): лише для того, що викликач одразу перезаписує цілком
 func gcNewRaw(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
-    var h: ptr<GcHdr> = asptr(vmAllocNz(32 + size))
+    var h: ptr<GcHdr> = asptr(0)
+    if size > 65488 {
+        h = asptr(bigTake(vm, 32 + size))
+    } else {
+        h = asptr(vmAllocNz(32 + size))
+    }
     if h == null {
         return asptr(0)
     }
@@ -1350,7 +1428,6 @@ func netToString(vm: ptr<VM>, v: int64) -> ptr<Str> {
     sbNetToString(vm, b, v)
     return sbDone(vm, b)
 }
-
 
 func sbFormatValue(vm: ptr<VM>, b: ptr<SB>, v: int64) {
     if v == V_NULL {
