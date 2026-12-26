@@ -304,6 +304,35 @@ func bcNoteStore(name: ptr<uint8>) {
     var f: ptr<BcFrame> = asptr(bcFrames.last())
     f.stored.put(name, 1)
     bcSyncPre(bcVars.get(name))
+    if bcTopGlobal(name) {
+        bcToGlobal(name)
+    }
+}
+
+// ---------- глобальна змінна і for/catch з тим самим ім'ям на верхньому рівні ----------
+// Ім'я, яке верхній рівень десь оголошує через var, - одна змінна, глобальна. Лічильник for і catch (x) живуть у
+// слоті (так швидше і так само, як у функції), але лише поки компілюється їхнє тіло, і кожен запис у слот іде ще й у
+// глобальну. Після циклу чи try ім'я знову глобальна. Досі (до 27.12.2026) воно далі вказувало на слот: «var i = 1»
+// після «for i in 0..3 { }» ніби й не було, а після «for x in [] { }» чи try без помилки з x читалося сміття.
+func bcTopGlobal(name: ptr<uint8>) -> bool {
+    return bcAtTopLevel && bcGlobalNames.has(name)
+}
+
+// значення слота name - у глобальну
+func bcToGlobal(name: ptr<uint8>) {
+    bcEmit1(BC_LOAD_VAR, bcVars.get(name))
+    bcEmit1(BC_SET_GLOBAL, bcAddConst(bcConstStr(name)))
+}
+
+// ім'я більше не слот
+func bcDropVar(name: ptr<uint8>) {
+    var rest = omapNew()
+    for i in 0..bcVars.keys.len {
+        if !strEq(bcVars.keyAt(i), name) {
+            rest.put(bcVars.keyAt(i), bcVars.valAt(i))
+        }
+    }
+    bcVars = rest
 }
 
 // у slot щойно записано: окремі слоти циклів навколо, заведені для цієї змінної, - слідом
@@ -1272,25 +1301,6 @@ func bcNewLocal(name: ptr<uint8>) -> int64 {
     return bcVars.get(name)
 }
 
-// «var name» верхнього рівня оголосив глобальну, а ім'я вже має слот від for чи catch (вони й там локальні): досі
-// print(i) після «for i in 0..3 { }  var i = 1» читав слот циклу - 3. Далі ім'я - глобальна. А якщо «var» стоїть у
-// гілці чи циклі (його можуть і не пройти), ім'я лишається слотом, як у функції (bcSlotFor), і значення - ще й у нього.
-func bcTopRedeclare(name: ptr<uint8>) {
-    if bcFrames.len == 1 {
-        var rest = omapNew()
-        for i in 0..bcVars.keys.len {
-            if !strEq(bcVars.keyAt(i), name) {
-                rest.put(bcVars.keyAt(i), bcVars.valAt(i))
-            }
-        }
-        bcVars = rest
-        return
-    }
-    bcEmit1(BC_GET_GLOBAL, bcAddConst(bcConstStr(name)))
-    bcEmit1(BC_STORE_VAR, bcSlotFor(name))
-    bcNoteStore(name)
-}
-
 func bcCompileStatementCore(st: ptr<Node>) {
     if st.line > 0 {
         bcMarkLine(st.line)
@@ -1355,7 +1365,10 @@ func bcCompileStatementCore(st: ptr<Node>) {
                 bcPatchJump(stateSkip)
             }
             if bcVars.has(vName) {
-                bcTopRedeclare(vName)
+                // ми в тілі for чи catch з цим самим ім'ям: воно тут - слот, правило - як у функції
+                bcEmit1(BC_GET_GLOBAL, bcAddConst(bcConstStr(vName)))
+                bcEmit1(BC_STORE_VAR, bcSlotFor(vName))
+                bcNoteStore(vName)
             }
         } else {
             var slot = bcSlotFor(vName)
@@ -1405,6 +1418,7 @@ func bcCompileStatementCore(st: ptr<Node>) {
         var varName = st.s1
         // for i усередині for i in a..b: після внутрішнього циклу i - знову зовнішня
         var outerSlot: int64 = 0 - 1
+        var drop = bcTopGlobal(varName) && !bcVars.has(varName)
         if bcIndexOfStr(bcRangeVars, varName) >= 0 {
             outerSlot = bcVars.get(varName)
         }
@@ -1452,6 +1466,11 @@ func bcCompileStatementCore(st: ptr<Node>) {
             if outerSlot >= 0 {
                 bcVars.put(varName, outerSlot)
             }
+            if drop {
+                bcDropVar(varName)
+            } else if bcTopGlobal(varName) {
+                bcToGlobal(varName)
+            }
             return
         }
         // for i in a..b
@@ -1476,6 +1495,9 @@ func bcCompileStatementCore(st: ptr<Node>) {
         bcLoops.pushPtr(bcNewLoop())
         bcRangeVars.pushPtr(varName)
         bcRangeVarCopy(varName)
+        if bcTopGlobal(varName) {
+            bcToGlobal(varName)
+        }
         bcPushFrame(BCF_BODY)
         bcCompileStatement(st.c)
         bcFrames.pop()
@@ -1494,6 +1516,12 @@ func bcCompileStatementCore(st: ptr<Node>) {
         bcSyncPre(iSlot)
         if outerSlot >= 0 {
             bcVars.put(varName, outerSlot)
+        }
+        if bcTopGlobal(varName) {
+            bcToGlobal(varName)
+        }
+        if drop {
+            bcDropVar(varName)
         }
         return
     }
@@ -1531,9 +1559,12 @@ func bcCompileStatementCore(st: ptr<Node>) {
         if bcVars.has(catchName) {
             prevSlot = bcVars.get(catchName)
         }
+        var drop = prevSlot < 0 && bcTopGlobal(catchName)
         var catchSlot = bcSlotFor(catchName)
         if prevSlot >= 0 {
             bcVars.put(catchName, prevSlot)     // у тілі try це ім'я - ще попередня змінна
+        } else if drop {
+            bcDropVar(catchName)                // або глобальна
         }
         var errSlot = catchSlot
         if bcKeepIndex(catchSlot) >= 0 {
@@ -1562,6 +1593,9 @@ func bcCompileStatementCore(st: ptr<Node>) {
         bcCompileStatement(st.b)
         bcFrames.pop()
         bcPatchJump(overCatch)
+        if drop {
+            bcDropVar(catchName)
+        }
         return
     }
     if k == N_BREAK || k == N_CONTINUE {

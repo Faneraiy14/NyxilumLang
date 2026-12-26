@@ -1811,17 +1811,11 @@ void nyx_native_gc_safe(NyxVM *vm)
     if (vm->native_depth > 0 && vm->native_safe == vm->native_depth - 1) vm->native_safe++;
 }
 
-/* Службові об'єкти верхнього кадру: спільні для всіх VM, лише читання. */
-static Opaque o_vm = { OPQ_VM }, o_nat = { OPQ_NATIVES };
-
 static void top_frame(NyxVM *vm)
 {
     vm->ip = 0;
     if (vm->cur.slots) frame_free(vm, &vm->cur);   /* повторний запуск після nyx_reload_* */
     vm->cur = frame_new(vm);
-    /* як Run(): слоти 0 і 1 верхнього кадру - сама VM і таблиця функцій */
-    frame_set(vm, &vm->cur, 0, MKPTR(TAG_OPAQUE, &o_vm));
-    frame_set(vm, &vm->cur, 1, MKPTR(TAG_OPAQUE, &o_nat));
 }
 
 /* VM воркера (H3.2): як new VirtualMachine(parent, globals) у C# - верхній

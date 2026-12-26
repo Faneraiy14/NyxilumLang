@@ -724,6 +724,32 @@ func cgPushFrame(kind) {
 func cgNoteStore(name) {
     mapSet(cgFrames[len(cgFrames) - 1][1], name, true)
     cgSyncPre(mapGet(cgVars, name))
+    if (cgTopGlobal(name)) {
+        cgToGlobal(name)
+    }
+}
+
+// Глобальна змінна і for/catch з тим самим ім'ям на верхньому рівні: у їхньому тілі ім'я - слот, кожен запис - ще й у
+// глобальну, а після - знову глобальна (докладно - bcTopGlobal у selfhost/bytecode.nx)
+func cgTopGlobal(name) {
+    return cgAtTopLevel && mapHas(cgGlobalNames, name)
+}
+
+// значення слота name - у глобальну
+func cgToGlobal(name) {
+    cgEmit1(cgOP_LOAD_VAR, mapGet(cgVars, name))
+    cgEmit1(cgOP_SET_GLOBAL, cgAddConstant(cgConstStr(name)))
+}
+
+// ім'я більше не слот
+func cgDropVar(name) {
+    var rest = newMap()
+    for nm in mapKeys(cgVars) {
+        if (nm != name) {
+            mapSet(rest, nm, mapGet(cgVars, nm))
+        }
+    }
+    cgVars = rest
 }
 
 // у slot щойно записано: окремі слоти циклів навколо, заведені для цієї змінної, - слідом
@@ -928,24 +954,6 @@ func cgNewLoop() {
     return [[], [], cgTryDepth]
 }
 
-// «var name» верхнього рівня оголосив глобальну, а ім'я вже має слот від for чи catch: далі ім'я - глобальна; у гілці
-// чи циклі - лишається слотом, і значення - ще й у нього (bcTopRedeclare у selfhost/bytecode.nx)
-func cgTopRedeclare(name) {
-    if (len(cgFrames) == 1) {
-        var rest = newMap()
-        for nm in mapKeys(cgVars) {
-            if (nm != name) {
-                mapSet(rest, nm, mapGet(cgVars, nm))
-            }
-        }
-        cgVars = rest
-        return
-    }
-    cgEmit1(cgOP_GET_GLOBAL, cgAddConstant(cgConstStr(name)))
-    cgEmit1(cgOP_STORE_VAR, cgSlotFor(name))
-    cgNoteStore(name)
-}
-
 func cgCompileStatementCore(stmt) {
     var line = mapGet(stmt, "Line")
     if (line > 0) {
@@ -1003,7 +1011,10 @@ func cgCompileStatementCore(stmt) {
                 cgPatchJump(stateSkip)
             }
             if (mapHas(cgVars, vName)) {
-                cgTopRedeclare(vName)
+                // ми в тілі for чи catch з цим самим ім'ям: воно тут - слот, правило - як у функції
+                cgEmit1(cgOP_GET_GLOBAL, cgAddConstant(cgConstStr(vName)))
+                cgEmit1(cgOP_STORE_VAR, cgSlotFor(vName))
+                cgNoteStore(vName)
             }
         } else {
             var slot = cgSlotFor(vName)
@@ -1060,6 +1071,7 @@ func cgCompileStatementCore(stmt) {
         var varName = mapGet(stmt, "VariableName")
         // for i усередині for i in a..b: після внутрішнього циклу i - знову зовнішня
         var outerSlot = -1
+        var drop = cgTopGlobal(varName) && !mapHas(cgVars, varName)
         if (contains(cgRangeVars, varName)) {
             outerSlot = mapGet(cgVars, varName)
         }
@@ -1117,6 +1129,11 @@ func cgCompileStatementCore(stmt) {
             if (outerSlot >= 0) {
                 mapSet(cgVars, varName, outerSlot)
             }
+            if (drop) {
+                cgDropVar(varName)
+            } else if (cgTopGlobal(varName)) {
+                cgToGlobal(varName)
+            }
             return
         }
 
@@ -1143,6 +1160,9 @@ func cgCompileStatementCore(stmt) {
         append(cgLoops, cgNewLoop())
         append(cgRangeVars, varName)
         cgRangeVarCopy(varName)
+        if (cgTopGlobal(varName)) {
+            cgToGlobal(varName)
+        }
         cgPushFrame(cgFR_BODY)
         cgCompileStatement(mapGet(stmt, "Body"))
         pop(cgFrames)
@@ -1169,6 +1189,12 @@ func cgCompileStatementCore(stmt) {
         cgSyncPre(iSlot)
         if (outerSlot >= 0) {
             mapSet(cgVars, varName, outerSlot)
+        }
+        if (cgTopGlobal(varName)) {
+            cgToGlobal(varName)
+        }
+        if (drop) {
+            cgDropVar(varName)
         }
         return
     }
@@ -1201,9 +1227,12 @@ func cgCompileStatementCore(stmt) {
         if (mapHas(cgVars, catchName)) {
             prevSlot = mapGet(cgVars, catchName)
         }
+        var drop = prevSlot < 0 && cgTopGlobal(catchName)
         var catchVarSlot = cgSlotFor(catchName)
         if (prevSlot >= 0) {
             mapSet(cgVars, catchName, prevSlot)     // у тілі try це ім'я - ще попередня змінна
+        } else if (drop) {
+            cgDropVar(catchName)                    // або глобальна
         }
 
         var errSlot = catchVarSlot
@@ -1235,6 +1264,9 @@ func cgCompileStatementCore(stmt) {
         cgCompileStatement(mapGet(stmt, "CatchBlock"))
         pop(cgFrames)
         cgPatchJump(jumpOverCatchPos)
+        if (drop) {
+            cgDropVar(catchName)
+        }
         return
     }
     if (kind == "BreakStatement") {
