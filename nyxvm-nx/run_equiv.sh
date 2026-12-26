@@ -199,7 +199,52 @@ var s = 0
 for p in to { if isArray(p) { s = s + p[1][0] + len(p[1][1]) } else { s = s + p.x[0] + len(p.x[1]) } }
 print(s)
 NX
-for want in "leak.nx 2400000 0" "moves.nx 247340 2"; do
+# barrier.nx - те саме для append, a[i] = v, поля, значення й ключа мапи (gcWrote): без будь-якого з них падає
+cat > "$W/barrier.nx" <<'NX'
+// старі об'єкти переходять у контейнер, який збирач уже переглянув: append, a[i] = v, поле, значення й ключ мапи.
+// На старому місці - null, тож це єдина згадка про них
+struct Box { v: f64  w: f64 }
+var from = []
+for i in 0..500 { append(from, [i, "р" + i]) }
+var pushed = []
+var cells = []
+for i in 0..100 { append(cells, null) }
+var box = Box { v: null, w: null }
+var vals = newMap()
+var keys = newMap()
+var old = []
+for i in 0..100 { append(old, "ключ" + i + "!") }
+func take(k) {
+    var v = from[k]
+    from[k] = null
+    return v
+}
+func takeKey(k) {
+    var v = old[k]
+    old[k] = null
+    return v
+}
+func trash(k) {
+    var t = null
+    for i in 0..k { t = [i, "сміття" + i] }
+}
+var sum = 0
+for k in 0..100 {
+    append(pushed, take(k))
+    cells[k] = take(100 + k)
+    box.v = take(200 + k)
+    mapSet(vals, k, take(300 + k))
+    mapSet(keys, takeKey(k), k)
+    trash(3)
+    sum = sum + box.v[0] + len(box.v[1])
+}
+trash(200)
+for k in 0..100 { sum = sum + pushed[k][0] + len(pushed[k][1]) + cells[k][0] + len(cells[k][1]) + mapGet(vals, k)[0] + len(mapGet(vals, k)[1]) }
+var ks = mapKeys(keys)
+for k in 0..100 { sum = sum + len(ks[k]) + mapGet(keys, "ключ" + k + "!") }
+print(sum)
+NX
+for want in "leak.nx 2400000 0" "moves.nx 247340 2" "barrier.nx 86930 2" "barrier.nx 86930 3"; do
     set -- $want
     got=$( [ "$1" = leak.nx ] && ulimit -v 90000 2>/dev/null; ulimit -c 0; NX_GC_STRESS=$3 timeout $T "$NYXVM_NX" "$W/$1" 2>&1 </dev/null | tr -d '\r'); total=$((total+1))
     if [ "$got" = "$2" ]; then pass=$((pass+1))
