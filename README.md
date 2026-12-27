@@ -199,7 +199,16 @@ goes back to the ordinary virtual machine at that very instruction.
 The same programs in three languages, milliseconds including start-up, best of 5
 (`tests/bench/speed/run.sh` repeats it on your machine):
 
-@@TABLE_EN@@
+| Program | `NX_FAST=0` | `nx` | Python 3.14 | Node 22 |
+|---|--:|--:|--:|--:|
+| n-body (floats, arrays) | 1917 | **55** | 553 | 99 |
+| recursive `fib` | 1841 | **69** | 728 | 155 |
+| Mandelbrot set | 5925 | **79** | 2665 | 148 |
+| prime sieve | 1402 | **128** | 365 | 251 |
+| millions of small objects | 429 | **394** | 174 | 100 |
+| word count (strings, a map) | 275 | **174** | 106 | 191 |
+
+AMD Ryzen 7 170, Linux. On numbers and calls `nx` is several times faster than Python; creating small objects is still slower.
 
 What gets faster: numbers, arrays, struct fields and methods, maps, reading strings, calls to your own functions. Joining
 strings and creating objects gain the least. `NX_FAST=0` turns it off; under `NX_SANDBOX=1` there is no machine code. For
