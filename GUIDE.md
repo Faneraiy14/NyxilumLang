@@ -289,7 +289,13 @@ func main() {
 }
 ```
 The path in `import` is relative to the importing file. Circular and
-repeated imports are safe (each file is processed once).
+repeated imports are safe (each file is processed once). Write `import` at
+the top level of a file: inside an `if`, a loop or a function it's a compile
+error.
+
+Functions and variables a module declares with `var` are visible in the whole
+program. A top-level `for` or `catch` variable belongs to its own file: a loop
+in a module never clobbers a variable of the same name where it's imported.
 
 Selective import — pulls in the listed functions/structs/global
 variables (plus whatever they use themselves), not the whole file:
