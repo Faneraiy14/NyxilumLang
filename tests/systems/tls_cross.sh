@@ -14,7 +14,7 @@ nxc_elf tls_get.nx "$W/tg" >"$W/build.log" 2>&1 || { cat "$W/build.log"; echo "�
 python3 tls_pki.py "$W" || exit 1
 PORT=$((40000 + RANDOM % 20000)); fail=0; n=0
 # який набір клієнт ставить першим: з інструкціями AES у процесорі - AES-128-GCM, без них - ChaCha20
-MY=4867; [ "$(uname -m)" = x86_64 ] && grep -qw aes /proc/cpuinfo && grep -qw pclmulqdq /proc/cpuinfo && grep -qw ssse3 /proc/cpuinfo && MY=4865
+MY=4867; [ "$("$W/tg" hw)" = true ] && MY=4865
 SOFT=""
 run() {  # назва очікуване сертифікат ключ корінь [аргументи openssl...]
     local name=$1 want=$2 c=$3 k=$4 ca=$5; shift 5
