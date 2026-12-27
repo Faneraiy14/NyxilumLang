@@ -777,9 +777,9 @@ func main() {
 `nx` translates long-running loops and frequently called functions into machine code while the program runs (x86-64: Linux,
 Windows, macOS; ARM64: Linux, macOS). You do not have to do anything, and the result is always the same as without it. What gets faster:
 numbers, `true`/`false`, arrays (`a[i]`, `len(a)`, `m[i][j]`, `append`), struct fields and methods, maps, going through a
-string and comparing strings, conditions, calls to your own functions. Joining strings, new arrays and structs and most
-built-ins take as long as before, but a loop with them inside is still faster. `print`, files, functions with `try` or with a `func`
-inside, and callbacks (`sort`, `mapArr`) run as usual. For the best speed keep one type per variable: a loop where `x` is now a
+string and comparing strings, conditions, calls to your own functions and lambdas, including the ones `sort` or `mapArr`
+call. New arrays, structs and joining strings gain too, 2-4 times. Most built-ins take as long as before, but a loop with
+them inside is still faster. `print`, files and functions with `try` run as usual. For the best speed keep one type per variable: a loop where `x` is now a
 number, now a string goes back to the ordinary way each time. There is no machine code in the sandbox
 (`NX_SANDBOX=1`). `NX_FAST=0` in the environment turns it off everywhere.
 
