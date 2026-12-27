@@ -1068,21 +1068,21 @@ func fxCaps(j: ptr<FJ>, u: ptr<FUnit>, n: int64, out: int64) {
     gmLd(j, XR_AT, XB_SP, fxSpillAt(j, j.nd - n - 1))
     // ncap і gen (одне за одним) - одним порівнянням
     gmLd(j, 0, XR_AT, offsetof(Func, ncap))
-    gmImm(j, tmp, u.ncap | (j.vm.GEN << 32))
+    gmImm(j, tmp, u.capAll | (j.vm.GEN << 32))
     fmBrNe(j, 0, tmp, out)
     gmLd(j, 6, XR_AT, offsetof(Func, capSlots))
     gmLd(j, 7, XR_AT, offsetof(Func, capVals))
     for i in 0..u.ncap {
-        gmLd(j, 0, 6, i * 8)
+        gmLd(j, 0, 6, u.capAt[i] * 8)
         gmImm(j, tmp, u.capSlots[i])
         fmBrNe(j, 0, tmp, out)
         var t = (u.sig >> (4 * (n + i))) & 15
         if t == FT_NUM {
-            fmLd(j, 15, 7, i * 8)
+            fmLd(j, 15, 7, u.capAt[i] * 8)
             fmTakeNum(j, 0, out)
             fmSt(j, 0, XB_SP, (n + i) * 8)
         } else {
-            gmLd(j, 0, 7, i * 8)
+            gmLd(j, 0, 7, u.capAt[i] * 8)
             fxTake(j, tmp, t, out)
             gmSt(j, tmp, XB_SP, (n + i) * 8)
         }
@@ -1917,17 +1917,10 @@ func fxCompile(vm: ptr<VM>, fnc: bool, start: int64, end: int64, sig: int64, arg
     }
     var j = fxJNew(vm, f)
     var u0 = f.nunits
-    var all = n
-    if fv != null {
-        all = n + int64(fv.ncap)
-    }
-    var ui = fxUnitNew(j, fnc, start, sig, all, fv)
+    var ui = fxUnitNew(j, fnc, start, sig, n, fv)
     var u: ptr<FUnit> = asptr(f.units[ui])
     for i in 0..n {
         u.samples[i] = fxSampleOf(args[i])
-    }
-    for i in n..all {
-        u.samples[i] = fxSampleOf(fv.capVals[i - n])
     }
     var perm = vm.PERM_ALL
     fxRegNew(j, fnc, start, end, ui)
@@ -2389,14 +2382,18 @@ func fastHeatVal(vm: ptr<VM>, fv: ptr<Func>, args: ptr<int64>, n: int64) -> int6
         return 0
     }
     vm.HOT[a] = -1
-    var nc = int64(fv.ncap)
-    if !fastTrusted(vm) || n + nc > 8 || fxParams(vm, a) != n {
+    var caps: ptr<int64> = asptr(stackbuf(64))
+    var nc = fxCapUse(vm, fv, caps)
+    if !fastTrusted(vm) || nc < 0 || n + nc > 8 || fxParams(vm, a) != n {
         return 0
     }
+    for i in 0..nc {
+        caps[i] = fv.capVals[caps[i]]
+    }
     var sig = fxSigOf(args, n)
-    var csig = fxSigOf(fv.capVals, nc)
+    var csig = fxSigOf(caps, nc)
     if sig < 0 || csig < 0 {
-        if (fxHasNull(args, n) || fxHasNull(fv.capVals, nc)) && h < FX_HOT_CALL + 1000 {
+        if (fxHasNull(args, n) || fxHasNull(caps, nc)) && h < FX_HOT_CALL + 1000 {
             vm.HOT[a] = int32(h)
         }
         return 0
@@ -2439,7 +2436,15 @@ func fastInvoke(vm: ptr<VM>, fv: ptr<Func>, args: ptr<int64>, n: int64, drop: in
         vm.HOT[a] = -1
         return 0
     }
-    if n + u.ncap != u.nparams || !fxCapSame(u, fv) || !fxSigFits(args, n, u.sig) || !fxSigFits(fv.capVals, u.ncap, u.sig >> (4 * n)) {
+    var caps: ptr<int64> = addr(f.caps[0])
+    var ok = n + u.ncap == u.nparams && fxCapSame(u, fv) && fxSigFits(args, n, u.sig)
+    if ok && u.ncap > 0 {
+        for i in 0..u.ncap {
+            caps[i] = fv.capVals[u.capAt[i]]
+        }
+        ok = fxSigFits(caps, u.ncap, u.sig >> (4 * n))
+    }
+    if !ok {
         u.misses = u.misses + 1
         if u.misses >= 1000 {
             vm.HOT[a] = -1
@@ -2450,7 +2455,7 @@ func fastInvoke(vm: ptr<VM>, fv: ptr<Func>, args: ptr<int64>, n: int64, drop: in
     c.sp0 = int64(f.stack) + FX_STACK - 256 - (u.nparams + 1) / 2 * 16
     var at: ptr<int64> = asptr(c.sp0)
     fxPutArgs(at, args, n, u.sig)
-    fxPutArgs(at + n, fv.capVals, u.ncap, u.sig >> (4 * n))
+    fxPutArgs(at + n, caps, u.ncap, u.sig >> (4 * n))
     c.slots = 0
     c.globals = int64(vm.GLOBALS)
     c.depth = fxDepth(vm, f)

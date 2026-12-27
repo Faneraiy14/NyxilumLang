@@ -160,8 +160,10 @@ struct FUnit {
     iters: int64
     misses: int64
     samples: [int64; 8]
-    ncap: int64         // лямбда: останні ncap параметрів - захоплені змінні, і в які слоти вони йдуть
-    capSlots: [int64; 8]
+    ncap: int64         // лямбда: останні ncap параметрів - ті захоплені змінні, які вона читає; в які слоти вони
+    capSlots: [int64; 8]    // йдуть і котрі вони серед усіх захоплених (тих capAll)
+    capAt: [int64; 8]
+    capAll: int64
 }
 
 struct FSlot {
@@ -213,6 +215,7 @@ struct Fast {
     maxFrame: int64
     enters: int64       // для NX_FAST_STATS
     turns: int64
+    caps: [int64; 8]    // захоплене, коли лямбду кличе VM (fastInvoke)
     dead: bool          // система не дала пам'яті під код
     again: bool         // переклад відкладено: у зразку, за яким видно типи, саме трапився null (fxCompile)
     late: ptr<int32>    // скільки разів уже відкладали цикл чи функцію за цією адресою (null - ще нічого)
@@ -1392,11 +1395,12 @@ func fxField(j: ptr<FJ>, r: ptr<FReg>, k: int64, pos: int64, sample: int64) -> p
 func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int64, fv: ptr<Func>) -> int64 {
     var vm = j.vm
     var x = r.ins + k
-    var all = n
-    if fv != null {
-        all = n + int64(fv.ncap)
+    if a < 0 || a >= vm.CODE_LEN || n > 8 || n > j.sp || !fxFlat(j) {
+        return 0
     }
-    if a < 0 || a >= vm.CODE_LEN || all > 8 || n > j.sp || !fxFlat(j) {
+    var use: ptr<int64> = asptr(stackbuf(64))
+    var all = n + fxCapUse(vm, fv, use)
+    if all < n || all > 8 {
         return 0
     }
     var sig: int64 = 0
@@ -1421,7 +1425,7 @@ func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int6
         sig = sig | (at << (4 * i))
     }
     for i in n..all {
-        var cv = fv.capVals[i - n]
+        var cv = fv.capVals[use[i - n]]
         var ct = fxTypeOf(cv)
         if ct == FT_NULL {
             nul = true
@@ -1437,13 +1441,10 @@ func fxCallT(j: ptr<FJ>, r: ptr<FReg>, k: int64, a: int64, n: int64, extra: int6
         if j.nregs >= 32 || nul {
             return 0
         }
-        ui = fxUnitNew(j, true, a, sig, all, fv)
+        ui = fxUnitNew(j, true, a, sig, n, fv)
         var u0: ptr<FUnit> = asptr(j.f.units[ui])
         for i in 0..n {
             u0.samples[i] = j.sm[j.sp - n + i]
-        }
-        for i in n..all {
-            u0.samples[i] = fxSampleOf(fv.capVals[i - n])
         }
         fxRegNew(j, true, a, 0, ui)
         j.changed = true
@@ -1547,16 +1548,64 @@ func fxNullArg(f: ptr<Fast>, a: int64, i: int64) -> int64 {
     return FT_NONE
 }
 
+// Лямбда захоплює все, що видно довкола, а параметрами стає лише те, що вона читає: номери таких серед захоплених -
+// в out. Повертає, скільки їх; -1 - більше восьми. fv = null - звичайна функція
+func fxCapUse(vm: ptr<VM>, fv: ptr<Func>, out: ptr<int64>) -> int64 {
+    if fv == null || fv.ncap == 0 {
+        return 0
+    }
+    var used = stackbuf(1024)
+    memset(used, 0, 1024)
+    // кінець тіла - як у fxDecode
+    var p = fv.addr
+    var maxT = p
+    for k in 0..FX_MAXINS {
+        var op: int64 = 255
+        if p < vm.CODE_LEN {
+            op = int64(vm.CODE[p])
+        }
+        if op > 67 || p + 1 + 4 * fxArgs(op) > vm.CODE_LEN {
+            break
+        }
+        if op == 1 || op == 23 || op == 24 {
+            var a = fxI32(vm, p + 1)
+            if op != 1 {
+                if a > maxT {
+                    maxT = a
+                }
+            } else if a >= 0 && a < 1024 {
+                used[a] = 1
+            }
+        }
+        p = p + 1 + 4 * fxArgs(op)
+        if (op == 23 || op == 26 || op == 60 || op == 66) && p > maxT {
+            break
+        }
+    }
+    var n: int64 = 0
+    for i in 0..int64(fv.ncap) {
+        var s = fv.capSlots[i]
+        if s >= 0 && s < 1024 && used[s] != 0 {
+            if n == 8 {
+                return -1
+            }
+            out[n] = i
+            n = n + 1
+        }
+    }
+    return n
+}
+
 // чи захопила лямбда fv (null - звичайна функція) ті самі слоти, на які розраховує переклад u
 func fxCapSame(u: ptr<FUnit>, fv: ptr<Func>) -> bool {
     if fv == null {
-        return u.ncap == 0
+        return u.capAll == 0
     }
-    if u.ncap != int64(fv.ncap) {
+    if u.capAll != int64(fv.ncap) {
         return false
     }
     for i in 0..u.ncap {
-        if u.capSlots[i] != fv.capSlots[i] {
+        if u.capSlots[i] != fv.capSlots[u.capAt[i]] {
             return false
         }
     }
@@ -1573,7 +1622,7 @@ func fxUnitFind(f: ptr<Fast>, a: int64, sig: int64, fv: ptr<Func>) -> int64 {
     return -1
 }
 
-// n - усі параметри, разом із захопленими
+// n - параметри самої функції; у sig - ще й типи захопленого, як його дає fxCapUse
 func fxUnitNew(j: ptr<FJ>, fnc: bool, a: int64, sig: int64, n: int64, fv: ptr<Func>) -> int64 {
     var f = j.f
     if f.nunits == f.capUnits {
@@ -1586,9 +1635,12 @@ func fxUnitNew(j: ptr<FJ>, fnc: bool, a: int64, sig: int64, n: int64, fv: ptr<Fu
     u.sig = sig
     u.nparams = n
     if fv != null {
-        u.ncap = int64(fv.ncap)
+        u.capAll = int64(fv.ncap)
+        u.ncap = fxCapUse(j.vm, fv, addr(u.capAt[0]))
+        u.nparams = n + u.ncap
         for i in 0..u.ncap {
-            u.capSlots[i] = fv.capSlots[i]
+            u.capSlots[i] = fv.capSlots[u.capAt[i]]
+            u.samples[n + i] = fxSampleOf(fv.capVals[u.capAt[i]])
         }
     }
     f.units[f.nunits] = int64(u)
