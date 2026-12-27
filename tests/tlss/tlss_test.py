@@ -8,15 +8,11 @@
 #  - Python ssl (інша обгортка OpenSSL) - звичайне з'єднання й великий обмін (2 МБ луною, записи по 16 КБ);
 #  - KeyUpdate з боку клієнта;
 #  - відмови: TLS 1.2-клієнт, клієнт без нашої схеми підпису, ALPN лише h2.
-import os, platform, socket, ssl, subprocess, sys, tempfile, time
+import os, socket, ssl, subprocess, sys, tempfile, time
 
 ECHO = os.path.abspath(sys.argv[1])
 SOFT = sys.argv[2:3] == ["soft"]
-try:
-    _f = set(open("/proc/cpuinfo").read().split())
-except OSError:
-    _f = set()
-HW = not SOFT and platform.machine() in ("x86_64", "AMD64") and {"aes", "pclmulqdq", "ssse3"} <= _f
+HW = not SOFT and subprocess.run([ECHO, "hw"], capture_output=True, text=True).stdout.strip() == "true"
 T = tempfile.mkdtemp()
 passes = fails = 0
 

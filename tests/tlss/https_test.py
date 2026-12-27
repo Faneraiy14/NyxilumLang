@@ -176,7 +176,10 @@ except (OSError, StopIteration):
     flags = set()
 hw = os.uname().machine == "x86_64" and {"aes", "pclmulqdq", "ssse3"} <= flags
 t = tconn(); suite = t.cipher()[0]; t.close()
-ok("набір шифрів - швидший на цьому процесорі", suite == ("TLS_AES_256_GCM_SHA384" if hw else "TLS_CHACHA20_POLY1305_SHA256"), suite)
+want = ["TLS_AES_256_GCM_SHA384" if hw else "TLS_CHACHA20_POLY1305_SHA256"]
+if os.uname().machine == "x86_64" and not flags:
+    want = ["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]     # /proc/cpuinfo нема - не знаємо, котрий
+ok("набір шифрів - швидший на цьому процесорі", suite in want, suite)
 
 # аудит 13.12: запит і close_notify в одному TCP-сегменті - відповідь, close_notify і закриття одразу
 # (раніше сокет мовчав, EOF не наставав, і з'єднання висіло до idleTimeoutMs)
