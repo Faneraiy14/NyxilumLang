@@ -201,17 +201,17 @@ The same programs in three languages, milliseconds including start-up, best of 5
 
 | Program | `NX_FAST=0` | `nx` | Python 3.14 | Node 22 |
 |---|--:|--:|--:|--:|
-| n-body (floats, arrays) | 1917 | **55** | 553 | 99 |
-| recursive `fib` | 1841 | **69** | 728 | 155 |
-| Mandelbrot set | 5925 | **79** | 2665 | 148 |
-| prime sieve | 1402 | **128** | 365 | 251 |
-| millions of small objects | 429 | **394** | 174 | 100 |
-| word count (strings, a map) | 275 | **174** | 106 | 191 |
+| n-body (floats, arrays) | 1874 | **55** | 553 | 98 |
+| recursive `fib` | 1857 | **68** | 754 | 154 |
+| Mandelbrot set | 5808 | **79** | 2665 | 147 |
+| prime sieve | 1388 | **126** | 365 | 282 |
+| millions of small objects | 427 | **144** | 174 | 101 |
+| word count (strings, a map) | 249 | **143** | 106 | 194 |
 
-AMD Ryzen 7 170, Linux. On numbers and calls `nx` is several times faster than Python; creating small objects and splitting text are still slower.
+AMD Ryzen 7 170, Linux. On numbers and calls `nx` is several times faster than Python, on small objects a little faster; splitting text is still slower.
 
-What gets faster: numbers, arrays, struct fields and methods, maps, reading strings, calls to your own functions. Joining
-strings and creating objects gain the least. `NX_FAST=0` turns it off; under `NX_SANDBOX=1` there is no machine code. For
+What gets faster: numbers, arrays, struct fields and methods, maps, reading strings, calls to your own functions and lambdas, small
+objects. Joining and splitting strings gain the least. `NX_FAST=0` turns it off; under `NX_SANDBOX=1` there is no machine code. For
 even more there is the system mode: `nx native` builds the whole program ahead of time (it needs types).
 
 The frozen C# implementation has its own, much simpler optimization of loop counters (`NX_JIT=0` turns that one off).
