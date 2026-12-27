@@ -174,16 +174,17 @@ if [ $MODE != cs ]; then
     fi
 fi
 
-# два різні файли part.nx з різних тек: змінні кожного - свої, у трасі - різні імена; import усередині блоку - помилка
+# різні файли з однією назвою (два part.nx і другий a.nx) з різних тек: змінні кожного - свої, у трасі - різні імена; import усередині блоку - помилка
 if [ $MODE != cs ]; then
     im_dir=$(mktemp -d); mkdir -p "$im_dir/app" "$im_dir/one" "$im_dir/two"
-    printf 'var i = "перший"\nfunc one() { return i }\n' > "$im_dir/one/part.nx"
-    printf 'for i in 0..3 { }\nfunc two() { throw "біда " + 2 }\n' > "$im_dir/two/part.nx"
-    printf 'import "../one/part.nx"\nimport "../two/part.nx"\nprint(i + " " + one())\ntwo()\n' > "$im_dir/app/a.nx"
+    printf 'var i = "перший"\nvar e = "свій"\nfunc one() { return i + " " + e }\n' > "$im_dir/one/part.nx"
+    printf 'for i in 0..3 { }\nfunc two() { throw "біда " + 2 }\ntry { throw 1 } catch (e) { }\n' > "$im_dir/two/part.nx"
+    printf 'for i in 0..5 { }\ntry { throw 2 } catch (e) { }\n' > "$im_dir/two/a.nx"
+    printf 'import "../one/part.nx"\nimport "../two/part.nx"\nimport "../two/a.nx"\nprint(i + " " + one())\ntwo()\n' > "$im_dir/app/a.nx"
     printf 'func f() {\n    import "../one/part.nx"\n}\nprint(1)\n' > "$im_dir/app/b.nx"
     im_a=$(cd "$im_dir/app" && timeout "$TIMEOUT_SEC" "$EXE" a.nx 2>&1); im_b=$(cd "$im_dir/app" && timeout "$TIMEOUT_SEC" "$EXE" b.nx 2>&1)
     rm -rf "$im_dir"
-    if [ "$(echo "$im_a" | head -1)" = "перший перший" ] && echo "$im_a" | grep -q "two/part.nx: рядок 2: біда 2" && echo "$im_b" | grep -q "рядок 2: import можна писати лише на верхньому рівні файлу"; then
+    if [ "$(echo "$im_a" | head -1)" = "перший перший свій" ] && echo "$im_a" | grep -q "two/part.nx: рядок 2: біда 2" && echo "$im_b" | grep -q "рядок 2: import можна писати лише на верхньому рівні файлу"; then
         echo "✅ однойменні файли з різних тек; import у блоці — помилка"
         pass=$((pass+1))
     else
