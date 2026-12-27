@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# 5.4: сервер TLS 1.3 (lib/sys/tlss.nx) проти справжніх клієнтів. Запуск: python3 tests/tlss/tlss_test.py ECHO_BINARY
+# 5.4: сервер TLS 1.3 (lib/sys/tlss.nx) проти справжніх клієнтів. Запуск: python3 tests/tlss/tlss_test.py ECHO_BINARY [soft]
+# soft - сервер без інструкцій AES у процесорі (програмний AES-GCM, першим - ChaCha20)
 # ECHO_BINARY - зібраний tests/tlss/echo.nx (nxc ... --elf). Потрібен openssl 3.5+ (X25519MLKEM768).
 #  - OpenSSL s_client: усі 3 набори x усі 3 групи (X25519MLKEM768, X25519, P-256), з перевіркою ланцюжка й імені;
 #  - HelloRetryRequest: клієнт підтримує групу, але не надіслав її частку;
@@ -7,9 +8,15 @@
 #  - Python ssl (інша обгортка OpenSSL) - звичайне з'єднання й великий обмін (2 МБ луною, записи по 16 КБ);
 #  - KeyUpdate з боку клієнта;
 #  - відмови: TLS 1.2-клієнт, клієнт без нашої схеми підпису, ALPN лише h2.
-import os, socket, ssl, subprocess, sys, tempfile, time
+import os, platform, socket, ssl, subprocess, sys, tempfile, time
 
 ECHO = os.path.abspath(sys.argv[1])
+SOFT = sys.argv[2:3] == ["soft"]
+try:
+    _f = set(open("/proc/cpuinfo").read().split())
+except OSError:
+    _f = set()
+HW = not SOFT and platform.machine() in ("x86_64", "AMD64") and {"aes", "pclmulqdq", "ssse3"} <= _f
 T = tempfile.mkdtemp()
 passes = fails = 0
 
@@ -48,7 +55,7 @@ def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
 PORT = free_port()
-srv = subprocess.Popen([ECHO, str(PORT), P("ec.chain"), P("ec.sec1"), P("ed.chain"), P("ed.key")],
+srv = subprocess.Popen([ECHO, str(PORT), P("ec.chain"), P("ec.sec1"), P("ed.chain"), P("ed.key")] + ["soft"] * SOFT,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 line = srv.stdout.readline().strip()
 ok("сервер стартував (ланцюжок P-256 + SEC1-ключ, другий - Ed25519 PKCS#8)", line == "READY", line)
@@ -109,6 +116,10 @@ a = ["openssl", "s_client", "-connect", "127.0.0.1:%d" % PORT, "-servername", "e
 r = subprocess.run(a, input=b"hello nx\nBYE\n", capture_output=True, timeout=30)
 got = srv_line()
 ok("SNI ed.test без ed25519 у клієнта -> типовий сертифікат P-256, а не відмова", r.stdout == b"hello nx\nBYE\n" and got.startswith("ok "), "%r %r %s" % (r.stdout, got, r.stderr.decode(errors="replace")[-300:]))
+rc, out, err = s_client(["-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"])
+got = srv_line()
+ok("клієнт пропонує AES-256 і ChaCha20 - сервер бере %s" % ("перший" if HW else "ChaCha20: інструкцій AES нема"),
+   out == b"hello nx\nBYE\n" and got.startswith("ok %d " % (4866 if HW else 4867)), "%r %s" % (got, err[-300:]))
 rc, out, err = s_client(["-alpn", "http/1.1"])
 got = srv_line()
 ok("ALPN http/1.1", out == b"hello nx\nBYE\n" and got.startswith("ok "), err[-300:])
