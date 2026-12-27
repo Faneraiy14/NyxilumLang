@@ -195,6 +195,15 @@ $cdiff"; fi
     else bad "розкрутка" "стадії різняться"; fi
 else bad "компілятор на Nx" "selfhost/nxc.nx не скомпілювався"; fi
 
+# asm("...") з не тими операндами - зрозуміла помилка, а не хибні байти (аудит 27.12.2026)
+abad=""
+for line in 'pshufd $78, %xmm2' 'pslldq $8, (%rax)' 'movdqu (%rax), (%rbx)' 'movdqu %rax, %xmm1' 'aesenc %xmm1, (%rax)' 'pshufb %rax, %xmm0' 'pclmulqdq $300, %xmm1, %xmm2' 'paddd %xmm1'; do
+    printf 'func main() -> int32 {\n    asm("%s")\n    return 0\n}\n' "$line" > "$W/badasm.nx"
+    out=$(nxc_elf "$W/badasm.nx" "$W/badasm" 2>&1); code=$?
+    [ $code = 1 ] && grep -qF "$line" <<<"$out" || abad="$abad «$line» (код $code: $(head -c 100 <<<"$out"))"
+done
+if [ -z "$abad" ]; then ok "asm: хибні операнди xmm - помилка"; else bad "asm: хибні операнди xmm" "$abad"; fi
+
 # S8 крок 6: власний асемблер і ELF (selfhost/asm.nx, nxc --elf) - без GNU as і ld:
 # тести працюють так само; кодування інструкцій = GNU as; розкрутка через --elf дає однакові бінарники
 if [ -x "$W/nxc" ]; then

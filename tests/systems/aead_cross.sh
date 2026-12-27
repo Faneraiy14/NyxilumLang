@@ -16,10 +16,13 @@ nxc_elf aead_cross.nx "$W/drv" >/dev/null || { echo "❌ aead_cross.nx не ск
 rc=0
 for seed in ${@:-1 2}; do
     python3 aead_cross.py gen "$W/cases.txt" "$W/exp.txt" "$seed" || { echo "❌ seed $seed: генератор упав"; rc=1; continue; }
-    t0=$(date +%s.%N)
-    "$W/drv" "$W/cases.txt" > "$W/ours.txt" || { echo "❌ seed $seed: aead_cross упав"; rc=1; continue; }
-    t=$(echo "$(date +%s.%N) - $t0" | bc)
-    if r=$(python3 aead_cross.py cmp "$W/cases.txt" "$W/exp.txt" "$W/ours.txt"); then echo "✅ AEAD = OpenSSL, seed $seed: $r, ${t:0:5} с"
-    else echo "❌ AEAD != OpenSSL, seed $seed:"; printf '%s\n' "$r" | sed 's/^/    /'; rc=1; fi
+    # двічі: як вирішить процесор (AES-NI, де вони є) і лише програмно
+    for how in "" soft; do
+        t0=$(date +%s.%N)
+        "$W/drv" "$W/cases.txt" $how > "$W/ours.txt" || { echo "❌ seed $seed $how: aead_cross упав"; rc=1; continue; }
+        t=$(echo "$(date +%s.%N) - $t0" | bc)
+        if r=$(python3 aead_cross.py cmp "$W/cases.txt" "$W/exp.txt" "$W/ours.txt"); then echo "✅ AEAD = OpenSSL, seed $seed${how:+, програмно}: $r, ${t:0:5} с"
+        else echo "❌ AEAD != OpenSSL, seed $seed $how:"; printf '%s\n' "$r" | sed 's/^/    /'; rc=1; fi
+    done
 done
 exit $rc
