@@ -1403,6 +1403,9 @@ struct Parser {
             var st = nodeNew(N_STR)
             st.s1 = t.val
             st.len = t.len
+            if self.isP("[") && !self.isNext() {
+                return self.postfix(st, true)     // "0123456789abcdef"[i] - дужка впритул
+            }
             return st
         }
         if t.kind == TK_BOOL {
@@ -1431,6 +1434,10 @@ struct Parser {
             }
             self.noStruct = outer
             self.consume(TK_PUNCT, "Очікується ']'")
+            // [10, 20, 30][i] - дужки впритул. Через пробіл - наступне значення: коми між ними необов'язкові
+            if self.isP("[") && !self.isNext() {
+                return self.postfix(arr, true)
+            }
             return arr
         }
         if self.isKw("func") {
@@ -1481,16 +1488,20 @@ struct Parser {
             }
             var e = nodeNew(N_NAME)
             e.s1 = t.val
-            return self.postfix(e)
+            return self.postfix(e, false)
         }
         if self.isP("(") {
+            var text = self.isText()
             self.advance()
             var outer3 = self.noStruct
             self.noStruct = false
             var pe = self.expression()
             self.noStruct = outer3
             self.consume(TK_PUNCT, "Очікується ')'")
-            return self.postfix(pe)
+            if text && self.isP("(") {
+                return pe     // "a${n}"(1), як і "a"(1), - два значення: рядок не викликати
+            }
+            return self.postfix(pe, text)
         }
         self.fail("Невідомий вираз")
         return asptr(0)
@@ -1498,9 +1509,29 @@ struct Parser {
 
     // Суфікси після первинного виразу: .поле, .метод(...), (...), [...];
     // і після виразу в дужках (Фаза E5) - як ParsePostfix у Parser.cs.
-    func Parser.postfix(start: ptr<Node>) -> ptr<Node> {
+    // тут рядок зі вставкою: "ціна ${n}" лексер розгортає в («» + ... ), тож перша дужка - не виклик ([x "a${n}"])
+    func Parser.isText() -> bool {
+        if !self.isP("(") || self.pos + 1 >= self.toks.len {
+            return false
+        }
+        var inside: ptr<Token> = asptr(self.toks.get(self.pos + 1))
+        return inside.val == lexInterpMark()
+    }
+
+    // після літерала (чи ланцюжка від нього) «[» або «(» через пропуск - уже наступне значення, а не індекс чи виклик
+    func Parser.isNext() -> bool {
+        var t = self.peek()
+        t.loose = t.apart != null
+        return t.loose
+    }
+
+    // literal - ланцюжок почався з літерала
+    func Parser.postfix(start: ptr<Node>, literal: bool) -> ptr<Node> {
         var e = start
         while true {
+            if (literal && self.isNext()) || self.isText() {
+                break
+            }
             if self.isP(".") {
                 self.advance()
                 var m = nodeNew(N_MEMBER)
@@ -1705,8 +1736,13 @@ func parseBytes(src: ptr<uint8>, n: int64) -> ptr<Vec> {
     if n >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
         start = 3
     }
+    return parseTokens(lexBytes(src + start, n - start), src + start, n - start)
+}
+
+// toks - токени тексту src
+func parseTokens(toks: ptr<Vec>, src: ptr<uint8>, n: int64) -> ptr<Vec> {
     var p = new(Parser)
-    p.toks = lexBytes(src + start, n - start)
+    p.toks = toks
     if ps_private {
         privApply(p.toks)
     }
@@ -1717,8 +1753,8 @@ func parseBytes(src: ptr<uint8>, n: int64) -> ptr<Vec> {
     p.exprDepth = 0
     var savedSrc = ps_src
     var savedSrcN = ps_srcN
-    ps_src = src + start
-    ps_srcN = n - start
+    ps_src = src
+    ps_srcN = n
     var prog = p.program()
     ps_src = savedSrc
     ps_srcN = savedSrcN

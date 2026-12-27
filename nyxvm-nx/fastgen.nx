@@ -1016,7 +1016,7 @@ func fxLiveAfter(j: ptr<FJ>, k: int64) -> int64 {
 
 func fxCallFn(j: ptr<FJ>, k: int64) {
     var u: ptr<FUnit> = asptr(j.f.units[j.r.ins[k].et])
-    var n = u.nparams
+    var n = u.nparams - u.ncap
     var x = j.r.ins + k
     var extra: int64 = 0
     if x.op == 57 {
@@ -1046,7 +1046,11 @@ func fxCallFn(j: ptr<FJ>, k: int64) {
         gmSt(j, 0, XB_SP, i * 8)
     }
     // завелика глибина - вихід перед викликом (усі операнди вже в кадрі)
-    fmRoom(j, fxStub(j, x.ip, j.d, j.nd))
+    var back = fxStub(j, x.ip, j.d, j.nd)
+    if u.ncap > 0 {
+        fxCaps(j, u, n, back)
+    }
+    fmRoom(j, back)
     j.nd = j.nd - n - extra
     if u.state == 1 {
         fmCallAt(j, u.code)
@@ -1055,6 +1059,34 @@ func fxCallFn(j: ptr<FJ>, k: int64) {
     }
     fxSiteNew(j, x.ip + 1 + 4 * fxArgs(x.op))
     fxResult(j, k, u.ret)
+}
+
+// Захоплене лямбдою - після n аргументів. Функція-значення - на стеку під ними (усе вже в кадрі, регістри вільні).
+// Не ті слоти чи типи, що в перекладу, - вихід перед викликом
+func fxCaps(j: ptr<FJ>, u: ptr<FUnit>, n: int64, out: int64) {
+    var tmp: int64 = 8
+    gmLd(j, XR_AT, XB_SP, fxSpillAt(j, j.nd - n - 1))
+    // ncap і gen (одне за одним) - одним порівнянням
+    gmLd(j, 0, XR_AT, offsetof(Func, ncap))
+    gmImm(j, tmp, u.capAll | (j.vm.GEN << 32))
+    fmBrNe(j, 0, tmp, out)
+    gmLd(j, 6, XR_AT, offsetof(Func, capSlots))
+    gmLd(j, 7, XR_AT, offsetof(Func, capVals))
+    for i in 0..u.ncap {
+        gmLd(j, 0, 6, u.capAt[i] * 8)
+        gmImm(j, tmp, u.capSlots[i])
+        fmBrNe(j, 0, tmp, out)
+        var t = (u.sig >> (4 * (n + i))) & 15
+        if t == FT_NUM {
+            fmLd(j, 15, 7, u.capAt[i] * 8)
+            fmTakeNum(j, 0, out)
+            fmSt(j, 0, XB_SP, (n + i) * 8)
+        } else {
+            gmLd(j, 0, 7, u.capAt[i] * 8)
+            fxTake(j, tmp, t, out)
+            gmSt(j, tmp, XB_SP, (n + i) * 8)
+        }
+    }
 }
 
 // виклик щойно записано: якщо звідти вийдуть у VM, цей кадр - на інструкції ip зі стеком, що лишився
@@ -1872,7 +1904,8 @@ func fxHelp(c: ptr<FCtx>) -> int64 {
 }
 
 // Переклад: цикл [start, end) або функція. Номер одиниці або -1
-func fxCompile(vm: ptr<VM>, fnc: bool, start: int64, end: int64, sig: int64, args: ptr<int64>, n: int64) -> int64 {
+// fv - коли це лямбда: n її параметрів у args, а захоплене - у ній самій
+func fxCompile(vm: ptr<VM>, fnc: bool, start: int64, end: int64, sig: int64, args: ptr<int64>, n: int64, fv: ptr<Func>) -> int64 {
     // зіпсований .nxb: перехід назад буває й на адресу перед кодом (її помилку ловить try, і цикл «гріється»);
     // а більше, ніж FX_MAXINS інструкцій (до 9 байтів), усе одно не перекладаємо
     if start < 0 || start >= vm.CODE_LEN || (!fnc && (end > vm.CODE_LEN || end - start > FX_MAXINS * 9)) {
@@ -1884,7 +1917,7 @@ func fxCompile(vm: ptr<VM>, fnc: bool, start: int64, end: int64, sig: int64, arg
     }
     var j = fxJNew(vm, f)
     var u0 = f.nunits
-    var ui = fxUnitNew(j, fnc, start, sig, n)
+    var ui = fxUnitNew(j, fnc, start, sig, n, fv)
     var u: ptr<FUnit> = asptr(f.units[ui])
     for i in 0..n {
         u.samples[i] = fxSampleOf(args[i])
@@ -2192,7 +2225,7 @@ func fastHeat(vm: ptr<VM>, ip0: int64, to: int64) {
         vm.HOT[ip0] = -1
         return
     }
-    var ui = fxCompile(vm, false, to, ip0 + 5, 0, asptr(0), 0)
+    var ui = fxCompile(vm, false, to, ip0 + 5, 0, asptr(0), 0, asptr(0))
     vm.HOT[ip0] = int32(ui)
     if ui < 0 {
         fxLater(vm, ip0, FX_HOT_LOOP)
@@ -2202,11 +2235,12 @@ func fastHeat(vm: ptr<VM>, ip0: int64, to: int64) {
     }
 }
 
-// ---------- функція числом ----------
-func fxSigOf(vm: ptr<VM>, n: int64) -> int64 {
+// ---------- функція машинним кодом ----------
+// типи n значень підряд, по 4 біти; -1 - є таке, якого машинний код параметром не бере
+func fxSigOf(p: ptr<int64>, n: int64) -> int64 {
     var sig: int64 = 0
     for i in 0..n {
-        var v = vm.STACK[vm.SP - n + i]
+        var v = p[i]
         var t = fxTypeOf(v)
         if (t != FT_NUM && t != FT_BOOL && !fxIsPtr(t)) || isInt(v) {
             return -1
@@ -2216,10 +2250,10 @@ func fxSigOf(vm: ptr<VM>, n: int64) -> int64 {
     return sig
 }
 
-// чи ті самі типи в аргументів на стеку
-func fxSigFits(vm: ptr<VM>, n: int64, sig: int64) -> bool {
+// чи ті самі типи в n значень
+func fxSigFits(p: ptr<int64>, n: int64, sig: int64) -> bool {
     for i in 0..n {
-        var v = vm.STACK[vm.SP - n + i]
+        var v = p[i]
         if !fxFits(v, (sig >> (4 * i)) & 15) || isInt(v) {
             return false
         }
@@ -2227,13 +2261,27 @@ func fxSigFits(vm: ptr<VM>, n: int64, sig: int64) -> bool {
     return true
 }
 
-func fxHasNull(vm: ptr<VM>, n: int64) -> bool {
+func fxHasNull(p: ptr<int64>, n: int64) -> bool {
     for i in 0..n {
-        if vm.STACK[vm.SP - n + i] == V_NULL {
+        if p[i] == V_NULL {
             return true
         }
     }
     return false
+}
+
+// n значень VM - у місце для аргументів, типи - sig
+func fxPutArgs(at: ptr<int64>, p: ptr<int64>, n: int64, sig: int64) {
+    for i in 0..n {
+        var v = p[i]
+        var t = (sig >> (4 * i)) & 15
+        if t == FT_BOOL {
+            v = v - V_FALSE
+        } else if fxIsPtr(t) {
+            v = int64(vptr(v))
+        }
+        at[i] = v
+    }
 }
 
 // CALL на ip0 (ціль to), аргументи вже на стеку
@@ -2248,18 +2296,19 @@ func fastHeatFn(vm: ptr<VM>, ip0: int64, to: int64) {
     if !fastTrusted(vm) || to < 0 || to >= vm.CODE_LEN || np > 8 || np > vm.SP {
         return
     }
-    var sig = fxSigOf(vm, np)
+    var args = vm.STACK + (vm.SP - np)
+    var sig = fxSigOf(args, np)
     if sig < 0 {
-        if fxHasNull(vm, np) && n < FX_HOT_CALL + 1000 {
+        if fxHasNull(args, np) && n < FX_HOT_CALL + 1000 {
             // якого типу цей аргумент, за null не видно - дочекатись справжнього
             vm.HOT[ip0] = int32(n)
         }
         return
     }
     var f = fxStart(vm)
-    var ui = fxUnitFind(f, to, sig)
+    var ui = fxUnitFind(f, to, sig, asptr(0))
     if ui < 0 {
-        ui = fxCompile(vm, true, to, 0, sig, vm.STACK + (vm.SP - np), np)
+        ui = fxCompile(vm, true, to, 0, sig, args, np, asptr(0))
     }
     if ui >= 0 {
         var u: ptr<FUnit> = asptr(f.units[ui])
@@ -2285,22 +2334,12 @@ func fastFn(vm: ptr<VM>, ip0: int64) -> int64 {
     if vm.PROF_ON || vm.NCALLS >= 10000 {
         return 0
     }
-    if vm.SP < n || !fxSigFits(vm, n, u.sig) {
+    if vm.SP < n || !fxSigFits(vm.STACK + (vm.SP - n), n, u.sig) {
         return fastMiss(vm, u, ip0)
     }
     var c = f.ctx
     c.sp0 = int64(f.stack) + FX_STACK - 256 - (n + 1) / 2 * 16
-    var at: ptr<int64> = asptr(c.sp0)
-    for i in 0..n {
-        var v = vm.STACK[vm.SP - n + i]
-        var t = (u.sig >> (4 * i)) & 15
-        if t == FT_BOOL {
-            v = v - V_FALSE
-        } else if fxIsPtr(t) {
-            v = int64(vptr(v))
-        }
-        at[i] = v
-    }
+    fxPutArgs(asptr(c.sp0), vm.STACK + (vm.SP - n), n, u.sig)
     c.slots = 0
     c.globals = int64(vm.GLOBALS)
     c.depth = fxDepth(vm, f)
@@ -2328,6 +2367,130 @@ func fastFn(vm: ptr<VM>, ip0: int64) -> int64 {
         push(vm, fxBox(vm, u.ret, c.resG))
     }
     return 1
+}
+
+// ---------- функція-значення: f(x) у VM і виклики назад із вбудованих (sort, mapArr...) ----------
+// Лічильник - HOT на самому початку функції: там STORE_VAR першого параметра, якому він не потрібен (тому без
+// параметрів - ніяк). Від FX_VAL - уже номер перекладу
+var FX_VAL: int64 = 1000000
+
+func fastHeatVal(vm: ptr<VM>, fv: ptr<Func>, args: ptr<int64>, n: int64) -> int64 {
+    var a = fv.addr
+    if fxParams(vm, a) != n {
+        return 0      // не та кількість аргументів: помилка, про неї скаже VM
+    }
+    var h = int64(vm.HOT[a]) + 1
+    if h < FX_HOT_CALL {
+        vm.HOT[a] = int32(h)
+        return 0
+    }
+    vm.HOT[a] = -1
+    var caps: ptr<int64> = asptr(stackbuf(64))
+    var nc = fxCapUse(vm, fv, caps)
+    if !fastTrusted(vm) || nc < 0 || n + nc > 8 {
+        return 0
+    }
+    for i in 0..nc {
+        caps[i] = fv.capVals[caps[i]]
+    }
+    var sig = fxSigOf(args, n)
+    var csig = fxSigOf(caps, nc)
+    if sig < 0 || csig < 0 {
+        if (fxHasNull(args, n) || fxHasNull(caps, nc)) && h < FX_HOT_CALL + 1000 {
+            vm.HOT[a] = int32(h)
+        }
+        return 0
+    }
+    sig = sig | (csig << (4 * n))
+    var f = fxStart(vm)
+    var ui = fxUnitFind(f, a, sig, fv)
+    if ui < 0 {
+        ui = fxCompile(vm, true, a, 0, sig, args, n, fv)
+    }
+    if ui < 0 {
+        fxLater(vm, a, FX_HOT_CALL)
+        return 0
+    }
+    var u: ptr<FUnit> = asptr(f.units[ui])
+    if u.state == 1 {
+        vm.HOT[a] = int32(FX_VAL + ui)
+    }
+    return int64(vm.HOT[a])
+}
+
+// Функція fv із n > 0 аргументами; скільки значень зняти зі стека VM після виклику - drop.
+// 1 - виконано, відповідь в out; 0 - хай VM (усе на місці); 2 - машинний код вийшов посередині: кадри складено,
+// далі - VM; -1 - помилка скрипта (кадри теж складено)
+func fastInvoke(vm: ptr<VM>, fv: ptr<Func>, args: ptr<int64>, n: int64, drop: int64, out: ptr<int64>) -> int64 {
+    var a = fv.addr
+    if vm.PROF_ON || vm.GUARD || vm.NCALLS >= 10000 {
+        return 0
+    }
+    var h = int64(vm.HOT[a])
+    if h < FX_VAL {
+        h = fastHeatVal(vm, fv, args, n)
+        if h < FX_VAL {
+            return 0
+        }
+    }
+    var f: ptr<Fast> = asptr(vm.FAST)
+    var u: ptr<FUnit> = asptr(f.units[h - FX_VAL])
+    if f.dead {
+        vm.HOT[a] = -1
+        return 0
+    }
+    var caps: ptr<int64> = addr(f.caps[0])
+    var ok = n + u.ncap == u.nparams && fxCapSame(u, fv) && fxSigFits(args, n, u.sig)
+    if ok && u.ncap > 0 {
+        for i in 0..u.ncap {
+            caps[i] = fv.capVals[u.capAt[i]]
+        }
+        ok = fxSigFits(caps, u.ncap, u.sig >> (4 * n))
+    }
+    if !ok {
+        u.misses = u.misses + 1
+        if u.misses >= 1000 {
+            vm.HOT[a] = -1
+        }
+        return 0
+    }
+    var c = f.ctx
+    c.sp0 = int64(f.stack) + FX_STACK - 256 - (u.nparams + 1) / 2 * 16
+    var at: ptr<int64> = asptr(c.sp0)
+    fxPutArgs(at, args, n, u.sig)
+    fxPutArgs(at + n, caps, u.ncap, u.sig >> (4 * n))
+    c.slots = 0
+    c.globals = int64(vm.GLOBALS)
+    c.depth = fxDepth(vm, f)
+    var ip = vm.IP
+    var rc = callptr(f.code + f.enterFn, c, f.code + u.code)
+    vm.SP = vm.SP - drop
+    vm.IP = ip
+    f.enters = f.enters + 1
+    if rc == 0 {
+        u.enters = u.enters + 1
+        if u.ret == FT_NUM {
+            out[0] = num(c.res)
+        } else {
+            out[0] = fxBox(vm, u.ret, c.resG)
+        }
+        return 1
+    }
+    // посеред виклику назад збирач не працює, тож коли йому час, виходить кожна інструкція, що виділяє
+    // пам'ять: переклад тут не винен
+    var gc = f.exits[rc - 1].gc || vm.HEAP_BYTES >= vm.GC_TRIGGER || vm.GC_REQUESTED || vm.GC_FORCE
+    fxLeave(vm, f, rc - 1)
+    if !gc {
+        u.enters = u.enters + 1
+        u.iters = u.iters + 1
+        if u.iters >= 20 && u.iters * 4 > u.enters {
+            vm.HOT[a] = -1
+        }
+    }
+    if fxErr(vm, c) < 0 {
+        return -1
+    }
+    return 2
 }
 
 // ---------- життя ----------

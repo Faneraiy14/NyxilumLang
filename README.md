@@ -106,7 +106,7 @@ nx myprogram.nx
 | Modules | `import "helpers.nx"`, selective `import "helpers.nx" { func1, func2 }` |
 | Higher-order | `mapArr`, `filter`, `reduce`, `sort` |
 | GC tooling | `gc_stats()`, `gc_collect()`, `gc_limit(n)` |
-| Hot-loop optimization | automatic, can be disabled via `NX_JIT=0` |
+| Speed | hot loops and functions turn into machine code by themselves; `NX_FAST=0` disables it |
 | Files and directories | `deleteFile`, `makeDir`, `dirExists`, `deleteDir`, `listDir` |
 | Archives | `zipCreate`, `zipExtract`, `zipEntries`, `zipExtractEntry` |
 | Tar / tar.gz | `tarExtract`, `tarEntries` |
@@ -189,22 +189,32 @@ so a runaway allocation loop can't take down the host process:
 The limit can also be set externally without changing the code:
 `NX_GC_MAX_OBJECTS=10000 nx script.nx`.
 
-### Hot-Loop Optimization (JIT)
+### Speed: hot code becomes machine code
 
-This section is about the frozen C# implementation. There NyxilumLang
-values are boxed CLR objects, so "real" compilation to machine
-code would only win on switch dispatch, not on the boxing and dictionary
-lookups that actually dominate the cost — meaning it's not worth the
-complexity and risk for a language without static value types. Instead, the
-VM recognizes two specific, safe "hot" sequences in the bytecode (a loop
-counter `i = i + constant` and a counter compared against a bound), and after
-~512 iterations executes them directly via C# arithmetic instead of stack
-dispatch — with a type check on every iteration, so a type change inside the
-loop immediately and safely falls back to the regular interpreter. Loops with
-`try/catch`/`throw` in the body are never optimized at all (a safe bailout).
+You write an ordinary script; there is nothing to mark. When a loop has gone round many times or a function has been called
+often, `nx` translates it into machine code while the program runs (x86-64: Linux, Windows, macOS; ARM64: Linux, macOS).
+The result is always the same as without it: the types are checked at every entry, and whatever machine code cannot do
+goes back to the ordinary virtual machine at that very instruction.
 
-Measured on a Release build (a loop of 20 million iterations): ~30s with the
-optimization enabled versus ~58s without it. It can be disabled with `NX_JIT=0`.
+The same programs in three languages, milliseconds including start-up, best of 5
+(`tests/bench/speed/run.sh` repeats it on your machine):
+
+| Program | `NX_FAST=0` | `nx` | Python 3.14 | Node 22 |
+|---|--:|--:|--:|--:|
+| n-body (floats, arrays) | 1917 | **55** | 553 | 99 |
+| recursive `fib` | 1841 | **69** | 728 | 155 |
+| Mandelbrot set | 5925 | **79** | 2665 | 148 |
+| prime sieve | 1402 | **128** | 365 | 251 |
+| millions of small objects | 429 | **394** | 174 | 100 |
+| word count (strings, a map) | 275 | **174** | 106 | 191 |
+
+AMD Ryzen 7 170, Linux. On numbers and calls `nx` is several times faster than Python; creating small objects and splitting text are still slower.
+
+What gets faster: numbers, arrays, struct fields and methods, maps, reading strings, calls to your own functions. Joining
+strings and creating objects gain the least. `NX_FAST=0` turns it off; under `NX_SANDBOX=1` there is no machine code. For
+even more there is the system mode: `nx native` builds the whole program ahead of time (it needs types).
+
+The frozen C# implementation has its own, much simpler optimization of loop counters (`NX_JIT=0` turns that one off).
 
 ### Sandbox for Untrusted Code
 

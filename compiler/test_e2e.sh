@@ -13,7 +13,7 @@ export NX_NO_CACHE=1
 # Файли з можливостями після заморозки C# (тег cs-final): C# збирає їх інакше або не знає функції - не звіряються
 # (той самий список - у selfhost/test_bytecode.sh; tests/*.nx звідси - ще й у CS_SKIP tests/run_all.sh)
 #   tests/nxhost/stdin_ended.nx (13.12) - вбудована stdinEnded()
-KNOWN=" tests/nxhost/stdin_ended.nx tests/test_toplevel_redeclare.nx tests/test_object_layout.nx "
+KNOWN=" tests/nxhost/stdin_ended.nx tests/test_toplevel_redeclare.nx tests/test_object_layout.nx tests/test_index_literal.nx "
 "$NX" build --bytecode compiler/cli.nx -o "$W/cli.nxb" >/dev/null || { echo "❌ compiler/cli.nx не зібрався"; exit 1; }
 if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$W/files"; else git -c core.quotePath=false ls-files '*.nx' > "$W/files"; fi
 n=0; same=0; bad=(); known=0

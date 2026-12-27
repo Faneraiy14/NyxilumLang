@@ -937,12 +937,11 @@ func scmp(vm: ptr<VM>, a: int64, b: int64) -> int64 {
     if vm.SORT_CMP == null {
         return naturalCmp(vm, a, b)
     }
-    var pa: ptr<int64> = asptr(alloc(16))
+    var pa: [int64; 2]
     pa[0] = a
     pa[1] = b
     var r: int64 = 0
-    var ok = vmInvoke(vm, vm.SORT_CMP, pa, 2, addr(r))
-    free(pa)
+    var ok = vmInvoke(vm, vm.SORT_CMP, addr(pa[0]), 2, addr(r))
     if !ok || !toDouble(vm, r) {
         vm.SORT_FAILED = true
         return 0
@@ -1079,6 +1078,80 @@ func introSort(vm: ptr<VM>, k0: ptr<int64>, n0: int64, depth0: int64) {
     }
 }
 
+// Масив із самих чисел без функції порівняння. Однакові числа нічим не відрізняються, тож правильний порядок лише один, і
+// байдуже, як його шукати: короткі - вставками, решта - розкладанням за байтами (від молодшого), без порівнянь узагалі.
+// NaN, -0 і цілі з господаря (int32) мають рівних, але інших на вигляд, - тоді false, і сортує introSort
+func sortNums(k: ptr<int64>, n: int64) -> bool {
+    var minus0: int64 = 1 << 63
+    var rest: int64 = minus0 - 1
+    for i in 0..n {
+        var v = k[i]
+        if !isDouble(v) || (v & rest) > (2047 << 52) || v == minus0 {
+            return false
+        }
+    }
+    // біти чисел у порядку самих чисел: у від'ємних - навпаки (той самий крок і повертає їх назад)
+    if n <= 100 {
+        for i in 0..n {
+            var v = k[i] ^ ((k[i] >> 63) & rest)
+            var j = i
+            while j > 0 && k[j - 1] > v {
+                k[j] = k[j - 1]
+                j = j - 1
+            }
+            k[j] = v
+        }
+        for i in 0..n {
+            k[i] = k[i] ^ ((k[i] >> 63) & rest)
+        }
+        return true
+    }
+    var to: ptr<int64> = asptr(alloc(n * 8))
+    if to == null {
+        return false     // пам'яті нема - introSort обійдеться без неї
+    }
+    // скільки чисел мають у байті b значення x - cnt[b * 256 + x]
+    var cnt: ptr<int64> = asptr(alloc(8 * 256 * 8))
+    memset(cnt, 0, 8 * 256 * 8)
+    for i in 0..n {
+        var v = k[i] ^ ((k[i] >> 63) | minus0)
+        k[i] = v
+        for b in 0..8 {
+            var c = cnt + (b * 256 + ((v >> (8 * b)) & 255))
+            c[0] = c[0] + 1
+        }
+    }
+    var from = k
+    var spare = to
+    for b in 0..8 {
+        var row = cnt + b * 256
+        if row[(from[0] >> (8 * b)) & 255] == n {
+            continue        // цей байт у всіх однаковий
+        }
+        var at: int64 = 0
+        for x in 0..256 {
+            var c = row[x]
+            row[x] = at
+            at = at + c
+        }
+        for i in 0..n {
+            var v = from[i]
+            var x = (v >> (8 * b)) & 255
+            to[row[x]] = v
+            row[x] = row[x] + 1
+        }
+        var t = from
+        from = to
+        to = t
+    }
+    for i in 0..n {
+        k[i] = from[i] ^ (((from[i] ^ minus0) >> 63) | minus0)
+    }
+    free(spare)
+    free(cnt)
+    return true
+}
+
 // ---------- функції вищого порядку (51..55) ----------
 func natHigher(vm: ptr<VM>, id: int64, args: ptr<int64>, argc: int64, out: ptr<int64>) -> bool {
     if id == 51 {
@@ -1108,8 +1181,9 @@ func natHigher(vm: ptr<VM>, id: int64, args: ptr<int64>, argc: int64, out: ptr<i
             vm.SORT_CMP = vfunc(args[1])
         }
         // сортується копія; масив a під час колбеків живе в купі, а збирач посеред
-        // вбудованої функції не працює
-        if a.len > 1 {
+        // вбудованої функції не працює. sortNums бере другий такий масив: програмі, що під самим лімітом пам'яті, - без нього
+        var tight = vm.MEM_LIMIT > 0 && vm.HEAP_BYTES + a.len * 8 > vm.MEM_LIMIT
+        if a.len > 1 && (tight || vm.SORT_CMP != null || !sortNums(a.items, a.len)) {
             var lg: int64 = 0
             var nn = a.len
             while nn > 1 {
@@ -1335,7 +1409,6 @@ func jpFailPos(vm: ptr<VM>, pre: ptr<uint8>, pos: int64) -> bool {
     sbPutInt(vm, b, pos)
     return failS(vm, sbDone(vm, b))
 }
-
 
 func jpString(vm: ptr<VM>, p: ptr<JP>) -> bool {
     if p.pos >= p.n || p.s[p.pos] != 34 {

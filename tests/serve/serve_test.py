@@ -46,16 +46,16 @@ def conn(t=5):
 
 
 def recv_all(s):
-    out = b""
+    out = []   # шматками: out += d щоразу копіював би все отримане (20 МБ - гігабайти копій)
     try:
         while True:
             d = s.recv(65536)
             if not d:
                 break
-            out += d
+            out.append(d)
     except (socket.timeout, ConnectionResetError):
         pass   # 413 посеред надсилання тіла: сервер відповів і закрив - далі RST
-    return out
+    return b"".join(out)
 
 
 def http(raw, t=5):

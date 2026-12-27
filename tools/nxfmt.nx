@@ -21,6 +21,7 @@ struct Piece {
     tight: bool        // < і > типів: ptr<int64>
     close: bool        // закриває список типів
     unary: bool
+    loose: bool        // «[» чи «(», які без пропуску перед ними стали б індексом чи викликом (Token.loose)
 }
 
 func wordByte(c: int64) -> bool {
@@ -199,6 +200,7 @@ func cut(p: ptr<uint8>, n: int64) -> ptr<Vec> {
         q.tight = false
         q.close = false
         q.unary = false
+        q.loose = false
         out.pushPtr(q)
         nl = 0
         gap = 0
@@ -408,6 +410,12 @@ func spaces(v: ptr<Vec>, i: int64) -> int64 {
     if isPc(a, "{") || isPc(q, "}") {
         return some
     }
+    if q.loose {
+        return 1     // "аб"[0] - індекс, а ["аб" [0]] - два значення: пропуск тут дещо значить
+    }
+    if (isPc(q, "[") || isPc(q, "(")) && (a.kind == P_STR || a.kind == P_NUM) {
+        return some
+    }
     if isPc(q, "(") {
         if isPc(a, "func") {
             return 0
@@ -436,6 +444,27 @@ struct Open {
     round: bool
 }
 
+// котрі дужки тримаються пропуском, знає лише парсер
+func markLoose(v: ptr<Vec>, src: ptr<uint8>, n: int64) {
+    var toks = lexBytesAt(src, n, 1, 1)
+    parseTokens(toks, src, n)
+    var k: int64 = 0
+    for i in 0..toks.len {
+        var t: ptr<Token> = asptr(toks.get(i))
+        if !t.loose {
+            continue
+        }
+        while k < v.len && int64(pc(v, k).p) < int64(t.apart) {
+            k = k + 1
+        }
+        if k < v.len && pc(v, k).p == t.apart {     // інакше - всередині рядка, у ${...}
+            var q = pc(v, k)
+            q.loose = true
+        }
+    }
+}
+
+// код, що не розбирається, закінчує процес (toolChild)
 func fmtText(src: ptr<uint8>, n: int64) -> ptr<StrBuf> {
     var sb = strBufNew()
     if n >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
@@ -453,6 +482,7 @@ func fmtText(src: ptr<uint8>, n: int64) -> ptr<StrBuf> {
     }
     var v = cut(src, n)
     mark(v)
+    markLoose(v, src, n)
     var st = vecNew()
     var header = false     // після «func f()» без «{»: далі requires / ensures
     var last: ptr<Piece> = asptr(0)    // останній шматок коду (не коментар)
@@ -619,6 +649,12 @@ func newLine(sb: ptr<StrBuf>, crlf: bool) {
 }
 
 // ---------- запобіжник ----------
+func parsed(p: ptr<uint8>, n: int64) -> ptr<Vec> {
+    var toks = lexBytes(p, n)
+    parseTokens(toks, p, n)
+    return toks
+}
+
 // ті самі токени й на тих самих місцях рядків (початок рядка у мові дещо значить)
 func sameTokens(a: ptr<Vec>, b: ptr<Vec>) -> bool {
     if a.len != b.len {
@@ -633,6 +669,10 @@ func sameTokens(a: ptr<Vec>, b: ptr<Vec>) -> bool {
             return false
         }
         if i > 0 && x.kind != TK_EOF && (x.line > la) != (y.line > lb) {
+            return false
+        }
+        // дужка, що була наступним значенням, стала індексом чи викликом - або навпаки
+        if x.loose != y.loose {
             return false
         }
         la = x.line
@@ -684,12 +724,12 @@ func toolChild(mode: ptr<uint8>, src: ptr<uint8>, n: int64) -> int64 {
         var bn = sb.len
         var ap = noBom(src, addr(an))
         var bp = noBom(sb.data, addr(bn))
-        if sameInk(ap, an, bp, bn) && sameTokens(lexBytes(ap, an), lexBytes(bp, bn)) {
+        if sameInk(ap, an, bp, bn) && sameTokens(parsed(ap, an), parsed(bp, bn)) {
             return 0
         }
         return 3
     }
-    parseBytes(src, n)
+    var out = fmtText(src, n)
     var chk = strBufNew()
     var crc = toolTry("check", src, n, chk)
     if crc < 0 {
@@ -698,7 +738,6 @@ func toolChild(mode: ptr<uint8>, src: ptr<uint8>, n: int64) -> int64 {
     if crc != 0 {
         return 3
     }
-    var out = fmtText(src, n)
     fdWrite(1, out.data, out.len)
     return 0
 }

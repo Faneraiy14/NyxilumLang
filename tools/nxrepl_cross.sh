@@ -36,7 +36,7 @@ KNOWN_STALE="test_coroutines test_vm_corners test_bitwise_wide test_trig_large"
 # C# пише внутрішню помилку («Index was out of range...»), nxrepl - нічого. (До 17.12 тут був і
 # test_toplevel_block_var: C# не бачив var у блоці верхнього рівня; виправлено в C#.)
 # Ім'я, оголошене через var раніше в сесії, і лічильник for - одна змінна, як у файлі (27.12.2026); C# заморожено раніше
-KNOWN_TOP=""; nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ] && KNOWN_TOP="test_fast_objects test_object_layout"
+KNOWN_TOP=""; nx_have_cs && [ -z "${NX_USE_GOLDEN:-}" ] && KNOWN_TOP="test_fast_objects test_object_layout test_index_literal"
 KNOWN=" $(echo $KNOWN_HOST $KNOWN_PATH $KNOWN_STALE $KNOWN_TOP) "
 ok=0; bad=0; skip=0; known=0
 for f in "${FILES[@]}"; do
