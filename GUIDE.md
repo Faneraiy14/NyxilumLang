@@ -118,7 +118,7 @@ removes elements, the number of steps doesn't change. When the bound has to move
 
 `a[i] += x` (and `-=`, `*=`, `/=`, `++`, `--`) computes its target once: `a[next()] += 1` calls `next` once.
 
-An index can follow a literal directly: `"0123456789abcdef"[n % 16]`, `["no", "yes"][i]` - no space before the bracket. After a space or a line break it's the next value instead: commas in lists are optional, so `[[1, 2] [3, 4]]` is two arrays, while `[[1, 2][1]]` is one number. After a name, a call or `(...)` the space doesn't matter: `[x [1]]` is `[x[1]]`.
+An index can follow a literal directly: `"0123456789abcdef"[n % 16]`, `["no", "yes"][i]` - no space before the bracket. After a space or a line break it's the next value instead: commas in lists are optional, so `[[1, 2] [3, 4]]` is two arrays, while `[[1, 2][1]]` is one number. The same holds further along such a chain: `["ab"[0] [1]]` is two values. When it starts with a name, a call or `(...)`, the space doesn't matter: `[x [1]]` is `[x[1]]`.
 
 A `0x...` number holds up to 64 bits (16 significant digits); a longer one is an error.
 
