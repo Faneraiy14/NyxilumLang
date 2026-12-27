@@ -44,11 +44,12 @@ class Gen:
                 return '%s[%s]' % (self.pick(s, 'arr', 'g_arr'), i if self.wild and self.r.random() < 0.15 else 'idx(%s)' % i)
             if r < 0.92:
                 return self.pick(s, 'box', 'g_box') + self.one('.x', '.y', '.sum(1)')
-            f = [n for n, k in s if k in ('f1', 'f2')]
+            f = [n for n, k in s if k in ('f0', 'f1', 'f2')]
             if f:
                 n = self.r.choice(f)
                 k = dict(s)[n]
-                return '%s(%s)' % (n, ', '.join(self.ex(s, 'num', d + 1) for _ in range(int(k[1]))))
+                a = int(k[1]) or self.one(0, 0, 1, 2)
+                return '%s(%s)' % (n, ', '.join(self.ex(s, 'num', d + 1) for _ in range(a)))
             return 'n0(mapGet(%s, "a"))' % self.pick(s, 'map', 'g_map')
         if t == 'str':
             if d > 2 or r < 0.5:
@@ -65,13 +66,16 @@ class Gen:
 
     def lam(self, s, ptypes, ret, depth):
         """текст лямбди; s - що вона бачить"""
+        if not ptypes and self.r.random() < 0.5:
+            # перша інструкція - одразу виклик
+            return 'func() { return seven() %s %s }' % (self.one('+', '*'), self.ex(s, 'num', 2))
         ps = [self.new('p') for _ in ptypes]
         inner = s + list(zip(ps, ptypes))
         if self.r.random() < 0.4:
             return 'func(%s) { return %s }' % (', '.join(ps), self.ex(inner, ret))
         save, self.out = self.out, []
         self.ind += 1
-        if self.wild and self.r.random() < 0.3:
+        if ps and self.wild and self.r.random() < 0.3:
             self.p('if %s == null { return %s }' % (ps[0], self.ex(s, ret, 1)))
         self.body(inner, depth + 1, ret)
         self.p('return %s' % self.ex(inner, ret))
@@ -94,6 +98,11 @@ class Gen:
                 v = [n for n, q in s if q == t and n != 'i']
                 if v:
                     self.p('%s = %s' % (self.r.choice(v), self.ex(s, t)))
+            elif k < 0.45 and depth < 3:
+                # без параметрів; зайві аргументи така бере
+                n = self.new('f')
+                self.p('var %s = %s' % (n, self.lam(s, [], 'num', depth)))
+                s.append((n, 'f0'))
             elif k < 0.55 and depth < 3:
                 n, a = self.new('f'), self.one(1, 1, 2)
                 self.p('var %s = %s' % (n, self.lam(s, ['num'] * a, 'num', depth)))
@@ -122,7 +131,8 @@ class Gen:
                 'q1 - q2', 'q2 - q1', 'abs(q1 - %s) - abs(q2 - 3)' % self.pick(s, 'num', 'g_n'),
                 '(q1 * %s) %% 7 - (q2 * 3) %% 7' % self.pick(s, 'num', '3')))
         elif k < 0.6:
-            text = 'mapArr(%s, %s)' % (src, self.lam(s, ['num'], 'num', depth))
+            f0 = [n for n, q in s if q == 'f0']
+            text = 'mapArr(%s, %s)' % (src, self.r.choice(f0) if f0 and self.r.random() < 0.5 else self.lam(s, ['num'], 'num', depth))
         elif k < 0.8:
             text = 'filter(%s, %s)' % (src, self.lam(s, ['num'], 'bool', depth))
         else:
@@ -147,14 +157,16 @@ for i in 0..60 { append(g_long, (i * 37) % 53) }
 var g_box = Box { x: 3, y: 4 }
 var g_map = newMap()
 mapSet(g_map, "a", 11)
-var g_n = 7'''.split('\n')
+var g_n = 7
+func seven() { return g_n % 9 }
+var g_plain = func() { return seven() + 1 }'''.split('\n')
         fns = []
         for _ in range(self.r.randint(1, 3)):
             # функція, що віддає лямбду із захопленим параметром
             n, t = self.new('make'), self.one(*TYPES)
             self.p('func %s(z) {' % n)
             self.ind += 1
-            a = self.one(1, 2)
+            a = self.one(1, 2, 0)
             self.p('return %s' % self.lam([('z', t)], ['num'] * a, 'num', 1))
             self.ind -= 1
             self.p('}')
@@ -162,7 +174,7 @@ var g_n = 7'''.split('\n')
         self.p('func work(n) {')
         self.ind += 1
         self.p('var total = 0')
-        s = []
+        s = [('g_plain', 'f0')]
         for t in TYPES:
             v = self.new(t[0])
             self.p('var %s = %s' % (v, self.ex(s, t, 1)))
