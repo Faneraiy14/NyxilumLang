@@ -1290,26 +1290,25 @@ func natHigher(vm: ptr<VM>, id: int64, args: ptr<int64>, argc: int64, out: ptr<i
 func jsonStr(vm: ptr<VM>, b: ptr<SB>, s: ptr<Str>) {
     sbPutc(vm, b, 34)
     var p = sdat(s)
+    var from: int64 = 0     // звідси - ще не записане
     for i in 0..s.len {
         var c = int64(p[i])
-        if c == 34 {
-            sbPutc(vm, b, 92)
-            sbPutc(vm, b, 34)
-        } else if c == 92 {
-            sbPutc(vm, b, 92)
-            sbPutc(vm, b, 92)
+        if c >= 32 && c != 34 && c != 92 {
+            continue
+        }
+        sbPuts16(vm, b, p + from, i - from)
+        from = i + 1
+        sbPutc(vm, b, 92)
+        if c == 34 || c == 92 {
+            sbPutc(vm, b, c)
         } else if c == 10 {
-            sbPutc(vm, b, 92)
             sbPutc(vm, b, 110)
         } else if c == 13 {
-            sbPutc(vm, b, 92)
             sbPutc(vm, b, 114)
         } else if c == 9 {
-            sbPutc(vm, b, 92)
             sbPutc(vm, b, 116)
-        } else if c < 32 {
+        } else {
             // решта керівних: у JSON дозволені лише як \u00XX
-            sbPutc(vm, b, 92)
             sbPutc(vm, b, 117)
             sbPutc(vm, b, 48)
             sbPutc(vm, b, 48)
@@ -1320,10 +1319,9 @@ func jsonStr(vm: ptr<VM>, b: ptr<SB>, s: ptr<Str>) {
             } else {
                 sbPutc(vm, b, 87 + low)
             }
-        } else {
-            sbPutc(vm, b, c)
         }
     }
+    sbPuts16(vm, b, p + from, s.len - from)
     sbPutc(vm, b, 34)
 }
 
@@ -1395,6 +1393,7 @@ struct JP {
     s: ptr<uint16>
     n: int64
     pos: int64
+    keys: [int64; 64]    // останні ключі об'єктів (ptr<Str>), місце - за довжиною й крайніми літерами (jpKey)
 }
 
 func jpWs(p: ptr<JP>) {
@@ -1410,12 +1409,45 @@ func jpFailPos(vm: ptr<VM>, pre: ptr<uint8>, pos: int64) -> bool {
     return failS(vm, sbDone(vm, b))
 }
 
-func jpString(vm: ptr<VM>, p: ptr<JP>) -> bool {
+// ключ об'єкта: у масиві однакових записів ключі ті самі, тож і рядок на них один (з уже порахованим хешем)
+func jpKey(vm: ptr<VM>, p: ptr<JP>, s: ptr<uint16>, n: int64) -> ptr<Str> {
+    if n < 1 || n > 32 {
+        return strFrom16(vm, s, n)
+    }
+    var at = (n * 7 + int64(s[0]) * 5 + int64(s[n - 1])) & 63
+    var old: ptr<Str> = asptr(p.keys[at])
+    if old != null && old.len == n && memEq16(sdat(old), s, n) {
+        return old
+    }
+    old = strFrom16(vm, s, n)
+    p.keys[at] = int64(old)
+    return old
+}
+
+// рядок з місця p.pos - у vm.JP_STR; key - це ключ об'єкта
+func jpString(vm: ptr<VM>, p: ptr<JP>, key: bool) -> bool {
     if p.pos >= p.n || p.s[p.pos] != 34 {
         return failC(vm, "Очікувався рядок у JSON")
     }
-    p.pos = p.pos + 1
+    // майже завжди екранування нема: увесь рядок - одним шматком
+    var from = p.s + (p.pos + 1)
+    var plain: int64 = 0
+    var left = p.n - p.pos - 1
+    while plain < left && from[plain] != 34 && from[plain] != 92 {
+        plain = plain + 1
+    }
+    p.pos = p.pos + 1 + plain
+    if plain == left || from[plain] == 34 {
+        p.pos = p.pos + 1
+        if key {
+            vm.JP_STR = jpKey(vm, p, from, plain)
+        } else {
+            vm.JP_STR = strFrom16(vm, from, plain)
+        }
+        return true
+    }
     var b = sbNew()
+    sbPuts16(vm, b, from, plain)
     while p.pos < p.n && p.s[p.pos] != 34 {
         var c = int64(p.s[p.pos])
         if c == 92 && p.pos + 1 < p.n {
@@ -1513,7 +1545,7 @@ func jpValue(vm: ptr<VM>, p: ptr<JP>, out: ptr<int64>, depth: int64) -> bool {
         }
         while true {
             jpWs(p)
-            if !jpString(vm, p) {
+            if !jpString(vm, p, true) {
                 return false
             }
             var k = vm.JP_STR
@@ -1571,7 +1603,7 @@ func jpValue(vm: ptr<VM>, p: ptr<JP>, out: ptr<int64>, depth: int64) -> bool {
         return true
     }
     if c == 34 {
-        if !jpString(vm, p) {
+        if !jpString(vm, p, false) {
             return false
         }
         out[0] = strv(vm.JP_STR)
@@ -1599,6 +1631,16 @@ func jpValue(vm: ptr<VM>, p: ptr<JP>, out: ptr<int64>, depth: int64) -> bool {
         return true
     }
     var start = p.pos
+    // ціле до 15 цифр - одразу
+    var whole: int64 = 0
+    while p.pos < p.n && p.pos - start < 15 && p.s[p.pos] >= 48 && p.s[p.pos] <= 57 {
+        whole = whole * 10 + int64(p.s[p.pos]) - 48
+        p.pos = p.pos + 1
+    }
+    if p.pos > start && (p.pos == p.n || p.s[p.pos] == 44 || p.s[p.pos] == 93 || p.s[p.pos] == 125) {
+        out[0] = num(float64(whole))
+        return true
+    }
     while p.pos < p.n {
         var dc = int64(p.s[p.pos])
         if (dc >= 48 && dc <= 57) || dc == 45 || dc == 43 || dc == 46 || dc == 101 || dc == 69 {
@@ -1607,10 +1649,14 @@ func jpValue(vm: ptr<VM>, p: ptr<JP>, out: ptr<int64>, depth: int64) -> bool {
             break
         }
     }
-    var t = strFrom16(vm, asptr(int64(p.s) + start * 2), p.pos - start)
+    // рядок лише для читання числа: заголовок на стеку, символи - на місці
+    var t: ptr<Str> = asptr(stackbuf(24))
+    t.len = p.pos - start
+    t.hash = 0
+    t.data = p.s + start
     var bits: int64 = 0
     if !parseNetDouble(t, addr(bits)) {
-        return failPSS(vm, "The input string '", t, "' was not in a correct format.")
+        return failPSS(vm, "The input string '", strFrom16(vm, t.data, t.len), "' was not in a correct format.")
     }
     out[0] = num(bitsToFloat64(bits))
     return true
@@ -1923,12 +1969,23 @@ func natStrings(vm: ptr<VM>, id: int64, args: ptr<int64>, argc: int64, out: ptr<
         var r = strNew(vm, cs.len)
         var cp = sdat(cs)
         var rp = sdat(r)
+        // латинка - одразу: від першої до останньої літери, які треба міняти, різниця в одному біті
+        var from: int64 = 65
+        if id == 61 {
+            from = 97
+        }
         for k in 0..cs.len {
-            if id == 61 {
-                rp[k] = uint16(toUpper16(int64(cp[k])))
+            var c = int64(cp[k])
+            if c < 128 {
+                if c >= from && c < from + 26 {
+                    c = c ^ 32
+                }
+            } else if id == 61 {
+                c = toUpper16(c)
             } else {
-                rp[k] = uint16(toLower16(int64(cp[k])))
+                c = toLower16(c)
             }
+            rp[k] = uint16(c)
         }
         out[0] = strv(r)
         return true

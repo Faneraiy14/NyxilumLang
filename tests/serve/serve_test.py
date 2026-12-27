@@ -437,6 +437,21 @@ ok("повільне завантаження 20 МБ (> idleTimeoutMs) - нас
 dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost:", b" x\r\nConnection: close\r\n\r\n", 0.012)
 ok("конвеєр: недописаний 2-й запит переживає довгу відповідь на 1-й", dt > 1.6 and whole and second.startswith(b"HTTP/1.1 200"), "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
 
+# сервер сам був зайнятий довше за idleTimeoutMs (довгий обробник): чужому завантаженню цей час у простій не йде
+stalled = [None]
+
+
+def stall():
+    time.sleep(0.4)
+    stalled[0] = http(b"GET /stall HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 20)
+
+
+th = threading.Thread(target=stall)
+th.start()
+dt, whole, second = slow_get(b"GET /bigger HTTP/1.1\r\nHost: x\r\n\r\n", b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 0.008)
+th.join()
+ok("завантаження 20 МБ переживає обробник, що спав довше за idleTimeoutMs", dt > 4 and whole and second.startswith(b"HTTP/1.1 200") and b"200 OK" in stalled[0], "%.1f с, ціле=%s, %r" % (dt, whole, second[:40]))
+
 # межа з'єднань з однієї IP (8). Щойно закрите з'єднання попередньої перевірки завантажений сервер ще якусь мить
 # рахує, тоді відмову дістає вже 8-ме (CI macOS 26.12) - чекаємо, поки приймуть усі вісім
 def closed(s):
