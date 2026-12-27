@@ -20,7 +20,7 @@ try {
     for ($i = 0; $i -lt 150 -and $h -eq [IntPtr]::Zero; $i++) {
         if ($p.HasExited) { throw "програма закрилась сама: код $($p.ExitCode)" }
         Start-Sleep -Milliseconds 200
-        $h = [W]::FindWindowW('NyxilumSurface', $null)
+        $h = [W]::FindWindowW('NyxilumSurface', [NullString]::Value)     # $null PowerShell передав би як порожній заголовок
     }
     if ($h -eq [IntPtr]::Zero) { throw 'вікно не з''явилось за 30 с' }
     $id = [uint32]0; [void][W]::GetWindowThreadProcessId($h, [ref]$id)
