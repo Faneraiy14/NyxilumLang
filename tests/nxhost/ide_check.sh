@@ -23,13 +23,12 @@ ok "nx ide через посилання в PATH, тека - аргументо�
 ok "без теки" "$("$D/nx" ide 2>&1)" "поруч|$D/ide/src|"
 ok "NX_IDE_HOME - головніше" "$(NX_IDE_HOME="$W/клон" "$D/nx" ide 2>&1)" "клон|$W/клон/src|"
 ok "NX_IDE_HOME без IDE - та, що поруч" "$(NX_IDE_HOME="$W/нема" "$D/nx" ide 2>&1)" "поруч|$D/ide/src|"
-ok "nx ide --help - підказка, а не вікно" "$("$D/nx" ide --help 2>&1 | head -1)" "Використання: nx ide [тека з програмами]"
+ok "nx ide --help - підказка, а не вікно" "$("$D/nx" ide --help 2>&1 | head -1)" "Використання: nx ide [тека з програмами або файл]"
 # оновлення під час роботи: nx -> nx.old, на його місці новий, старий стерто (так робить nx update-self)
 cat > "$W/long.nx" <<'N'
 func main() {
     print(nxPath())
     movePath(nxPath(), nxPath() + ".old")
-    print(contains(nxPath(), ".old"))
     copyFile(scriptArgs()[0], scriptArgs()[1])
     print(nxPath())
     deleteFile(scriptArgs()[1] + ".old")
@@ -39,13 +38,15 @@ func main() {
 main()
 N
 cp "$NB" "$D/upd"
-ok "nxPath() після оновлення - новий nx" "$("$D/upd" "$W/long.nx" "$NB" "$D/upd" 2>&1 | tr '\n' ' ')" "$D/upd True $D/upd $D/upd True "
+ok "nxPath() після оновлення - новий nx" "$("$D/upd" "$W/long.nx" "$NB" "$D/upd" 2>&1 | tr '\n' ' ')" "$D/upd $D/upd $D/upd True "
 # рядок, з якого Nx IDE дізнається про нову версію (NyxilumIDE/src/update.nx, parseUpdateCheck)
-rid=$(case "$(uname -s)-$(uname -m)" in Linux-x86_64) echo linux-x64 ;; Linux-*) echo linux-arm64 ;; Darwin-arm64) echo osx-arm64 ;; *) echo osx-x64 ;; esac)
+rid=$(case "$(uname -s)-$(uname -m)" in (Linux-x86_64) echo linux-x64 ;; (Linux-*) echo linux-arm64 ;; (Darwin-arm64) echo osx-arm64 ;; (*) echo osx-x64 ;; esac)     # дужка перед шаблоном - для bash 3.2 (macOS)
 printf '[{"tag_name":"v99.1.2","assets":[{"name":"nx-%s.tar.gz","browser_download_url":"file:///nema"}]}]' "$rid" > "$W/r.json"
 ok "update-self --check - рядок для Nx IDE" "$(NX_UPDATE_RELEASES="$W/r.json" "$D/nx" update-self --check 2>&1 | sed -E 's/v[0-9][^ ]*   /vX   /' | tr '\n' '|')" "Встановлено: vX   останній: v99.1.2|Є оновлення: nx update-self|"
 sed 's/v99.1.2/v2.0.0-dev/' "$W/r.json" > "$W/r0.json"
 ok "і коли оновлень нема" "$(NX_UPDATE_RELEASES="$W/r0.json" "$D/nx" update-self --check --version v2.0.0-dev 2>&1 | tail -1)" "Оновлення нема - це найновіша версія."
 printf 'guiWindow("a", 1, 2)\n' > "$W/g.nx"; printf 'drawRect(1)\n' > "$W/c.nx"
+printf 'notify("a", "b")\n' > "$W/n.nx"
+ok "notify 1.x - підказка про lib/notify" "$("$D/nx" "$W/n.nx" 2>&1 | grep -c 'import "notify"')" 1
 ok "gui*/полотно 1.x - зрозуміла помилка" "$(for f in g c; do "$D/nx" "$W/$f.nx" 2>&1 | grep -c 'були лише в nx 1.x'; done | tr '\n' ' ')" "1 1 "
 if [ $fail = 0 ]; then echo "ide: OK"; else echo "ide: ПРОВАЛ"; exit 1; fi

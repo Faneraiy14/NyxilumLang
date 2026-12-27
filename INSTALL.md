@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/Faneraiy14/NyxilumNode/main/install
 ```
 
 Open a **new** terminal and check: `nx --version`. The block and code editor is `nx ide`, updates are
-`nx update-self`.
+`nx update-self` (if you installed a `.deb` or `.pkg`, install the new package instead).
 
 **By hand, without an installer.** The [release page](https://github.com/Faneraiy14/NyxilumNode/releases/latest) has archives:
 `nx-win-x64.zip`, `nx-linux-x64.tar.gz`, `nx-linux-arm64.tar.gz`, `nx-osx-arm64.tar.gz`, `nx-osx-x64.tar.gz`. Extract one into any

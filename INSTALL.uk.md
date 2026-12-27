@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/Faneraiy14/NyxilumNode/main/install
 ```
 
 Відкрий **новий** термінал і перевір: `nx --version`. Середовище з блоками й кодом — `nx ide`,
-оновлення — `nx update-self`.
+оновлення — `nx update-self` (якщо ставив пакетом `.deb` чи `.pkg` — новим пакетом).
 
 **Вручну, без інсталятора.** На [сторінці випуску](https://github.com/Faneraiy14/NyxilumNode/releases/latest) є архіви
 `nx-win-x64.zip`, `nx-linux-x64.tar.gz`, `nx-linux-arm64.tar.gz`, `nx-osx-arm64.tar.gz`, `nx-osx-x64.tar.gz`: розпакуй у
