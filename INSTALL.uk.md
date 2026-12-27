@@ -8,51 +8,26 @@ Linux і Mac.
 
 ## Спосіб 1 — готовий реліз (рекомендовано)
 
-**Крок 1.** Відкрий сторінку [релізів NyxilumNode](https://github.com/Faneraiy14/NyxilumNode/releases/latest)
-і скачай архів для своєї платформи: `Nx-win-x64.zip`, `Nx-linux-x64.tar.gz`,
-`Nx-osx-x64.tar.gz` або `Nx-osx-arm64.tar.gz`.
-
-**Крок 2.** Розпакуй архів у будь-яку папку.
-
-- **Windows:** правою кнопкою на архіві → «Видобути все».
-- **Linux/Mac:** `tar xzf Nx-<платформа>.tar.gz`.
-
-Усередині — бінарник (`Nx.exe` на Windows, `Nx` на Linux/Mac),
-скрипт встановлення й README.
-
-**Крок 3.** Запусти скрипт встановлення з тієї ж папки.
-
-**Windows** — клацни правою на `install-nx.ps1` → **«Запустити за допомогою
-PowerShell»**. Якщо PowerShell покаже попередження про виконання скриптів —
-це нормальна поведінка для файлів, скачаних з інтернету, не помилка:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
-
-і запусти `install-nx.ps1` ще раз.
-
-**Linux/Mac** — у терміналі з тієї ж папки:
+**Windows** — скачай [`Nx-win-x64-setup.exe`](https://github.com/Faneraiy14/NyxilumNode/releases/latest/download/Nx-win-x64-setup.exe)
+і натискай «Далі». **Ubuntu / Debian** — [`Nx-linux-x64.deb`](https://github.com/Faneraiy14/NyxilumNode/releases/latest/download/Nx-linux-x64.deb).
+**Будь-який Linux чи Mac** — однією командою, без sudo:
 
 ```bash
-bash install-nx.sh
+curl -fsSL https://raw.githubusercontent.com/Faneraiy14/NyxilumNode/main/install.sh | bash
 ```
 
-**Крок 4.** Закрий термінал і відкрий **новий** — PATH оновлюється лише для
-нових вікон (на Linux/Mac достатньо `source ~/.bashrc` чи `source ~/.zshrc`).
+Відкрий **новий** термінал і перевір: `nx --version`. Середовище з блоками й кодом — `nx ide`,
+оновлення — `nx update-self` (якщо ставив пакетом `.deb` чи `.pkg` — новим пакетом).
 
-**Крок 5.** Перевір:
-
-```bash
-nx --version
-```
-
-Має відповісти `Nx v1.0.0`. Якщо відповіло —
-готово, `nx myprogram.nx` працює з будь-якої папки.
+**Вручну, без інсталятора.** На [сторінці випуску](https://github.com/Faneraiy14/NyxilumNode/releases/latest) є архіви
+`nx-win-x64.zip`, `nx-linux-x64.tar.gz`, `nx-linux-arm64.tar.gz`, `nx-osx-arm64.tar.gz`, `nx-osx-x64.tar.gz`: розпакуй у
+будь-яку теку й запусти звідти `install-nx.ps1` (Windows: права кнопка → «Запустити за допомогою PowerShell») чи
+`bash install-nx.sh` (Linux/Mac). Якщо PowerShell не дозволяє скрипти:
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, потім ще раз.
 
 ### Якщо Windows показала «Windows захистила ваш ПК»
 
-`Nx.exe` не підписаний платним сертифікатом, тому SmartScreen може
+Інсталятор не підписаний платним сертифікатом, тому SmartScreen може
 насторожитись при першому запуску. Натисни дрібне посилання **«Докладніше»**
 зверху вікна, потім **«Виконати все одно»**.
 
@@ -130,4 +105,4 @@ nx install owner/repo
 | `dotnet build` каже, що SDK не знайдено | .NET SDK не встановлений або треба перезапустити термінал після встановлення |
 | SmartScreen блокує запуск (Windows) | Нормально для непідписаних `.exe` — «Докладніше» → «Виконати все одно» |
 | Скрипт відмовляється запускатись у PowerShell | `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, потім спробуй ще раз |
-| `bash install-nx.sh` каже "не знайдено" | Бінарник не поруч зі скриптом і не зібраний — див. Спосіб 1 крок 2 або Спосіб 2 |
+| `bash install-nx.sh` каже "не знайдено" | Бінарник не поруч зі скриптом і не зібраний — див. Спосіб 1, «Вручну», або Спосіб 2 |

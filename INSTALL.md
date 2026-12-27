@@ -7,52 +7,26 @@ language's own source code. Both work the same way on Windows, Linux, and Mac.
 
 ## Method 1 — prebuilt release (recommended)
 
-**Step 1.** Open the [NyxilumNode releases page](https://github.com/Faneraiy14/NyxilumNode/releases/latest)
-and download the archive for your platform: `Nx-win-x64.zip`, `Nx-linux-x64.tar.gz`,
-`Nx-osx-x64.tar.gz`, or `Nx-osx-arm64.tar.gz`.
-
-**Step 2.** Extract the archive into any folder.
-
-- **Windows:** right-click the archive → "Extract All".
-- **Linux/Mac:** `tar xzf Nx-<platform>.tar.gz`.
-
-Inside — the binary (`Nx.exe` on Windows, `Nx` on Linux/Mac), an install
-script, and a README.
-
-**Step 3.** Run the install script from that same folder.
-
-**Windows** — right-click `install-nx.ps1` → **"Run with PowerShell"**. If
-PowerShell shows a warning about running scripts, that's normal behavior for
-files downloaded from the internet, not an error:
-
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-```
-
-then run `install-nx.ps1` again.
-
-**Linux/Mac** — in a terminal, from the same folder:
+**Windows** — download [`Nx-win-x64-setup.exe`](https://github.com/Faneraiy14/NyxilumNode/releases/latest/download/Nx-win-x64-setup.exe)
+and click through. **Ubuntu / Debian** — [`Nx-linux-x64.deb`](https://github.com/Faneraiy14/NyxilumNode/releases/latest/download/Nx-linux-x64.deb).
+**Any Linux or Mac** — one command, no sudo:
 
 ```bash
-bash install-nx.sh
+curl -fsSL https://raw.githubusercontent.com/Faneraiy14/NyxilumNode/main/install.sh | bash
 ```
 
-**Step 4.** Close the terminal and open a **new** one — PATH only refreshes
-for new windows (on Linux/Mac, `source ~/.bashrc` or `source ~/.zshrc` is
-enough).
+Open a **new** terminal and check: `nx --version`. The block and code editor is `nx ide`, updates are
+`nx update-self` (if you installed a `.deb` or `.pkg`, install the new package instead).
 
-**Step 5.** Verify:
-
-```bash
-nx --version
-```
-
-Should reply `Nx v1.0.0`. If it did — you're done,
-`nx myprogram.nx` works from any folder.
+**By hand, without an installer.** The [release page](https://github.com/Faneraiy14/NyxilumNode/releases/latest) has archives:
+`nx-win-x64.zip`, `nx-linux-x64.tar.gz`, `nx-linux-arm64.tar.gz`, `nx-osx-arm64.tar.gz`, `nx-osx-x64.tar.gz`. Extract one into any
+folder and run `install-nx.ps1` from there (Windows: right-click → "Run with PowerShell") or `bash install-nx.sh`
+(Linux/Mac). If PowerShell refuses to run scripts:
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then try again.
 
 ### If Windows shows "Windows protected your PC"
 
-`Nx.exe` isn't signed with a paid certificate, so SmartScreen may flag it on
+The installer isn't signed with a paid certificate, so SmartScreen may flag it on
 first run. Click the small **"More info"** link at the top of the window,
 then **"Run anyway"**.
 
@@ -130,4 +104,4 @@ Pulls a public GitHub repo that has `main.nx` at its root. Details in the
 | `dotnet build` says the SDK wasn't found | .NET SDK isn't installed, or the terminal needs to be restarted after installing it |
 | SmartScreen blocks the run (Windows) | Normal for unsigned `.exe` files — "More info" → "Run anyway" |
 | The script refuses to run in PowerShell | `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, then try again |
-| `bash install-nx.sh` says "not found" | The binary isn't next to the script and wasn't built — see Method 1 step 2 or Method 2 |
+| `bash install-nx.sh` says "not found" | The binary isn't next to the script and wasn't built — see Method 1, "By hand", or Method 2 |
