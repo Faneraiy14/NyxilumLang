@@ -41,6 +41,8 @@ struct HsConn {
     hsCounted: bool        // HTTPS: уже враховане в загальній межі рукостискань (на першому прочитаному байті)
 }
 
+var HS_LINGER: int64 = 2000    // мс на дочитування входу після shutdown
+
 struct HsServer {
     vm: ptr<VM>
     base: ptr<HnServer>    // слухачі (hnSrvListen)
@@ -64,6 +66,10 @@ struct HsServer {
     reqMs: int64
     idleMs: int64
     conns: ptr<Vec>        // HsConn
+    back: int64            // мс, коли востаннє повернувся (чи мав повернутися) poll - hsStall
+    slowAt: [int64; 16]    // останні зупинки самого сервера: коли скінчилась (мс)
+    slowMs: [int64; 16]    //   і скільки тривала; від найдовшої до найкоротшої, тож і від найдавнішої (hsStall)
+    nslow: int64
     stop: bool
     certs: ptr<ptr<TlsCert>> // не null - HTTPS (свій TLS 1.3, lib/sys/tlss.nx): [0] - tlsCert/tlsKey (типовий),
     ncerts: int64          //   далі - tlsCerts (вибір за SNI)
@@ -1132,6 +1138,59 @@ func hsShutWr(fd: int64) {
     }
 }
 
+// Сервер довго не дивився на сокети (довгий обробник чи tick, завмерла машина): у цей час ніхто не міг ні дочитати
+// відповідь, ні донести запит. Такі зупинки від секунди записуються, а тайм-аут кожного клієнта довший на найдовшу з
+// них за час його чекання (hsSpare). Саме найдовшу, а не всі разом: інакше на сервері, зайнятому без перерви, повільний
+// клієнт жив би вічно (аудит 27.12.2026). Викликати перед перевіркою тайм-аутів і перед poll
+func hsStall(s: ptr<HsServer>) {
+    var now = hsNow()
+    var by = now - s.back
+    if s.back == 0 || by < 1000 {
+        return
+    }
+    // давніші й не довші вже ні на що не впливають
+    while s.nslow > 0 && s.slowMs[s.nslow - 1] <= by {
+        s.nslow = s.nslow - 1
+    }
+    if s.nslow == 16 {
+        // місця нема: дві сусідні, найближчі за тривалістю, - однією (час пізнішої, тривалість довшої). Похибка - лише
+        // на користь клієнта, і довше за найдовшу зупинку він однаково не проживе
+        var j: int64 = 0
+        for i in 1..15 {
+            if s.slowMs[i] - s.slowMs[i + 1] < s.slowMs[j] - s.slowMs[j + 1] {
+                j = i
+            }
+        }
+        s.slowAt[j] = s.slowAt[j + 1]
+        for i in j + 1..15 {
+            s.slowAt[i] = s.slowAt[i + 1]
+            s.slowMs[i] = s.slowMs[i + 1]
+        }
+        s.nslow = 15
+    }
+    s.slowAt[s.nslow] = now
+    s.slowMs[s.nslow] = by
+    s.nslow = s.nslow + 1
+}
+
+// скільки мс додати до тайм-ауту того, хто чекає з моменту t (0 - таймер не йде)
+func hsSpare(s: ptr<HsServer>, t: int64) -> int64 {
+    var most: int64 = 0
+    if t == 0 {
+        return most
+    }
+    for i in 0..s.nslow {
+        var by = s.slowMs[i]
+        if s.slowAt[i] - t < by {
+            by = s.slowAt[i] - t     // t - посеред зупинки
+        }
+        if by > most {
+            most = by
+        }
+    }
+    return most
+}
+
 // тайм-аути, обриви, пінги WS, linger, межа суми черг
 func hsHousekeep(s: ptr<HsServer>, now: int64) {
     var totalOut: int64 = 0
@@ -1153,13 +1212,14 @@ func hsHousekeep(s: ptr<HsServer>, now: int64) {
         }
         // застій черги - за idleMs, не reqMs: ядро дає POLLOUT, лише коли звільниться частина буфера
         // відправки, тож на повільному мобільному між просуваннями минають секунди
-        if cn != null && cn.pending() > 0 && now - hc.lastOut > s.idleMs {
+        var stuck = cn != null && cn.pending() > 0 && now - hc.lastOut > s.idleMs + hsSpare(s, hc.lastOut)
+        if stuck {
             cn.eof = true   // черга не просувається - клієнт не читає
         }
         if cn != null {
             totalOut = totalOut + cn.pending()
         }
-        if hc.isWs && cn != null && cn.pending() > 0 && now - hc.lastOut <= s.idleMs {
+        if hc.isWs && cn != null && cn.pending() > 0 && !stuck {
             hc.lastIn = now   // черга просувається - клієнт живий (вхід ми самі не читаємо понад 1 МБ черги)
         }
         if hc.isWs {
@@ -1169,9 +1229,9 @@ func hsHousekeep(s: ptr<HsServer>, now: int64) {
             }
             if h.disposed || h.state == 4 {
                 hsWsFinish(s, hc, 1006, "")
-            } else if h.state == 2 && now > h.closeAt {
+            } else if h.state == 2 && now > h.closeAt + hsSpare(s, h.closeAt - HN_CLOSE_MS) {
                 hsWsFinish(s, hc, 1006, "")
-            } else if now - hc.lastIn > s.pingMs * 5 / 2 {
+            } else if now - hc.lastIn > s.pingMs * 5 / 2 + hsSpare(s, hc.lastIn) {
                 hsWsFinish(s, hc, 1006, "")   // зник без FIN (мобільна мережа) - не тримати слот вічно
             } else if h.state == 0 && now - hc.lastIn >= s.pingMs && now - hc.lastPing >= s.pingMs {
                 h.w.sendFrame(9, true, asptr(0), 0)
@@ -1180,7 +1240,7 @@ func hsHousekeep(s: ptr<HsServer>, now: int64) {
         } else if hc.sc.c.eof {
             hc.dead = true
         } else if hc.linger > 1 {
-            if now > hc.linger {
+            if now > hc.linger + hsSpare(s, hc.linger - HS_LINGER) {
                 hc.dead = true
             }
         } else if hc.halfClosed && !hc.closing {
@@ -1200,13 +1260,17 @@ func hsHousekeep(s: ptr<HsServer>, now: int64) {
                         hc.sc.c.flushOut()
                     }
                     hsShutWr(hc.fd)
-                    hc.linger = now + 2000
+                    hc.linger = now + HS_LINGER
                 } else {
                     hc.dead = true
                 }
             }
-        } else if hc.sc.c.pending() == 0 && hnConnExpired(hc.sc, s.reqMs, s.idleMs) {
-            hc.dead = true
+        } else if hc.sc.c.pending() == 0 {
+            // now - початок перевірки, а не ця мить: обробник попереднього з'єднання (wsClose) міг щойно працювати довго
+            var quiet = hsSpare(s, hc.sc.last)
+            if hnConnExpired(hc.sc, now, s.reqMs + hsSpare(s, hc.sc.t0), s.reqMs + quiet, s.idleMs + quiet) {
+                hc.dead = true
+            }
         }
     }
     // сума черг понад межу - розривати найбільші (аудит 5.2: 1024 x 16 МБ = 16 ГБ)
@@ -1463,6 +1527,7 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
             nextTick = hsNow() + s.tickMs
             now = hsNow()
         }
+        hsStall(s)
         hsHousekeep(s, now)
         hsCertReload(s, now)
         var k: int64 = 0
@@ -1523,7 +1588,13 @@ func n_httpServe(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
                 tmo = left
             }
         }
+        hsStall(s)     // ще раз: hsHousekeep теж кличе обробники (wsClose)
+        var asleep = hsNow()
         var pr = hnPoll(pf, total, tmo)
+        s.back = hsNow()
+        if s.back - asleep > tmo + 1000 {
+            s.back = asleep + tmo     // poll мав повернутися раніше: машина завмерла разом із клієнтами
+        }
         if pr > 0 {
             // з'єднання, що є зараз (нові з'являються лише в hsAcceptAll нижче; прибирання - на початку кроку)
             for j in 0..np {

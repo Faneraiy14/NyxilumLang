@@ -174,6 +174,25 @@ if [ $MODE != cs ]; then
     fi
 fi
 
+# різні файли з однією назвою (два part.nx і другий a.nx) з різних тек: змінні кожного - свої, у трасі - різні імена; import усередині блоку - помилка
+if [ $MODE != cs ]; then
+    im_dir=$(mktemp -d); mkdir -p "$im_dir/app" "$im_dir/one" "$im_dir/two"
+    printf 'var i = "перший"\nvar e = "свій"\nfunc one() { return i + " " + e }\n' > "$im_dir/one/part.nx"
+    printf 'for i in 0..3 { }\nfunc two() { throw "біда " + 2 }\ntry { throw 1 } catch (e) { }\n' > "$im_dir/two/part.nx"
+    printf 'for i in 0..5 { }\ntry { throw 2 } catch (e) { }\n' > "$im_dir/two/a.nx"
+    printf 'import "../one/part.nx"\nimport "../two/part.nx"\nimport "../two/a.nx"\nprint(i + " " + one())\ntwo()\n' > "$im_dir/app/a.nx"
+    printf 'func f() {\n    import "../one/part.nx"\n}\nprint(1)\n' > "$im_dir/app/b.nx"
+    im_a=$(cd "$im_dir/app" && timeout "$TIMEOUT_SEC" "$EXE" a.nx 2>&1); im_b=$(cd "$im_dir/app" && timeout "$TIMEOUT_SEC" "$EXE" b.nx 2>&1)
+    rm -rf "$im_dir"
+    if [ "$(echo "$im_a" | head -1)" = "перший перший свій" ] && echo "$im_a" | grep -q "two/part.nx: рядок 2: біда 2" && echo "$im_b" | grep -q "рядок 2: import можна писати лише на верхньому рівні файлу"; then
+        echo "✅ однойменні файли з різних тек; import у блоці — помилка"
+        pass=$((pass+1))
+    else
+        echo "❌ однойменні файли / import у блоці: $im_a / $im_b"
+        fail=$((fail+1)); failed+=("однойменні файли")
+    fi
+fi
+
 # REPL: глобальна var і func, оголошені на одному рядку, мають лишатись
 # видимими й зі своїм значенням на наступних рядках (VirtualMachine.Globals
 # + Compiler.Compile(knownGlobals) в Nx.cs). print() при цьому не

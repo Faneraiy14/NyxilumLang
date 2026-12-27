@@ -37,8 +37,97 @@ func hrArg(vm: ptr<VM>, argc: int32, argv: ptr<int64>, i: int32, out: ptr<ptr<ui
     return 0
 }
 
-// компіляція шаблону; null - помилку розбору піднято (текст - з lib/sys/regex)
+// ---------- останні шаблони ----------
+// Той самий шаблон у циклі розбирати щоразу дорого (розбір довший за сам пошук), тож останні HR_KEEP лишаються готовими.
+// Скрипти в інших потоках (spawn) користуються тими самими полицями, тому шаблон на час роботи знімають зовсім, а потім
+// вертають: двом потокам один і той самий об'єкт не дістанеться, а замок тримають лише на саму полицю.
+var HR_KEEP: int64 = 32
+var HR_KEEP_LEN: int64 = 256       // довші шаблони - рідкість, а пам'яті беруть багато
+var HR_KEEP_PROG: int64 = 4096     // \w{1000} короткий, а програма з нього велика
+
+struct HrKept {
+    re: ptr<Regex>                 // null - місце вільне
+    pat: ptr<uint16>
+    len: int64
+    at: int64                      // коли поклали: витісняється найдавніший
+}
+
+var hrKept: ptr<HrKept> = null
+var hrLock: int32 = 0
+var hrClock: int64 = 0
+
+func hrSame(a: ptr<uint16>, b: ptr<uint16>, n: int64) -> bool {
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// зняти готовий шаблон із полиці; null - нема
+func hrTake(pat: ptr<uint16>, plen: int64) -> ptr<Regex> {
+    var re: ptr<Regex> = null
+    if plen > HR_KEEP_LEN {
+        return re
+    }
+    __nx_lock(addr(hrLock))
+    if hrKept != null {
+        for i in 0..HR_KEEP {
+            var k = hrKept + i
+            if k.re != null && k.len == plen && hrSame(k.pat, pat, plen) {
+                re = k.re
+                k.re = null
+                free(k.pat)
+                k.pat = null
+                break
+            }
+        }
+    }
+    __nx_unlock(addr(hrLock))
+    return re
+}
+
+// шаблон більше не потрібен: на полицю (замість найдавнішого) або звільнити
+func hrGive(re: ptr<Regex>, pat: ptr<uint16>, plen: int64) {
+    if plen > HR_KEEP_LEN || re.nprog > HR_KEEP_PROG {
+        regexFree(re)
+        return
+    }
+    var old = re
+    __nx_lock(addr(hrLock))
+    if hrKept == null {
+        hrKept = asptr(alloc(HR_KEEP * sizeof(HrKept)))
+    }
+    var to = hrKept
+    for i in 0..HR_KEEP {
+        var k = hrKept + i
+        if k.re == null {
+            to = k
+            break
+        }
+        if k.at < to.at {
+            to = k
+        }
+    }
+    old = to.re
+    free(to.pat)
+    to.re = re
+    to.pat = asptr(alloc(plen * 2 + 2))
+    memcpy(to.pat, pat, plen * 2)
+    to.len = plen
+    hrClock = hrClock + 1
+    to.at = hrClock
+    __nx_unlock(addr(hrLock))
+    regexFree(old)
+}
+
+// готовий шаблон: з полиці або розібраний зараз; null - помилку розбору піднято (текст - з lib/sys/regex)
 func hrCompile(vm: ptr<VM>, pat: ptr<uint16>, plen: int64) -> ptr<Regex> {
+    var kept = hrTake(pat, plen)
+    if kept != null {
+        return kept
+    }
     var err = new(RegexError)
     var re = regexCompile16(pat, plen, err)
     if re == null {
@@ -87,7 +176,7 @@ func n_regexTest(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, ud
     } else {
         ret[0] = nyx_bool(int32(r))
     }
-    regexFree(re)
+    hrGive(re, p, pl)
     return rc
 }
 
@@ -114,7 +203,7 @@ func n_regexMatch(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>, u
         ret[0] = nyx_null()
     }
     free(caps)
-    regexFree(re)
+    hrGive(re, p, pl)
     return rc
 }
 
@@ -158,7 +247,7 @@ func n_regexFindAll(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
     } else {
         ret[0] = arr
     }
-    regexFree(re)
+    hrGive(re, p, pl)
     return rc
 }
 
@@ -191,7 +280,7 @@ func n_regexReplace(vm: ptr<VM>, argc: int32, argv: ptr<int64>, ret: ptr<int64>,
         rc = hRaise(vm, m)
     }
     o.release()
-    regexFree(re)
+    hrGive(re, p, pl)
     return rc
 }
 

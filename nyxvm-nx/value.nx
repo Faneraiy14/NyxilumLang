@@ -148,6 +148,7 @@ struct GcPage {
 var gcPool: ptr<GcPage> = null
 var gcRuns: ptr<GcPage> = null
 var gcPoolLock: int32 = 0
+var gcEdges: int64 = 0        // байтів на вирівнювання ділянок (gcPoolBytes)
 
 // Місце під об'єкт: n байтів разом із заголовком. clean - усе після заголовка мусить бути нулями.
 // null - пам'яті нема (лише понад 1008 байтів; коли її нема на сторінку, програма закінчується - __nx_must)
@@ -330,6 +331,9 @@ func gcChunk(vm: ptr<VM>) {
     if r != null {
         gcRuns = r.next
     }
+    if r == null {
+        gcEdges = gcEdges + 2 * PAGE_SIZE     // сторінка в запас і сторінка, до якої alloc доокруглив свій заголовок
+    }
     gcUnlock()
     if r != null {
         vm.CHUNK_AT = int64(r)
@@ -380,10 +384,10 @@ func gcPagesEnd(vm: ptr<VM>) {
     vm.CHUNK_SIZE = 0
 }
 
-// скільки байтів лежить у спільному запасі (nyx_nx_heap_in_use)
+// скільки байтів лежить у спільному запасі чи пішло на вирівнювання (nyx_nx_heap_in_use)
 func gcPoolBytes() -> int64 {
-    var n: int64 = 0
     gcLock()
+    var n = gcEdges
     var p = gcPool
     while p != null {
         n = n + p.used * PAGE_SIZE
@@ -659,11 +663,26 @@ func strNewRaw(vm: ptr<VM>, len: int64) -> ptr<Str> {
     return s
 }
 
+// n символів; до трьох - по одному: memcpy коротше 8 байтів розганяється довше, ніж копіює
+func strCopy(to: ptr<uint16>, from: ptr<uint16>, n: int64) {
+    if n > 3 {
+        memcpy(to, from, n * 2)
+        return
+    }
+    if n > 0 {
+        to[0] = from[0]
+        if n > 1 {
+            to[1] = from[1]
+            if n > 2 {
+                to[2] = from[2]
+            }
+        }
+    }
+}
+
 func strFrom16(vm: ptr<VM>, p: ptr<uint16>, len: int64) -> ptr<Str> {
     var s = strNewRaw(vm, len)
-    if len > 0 {
-        memcpy(sdat(s), p, len * 2)
-    }
+    strCopy(sdat(s), p, len)
     return s
 }
 
@@ -799,12 +818,8 @@ func strConcat(vm: ptr<VM>, a: ptr<Str>, b: ptr<Str>) -> ptr<Str> {
     if n >= 256 {
         r.hash = -1
     }
-    if a.len > 0 {
-        memcpy(sdat(r), sdat(a), a.len * 2)
-    }
-    if b.len > 0 {
-        memcpy(asptr(int64(sdat(r)) + a.len * 2), sdat(b), b.len * 2)
-    }
+    strCopy(sdat(r), sdat(a), a.len)
+    strCopy(sdat(r) + a.len, sdat(b), b.len)
     return r
 }
 
@@ -834,7 +849,7 @@ func strBigNew(vm: ptr<VM>, a: ptr<Str>, n: int64) -> ptr<StrBig> {
 
 // дописати b у буфер; відповідь - рядок на весь зайнятий вміст
 func strGrow(vm: ptr<VM>, g: ptr<StrBig>, b: ptr<Str>) -> ptr<Str> {
-    memcpy(asptr(int64(g) + 16 + g.used * 2), sdat(b), b.len * 2)
+    strCopy(asptr(int64(g) + 16 + g.used * 2), sdat(b), b.len)
     g.used = g.used + b.len
     var r: ptr<Str> = asptr(gcNewRaw(vm, 1, 24))
     r.len = g.used
@@ -1088,7 +1103,7 @@ func sbPuts16(vm: ptr<VM>, b: ptr<SB>, p: ptr<uint16>, n: int64) {
     if n <= 0 || !sbGrow(vm, b, n) {
         return
     }
-    memcpy(asptr(int64(b.s) + b.len * 2), p, n * 2)
+    strCopy(asptr(int64(b.s) + b.len * 2), p, n)
     b.len = b.len + n
 }
 
@@ -1632,9 +1647,15 @@ func sbU64(vm: ptr<VM>, b: ptr<SB>, v: int64) {
         v = v / 10
         n = n + 1
     }
+    if !sbGrow(vm, b, n) {
+        return
+    }
+    var to = b.s + b.len
+    b.len = b.len + n
     while n > 0 {
         n = n - 1
-        sbPutc(vm, b, int64(t[n]))
+        to[0] = uint16(t[n])
+        to = to + 1
     }
 }
 
