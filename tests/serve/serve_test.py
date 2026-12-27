@@ -482,7 +482,7 @@ dt = time.time() - t0
 s.close()
 busy[0] = False
 th.join()
-ok("недописані заголовки на сервері, зайнятому без перерви, - однаково закрито", gone and dt < 12, "%.1f с, закрито=%s" % (dt, gone))
+ok("недописані заголовки на сервері, зайнятому без перерви, - однаково закрито", gone and 1.4 < dt < 9, "%.1f с, закрито=%s" % (dt, gone))
 
 # межа з'єднань з однієї IP (8). Щойно закрите з'єднання попередньої перевірки завантажений сервер ще якусь мить
 # рахує, тоді відмову дістає вже 8-ме (CI macOS 26.12) - чекаємо, поки приймуть усі вісім
@@ -743,6 +743,27 @@ try:
 except Exception:
     alive = False
 ok("WS: хто відповідає pong - живий після 2,5 с", alive)
+# сервер сам обриває мовчазний WS, а wsClose довго працює: з'єднанню, що стоїть далі в черзі, цей час у простій не йде
+p3, _ = ws_open("sleepy")
+k = socket.create_connection(("127.0.0.1", PORT), 10)
+k.sendall(b"GET /h204 HTTP/1.1\r\nHost: x\r\n\r\n")
+first = k.recv(4096)
+t0 = time.time()
+p3.settimeout(12)
+try:
+    while p3.recv(4096) != b"":
+        pass
+except OSError:
+    pass
+dt = time.time() - t0
+try:
+    k.sendall(b"GET /h204 HTTP/1.1\r\nHost: x\r\n\r\n")
+    second = k.recv(4096)
+except OSError as e:
+    second = repr(e).encode()
+k.close()
+p3.close()
+ok("keep-alive переживає довгий wsClose чужого з'єднання", dt > 4 and first[:12] == second[:12] == b"HTTP/1.1 204", "%.1f с, %r, %r" % (dt, first[:20], second[:40]))
 p2.close()
 http(b"GET /stop HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
 try:
