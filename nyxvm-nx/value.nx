@@ -124,29 +124,36 @@ func gcNew(vm: ptr<VM>, t: int64, size: int64) -> ptr<void> {
     return gcNewAt(vm, t, size, gcBlock(vm, 32 + size, true))
 }
 
-// Дрібні об'єкти (до 1 КБ разом із заголовком) VM бере зі своїх сторінок: у кожній - місця одного розміру, кратного 16.
+// Дрібні об'єкти (до 1008 байтів разом із заголовком) VM бере зі своїх сторінок: у кожній - місця одного розміру.
 // Без замка (VM працює в одному потоці за раз), без заголовка прелюдії і без її степенів двійки: рядок «слово» займав
-// 128 байтів, тепер 80. Сторінка, де не лишилось жодного об'єкта, йде в спільний запас і стає сторінкою будь-якого
-// розміру: інакше програмі, в якої рядки ростуть, старі менші місця вже ніколи не знадобились би (аудит 27.12: 113 МБ
-// перетворились на 757).
-var PAGE_SIZE: int64 = 16384     // і вирівнювання: сторінку об'єкта видно з його адреси
+// 128 байтів, тепер 80. Сторінка, де не лишилось жодного об'єкта, йде в запас і стає сторінкою будь-якого розміру:
+// інакше програмі, в якої рядки ростуть, старі менші місця вже ніколи не знадобились би (аудит 27.12: 113 МБ
+// перетворились на 757). Сторінки малі, а розмірів небагато - щоб поодинокі довгоживучі об'єкти тримали поменше.
+var PAGE_SIZE: int64 = 4096     // і вирівнювання: сторінку об'єкта видно з його адреси
+var PAGE_BATCH: int64 = 32      // стільки порожніх сторінок VM віддає і бере зі спільного запасу за раз
 
 struct GcPage {
     next: ptr<GcPage>    // сторінки цього розміру, де є (або нещодавно було) вільне місце: vm.SHELVES[розмір / 16]
-    prev: ptr<GcPage>
+    prev: ptr<GcPage>    // у спільному запасі - наступна пачка
     free: ptr<GcHdr>     // звільнені місця
     at: int64            // ще не роздане: звідки
-    end: int64           // остання адреса, з якої місце ще вміщається
-    used: int64          // скільки об'єктів живе
+    end: int64           // остання адреса, з якої місце ще вміщається; у ще не різаній ділянці - її кінець
+    used: int64          // скільки об'єктів живе; у першої сторінки пачки - скільки їх у ній
     listed: int32        // чи у списку
     dirty: int32         // вже була у вжитку: у ще не розданому не нулі
 }
 
+// Спільне на всі VM процесу, під замком: порожні сторінки пачками і ділянки, яких VM не встигла порізати. Системі
+// вони, як і малі блоки прелюдії, не повертаються.
+var gcPool: ptr<GcPage> = null
+var gcRuns: ptr<GcPage> = null
+var gcPoolLock: int32 = 0
+
 // Місце під об'єкт: n байтів разом із заголовком. clean - усе після заголовка мусить бути нулями.
-// null - пам'яті нема (лише понад 1 КБ; коли її нема на сторінку, програма закінчується - __nx_must)
+// null - пам'яті нема (лише понад 1008 байтів; коли її нема на сторінку, програма закінчується - __nx_must)
 func gcBlock(vm: ptr<VM>, n: int64, clean: bool) -> ptr<GcHdr> {
     var h: ptr<GcHdr> = asptr(0)
-    if n > 1024 {
+    if n > 1008 {
         if clean {
             h = asptr(alloc(n))
         } else {
@@ -158,7 +165,7 @@ func gcBlock(vm: ptr<VM>, n: int64, clean: bool) -> ptr<GcHdr> {
         }
         return h
     }
-    var k = (n + 15) >> 4
+    var k = int64(vm.SLOT[(n + 15) >> 4])
     var p: ptr<GcPage> = asptr(vm.SHELVES[k])
     while true {
         if p != null {
@@ -201,17 +208,7 @@ func gcNextPage(vm: ptr<VM>, k: int64) -> ptr<GcPage> {
             return p
         }
     }
-    p = vm.PAGES
-    if p != null {
-        vm.PAGES = p.next
-        p.dirty = 1
-    } else {
-        if vm.CHUNK_AT == vm.CHUNK_END {
-            gcChunk(vm)
-        }
-        p = asptr(vm.CHUNK_AT)
-        vm.CHUNK_AT = vm.CHUNK_AT + PAGE_SIZE
-    }
+    p = gcPageNew(vm)
     p.next = null
     p.prev = null
     p.free = null
@@ -221,6 +218,75 @@ func gcNextPage(vm: ptr<VM>, k: int64) -> ptr<GcPage> {
     p.listed = 1
     vm.SHELVES[k] = int64(p)
     return p
+}
+
+// порожня сторінка: своя, зі спільного запасу, з ділянки
+func gcPageNew(vm: ptr<VM>) -> ptr<GcPage> {
+    var p = vm.PAGES
+    if p == null {
+        p = vm.PAGES2
+        vm.PAGES2 = null
+        if p == null && gcPool != null {
+            gcLock()
+            p = gcPool
+            if p != null {
+                gcPool = p.prev
+            }
+            gcUnlock()
+        }
+        if p != null {
+            vm.NPAGES = p.used
+        }
+    }
+    if p != null {
+        vm.PAGES = p.next
+        vm.NPAGES = vm.NPAGES - 1
+        p.dirty = 1
+        return p
+    }
+    if vm.CHUNK_AT == vm.CHUNK_END {
+        gcChunk(vm)
+    }
+    p = asptr(vm.CHUNK_AT)
+    vm.CHUNK_AT = vm.CHUNK_AT + PAGE_SIZE
+    p.dirty = 0
+    return p
+}
+
+// у сторінці не лишилось об'єктів. VM тримає в себе до двох пачок, решту віддає іншим VM
+func gcPageFree(vm: ptr<VM>, p: ptr<GcPage>) {
+    if vm.NPAGES == PAGE_BATCH {
+        gcPoolGive(vm.PAGES2)
+        vm.PAGES2 = vm.PAGES
+        vm.PAGES2.used = PAGE_BATCH
+        vm.PAGES = null
+        vm.NPAGES = 0
+    }
+    p.listed = 0
+    p.next = vm.PAGES
+    vm.PAGES = p
+    vm.NPAGES = vm.NPAGES + 1
+}
+
+func gcPoolGive(p: ptr<GcPage>) {
+    if p != null {
+        gcLock()
+        p.prev = gcPool
+        gcPool = p
+        gcUnlock()
+    }
+}
+
+func gcLock() {
+    if __nx_threaded {
+        __nx_lock(addr(gcPoolLock))
+    }
+}
+
+func gcUnlock() {
+    if __nx_threaded {
+        __nx_unlock(addr(gcPoolLock))
+    }
 }
 
 // місце звільненого об'єкта (розмір - k * 16) - назад на його сторінку
@@ -247,45 +313,89 @@ func gcSlotFree(vm: ptr<VM>, h: ptr<GcHdr>, k: int64) {
         }
         first.next = p
     } else if p.used == 0 && p != first {
-        // порожня: у спільний запас (першу лишити: інакше один об'єкт туди-сюди ганяв би сторінку щоразу)
+        // порожня: у запас (першу лишити: інакше один об'єкт туди-сюди ганяв би сторінку щоразу)
         p.prev.next = p.next
         if p.next != null {
             p.next.prev = p.prev
         }
-        p.listed = 0
-        p.next = vm.PAGES
-        vm.PAGES = p
+        gcPageFree(vm, p)
     }
 }
 
-// новий шматок на кілька сторінок: 8, далі вдвічі більше, до 64 (1 МБ); нулі; звільняє gcChunksFree
+// нова ділянка: залишок від іншої VM або від системи (128 КБ, далі вдвічі більше, до 1 МБ); у ній нулі, крім
+// заголовка першої сторінки
 func gcChunk(vm: ptr<VM>) {
+    gcLock()
+    var r = gcRuns
+    if r != null {
+        gcRuns = r.next
+    }
+    gcUnlock()
+    if r != null {
+        vm.CHUNK_AT = int64(r)
+        vm.CHUNK_END = r.end
+        return
+    }
     if vm.CHUNK_SIZE == 0 {
-        vm.CHUNK_SIZE = 8 * PAGE_SIZE
-    } else if vm.CHUNK_SIZE < 64 * PAGE_SIZE {
+        vm.CHUNK_SIZE = 131072
+    } else if vm.CHUNK_SIZE < 1048576 {
         vm.CHUNK_SIZE = vm.CHUNK_SIZE * 2
     }
-    var c: ptr<int64> = asptr(__nx_must(alloc(vm.CHUNK_SIZE + PAGE_SIZE)))
-    c[0] = int64(vm.CHUNKS)
-    vm.CHUNKS = c
-    vm.CHUNK_AT = (int64(c) + 8 + PAGE_SIZE - 1) & (0 - PAGE_SIZE)
+    var c = __nx_must(alloc(vm.CHUNK_SIZE + PAGE_SIZE))
+    vm.CHUNK_AT = (int64(c) + PAGE_SIZE - 1) & (0 - PAGE_SIZE)
     vm.CHUNK_END = vm.CHUNK_AT + vm.CHUNK_SIZE
 }
 
-// віддати всі шматки: у VM не лишилось жодного об'єкта
-func gcChunksFree(vm: ptr<VM>) {
-    while vm.CHUNKS != null {
-        var c = vm.CHUNKS
-        vm.CHUNKS = asptr(c[0])
-        free(c)
-    }
-    for k in 0..65 {
+// VM закінчилась, об'єктів у ній не лишилось: усі сторінки - у спільний запас
+func gcPagesEnd(vm: ptr<VM>) {
+    for k in 0..64 {
+        var p: ptr<GcPage> = asptr(vm.SHELVES[k])
         vm.SHELVES[k] = 0
+        while p != null {
+            var next = p.next
+            if p.used == 0 {
+                gcPageFree(vm, p)
+            }
+            p = next
+        }
     }
-    vm.PAGES = null
+    gcPoolGive(vm.PAGES2)
+    vm.PAGES2 = null
+    if vm.PAGES != null {
+        vm.PAGES.used = vm.NPAGES
+        gcPoolGive(vm.PAGES)
+        vm.PAGES = null
+    }
+    vm.NPAGES = 0
+    if vm.CHUNK_AT != vm.CHUNK_END {
+        var r: ptr<GcPage> = asptr(vm.CHUNK_AT)
+        r.end = vm.CHUNK_END
+        gcLock()
+        r.next = gcRuns
+        gcRuns = r
+        gcUnlock()
+    }
     vm.CHUNK_AT = 0
     vm.CHUNK_END = 0
     vm.CHUNK_SIZE = 0
+}
+
+// скільки байтів лежить у спільному запасі (nyx_nx_heap_in_use)
+func gcPoolBytes() -> int64 {
+    var n: int64 = 0
+    gcLock()
+    var p = gcPool
+    while p != null {
+        n = n + p.used * PAGE_SIZE
+        p = p.prev
+    }
+    p = gcRuns
+    while p != null {
+        n = n + p.end - int64(p)
+        p = p.next
+    }
+    gcUnlock()
+    return n
 }
 
 // alloc без обнулення: блок із вільного списку прелюдії береться як є (memset у __nx_alloc_u - найдорожче при
