@@ -208,7 +208,7 @@ The same programs in three languages, milliseconds including start-up, best of 5
 | millions of small objects | 429 | **394** | 174 | 100 |
 | word count (strings, a map) | 275 | **174** | 106 | 191 |
 
-AMD Ryzen 7 170, Linux. On numbers and calls `nx` is several times faster than Python; creating small objects is still slower.
+AMD Ryzen 7 170, Linux. On numbers and calls `nx` is several times faster than Python; creating small objects and splitting text are still slower.
 
 What gets faster: numbers, arrays, struct fields and methods, maps, reading strings, calls to your own functions. Joining
 strings and creating objects gain the least. `NX_FAST=0` turns it off; under `NX_SANDBOX=1` there is no machine code. For
