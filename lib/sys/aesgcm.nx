@@ -1,4 +1,4 @@
-// sys/aesgcm - AES-128/AES-256 (FIPS-197) і режим GCM (NIST SP 800-38D) у системному режимі x86-64.
+// sys/aesgcm - AES-128/AES-256 (FIPS-197) і режим GCM (NIST SP 800-38D) у системному режимі.
 // Шифри TLS 1.3 TLS_AES_128_GCM_SHA256 і TLS_AES_256_GCM_SHA384. Написано за стандартами, без чужого коду.
 //
 // Сталий час. Жодних таблиць, з яких читають за секретним індексом (класичні T-таблиці AES і
@@ -21,6 +21,8 @@
 // ключ міняти задовго до 2^32 повідомлень; (2) один контекст - один потік: робочі поля (tag, ctr) лежать у
 // структурі; (3) seal/open повертають false на погані довжини і на контекст без ключа (aesGcmInit не вдався
 // чи після wipe) - перевіряти; (4) aad і nonce не перетинаються з buf (шифрування на місці).
+//
+// Швидкий шлях - інструкції процесора AES-NI/PCLMULQDQ (x86-64, від 27.12.2026), якщо вони є: aesHw. Нижче - обидва.
 //
 // Нижчий рівень: aesExpandKey (ключ -> раундові ключі), aesEncryptBlock (один блок 16 байтів).
 
@@ -234,7 +236,6 @@ func _aesFromPlanes(q: ptr<uint64>, p: ptr<uint8>) {
     _aesStore64(p + 48, _aesTr8(((q0 >> 48) & 255) | (((q1 >> 48) & 255) << 8) | (((q2 >> 48) & 255) << 16) | (((q3 >> 48) & 255) << 24) | (((q4 >> 48) & 255) << 32) | (((q5 >> 48) & 255) << 40) | (((q6 >> 48) & 255) << 48) | (((q7 >> 48) & 255) << 56)))
     _aesStore64(p + 56, _aesTr8(((q0 >> 56) & 255) | (((q1 >> 56) & 255) << 8) | (((q2 >> 56) & 255) << 16) | (((q3 >> 56) & 255) << 24) | (((q4 >> 56) & 255) << 32) | (((q5 >> 56) & 255) << 40) | (((q6 >> 56) & 255) << 48) | (((q7 >> 56) & 255) << 56)))
 }
-
 
 // ShiftRows: у кожному 16-бітному блоці new[o] = old[(o + 4r) mod 16] для рядка r = o mod 4. Позиції o < 16 - 4r
 // беруть з o + 4r (зсув праворуч), решта - з o + 4r - 16 (зсув ліворуч); маски рядків: 1 -> 0x0222 / 0x2000,
@@ -537,7 +538,6 @@ func _aesLastP(q: ptr<uint64>, rk: ptr<uint64>) {
     q[7] = p7 ^ rk[7]
 }
 
-
 // раундові ключі в площинах: rkb[8 * rd + j] - біт j байта rk[16 * rd + o] у всіх 4 блоках
 func aesKeyPlanes(rk: ptr<uint8>, nr: int64, rkb: ptr<uint64>) {
     var b = stackbuf(64)
@@ -565,6 +565,330 @@ func aesEncrypt4(rkb: ptr<uint64>, nr: int64, inp: ptr<uint8>, out: ptr<uint8>) 
     for i in 0..8 {
         q[i] = 0
     }
+}
+
+// --- Інструкції процесора (27.12.2026): AES-NI і PCLMULQDQ на x86-64 - у десятки разів швидше, і теж за сталий час (так
+// обіцяє Intel). Чи є вони, питаємо в самого процесора; нема (або ARM64) - працює код вище. Відповідь однакова:
+// tests/systems/22_sys_aesgcm.nx звіряє обидва шляхи.
+
+// 0 - ще не питали, 1 - є, 2 - нема (або вимкнено aesHwOff)
+var _aesHwState: int64 = 0
+
+func _aesCpuid() -> int64 {
+    if !isArm64() {
+        // cpuid псує rbx, а його зберігає викликаний; ecx листка 1: біт 25 - AES, 1 - PCLMULQDQ, 9 - SSSE3 (pshufb)
+        asm("push %rbx")
+        asm("mov $1, %eax")
+        asm("cpuid")
+        asm("mov %ecx, %eax")
+        return asm("pop %rbx")
+    }
+    return 0
+}
+
+func aesHw() -> bool {
+    if _aesHwState == 0 {
+        var need: int64 = (1 << 25) | (1 << 9) | 2
+        if (_aesCpuid() & need) == need {
+            _aesHwState = 1
+        } else {
+            _aesHwState = 2
+        }
+    }
+    return _aesHwState == 1
+}
+
+// для тестів: true - далі без інструкцій процесора (контексти, створені раніше, це не змінює)
+func aesHwOff(off: bool) {
+    _aesHwState = 0
+    if off {
+        _aesHwState = 2
+    }
+}
+
+// CTR групами по 8 блоків: a[0] - раундові ключі, 1 - скільки раундів, 2 - лічильник (12 байтів nonce і число, молодшим
+// байтом уперед; лишається наступний), 3 - сталі _aesHwConst, 4 - дані (на місці), 5 - скільки груп (> 0),
+// 6 - 96 байтів, щоб повернути xmm6-xmm11 такими, як були.
+// УВАГА (тут і в _aesHwGhash): asm бере a зі стека, з -8(%rbp). Він там, лише поки тіло згадує a тільки в asm: від
+// першої ж згадки в самому Nyx компілятор може тримати його в регістрі, а на стеку буде сміття
+func _aesHwCtr(a: ptr<int64>) {
+    if !isArm64() {
+        asm("mov -8(%rbp), %rax")
+        asm("mov 8(%rax), %r9")
+        asm("mov 16(%rax), %rsi")
+        asm("mov 24(%rax), %rdx")
+        asm("mov 32(%rax), %rdi")
+        asm("mov 40(%rax), %rcx")
+        asm("mov 48(%rax), %r8")
+        asm("movdqu %xmm6, 0(%r8)")
+        asm("movdqu %xmm7, 16(%r8)")
+        asm("movdqu %xmm8, 32(%r8)")
+        asm("movdqu %xmm9, 48(%r8)")
+        asm("movdqu %xmm10, 64(%r8)")
+        asm("movdqu %xmm11, 80(%r8)")
+        asm("mov (%rax), %rax")
+        asm("movdqu (%rsi), %xmm9")
+        asm("movdqu (%rdx), %xmm11")
+        asm("movdqu 16(%rdx), %xmm10")
+        asm(".Laesctr_group:")
+        asm("movapd %xmm9, %xmm0")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm0")
+        asm("movapd %xmm9, %xmm1")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm1")
+        asm("movapd %xmm9, %xmm2")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm2")
+        asm("movapd %xmm9, %xmm3")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm3")
+        asm("movapd %xmm9, %xmm4")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm4")
+        asm("movapd %xmm9, %xmm5")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm5")
+        asm("movapd %xmm9, %xmm6")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm6")
+        asm("movapd %xmm9, %xmm7")
+        asm("paddd %xmm10, %xmm9")
+        asm("pshufb %xmm11, %xmm7")
+        asm("mov %rax, %r10")
+        asm("mov %r9, %r11")
+        asm("movdqu (%r10), %xmm8")
+        asm("pxor %xmm8, %xmm0")
+        asm("pxor %xmm8, %xmm1")
+        asm("pxor %xmm8, %xmm2")
+        asm("pxor %xmm8, %xmm3")
+        asm("pxor %xmm8, %xmm4")
+        asm("pxor %xmm8, %xmm5")
+        asm("pxor %xmm8, %xmm6")
+        asm("pxor %xmm8, %xmm7")
+        asm(".Laesctr_round:")
+        asm("add $16, %r10")
+        asm("movdqu (%r10), %xmm8")
+        asm("sub $1, %r11")
+        asm("cmp $0, %r11")
+        asm("je .Laesctr_last")
+        asm("aesenc %xmm8, %xmm0")
+        asm("aesenc %xmm8, %xmm1")
+        asm("aesenc %xmm8, %xmm2")
+        asm("aesenc %xmm8, %xmm3")
+        asm("aesenc %xmm8, %xmm4")
+        asm("aesenc %xmm8, %xmm5")
+        asm("aesenc %xmm8, %xmm6")
+        asm("aesenc %xmm8, %xmm7")
+        asm("jmp .Laesctr_round")
+        asm(".Laesctr_last:")
+        asm("aesenclast %xmm8, %xmm0")
+        asm("aesenclast %xmm8, %xmm1")
+        asm("aesenclast %xmm8, %xmm2")
+        asm("aesenclast %xmm8, %xmm3")
+        asm("aesenclast %xmm8, %xmm4")
+        asm("aesenclast %xmm8, %xmm5")
+        asm("aesenclast %xmm8, %xmm6")
+        asm("aesenclast %xmm8, %xmm7")
+        asm("movdqu (%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm0")
+        asm("movdqu %xmm0, (%rdi)")
+        asm("movdqu 16(%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm1")
+        asm("movdqu %xmm1, 16(%rdi)")
+        asm("movdqu 32(%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm2")
+        asm("movdqu %xmm2, 32(%rdi)")
+        asm("movdqu 48(%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm3")
+        asm("movdqu %xmm3, 48(%rdi)")
+        asm("movdqu 64(%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm4")
+        asm("movdqu %xmm4, 64(%rdi)")
+        asm("movdqu 80(%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm5")
+        asm("movdqu %xmm5, 80(%rdi)")
+        asm("movdqu 96(%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm6")
+        asm("movdqu %xmm6, 96(%rdi)")
+        asm("movdqu 112(%rdi), %xmm8")
+        asm("pxor %xmm8, %xmm7")
+        asm("movdqu %xmm7, 112(%rdi)")
+        asm("add $128, %rdi")
+        asm("sub $1, %rcx")
+        asm("cmp $0, %rcx")
+        asm("jne .Laesctr_group")
+        asm("movdqu %xmm9, (%rsi)")
+        asm("pxor %xmm0, %xmm0")
+        asm("pxor %xmm1, %xmm1")
+        asm("pxor %xmm2, %xmm2")
+        asm("pxor %xmm3, %xmm3")
+        asm("pxor %xmm4, %xmm4")
+        asm("pxor %xmm5, %xmm5")
+        asm("movdqu 0(%r8), %xmm6")
+        asm("movdqu 16(%r8), %xmm7")
+        asm("movdqu 32(%r8), %xmm8")
+        asm("movdqu 48(%r8), %xmm9")
+        asm("movdqu 64(%r8), %xmm10")
+        asm("movdqu 80(%r8), %xmm11")
+    }
+}
+
+// GHASH: a[0] - степені H (_aesHwPowers), 1 - сума (16 байтів навпаки), 2 - дані, 3 - скільки блоків, 4 - сталі, 5 - місце
+// для xmm6-xmm11. Чотири блоки за одне зведення; поле й зведення - POLYVAL із RFC 8452, додаток A.
+func _aesHwGhash(a: ptr<int64>) {
+    if !isArm64() {
+        asm("mov -8(%rbp), %rax")
+        asm("mov 8(%rax), %rsi")
+        asm("mov 16(%rax), %rdi")
+        asm("mov 24(%rax), %rcx")
+        asm("mov 32(%rax), %rdx")
+        asm("mov 40(%rax), %r8")
+        asm("mov (%rax), %rax")
+        asm("movdqu %xmm6, 0(%r8)")
+        asm("movdqu %xmm7, 16(%r8)")
+        asm("movdqu %xmm8, 32(%r8)")
+        asm("movdqu %xmm9, 48(%r8)")
+        asm("movdqu %xmm10, 64(%r8)")
+        asm("movdqu %xmm11, 80(%r8)")
+        asm("movdqu (%rsi), %xmm0")
+        asm("movdqu (%rdx), %xmm11")
+        asm("movdqu 16(%rdx), %xmm10")
+        asm(".Laesgh_four:")
+        asm("cmp $4, %rcx")
+        asm("jl .Laesgh_one")
+        asm("movdqu (%rdi), %xmm1")
+        asm("pshufb %xmm11, %xmm1")
+        asm("pxor %xmm0, %xmm1")
+        asm("movdqu 48(%rax), %xmm7")
+        asm("movapd %xmm1, %xmm2")
+        asm("pclmulqdq $0, %xmm7, %xmm2")
+        asm("movapd %xmm1, %xmm3")
+        asm("pclmulqdq $17, %xmm7, %xmm3")
+        asm("movapd %xmm1, %xmm4")
+        asm("pclmulqdq $16, %xmm7, %xmm4")
+        asm("pclmulqdq $1, %xmm7, %xmm1")
+        asm("pxor %xmm1, %xmm4")
+        asm("movdqu 16(%rdi), %xmm1")
+        asm("pshufb %xmm11, %xmm1")
+        asm("movdqu 32(%rax), %xmm7")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $0, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm2")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $17, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm3")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $16, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm4")
+        asm("pclmulqdq $1, %xmm7, %xmm1")
+        asm("pxor %xmm1, %xmm4")
+        asm("movdqu 32(%rdi), %xmm1")
+        asm("pshufb %xmm11, %xmm1")
+        asm("movdqu 16(%rax), %xmm7")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $0, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm2")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $17, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm3")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $16, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm4")
+        asm("pclmulqdq $1, %xmm7, %xmm1")
+        asm("pxor %xmm1, %xmm4")
+        asm("movdqu 48(%rdi), %xmm1")
+        asm("pshufb %xmm11, %xmm1")
+        asm("movdqu (%rax), %xmm7")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $0, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm2")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $17, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm3")
+        asm("movapd %xmm1, %xmm5")
+        asm("pclmulqdq $16, %xmm7, %xmm5")
+        asm("pxor %xmm5, %xmm4")
+        asm("pclmulqdq $1, %xmm7, %xmm1")
+        asm("pxor %xmm1, %xmm4")
+        asm("movapd %xmm4, %xmm5")
+        asm("pslldq $8, %xmm5")
+        asm("pxor %xmm5, %xmm2")
+        asm("psrldq $8, %xmm4")
+        asm("pxor %xmm4, %xmm3")
+        asm("movapd %xmm2, %xmm5")
+        asm("pclmulqdq $0, %xmm10, %xmm5")
+        asm("pshufd $78, %xmm2, %xmm2")
+        asm("pxor %xmm5, %xmm2")
+        asm("movapd %xmm2, %xmm5")
+        asm("pclmulqdq $0, %xmm10, %xmm5")
+        asm("pshufd $78, %xmm2, %xmm2")
+        asm("pxor %xmm5, %xmm2")
+        asm("pxor %xmm3, %xmm2")
+        asm("movapd %xmm2, %xmm0")
+        asm("add $64, %rdi")
+        asm("sub $4, %rcx")
+        asm("jmp .Laesgh_four")
+        asm(".Laesgh_one:")
+        asm("cmp $0, %rcx")
+        asm("je .Laesgh_done")
+        asm("movdqu (%rdi), %xmm1")
+        asm("pshufb %xmm11, %xmm1")
+        asm("pxor %xmm0, %xmm1")
+        asm("movdqu (%rax), %xmm7")
+        asm("movapd %xmm1, %xmm2")
+        asm("pclmulqdq $0, %xmm7, %xmm2")
+        asm("movapd %xmm1, %xmm3")
+        asm("pclmulqdq $17, %xmm7, %xmm3")
+        asm("movapd %xmm1, %xmm4")
+        asm("pclmulqdq $16, %xmm7, %xmm4")
+        asm("pclmulqdq $1, %xmm7, %xmm1")
+        asm("pxor %xmm1, %xmm4")
+        asm("movapd %xmm4, %xmm5")
+        asm("pslldq $8, %xmm5")
+        asm("pxor %xmm5, %xmm2")
+        asm("psrldq $8, %xmm4")
+        asm("pxor %xmm4, %xmm3")
+        asm("movapd %xmm2, %xmm5")
+        asm("pclmulqdq $0, %xmm10, %xmm5")
+        asm("pshufd $78, %xmm2, %xmm2")
+        asm("pxor %xmm5, %xmm2")
+        asm("movapd %xmm2, %xmm5")
+        asm("pclmulqdq $0, %xmm10, %xmm5")
+        asm("pshufd $78, %xmm2, %xmm2")
+        asm("pxor %xmm5, %xmm2")
+        asm("pxor %xmm3, %xmm2")
+        asm("movapd %xmm2, %xmm0")
+        asm("add $16, %rdi")
+        asm("sub $1, %rcx")
+        asm("jmp .Laesgh_one")
+        asm(".Laesgh_done:")
+        asm("movdqu %xmm0, (%rsi)")
+        asm("pxor %xmm0, %xmm0")
+        asm("pxor %xmm1, %xmm1")
+        asm("pxor %xmm2, %xmm2")
+        asm("pxor %xmm3, %xmm3")
+        asm("pxor %xmm4, %xmm4")
+        asm("pxor %xmm5, %xmm5")
+        asm("movdqu 0(%r8), %xmm6")
+        asm("movdqu 16(%r8), %xmm7")
+        asm("movdqu 32(%r8), %xmm8")
+        asm("movdqu 48(%r8), %xmm9")
+        asm("movdqu 64(%r8), %xmm10")
+        asm("movdqu 80(%r8), %xmm11")
+    }
+}
+
+// сталі: для GHASH - перестановка «16 байтів навпаки» і многочлен, для CTR - «останні 4 навпаки» і одиниця лічильника
+func _aesHwConst(c: ptr<uint64>) {
+    c[0] = 0x08090A0B0C0D0E0F
+    c[1] = 0x0001020304050607
+    c[2] = 0xC200000000000000
+    c[3] = 0xC200000000000000
+    c[4] = 0x0706050403020100
+    c[5] = 0x0C0D0E0F0B0A0908
+    c[6] = 0
+    c[7] = 0x0000000100000000
 }
 
 // --- GCM (SP 800-38D)
@@ -631,6 +955,10 @@ struct AesGcm {
     ks: [uint8; 64]      // 4 блоки потоку ключа (робоче місце)
     rkb: [uint64; 120]   // раундові ключі в площинах (aesEncrypt4)
     tag: [uint8; 16]     // обчислений тег (робоче місце)
+    hw: bool             // працюють інструкції процесора (aesHw)
+    hc: [uint64; 8]      // сталі для них (_aesHwConst)
+    hp: [uint64; 8]      // H, H^2, H^3, H^4 у поданні POLYVAL
+    hx: [uint64; 12]     // чужі xmm6-xmm11 на час роботи
 
     // Y = (Y ^ X) * H у GF(2^128); біт 0 - старший біт першого байта (§6.3). Сталий час: множення без переносів
     // через цілі множення з «дірками» (_gcmBmul64), Карацуба на 3 множення 64x64, зведення за x^128 = x^7 + x^2 + x + 1
@@ -662,9 +990,95 @@ struct AesGcm {
         self.yl = _gcmRev64(c1 ^ r1)
     }
 
+    // один блок GHASH: старша і молодша половини
+    func AesGcm._gh1(xh: uint64, xl: uint64) {
+        if !self.hw {
+            self._mulH(xh, xl)
+            return
+        }
+        var b = stackbuf(16)
+        _gcmStoreBE(b, xh)
+        _gcmStoreBE(b + 8, xl)
+        self._ghashHw(b, 1)
+        memset(b, 0, 16)
+    }
+
+    // GHASH над blocks повними блоками інструкціями процесора
+    func AesGcm._ghashHw(p: ptr<uint8>, blocks: int64) {
+        var y: [uint64; 2]
+        var a: [int64; 6]
+        y[0] = self.yl
+        y[1] = self.yh
+        a[0] = int64(self.hp)
+        a[1] = int64(y)
+        a[2] = int64(p)
+        a[3] = blocks
+        a[4] = int64(self.hc)
+        a[5] = int64(self.hx)
+        _aesHwGhash(a)
+        self.yl = y[0]
+        self.yh = y[1]
+        y[0] = 0
+        y[1] = 0
+    }
+
+    // H і його степені для _aesHwGhash: H * x (RFC 8452, додаток A), далі - множення на H
+    func AesGcm._hwInit() {
+        _aesHwConst(self.hc)
+        var top = self.hh >> 63
+        self.hp[0] = (self.hl << 1) ^ top
+        self.hp[1] = ((self.hh << 1) | (self.hl >> 63)) ^ ((0 - top) & 0xC200000000000000)
+        var z = stackbuf(16)
+        memset(z, 0, 16)
+        self.yl = self.hp[0]
+        self.yh = self.hp[1]
+        for i in 1..4 {
+            self._ghashHw(z, 1)
+            self.hp[2 * i] = self.yl
+            self.hp[2 * i + 1] = self.yh
+        }
+        self.yl = 0
+        self.yh = 0
+    }
+
+    // XOR n байтів buf із потоком ключа, починаючи з лічильника cnt, - інструкціями процесора
+    func AesGcm._ctrHw(nonce: ptr<uint8>, cnt: int64, buf: ptr<uint8>, n: int64) {
+        var a: [int64; 7]
+        memcpy(self.ctr, nonce, 12)
+        self.ctr[12] = uint8(cnt)       // cnt - 1 або 2
+        self.ctr[13] = 0
+        self.ctr[14] = 0
+        self.ctr[15] = 0
+        a[0] = int64(self.rk)
+        a[1] = self.nr
+        a[2] = int64(self.ctr)
+        a[3] = int64(self.hc) + 32
+        a[4] = int64(buf)
+        a[5] = n / 128
+        a[6] = int64(self.hx)
+        if a[5] > 0 {
+            _aesHwCtr(a)
+        }
+        var rest = n & 127
+        if rest > 0 {
+            var b = stackbuf(128)
+            memset(b, 0, 128)
+            memcpy(b, buf + n - rest, rest)
+            a[4] = int64(b)
+            a[5] = 1
+            _aesHwCtr(a)
+            memcpy(buf + n - rest, b, rest)
+            memset(b, 0, 128)
+        }
+    }
+
     // GHASH над n байтами, останній неповний блок доповнюється нулями
     func AesGcm._ghash(p: ptr<uint8>, n: int64) {
         var i: int64 = 0
+        if self.hw && n >= 16 {
+            self._ghashHw(p, n >> 4)
+            i = n & ~15
+        }
         while i + 16 <= n {
             self._mulH(_gcmLoadBE(p + i), _gcmLoadBE(p + i + 8))
             i = i + 16
@@ -673,13 +1087,17 @@ struct AesGcm {
             var b = stackbuf(16)
             memset(b, 0, 16)
             memcpy(b, p + i, n - i)
-            self._mulH(_gcmLoadBE(b), _gcmLoadBE(b + 8))
+            self._gh1(_gcmLoadBE(b), _gcmLoadBE(b + 8))
             memset(b, 0, 16)
         }
     }
 
     // CTR на місці з лічильника J0 + 1 (J0 = nonce | 00000001)
     func AesGcm._ctr(nonce: ptr<uint8>, buf: ptr<uint8>, n: int64) {
+        if self.hw {
+            self._ctrHw(nonce, 2, buf, n)
+            return
+        }
         var cnt: uint32 = 2
         var off: int64 = 0
         while off < n {
@@ -720,13 +1138,18 @@ struct AesGcm {
         self.yl = 0
         self._ghash(aad, aadLen)
         self._ghash(ct, ctLen)
-        self._mulH(uint64(aadLen) * 8, uint64(ctLen) * 8)
-        memcpy(self.ctr, nonce, 12)
-        self.ctr[12] = 0
-        self.ctr[13] = 0
-        self.ctr[14] = 0
-        self.ctr[15] = 1
-        aesEncryptBlock(self.rk, self.nr, self.ctr, self.tag)
+        self._gh1(uint64(aadLen) * 8, uint64(ctLen) * 8)
+        if self.hw {
+            memset(self.tag, 0, 16)
+            self._ctrHw(nonce, 1, self.tag, 16)
+        } else {
+            memcpy(self.ctr, nonce, 12)
+            self.ctr[12] = 0
+            self.ctr[13] = 0
+            self.ctr[14] = 0
+            self.ctr[15] = 1
+            aesEncryptBlock(self.rk, self.nr, self.ctr, self.tag)
+        }
         var s = stackbuf(16)
         _gcmStoreBE(s, self.yh)
         _gcmStoreBE(s + 8, self.yl)
@@ -788,7 +1211,10 @@ func aesGcmInit(g: ptr<AesGcm>, key: ptr<uint8>, keyLen: int64) -> bool {
     if g.nr == 0 {
         return false
     }
-    aesKeyPlanes(g.rk, g.nr, g.rkb)
+    g.hw = aesHw()
+    if !g.hw {
+        aesKeyPlanes(g.rk, g.nr, g.rkb)
+    }
     var z = stackbuf(16)
     memset(z, 0, 16)
     aesEncryptBlock(g.rk, g.nr, z, z)
@@ -797,5 +1223,8 @@ func aesGcmInit(g: ptr<AesGcm>, key: ptr<uint8>, keyLen: int64) -> bool {
     g.hr0 = _gcmRev64(g.hh)
     g.hr1 = _gcmRev64(g.hl)
     memset(z, 0, 16)
+    if g.hw {
+        g._hwInit()
+    }
     return true
 }
