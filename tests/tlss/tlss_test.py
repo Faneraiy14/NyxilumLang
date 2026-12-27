@@ -12,7 +12,7 @@ import os, socket, ssl, subprocess, sys, tempfile, time
 
 ECHO = os.path.abspath(sys.argv[1])
 SOFT = sys.argv[2:3] == ["soft"]
-HW = not SOFT and subprocess.run([ECHO, "hw"], capture_output=True, text=True).stdout.strip() == "true"
+HW = not SOFT and subprocess.run([ECHO, "hw"], capture_output=True, text=True).stdout.strip() == "1"
 T = tempfile.mkdtemp()
 passes = fails = 0
 
