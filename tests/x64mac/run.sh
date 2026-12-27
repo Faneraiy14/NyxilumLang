@@ -62,6 +62,7 @@ kill $YES 2>/dev/null; wait $YES 2>/dev/null
 # nx з інструментами, як в архіві релізу - check, format, lint, compile-native (типова ціль - ця машина)
 # гарячі цикли машинним кодом (nyxvm-nx/fast.nx) = звичайна VM
 bash tests/fuzz/fast/run.sh "$A/nx/nx" 60 || fail=1
+NX_NEXT_NX="$A/nx/nx" bash tests/nxhost/ide_check.sh || fail=1
 S="$(mktemp -d)"
 printf 'import "strings"\nprint("привіт, " + capitalize("nx"))\n' > "$S/h.nx"
 printf 'import "sys/std"\nfunc main() {\n    print("привіт, нативно")\n}\n' > "$S/n.nx"

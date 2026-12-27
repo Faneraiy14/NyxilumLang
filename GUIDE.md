@@ -611,7 +611,7 @@ nothing arrived within the allotted time, instead of blocking forever.
 Values passed through `channelSend` are also deep-copied — the same
 "shared nothing" principle as `spawn()`.
 
-**GUI/graphics from a worker.** `guiSetText`/`guiAdd`/`guiShow`/
+**GUI/graphics from a worker (nx 1.x).** `guiSetText`/`guiAdd`/`guiShow`/
 `presentCanvas`/`closeCanvas` and similar (anything that touches an
 already-created window) can only be called from the main thread — Windows
 Forms requires this. Calling one from a worker throws a clear error
@@ -634,6 +634,10 @@ func main() {
 ```
 
 ### Graphics (2D and 3D)
+> `createCanvas` with everything that draws into it and the `gui*` widgets existed only in nx 1.x (the C# one). In the new
+> `nx` (2.x) windows and drawing are the `surface*` functions, see below; for 3D there is `lib/raster3d.nx`. The old nx can
+> live side by side: `install.sh --v1`, command `nx1`.
+
 ```nx
 var canvas = createCanvas("Game", 400, 300)
 var frame = 0
@@ -747,19 +751,19 @@ func main() {
 - Call depth is capped at 10,000 (func, struct method, function value) - a function with no exit condition (e.g. `func f(n) { return f(n+1) }`) throws a `try/catch`-catchable error instead of unbounded memory growth all the way to OOM
 - Nesting depth of expressions/blocks and operator-chain length are capped (500) - overly deep parentheses/calls/`if` blocks, or long chains of `+`, `!`, `=`, etc. throw a Runtime Error already at the file-parsing stage, rather than a native stack overflow (which can't be caught by any try/catch, neither in NyxilumLang nor in .NET)
 - `dbOpen(path)` - opens (or creates) a persistent [NyxilumDb](https://github.com/Faneraiy14/NyxilumDb) KV store in the directory at `path`; `dbSet(db,k,v)`, `dbGet(db,k)` (string or `null`), `dbHas(db,k)`, `dbDelete(db,k)` - values in v1 are strings only; `dbKeys(db,prefix?)` - array of keys (optionally filtered by prefix); `dbCount(db)`; `dbCheckpoint(db)` - forces compaction; `dbClose(db)` - closes the database (compacts the WAL if it's non-empty)
-- `createCanvas(title,w,h)`, `clearCanvas`, `drawRect`, `drawCircle`, `drawLine`, `drawText`, `presentCanvas`, `canvasShouldClose`, `closeCanvas` - 2D graphics
-- `project3D(canvas,x,y,z,camDistance)` - projects a 3D point into 2D for rendering 3D scenes
-- `guiWindow(title,w,h)`, `guiLabel(text,x,y,w,h)`, `guiButton(text,x,y,w,h)`, `guiTextBox(x,y,w,h)` - Windows Forms windows
-- `guiAdd(parent,child)` - adds an element to a window; `guiSetText(control,text)`/`guiGetText(control)` - set/read text
-- `guiOnAction(button,fn)` - invokes the NyxilumLang function `fn` on click (a plain function value, like in `sort(arr,cmp)` — no parentheses, not a name string)
-- `guiShow(win)` - shows the window (blocks until it's closed)
-- `isKeyDown(key)`, `isMouseDown(canvas)`, `getMouseX/Y(canvas)` - input for a window
+- (nx 1.x only) `createCanvas(title,w,h)`, `clearCanvas`, `drawRect`, `drawCircle`, `drawLine`, `drawText`, `presentCanvas`, `canvasShouldClose`, `closeCanvas` - 2D graphics
+- (nx 1.x only) `project3D(canvas,x,y,z,camDistance)` - projects a 3D point into 2D for rendering 3D scenes
+- (nx 1.x only) `guiWindow(title,w,h)`, `guiLabel(text,x,y,w,h)`, `guiButton(text,x,y,w,h)`, `guiTextBox(x,y,w,h)` - Windows Forms windows
+- (nx 1.x only) `guiAdd(parent,child)` - adds an element to a window; `guiSetText(control,text)`/`guiGetText(control)` - set/read text
+- (nx 1.x only) `guiOnAction(button,fn)` - invokes the NyxilumLang function `fn` on click (a plain function value, like in `sort(arr,cmp)` — no parentheses, not a name string)
+- (nx 1.x only) `guiShow(win)` - shows the window (blocks until it's closed)
+- (nx 1.x only) `isKeyDown(key)`, `isMouseDown(canvas)`, `getMouseX/Y(canvas)` - input for a window
 - `randomInt(min,max)`, `randomDouble(min,max)`, `secureRandomBytes(n)` (cryptographically secure bytes 0-255 for keys/salts/nonces), `pbkdf2Native(password, salt, iterations, len)` (OS PBKDF2-HMAC-SHA256, byte arrays), `now()`, `today()`, `timestamp()` - utilities
 - `formatDate(timestamp, format?)` - converts a Unix timestamp (seconds) into a string in any format (.NET custom date format, e.g. `"dd.MM.yyyy HH:mm"`); without `format` - the same look as `now()`; `parseDate(str, format)` - the reverse operation, a formatted string back into a Unix timestamp; throws an error if the string doesn't match the format
 - `osPlatform()`, `osArchitecture()`, `osMemory()`, `osCpuCount()`, `osEnv(name)`, `osCwd()` - system information
 - `osProcessList()` - array of every OS process (not just child ones like `procRun`/`procStart`), each `{pid, name, memMB, cpuPercent}`; `cpuPercent` is computed the way `top`/`htop` do it - two `TotalProcessorTime` samples with a ~200ms pause between them, so the call isn't instant. Processes that exited between the two samples are simply skipped, they don't fail the call
 - `osDiskFree(path?)` - `{freeGB, totalGB}` for the volume containing `path` (defaults to the current directory)
-- `notify(title, message)` - a native OS push notification (not the app's own window - a real bubble on top of everything else, like in messenger apps): `notify-send` on Linux, `osascript` on macOS, a `NotifyIcon` balloon via PowerShell on Windows
+- (nx 1.x only) `notify(title, message)` - a native OS push notification (not the app's own window - a real bubble on top of everything else, like in messenger apps): `notify-send` on Linux, `osascript` on macOS, a `NotifyIcon` balloon via PowerShell on Windows
 - `procStart(cmd, args?, options?)` - launches an external OS process and returns a handle right away, NOT waiting for completion (`args` - array of strings, `options` - a map with `cwd`/`env`/`interactive` (stdin open for `procWrite`)/`rawArgs` (the argument string passed as is, e.g. `cmd.exe /s /c "..."` on Windows)); a child `nx` started with `env` `NX_EXIT_WITH_PARENT=1` exits by itself when the parent process is gone; `procRun(cmd, args?, options?)` - the same, but BLOCKS until completion and returns the map `{exitCode, stdout, stderr}`; on Windows a console child of a windowed (console-less) program starts without its own black window, while a child of a console program shares our console; `procWait(h)` - waits for an already-started `procStart` to finish, returns the exit code; `procIsRunning(h)`, `procKill(h)`, `procPid(h)`, `procExitCode(h)` (`null` while the process is still running); `procOutput(h)`/`procErrorOutput(h)` - everything the process has written to stdout/stderr SO FAR (can be re-read repeatedly while the process is still running). Always forbidden in the sandbox (`NX_SANDBOX=1`)
 - `httpGet(url)`, `urlStatus(url)` - HTTP requests
 - `httpPost(url, body)` - a POST request with body `body` (Content-Type `application/json`), returns the response body as a string
@@ -767,7 +771,7 @@ func main() {
 - `wsConnect(url)` - opens a WebSocket connection (`wss://`/`ws://`); `wsSend(ws, text)` - sends a text message; `wsReceive(ws, timeoutMs?)` - blocks until the next message or the timeout (in which case it returns `null`, and the connection itself remains fully usable - you can keep calling wsSend/wsReceive/wsClose as normal); throws an error (catch with `try/catch`) if the connection was closed by the server; `wsClose(ws)` - closes the connection (5s timeout waiting for a close frame in response - if the other side doesn't respond, the socket is closed locally regardless, instead of blocking the script forever)
 - `httpServer(port, handler, wsHandler?)` - an HTTP server; `handler(request)` is invoked for every regular request with a SINGLE map `{path, method, body, query, headers}` (`body` - the POST/PUT request body, `headers` - a map of request headers). The response is either a plain string (status 200, `text/html`) or a map `{status?, body?, contentType?}` for full control. The optional third argument `wsHandler(ws, request)` - requests with `Upgrade: websocket` are accepted as WebSocket connections (the same `ws` as in `wsConnect()` - the same `wsSend`/`wsReceive`/`wsClose` work on it); each connection runs on its own thread with its own VM, so a long-lived WS doesn't block other clients from connecting. Blocks forever (Ctrl+C to stop)
 - `regexTest(s, pattern)` - whether the string matches the regex pattern (bool); `regexMatch(s, pattern)` - the first match or `null`; `regexFindAll(s, pattern)` - array of all matches; `regexReplace(s, pattern, replacement)` - replaces all matches
-- `guiWindow(title, w, h)`, `guiButton(text, x, y, w, h)`, `guiShow(win)` - GUI (experimental)
+- (nx 1.x only) `guiWindow(title, w, h)`, `guiButton(text, x, y, w, h)`, `guiShow(win)` - GUI (experimental)
 - `tcpConnect(host, port)` -> connection; `tcpSend(conn, bytes)`; `tcpReceive(conn, n)` - exactly `n` bytes (blocks; throws if the connection closed); `tcpStartTls(conn, host, verify?)` - upgrade to TLS mid-connection (`verify=false` - skip certificate check); `tcpClose(conn)`. Bytes are arrays of numbers 0..255. Deliberately just the network "door": protocols (`lib/postgres.nx`, `lib/mysql.nx`) and crypto (`lib/crypto.nx`) are written in NyxilumLang itself
 - Proxy (`nx` only): environment variable `NX_SOCKS5=host:port` routes `httpFetch` and `tcpConnect` through a SOCKS5 proxy (no password; the target name goes to the proxy, which does DNS; an unreachable proxy is an error, never a direct connection). At run time - `extern func netSetProxy(v)`: `netSetProxy("127.0.0.1:1080")` - via the proxy, `netSetProxy("")` - direct (whatever `NX_SOCKS5` says), `netSetProxy(null)` - back to `NX_SOCKS5`; a bad format throws and leaves the state unchanged; applies to new connections (open ones stay as they were); forbidden under `NX_SANDBOX=1`; `wsConnect` does NOT use the proxy yet (neither `NX_SOCKS5` nor `netSetProxy`) - it connects directly. This is how the Zaslin browser toggles "via Zaslin" without a restart
 - `httpServer` listens on `localhost` only; `NX_HTTP_HOST=0.0.0.0` in the environment - all interfaces (needed in Docker / on hosts like Render)

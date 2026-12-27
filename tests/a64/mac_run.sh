@@ -89,6 +89,7 @@ printf 'import "crypto"\nimport "bytes"\nvar t0 = timestamp()\npbkdf2Native(utf8
 echo "pbkdf2 600000 на macOS ARM64: $(cd tests && "$A/nx/nx" "$T/pb.nx") с"
 # гарячі цикли машинним кодом (nyxvm-nx/fasta64.nx) = звичайна VM
 bash tests/fuzz/fast/run.sh "$A/nx/nx" 100 "${GITHUB_RUN_NUMBER:-1}" || fail=1
+NX_NEXT_NX="$A/nx/nx" bash tests/nxhost/ide_check.sh || fail=1
 for v in 0 1; do echo "vm_bench, NX_FAST=$v:"; NX_FAST=$v "$A/nx/nx" tests/bench/vm_bench.nx | tail -12; done
 NX_EXTRA_SKIP="test_chacha20.nx" NX_NEXT="$A/nx/nx" bash tests/run_all.sh > "$T/ra.log" 2>&1 || fail=1
 grep -E -A6 "^(Успішно|  test|Проблемні)|❌" "$T/ra.log" | head -40

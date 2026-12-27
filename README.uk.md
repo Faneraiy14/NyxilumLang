@@ -57,7 +57,7 @@ nxhost/build/nx-next приклад.nx      # у дереві бінарник �
 ```
 
 Початкова реалізація на C# (`src/`) **заморожена** (тег `cs-final`): лишається еталоном для
-тестів (`tests/golden/`) і для того, чого новий `nx` ще не має, — Nx IDE, `gui*` (усе `surface*` - вікна X11
+тестів (`tests/golden/`) і для того, чого новий `nx` не має, — `gui*` (усе `surface*` - вікна X11
 на Linux, Win32 на Windows, сцена IDE, буфер обміну - уже є в `nx`, як і `pty*` та налагоджувач `NX_DEBUG`),
 старі нативні цілі (i386, ARM64, NyxOS). Її збірці й далі потрібен
 [.NET SDK 10](https://dotnet.microsoft.com/download):
