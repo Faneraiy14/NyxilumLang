@@ -1084,6 +1084,8 @@ public partial class VirtualMachine
 
     private string FunctionNameAt(int ip)
     {
+        // перша інструкція (JUMP) перестрибує тіла всіх функцій: усе після її цілі - основний код
+        if (_code.Length >= 5 && _code[0] == (byte)OpCode.JUMP && ip >= BitConverter.ToInt32(_code, 1)) return "<основний код>";
         string? best = null;
         int bestAddr = -1;
         foreach (var (name, addr) in _functionAddresses)
@@ -1132,7 +1134,7 @@ public partial class VirtualMachine
 
         var sb = new System.Text.StringBuilder("Traceback (найглибший виклик — останній):\n");
         for (int i = frames.Count - 1; i >= 0; i--)
-            sb.Append($"  {frames[i].File}рядок {frames[i].Line}, у {frames[i].Name}()\n");
+            sb.Append($"  {frames[i].File}рядок {frames[i].Line}, у {frames[i].Name}{(frames[i].Name[0] == '<' ? "" : "()")}\n");
         return sb.ToString();
     }
 

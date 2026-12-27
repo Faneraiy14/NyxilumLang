@@ -98,7 +98,7 @@ typedef struct Func {
     uint32_t gen;         /* версія коду (Фаза E7): після перезавантаження адреса стара */
 } Func;
 
-enum { OPQ_VM = 1, OPQ_NATIVES = 2, OPQ_HOST = 3, OPQ_CORO = 4 };
+enum { OPQ_HOST = 3, OPQ_CORO = 4 };
 typedef struct Opaque { int kind; } Opaque;
 
 /* C-функція господаря (Фаза E4, api.c) */

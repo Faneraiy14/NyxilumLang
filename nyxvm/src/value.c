@@ -534,8 +534,7 @@ const char *net_type_name(Val v)
     if (IS_FUNC(v)) return "NyxilumLang.Runtime.NxFunctionRef";
     if (as_coro(v)) return "NyxilumLang.VM.NxCoroutine";
     if (IS_OPAQUE(v))
-        return ((Opaque *)PTR(v))->kind == OPQ_VM ? "NyxilumLang.VM.VirtualMachine"
-             : "System.Collections.Generic.Dictionary`2[System.String,System.Func`2[System.Object[],System.Object]]";
+        return "System.Collections.Generic.Dictionary`2[System.String,System.Func`2[System.Object[],System.Object]]";
     return "null";
 }
 

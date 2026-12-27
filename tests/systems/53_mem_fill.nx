@@ -1,0 +1,258 @@
+// memset, memcpy, memmove і нулі в місцевих масивах та структурах: усі малі розміри, зсуви й перекриття - байт у
+// байт, як простим циклом, і жодного байта за межами. nxc пише малі шматки по 8 байтів (на ARM64 - усі)
+struct S3 {
+    a: uint8
+    b: uint8
+    c: uint8
+}
+
+struct S12 {
+    a: int64
+    b: uint32
+}
+
+struct S40 {
+    a: int64
+    b: [uint8; 25]
+    c: int64
+}
+
+var calls: int64 = 0
+
+func at(p: ptr<uint8>) -> ptr<uint8> {
+    calls = calls + 1
+    return p
+}
+
+func dirty(b: ptr<uint8>, n: int64) {
+    for i in 0..n {
+        b[i] = uint8(i * 7 + 13)
+    }
+}
+
+// скільки байтів b не такі, як мають бути: [from, from + n) - v, решта - як після dirty
+func wrong(b: ptr<uint8>, all: int64, from: int64, n: int64, v: int64) -> int64 {
+    var bad: int64 = 0
+    for i in 0..all {
+        var want = uint8(i * 7 + 13)
+        if i >= from && i < from + n {
+            want = uint8(v)
+        }
+        if b[i] != want {
+            bad = bad + 1
+        }
+    }
+    return bad
+}
+
+func setAll(b: ptr<uint8>) -> int64 {
+    var bad: int64 = 0
+    for n in 0..300 {
+        for off in 0..9 {
+            var v = (n * 31 + off * 85) & 255
+            dirty(b, 340)
+            if memset(b + 16 + off, uint8(v), n) != b + 16 + off {
+                bad = bad + 1
+            }
+            bad = bad + wrong(b, 340, 16 + off, n, v)
+        }
+    }
+    return bad
+}
+
+// сталий розмір і нуль - окремий шлях у компіляторі
+func setConst(b: ptr<uint8>) -> int64 {
+    var bad: int64 = 0
+    dirty(b, 200)
+    memset(at(b + 5), 0, 1)
+    bad = bad + wrong(b, 200, 5, 1, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 0, 7)
+    bad = bad + wrong(b, 200, 5, 7, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 0, 8)
+    bad = bad + wrong(b, 200, 5, 8, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 0, 9)
+    bad = bad + wrong(b, 200, 5, 9, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 0, 24)
+    bad = bad + wrong(b, 200, 5, 24, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 0, 63)
+    bad = bad + wrong(b, 200, 5, 63, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 0, 127)
+    bad = bad + wrong(b, 200, 5, 127, 0)
+    dirty(b, 200)
+    if memset(at(b + 5), 0, 128) != b + 5 {
+        bad = bad + 1
+    }
+    bad = bad + wrong(b, 200, 5, 128, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 0, 129)
+    bad = bad + wrong(b, 200, 5, 129, 0)
+    dirty(b, 200)
+    memset(at(b + 5), 255, 16)
+    bad = bad + wrong(b, 200, 5, 16, 255)
+    // значення, більше за байт: діє лише молодший байт, як у C
+    var wide: int64 = 0x1234
+    dirty(b, 200)
+    memset(b + 5, wide, 20)
+    bad = bad + wrong(b, 200, 5, 20, 0x34)
+    dirty(b, 200)
+    memset(b + 5, wide, 3)
+    bad = bad + wrong(b, 200, 5, 3, 0x34)
+    dirty(b, 200)
+    memset(b + 5, 0 - 1, 50)
+    return bad + wrong(b, 200, 5, 50, 255)
+}
+
+func moveAll(b: ptr<uint8>, ref: ptr<uint8>, tmp: ptr<uint8>) -> int64 {
+    var bad: int64 = 0
+    for n in 0..300 {
+        for d in 0..45 {
+            // звідки 40, куди 18..62: перекриття в обидва боки
+            var to = 18 + d
+            dirty(b, 380)
+            dirty(ref, 380)
+            for i in 0..n {
+                tmp[i] = ref[40 + i]
+            }
+            for i in 0..n {
+                ref[to + i] = tmp[i]
+            }
+            var r = b
+            if d % 2 == 0 {
+                r = memmove(b + to, b + 40, n)
+            } else {
+                r = memcpy(b + to, b + 40, n)
+            }
+            if r != b + to {
+                bad = bad + 1
+            }
+            for i in 0..380 {
+                if b[i] != ref[i] {
+                    bad = bad + 1
+                }
+            }
+        }
+    }
+    return bad
+}
+
+// rep movsb руками - завжди побайтово: куди = звідки + 1 розмножує байт (на ARM64 - наш переклад rep)
+func repUp(d: ptr<uint8>, s: ptr<uint8>, n: int64) {
+    asm("mov -8(%rbp), %rdi")
+    asm("mov -16(%rbp), %rsi")
+    asm("mov -24(%rbp), %rcx")
+    asm("cld")
+    asm("rep movsb")
+}
+
+func repDown(d: ptr<uint8>, s: ptr<uint8>, n: int64) {
+    asm("mov -8(%rbp), %rdi")
+    asm("mov -16(%rbp), %rsi")
+    asm("mov -24(%rbp), %rcx")
+    asm("std")
+    asm("rep movsb")
+    asm("cld")
+}
+
+func repAll(b: ptr<uint8>, ref: ptr<uint8>) -> int64 {
+    var bad: int64 = 0
+    for n in 0..60 {
+        for d in 0..41 {
+            var to = 80 + d
+            dirty(b, 200)
+            dirty(ref, 200)
+            repUp(b + to, b + 100, n)
+            for i in 0..n {
+                ref[to + i] = ref[100 + i]
+            }
+            for i in 0..200 {
+                if b[i] != ref[i] {
+                    bad = bad + 1
+                }
+            }
+            repDown(b + to, b + 100, n)
+            for i in 0..n {
+                ref[to - i] = ref[100 - i]
+            }
+            for i in 0..200 {
+                if b[i] != ref[i] {
+                    bad = bad + 1
+                }
+            }
+        }
+    }
+    return bad
+}
+
+func sum(p: ptr<uint8>, n: int64) -> int64 {
+    var s: int64 = 0
+    for i in 0..n {
+        s = s + int64(p[i])
+    }
+    return s
+}
+
+// брудний стек: щоб нулі в locals() були справжніми, а не випадковими
+func smear() -> int64 {
+    var big: [uint8; 2000]
+    memset(big, 0xA7, 2000)
+    return sum(big, 2000)
+}
+
+func locals() -> int64 {
+    var g0: int64 = 0x1122334455667788
+    var a1: [uint8; 1]
+    var g1: int64 = 0x1122334455667788
+    var a7: [uint8; 7]
+    var g2: int64 = 0x1122334455667788
+    var a9: [uint8; 9]
+    var g3: int64 = 0x1122334455667788
+    var a20: [uint8; 20]
+    var s3: S3
+    var g4: int64 = 0x1122334455667788
+    var s12: S12
+    var s40: S40
+    var g5: int64 = 0x1122334455667788
+    var a127: [uint8; 127]
+    var g6: int64 = 0x1122334455667788
+    var a128: [uint8; 128]
+    var a129: [uint8; 129]
+    var g7: int64 = 0x1122334455667788
+    var a500: [int32; 125]
+    var s = sum(a1, 1) + sum(a7, 7) + sum(a9, 9) + sum(a20, 20) + sum(asptr(int64(s3)), sizeof(S3))
+    s = s + sum(asptr(int64(s12)), sizeof(S12)) + sum(asptr(int64(s40)), sizeof(S40)) + sum(a127, 127) + sum(a128, 128)
+    s = s + sum(a129, 129) + sum(asptr(int64(a500)), 500)
+    var g = 0x1122334455667788
+    if g0 != g || g1 != g || g2 != g || g3 != g || g4 != g || g5 != g || g6 != g || g7 != g {
+        return 0 - 1
+    }
+    return s
+}
+
+func main() -> int32 {
+    var b: ptr<uint8> = asptr(alloc(400))
+    var ref: ptr<uint8> = asptr(alloc(400))
+    var tmp: ptr<uint8> = asptr(alloc(400))
+    print(setAll(b))
+    print(setConst(b))
+    print(calls)
+    print(moveAll(b, ref, tmp))
+    print(repAll(b, ref))
+    print(smear())
+    print(locals())
+    // у циклі: щоразу нулі, хоч минулого разу туди писали
+    var bad: int64 = 0
+    for i in 0..50 {
+        var a: [int64; 6]
+        bad = bad + sum(asptr(int64(a)), 48)
+        a[i % 6] = i + 1
+        a[5] = a[5] + 9
+    }
+    print(bad)
+    return 0
+}
