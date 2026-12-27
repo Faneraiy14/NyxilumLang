@@ -38,7 +38,9 @@ bin() { if [ "$1" = c ] && have_c; then echo "$CN"; else echo "$NN"; fi; }
 free_port() {   # вільний порт і гарантовано закритий
     local p
     for _ in $(seq 1 50); do
-        p=$(( 20000 + RANDOM % 20000 ))
+        # нижче 32768: звідти система сама роздає порти клієнтам - зайнятий таким нічого не слухає, тож перевірка нижче
+        # його не бачить, а сервер отримує «Address already in use»
+        p=$(( 20000 + RANDOM % 12000 ))
         (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { echo "$p"; return; }
     done
     echo 28765

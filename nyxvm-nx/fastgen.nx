@@ -1247,6 +1247,13 @@ func fxVmOp(c: ptr<FCtx>) -> int64 {
             return fxMapOp(c, vm, e, x, id, int64(w[1]))
         }
     }
+    if op == 53 {
+        // структура за готовим розкладом - теж без стека VM
+        var made = fxStructOp(c, vm, e, x)
+        if made >= 0 {
+            return made
+        }
+    }
     for i in 0..e.depth {
         push(vm, fxBox(vm, (e.ts >> (4 * i)) & 15, at[i]))
     }
@@ -1272,6 +1279,39 @@ func fxVmOp(c: ptr<FCtx>) -> int64 {
     var i2 = vm.SP - base
     vm.SP = base
     return fxVmDone(c, vm, x, i2, v)
+}
+
+// STRUCT_NEW: копія розкладу (structMake) і значення просто з кадру; -1 - розкладу ще нема чи він не для цих ключів
+func fxStructOp(c: ptr<FCtx>, vm: ptr<VM>, e: ptr<FExit>, x: int64) -> int64 {
+    var at: ptr<int64> = asptr(c.scratch)
+    var w: ptr<int32> = asptr(vm.CODE + e.ip + 1)
+    var n = int64(w[0])
+    var q = e.depth - n * 2
+    var ip = e.ip + 5
+    var t: ptr<StructTpl> = asptr(vm.TPLS[ip & 63])
+    if t == null || t.ip != ip || t.gen != vm.GEN || t.n != n || q < 0 {
+        return -1
+    }
+    var ts = e.ts >> (4 * q)
+    for i in 0..n {
+        if ((ts >> (8 * i)) & 15) != FT_STR || at[q + i * 2] != int64(vptr(t.keys[i])) {
+            return -1
+        }
+    }
+    var d = structCopy(vm, t)
+    var to: ptr<int64> = asptr(d.ents)
+    // остання пара - запис 0 (opStructNew)
+    for i in 0..n {
+        to[(n - 1 - i) * 4 + 1] = fxBox(vm, (ts >> (8 * i + 4)) & 15, at[q + i * 2 + 1])
+    }
+    gcBarrier(vm, d)
+    vm.IP = ip
+    if !recordAlloc(vm) {
+        c.err = true
+        c.errIp = ip
+        return x + 1
+    }
+    return fxVmDone(c, vm, x, q, mkptr(65534, d))
 }
 
 // вбудовані мап id (41..45) з n аргументами - те саме, що natMaps
@@ -1926,12 +1966,14 @@ func fxCompile(vm: ptr<VM>, fnc: bool, start: int64, end: int64, sig: int64, arg
     fxRegNew(j, fnc, start, end, ui)
     var ok = !j.fail && fxAnalyze(j)
     f.again = false
-    if j.nulls {
+    if j.nulls || j.nullsLost {
         // елемент чи поле в зразка - null (лист дерева, кінець ланцюжка): за мить тут буде інший зразок
         if f.late == null {
             f.late = asptr(alloc(vm.CODE_LEN * 4))
         }
         if f.late[start] < 8 {
+            // щоразу довше: рівне дерево з кроком 7 (піддерево на три рівні) показувало б самі листки
+            f.wait = 5 + int64(f.late[start]) * 3
             f.late[start] = int32(int64(f.late[start]) + 1)
             f.again = true
             ok = false
@@ -2172,6 +2214,9 @@ func fxBox(vm: ptr<VM>, t: int64, v: int64) -> int64 {
     if t == FT_BOOL {
         return V_FALSE + v
     }
+    if t == FT_NULL {
+        return V_NULL
+    }
     if fxIsPtr(t) && v != 0 {
         return mkptr(fxTag(t), asptr(v))
     }
@@ -2209,8 +2254,8 @@ func fxLater(vm: ptr<VM>, ip0: int64, hot: int64) {
     }
     f.again = false
     vm.HOT[ip0] = 0
-    if hot > 7 {
-        vm.HOT[ip0] = int32(hot - 7)
+    if hot > f.wait {
+        vm.HOT[ip0] = int32(hot - f.wait)
     }
 }
 

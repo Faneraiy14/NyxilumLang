@@ -164,6 +164,29 @@ if [ -z "${NX_FAST_ANY:-}" ]; then
     elif [ "${e:-999999}" -gt 20000 ]; then bad=$((bad + 1)); echo "ПОВІЛЬНО: невигідний переклад не вимикається посеред позначення: $got"
     fi
 fi
+# Обхід рівного дерева: зразок, за яким видно типи, часто саме листок (поля - null). Тоді переклад відкладають, а не
+# відкидають назавжди: із загубленою позначкою count на глибинах 6, 11 і 12 лишався без машинного коду (втричі довше)
+if [ -z "${NX_FAST_ANY:-}" ]; then
+    for d in 6 8 11 12; do
+        cat > leaf.nx <<NX
+struct Node { l: any  r: any }
+func make(d) {
+    if d == 0 { return Node { l: null, r: null } }
+    return Node { l: make(d - 1), r: make(d - 1) }
+}
+func count(t) {
+    if t.l == null { return 1 }
+    return 1 + count(t.l) + count(t.r)
+}
+print(count(make($d)) + count(make($d)))
+NX
+        got=$(NX_GC_STRESS= NX_FAST=1 NX_FAST_STATS=1 timeout "${NX_TIMEOUT:-20}" "$NX" leaf.nx 2>&1 </dev/null | tr -d '\r')
+        f=$(sed -n 's/^fast:.*функцій \([0-9]*\).*/\1/p' <<< "$got")
+        if [ "$(head -1 <<< "$got")" != "$(((4 << d) - 2))" ]; then bad=$((bad + 1)); echo "РІЗНЕ: обхід рівного дерева: $got"
+        elif [ "${f:-0}" -lt 2 ]; then bad=$((bad + 1)); echo "ПОВІЛЬНО: обхід рівного дерева (глибина $d) лишився без машинного коду: $got"
+        fi
+    done
+fi
 echo "гарячі цикли: однаково $same, різне $bad, задовгих $slow; машинним кодом - циклів $loops, обертів $turns"
 if [ -z "${NX_FAST_ANY:-}" ] && [ "$turns" -lt 10000 ]; then echo "машинний код майже не працював - перевіряти було нічого"; exit 1; fi
 [ $bad = 0 ]

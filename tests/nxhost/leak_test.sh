@@ -1,7 +1,8 @@
 #!/bin/bash
 # leak_test.sh - регресія витоків пам'яті в обгортках господаря нативного nx (nxhost-nx/*.nx):
 # довгий скрипт викликає функції господаря тисячі разів - RSS не повинен рости. Для кожної групи
-# (os, oslist=osProcessList, fs, time, crypto, zip, regex, db, proc, conc=spawn/канали, surface) скрипт leak_test.nx крутить
+# (os, oslist=osProcessList, fs, time, crypto, zip, regex, db, proc, conc=spawn/канали, surface; пам'ять самої VM:
+# grow - рядки довшають, keep - дещо з них лишається, vms - кілька VM водночас) скрипт leak_test.nx крутить
 # виклики N разів у прогріві, збирає сміття VM (gc_collect), знімає VmRSS і крутить ще N разів;
 # приріст > порога - провал. Купа VM спершу накачується до сталого рівня (pump), тож сміття самої
 # VM витік не імітує; решта приросту - пам'ять господаря (alloc без free).
@@ -19,7 +20,7 @@ main()
 NXEOF
 "$NB" "$W/mkzip.nx" "$W/t.zip" "$W/zsrc" || { echo "не вдалося створити тестовий zip"; exit 1; }
 # група:ітерації:поріг(КБ)
-GROUPS_ALL="os:8000:5120 oslist:25:1500 fs:6000:5120 time:8000:5120 crypto:20000:5120 zip:8000:2560 regex:20000:5120 db:3000:5120 proc:400:1500 conc:1000:2560 surface:3000:5120"
+GROUPS_ALL="os:8000:5120 oslist:25:1500 fs:6000:5120 time:8000:5120 crypto:20000:5120 zip:8000:2560 regex:20000:5120 db:3000:5120 proc:400:1500 conc:1000:2560 surface:3000:5120 grow:25:10240 keep:25:30720 vms:6:15360"
 want="$*"
 fail=0
 for spec in $GROUPS_ALL; do
