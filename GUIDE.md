@@ -118,6 +118,8 @@ removes elements, the number of steps doesn't change. When the bound has to move
 
 `a[i] += x` (and `-=`, `*=`, `/=`, `++`, `--`) computes its target once: `a[next()] += 1` calls `next` once.
 
+An index can follow a literal directly: `"0123456789abcdef"[n % 16]`, `["no", "yes"][i]` - no space before the bracket.
+
 A `0x...` number holds up to 64 bits (16 significant digits); a longer one is an error.
 
 ### Structs and Methods
