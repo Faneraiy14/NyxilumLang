@@ -41,7 +41,9 @@ bin() { [ "$1" = cs ] && echo "$NX" || echo "$NEXT"; }
 free_port() {
     local p
     for _ in $(seq 1 50); do
-        p=$(( 20000 + RANDOM % 20000 ))
+        # нижче 32768: звідти система сама роздає порти клієнтам - зайнятий таким нічого не слухає, тож перевірка нижче
+        # його не бачить, а сервер отримує «Address already in use»
+        p=$(( 20000 + RANDOM % 12000 ))
         (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { echo "$p"; return; }
     done
     echo 28765
